@@ -11,7 +11,7 @@ The goal: a picture at 1920 x 1080 is ready in **8.3 milliseconds** on an Apple 
 | 100,000 starlings, moving and drawing | 1.0 to 1.8 more than one | 26 December 2026 |
 | 1,000 people in a crowd | 0.2 to 0.6 | 26 December 2026 |
 
-**Corrected on 26 December 2026, 09:40:** Sky Garden, Forest and Wolf Wood above were measured with `stage/speed`, a small program that only draws the scene. The real window in Play (`engine open`, version 0.3, 1920 x 1080, all pixels) needs more. Own time of the graphics card per picture, standing and walking: Wolf Wood 9.7 and 10.1, Evening Bay 6.3 and 6.5 (others used 19 to 24 % of the card), Sky Garden 4.0 and 3.9, Forest 8.9 and 9.0, Shoal 11.1 and 8.4 (beside many other programs, so upper limits). Why the window needs more is being looked for.
+**Corrected on 26 December 2026, 09:40:** Sky Garden, Forest and Wolf Wood above were measured with `stage/speed`, a small program that only draws the scene. The real window in Play (`engine open`, version 0.3, 1920 x 1032, all pixels) needs more. Own time of the graphics card per picture, standing and walking: Wolf Wood 9.7 and 10.1, Evening Bay 6.3 and 6.5 (others used 19 to 24 % of the card), Sky Garden 4.0 and 3.9, Forest 8.9 and 9.0, Shoal 11.1 and 8.4 (beside many other programs, so upper limits). One cause in the Forest: the window puts itself together 1.67 times for each picture, which costs about 2 ms and is being changed. Wolf Wood is still being looked at.
 
 Below is the diary behind these numbers: each part when it was measured, on what, how busy the Mac was, how many, and how. It also keeps what did not help. Newest last within each part.
 

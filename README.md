@@ -230,7 +230,7 @@ The goal is 120 pictures a second at 1920 x 1080, which leaves 8.3 milliseconds 
 | Wolf Wood | 5.7 | about 10 |
 | Scenes full of water | 17 to 25, an older version | 6 to 11 |
 
-The second column is a first, rough value: other programs used the graphics card at the same time. It is being measured again, and making the real window faster is what we work on right now.
+The second column is a first, rough value, taken at 1920 x 1032: other programs used the graphics card at the same time. It is being measured again, and making the real window faster is what we work on right now.
 
 Each number with its date and how it was taken: [docs/SPEED.md](docs/SPEED.md).
 
