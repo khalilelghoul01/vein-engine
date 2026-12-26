@@ -221,14 +221,16 @@ How to write code: [docs/CODE.md](docs/CODE.md). Shaders and materials: [docs/SH
 
 ## How fast it is
 
-The goal is 120 pictures a second at 1920 x 1080, which leaves 8.3 milliseconds for each. Measured on an Apple M4, time of the graphics card with every pixel drawn:
+The goal is 120 pictures a second at 1920 x 1080, which leaves 8.3 milliseconds for each. **Some scenes are there, others are not yet.** Time of the graphics card on an Apple M4, with every pixel drawn:
 
-| Sample | Milliseconds | Goal reached |
+| Sample | Drawing alone, in a test program | Real window, while playing |
 |---|---|---|
-| Sky Garden | 3.9 | yes |
-| Forest | 4.9 | yes |
-| Wolf Wood | 5.7 | yes |
-| Scenes full of water | 17 to 25 | not yet |
+| Sky Garden | 3.9 | about 4 |
+| Forest | 4.9 | up to 9 |
+| Wolf Wood | 5.7 | about 10 |
+| Scenes full of water | 17 to 25, an older version | 6 to 11 |
+
+The second column is a first, rough value: other programs used the graphics card at the same time. It is being measured again, and making the real window faster is what we work on right now.
 
 Each number with its date and how it was taken: [docs/SPEED.md](docs/SPEED.md).
 
