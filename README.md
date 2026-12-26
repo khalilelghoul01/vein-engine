@@ -36,7 +36,7 @@ What makes it different: **an AI agent can do everything that you can do, and yo
 > [!NOTE]
 > Vein is young (version 0.3) and changes daily. Today it runs on Macs with Apple silicon. **Versions for Windows and Linux will come later**, see the [roadmap](ROADMAP.md). What does not work yet is listed [below](#what-does-not-work-yet).
 
-![The editor with a street open and a car selected](art/pictures/editor.jpg)
+![The editor with the sample Wolf Wood open and the dog selected](art/pictures/editor.jpg)
 
 ## See it
 
