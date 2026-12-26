@@ -49,7 +49,7 @@ Nothing here was painted over. Every picture comes straight out of the engine.
 | ![](art/pictures/bay.jpg) | ![](art/pictures/shoal.jpg) |
 | **Bay.** Waves, floating crates, a boat, swimming and diving. Sample `bay` | **Shoal.** Thousands of fish and a shark. Sample `shoal` |
 | ![](art/pictures/room.jpg) | ![](art/pictures/street.jpg) |
-| **The Letter.** It begins with a cut scene in this room. Sample `the-letter` | **Its second scene.** Get into the car and drive |
+| **The Letter.** Find the letter in this room and bring it to the post box. Sample `the-letter` | **Its second scene.** Get into the car and drive |
 | ![](art/pictures/sky-garden.jpg) | ![](art/pictures/paper-hills.jpg) |
 | **Sky Garden.** A finished small game without any code. Sample `sky-garden` | **Paper Hills.** 2D, made of pictures with depth. Sample `paper-hills` |
 | ![](art/pictures/people.jpg) | ![](art/pictures/crowd.jpg) |
@@ -207,14 +207,14 @@ How to write code: [docs/CODE.md](docs/CODE.md). Shaders and materials: [docs/SH
 |---|---|
 | `sky-garden` | A finished small game without any code |
 | `night-shift` | A game with code of its own: guards, a gate, lanterns |
-| `wolf-wood` | Creatures, a herd, a dog, prompts, a map |
-| `the-letter` | A short shooter that begins with a cut scene, with a car and two places |
+| `wolf-wood` | Creatures: a shy herd, wolves, guards, a dog that helps, evening mist |
+| `the-letter` | A small story in two scenes: a letter, a room, a street and a car to drive |
 | `forest` | All the plants |
 | `bay` | Water, floating, swimming |
 | `starlings`, `shoal` | 100,000 birds at a tower, 321,500 over a lake, and fish with a shark |
 | `paper-hills` | A 2D game from the side |
 | `living-room` | A room to try the editor on |
-| `falling-stars` | Many copies at once |
+| `falling-stars` | A whole game in 20 lines of code: catch twenty stars within a minute |
 
 ## How fast it is
 
