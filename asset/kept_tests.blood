@@ -1,0 +1,51 @@
+namespace asset
+
+test "a body that was kept is the one that would be made, and nobody gets the one of another program, another name or a damaged file" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine-kept-")?
+        let root = dir.path().clone()
+        defer { std.test.TempDir.close_quiet(move dir) }
+        std.sys.Fs.make_dir_all("${root}/.engine")?
+        let by = made_by()
+        assert by.0 != 0
+        // The doll, as it is quickly made.
+        let .Some(own) = body("person") else { assert false; return }
+        let (want, file) = (body_bytes(own, by), kept_file(root, "person"))
+        assert kept_body(root, "person") is .Some(_) && std.sys.Fs.read_regular_bounded(file, MAX_CACHED)?.into_vec() == want
+        let .Some(again) = body_in(want, "person", by) else { assert false; return }
+        assert body_bytes(again, by) == want
+        assert body_in(want, "man-13", by) is .None && body_in(want, "person", (by.0 + 1, by.1)) is .None
+        // Damaged on the disk: made anew, and put right.
+        let torn = want.clone()
+        torn[want.len() / 2] = torn[want.len() / 2] ^ 1
+        std.sys.Fs.write_atomic(file, torn)?
+        let .Some(third) = kept_body(root, "person") else { assert false; return }
+        assert body_bytes(third, by) == want && std.sys.Fs.read_regular_bounded(file, MAX_CACHED)?.into_vec() == want
+        // Where there is no project nothing is written.
+        assert kept_body("${root}/other", "person") is .Some(_) && kept_body(root, "cube") is .None
+        assert (try std.sys.Fs.stat("${root}/other")).ok() is .None
+    }
+}
+
+test "a person with clothes, hair and pictures comes back whole" {
+    let .Some(own) = body("man-12") else { assert false; return }
+    let bytes = body_bytes(own, (1, 2))
+    let .Some(back) = body_in(bytes, "man-12", (1, 2)) else { assert false; return }
+    assert body_bytes(back, (1, 2)) == bytes && back.thin.len() == own.thin.len() && back.model.pictures.len() == own.model.pictures.len() && own.thin.len() > 0
+}
+
+test "kept bodies never take more room than they may, and those of an older program make room first" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("engine-room-")?
+        let root = dir.path().clone()
+        defer { std.test.TempDir.close_quiet(move dir) }
+        for name in ["body-man.body", "body-wolf.body", "0a1b.model"] { std.sys.Fs.write_atomic("${root}/${name}", Vec.filled<u8>(1000, 7))? }
+        let (before, after) = ((1u64, 1u64), (std.sys.Fs.stat("${root}/body-man.body")?.modified.ns.to_u64() + 1_000_000_000_000, 1u64))
+        // Its own old file does not count, and models are not asked.
+        assert room_for_body(root, "${root}/body-man.body", MOST - 1000, before) && !room_for_body(root, "${root}/body-man.body", MOST - 999, before)
+        assert std.sys.Fs.list(root)?.len() == 3
+        assert room_for_body(root, "${root}/body-dog.body", MOST - 1000, after) && std.sys.Fs.list(root)?.len() == 2
+        assert !room_for_body(root, "${root}/body-dog.body", MOST + 1, after) && std.sys.Fs.list(root)?.len() == 1
+        assert (try std.sys.Fs.stat("${root}/0a1b.model")).is_ok()
+    }
+}

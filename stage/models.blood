@@ -72,6 +72,10 @@ pub struct Models {
     // For Swarms, see flocks.blood: their models, and the most members that a scene had so far.
     kin: Map<str, Kin>
     swarming: u32 = 0
+    /// See town.blood.
+    towns: Map<str, Laid>
+    kinds: Map<str, Kinds>
+    paints: town.Paints
     /// Which trees of each scene the renderer knows.
     crowns: Map<str, u64>
     /// See water_runs.blood. `dry`: those that the renderer can forget.
@@ -79,7 +83,7 @@ pub struct Models {
     dry: Vec<render.RunId> = []
 }
 
-pub fn Models.new(root: str) -> Models { Models { root: root.clone(), looks: Looks.new(root), effects: EffectFiles.new(root), prints: Prints.new(root), domes: Domes { root: root.clone() }, suits: Suits.new(), said: Said.new(), known: Map.new(), grounds: Map.new(), whole: Map.new(), stands: Map.new(), skins: Map.new(), owners: Map.new(), seedlings: Map.new(), sown: Map.new(), canvases: Map.new(), raised: Map.new(), kin: Map.new(), crowns: Map.new(), rivers: Map.new() } }
+pub fn Models.new(root: str) -> Models { Models { root: root.clone(), looks: Looks.new(root), effects: EffectFiles.new(root), prints: Prints.new(root), domes: Domes { root: root.clone() }, suits: Suits.new(), said: Said.new(), known: Map.new(), grounds: Map.new(), whole: Map.new(), stands: Map.new(), skins: Map.new(), owners: Map.new(), seedlings: Map.new(), sown: Map.new(), towns: Map.new(), kinds: Map.new(), paints: town.Paints {}, canvases: Map.new(), raised: Map.new(), kin: Map.new(), crowns: Map.new(), rivers: Map.new() } }
 
 /// Reads and sends what the scene needs and the renderer does not have yet. Cheap when nothing is new.
 pub fn Models.prepare(mut m: Models, s: Scene, mut r: render.Renderer) needs { std.sys.Host, render.Native } fails { render.Error } {
@@ -100,10 +104,12 @@ pub fn Models.read(mut m: Models, s: Scene) needs { std.sys.Host } {
     m.read_for(s.things)
     m.domes.want_all(s.things)
     for k in s.kits { m.read_for(k.things) }
-    m.looks.read(s)
     m.effects.need_all()
+    m.looks.read(s, m.effects)
     m.want_suits(s)
     m.sow(s)
+    m.lay_towns(s)
+    m.ask_for_life(s)
     m.dig(s)
     m.settle_plants(s)
     m.grow_asked()
@@ -145,6 +151,7 @@ fn Models.send(mut m: Models, mut r: render.Renderer) needs { render.Native } fa
         forms[i].waiting = .None
     }
     m.send_skins(mut r)?
+    m.send_life(mut r)?
     m.looks.send(false, mut r)?
     m.prints.send(mut r)?
     m.domes.send(mut r)
@@ -210,6 +217,7 @@ const UNIT: math.Aabb = math.Aabb { min: math.Vec3 { x: -0.5, y: -0.5, z: -0.5 }
 
 fn form(root: str, name: str) -> Form needs { std.sys.Host } {
     if asset.shape(name) is .Some(model) { return form_of(model, .None, .None) }
+    if town.model_named(name, mut town.Paints {}) is .Some(model) { return form_of(model, .None, .None) }
     let stamp = stamp_of(root, name)
     try { form_of(asset.load(root, name)?, stamp, .None) } catch {
         core.Refused { problems } => {
@@ -226,5 +234,5 @@ fn form_of(model: asset.Model, stamp: Option<(u64, i64)>, problem: Option<core.P
 }
 
 fn stamp_of(root: str, name: str) -> Option<(u64, i64)> needs { std.sys.Host } {
-    match try std.sys.Fs.stat("${root}/${name}") { .Ok(st) => .Some((st.len, st.modified.ns)), .Err(_) => .None }
+    pack.stamp("${root}/${name}")
 }

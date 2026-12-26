@@ -1,0 +1,108 @@
+/// A film of a game that runs without a window: what the player sees, from the first step to the last.
+namespace play
+
+/// Looks at the same moment, at the beginning and after every cut, until light and shadow have settled. In a window that takes half a second.
+const SETTLES: u64 = 48
+
+struct Roll {
+    film: film.Film
+    /// A picture every so many steps of the game, and the steps so far.
+    every: u64
+    steps: u64 = 0
+    /// Pictures a second.
+    rate: u32
+    begun: u64
+    /// How often the camera had jumped at the last picture.
+    cuts: Option<u64> = .None
+    /// It is as long as a film may be.
+    full: bool = false
+}
+
+/// The film that was made.
+@derive(std.Json)
+pub struct Filmed {
+    pub file: str
+    pub seconds: f32
+    pub size: str
+    /// In a second.
+    pub frames: u32
+    pub megabytes: f32
+    /// Seconds it took to play and to film.
+    pub took: f32
+    @std.Json(omit_empty: true) pub note: str = ""
+}
+
+/// `seconds` is how long the script may take.
+fn open_roll(a: PlayArgs, w: u32, h: u32, seconds: f32) -> Roll needs { std.sys.Host } fails { core.Refused } {
+    // Known beforehand is only how long keys are held. A way may be shorter than it may take, so that one is cut off when it gets too long.
+    let sure: f32 = 0.0
+    for k in a.steps { if k.go_to is .None && k.wait_for is .None { sure += k.seconds ?? (if k.keys() { 1.0 } else { 0.0 }) } }
+    let f = film.begin(a.film, w, h, a.frames, if sure > film.LONGEST { sure } else { std.num.min(seconds, film.LONGEST) })?
+    Roll { film: move f, every: RATE / a.frames.to_u64(), rate: a.frames, begun: std.perf.now_ns() }
+}
+
+/// Comes before every step and once after the last, because only then the game's own code has seen the step before. So 8 seconds at 30 are 240 pictures.
+fn Run.roll_on(mut r: Run) needs { std.sys.Host, render.Native, face.Native } {
+    let .Some(k) = move r.roll.take() else { return }
+    if k.steps > 0 && k.steps % k.every == 0 && !k.full {
+        if k.film.seconds() >= film.LONGEST { k.full = true } else {
+            let bad = try { r.shoot(mut k)?; "" } catch {
+                render.Error { reason } => "There is no film, because this computer's graphics cannot be used from here: ${reason}"
+                core.Refused { problems } => "There is no film: ${problems[0].at} ${problems[0].reason}. ${problems[0].fix}"
+            }
+            if bad.len() > 0 { k.film.forget(); r.out.no_film = bad; return }
+        }
+    }
+    k.steps += 1
+    r.roll = .Some(k)
+}
+
+fn Run.shoot(mut r: Run, mut k: Roll) needs { std.sys.Host, render.Native, face.Native } fails { render.Error, core.Refused } {
+    let d = if move r.drawer.take() is .Some(old) { old } else { render.Renderer.open()? }
+    let done = try r.expose(mut d, mut k)
+    r.drawer = .Some(d)
+    k.film.add(done?)?
+}
+
+/// As the window draws it, which knows how everything moves, but every pixel, and with the time of the film instead of the clock's.
+fn Run.expose(mut r: Run, mut d: render.Renderer, mut k: Roll) -> image.Image needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    let shown = r.framed(mut d, .Some(k.steps.to_f64() / RATE.to_f64()))?
+    let cut = k.cuts != Option.Some(r.game.cuts())
+    k.cuts = .Some(r.game.cuts())
+    shown.frame.film.detail = 1.0
+    shown.frame.film.passed = 1.0 / k.rate.to_f32()
+    shown.frame.film.cut = cut
+    let compiled = d.compiled_so_far()
+    let left = if cut { SETTLES } else { 1u64 }
+    while left > 0 {
+        left -= 1
+        let got = d.live(shown.frame, r.w, r.h)?
+        d.live_done()?
+        shown.frame.film.cut = false
+        // A shader is compiled for each way of drawing when something is first drawn that way, and a window shows the usual surface until then.
+        let now = d.compiled_so_far()
+        if now != compiled {
+            compiled = now
+            left = if cut { SETTLES } else { 1u64 }
+        } else if got.settled { break }
+    }
+    let bytes: Vec<u8> = []
+    let _ = d.live_picture(mut bytes)?
+    // What appears on the screen may be on its way. In a single picture it is there already.
+    let l = r.face.list(r.game.scene(), r.game.view(1.0, r.w.to_f32(), r.h.to_f32()), r.game.places(1.0), r.game.gone())
+    r.lay_over(l, mut bytes)?
+    r.picture_of(move bytes)
+}
+
+/// The last picture, and the file.
+fn Run.roll_up(mut r: Run) needs { std.sys.Host } {
+    let .Some(k) = move r.roll.take() else { return }
+    match try k.film.done() {
+        .Err(e) => { r.out.no_film = "There is no film: ${e.text()}" }
+        .Ok(m) => {
+            let note = m.note.clone()
+            if k.full { note = "${if note.len() > 0 { "${note}. " } else { "" }}A film has at most ${number(film.LONGEST)} seconds, and the game went on after that" }
+            r.out.film = .Some(Filmed { file: m.file.clone(), seconds: tidy(m.seconds), size: "${r.w}x${r.h}", frames: k.rate, megabytes: tidy(m.bytes.to_f32() / 1.0e6), took: tidy((std.perf.now_ns() - k.begun).to_f32() / 1.0e9), note })
+        }
+    }
+}

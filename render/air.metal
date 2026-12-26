@@ -44,6 +44,13 @@ static float air_phase(float c, float ahead) {
     return soft * (1 - w) + w * (1 - g * g) * x * x * x;
 }
 
+// What haze sends on of the light of the sun. That straight ahead has its color. That to all sides was thrown about more than once: under a low sun it has come through so much
+// of the same haze that little is left of it, and the light of the whole sky has mixed with it.
+static float3 air_sun(constant Globals &g, float3 sun, float c, float ahead) {
+    const float low = sun_low(g), even = (1 + 0.35 * c * min(ahead, 1.0)) * (1 - min(0.42 * ahead, 0.9));
+    return (sun * (air_phase(c, ahead) - even) + mix(sun, float3(luma(sun)), 0.5 * low) * (even * (1 - 0.85 * low))) * 0.25;
+}
+
 struct AirHere { float thick, ahead; float3 color; };        // light lost per metre, and of all fogs together how much it shines towards the sun and its colour
 
 // How much of a fog is at a place because of its box or ball: from 0 at its end to 1 where it is whole.
@@ -155,7 +162,7 @@ struct AirMaps {
 
 // Light from all sides at a place in the air, from the probes around it that see it.
 static float4 air_probes(constant Globals &g, texture2d<float> soft, texture2d<float> far, float3 at) {
-    const float2 near_size = float2(PROBES.x * PROBES.z * SIDE, PROBES.y * 4 * SIDE), far_size = near_size * (FAR_SIDE / SIDE);
+    const float2 near_size = float2(PROBES.x * PROBES.z * SIDE, PROBES.y * GRIDS * SIDE), far_size = near_size * (FAR_SIDE / SIDE);
     float4 all = 0;
     for (uint l = 0; l < g.field.x && all.a < 0.99; l++) {
         const float gap = g.level[l].w;
@@ -291,7 +298,7 @@ kernel void cs_air(uint3 id [[thread_position_in_grid]], constant Globals &g [[b
         t.now.write(s, uint3(id.xy, k));
         const float lost = s.a * (z1 - z0) * longer, stays = exp(-lost), part = lost > 1e-4 ? (1 - stays) / s.a : (z1 - z0) * longer;
         light += left * s.rgb * part;
-        if (s.a > 0) sun += left * (1 - stays) * tint * sunny * (air_phase(c, ahead) * 0.25 * shade);
+        if (s.a > 0) sun += left * (1 - stays) * tint * air_sun(g, sunny, c, ahead) * shade;
         left *= stays;
         t.sum.write(float4(light, left), uint3(id.xy, k));
         t.sunny.write(float4(sun, left), uint3(id.xy, k));
@@ -404,7 +411,7 @@ fragment float2 fs_air_smooth(Full i [[stage_in]], constant Globals &g [[buffer(
 }
 
 // Beyond the last step only the fogs without an end count, without patches.
-static float4 air_beyond(constant Globals &g, constant AirAll &a, float3 way, float from, float to) {
+static float4 air_beyond(constant Globals &g, constant AirAll &a, float3 way, float from, float to, float sunny) {
     const int n = 4;
     float lost = 0, ahead = 0;
     float3 color = 0;
@@ -423,21 +430,21 @@ static float4 air_beyond(constant Globals &g, constant AirAll &a, float3 way, fl
     if (lost <= 0) return float4(0, 0, 0, 1);
     color /= lost; ahead /= lost;
     const float left = exp(-lost);
-    return float4(color * (a.sky.rgb + a.sun.rgb * air_phase(dot(way, g.sun_dir.xyz), ahead) * 0.25) * (1 - left), left);
+    return float4(color * (a.sky.rgb + air_sun(g, a.sun.rgb, dot(way, g.sun_dir.xyz), ahead) * sunny) * (1 - left), left);
 }
 
-// The air between a place and the camera, over its light. `deep`: metres straight ahead. `sunny`: how much of the sun reaches that way.
-static float3 air_over(constant Globals &g, constant AirAll &a, texture3d<float> sum, texture3d<float> suns, float sunny, float3 c, float2 uv, float deep, float3 seen) {
+// The air between a place and the camera, over its light. `deep`: metres straight ahead. `sunny`: how much of the sun reaches that way. `shaft`: see sun_shafts.
+static float3 air_over(constant Globals &g, constant AirAll &a, texture3d<float> sum, texture3d<float> suns, float sunny, float shaft, float3 c, float2 uv, float deep, float3 seen) {
     const float far = 1 / a.steps.w;
     const float3 at = air_place(a, uv, min(deep, far));
     const float4 l = sum.sample(AIR_SMOOTH, at, level(0));
     const float3 s = suns.sample(AIR_SMOOTH, at, level(0)).rgb;
     if (deep > far && l.a > 0.001) {
         const float longer = length(seen);
-        const float4 b = air_beyond(g, a, world_way(g, seen / longer), far * longer, min(deep, 8000.0) * longer);
+        const float4 b = air_beyond(g, a, world_way(g, seen / longer), far * longer, min(deep, 8000.0) * longer, shaft);
         c = c * b.a + b.rgb;
     }
-    return c * l.a + l.rgb + s * sunny;
+    return c * l.a + l.rgb + s * (sunny * shaft);
 }
 
 // ---- for everything that is drawn after the light, as glass, sparks and letters. In C, `air_given` hands out what these ask for.
@@ -446,26 +453,34 @@ static float3 air_over(constant Globals &g, constant AirAll &a, texture3d<float>
 // ahead. `turn`: 0 to 1, another one for every pixel or thing, against steps. Something that covers `a` of a pixel with the light `c` becomes c * f.a + f.rgb * a.
 static float4 air_front(constant Globals &g, constant AirAll &a, constant Shadow *shadows, depth2d_array<float> sun, texture3d<float> sum, texture3d<float> suns,
                         float2 uv, float deep, float turn) {
-    if (a.size.w == 0) return float4(0, 0, 0, 1);
+    if (a.size.w == 0 && g.wet[0].w <= 0) return float4(0, 0, 0, 1);
     const float near = min(deep, 1 / a.steps.w);
     const float4 q = g.unproject * float4(uv * float2(2, -2) + float2(-1, 1), 0.5, 1);
     const float3 seen = q.xyz / -q.z;                        // one metre straight ahead
+    if (g.wet[0].w > 0) {
+        const InWater w = in_water(g.wet[0].rgb, g.wet[0].w, g.wet[1].y);
+        const float3 d = normalize(world_way(g, seen));
+        const float path = deep * length(seen);
+        return float4(water_sends(g, w, d, 1) * water_holds(w, d, path), max3(water_left(w, path)));
+    }
     const float4 whole = suns.sample(AIR_SMOOTH, air_place(a, uv, near), level(0));
     const float sunny = g.counts.z > 0 && luma(whole.rgb) > 1e-5 ? air_sunny(a, g, shadows, sun, suns, uv, world_way(g, seen), near, whole, 4, turn) : 1;
-    const float3 none = air_over(g, a, sum, suns, sunny, 0, uv, deep, seen), one = air_over(g, a, sum, suns, sunny, 1, uv, deep, seen);
+    const float3 none = air_over(g, a, sum, suns, sunny, 1, 0, uv, deep, seen), one = air_over(g, a, sum, suns, sunny, 1, 1, uv, deep, seen);
     return float4(none, one.g - none.g);
 }
 // The same for one pixel at `at`, its place and depth as they come into a fragment shader. `c` is squeezed and comes back so.
 static float3 air_before(constant Globals &g, constant AirAll &a, constant Shadow *shadows, depth2d_array<float> sun, texture3d<float> sum, texture3d<float> suns, float3 c, float3 at) {
-    if (a.size.w == 0) return c;
+    if (a.size.w == 0 && g.wet[0].w <= 0) return c;
     const float4 f = air_front(g, a, shadows, sun, sum, suns, at.xy * g.size.zw, -seen_from(g, int2(at.xy), min(at.z, 0.99999)).z, air_turn(g, int2(at.xy)));
-    c = min(c / max(1 - max3(c), 0.002) * f.a + f.rgb, 500);
+    c /= max(1 - max3(c), 0.002);
+    if (g.wet[0].w > 0) c *= water_tints(g, length(seen_from(g, int2(at.xy), min(at.z, 0.99999))));
+    c = min(c * f.a + f.rgb, 500);
     return c / (1 + max3(c));
 }
 
 // Puts the air in front of the picture that is there already, in the same pass.
 fragment float4 fs_air(Full i [[stage_in]], float4 under [[color(0)]], constant Globals &g [[buffer(0)]], constant AirAll &a [[buffer(1)]],
-                       depth2d<float> near [[texture(0)]], texture3d<float> sum [[texture(1)]], texture3d<float> suns [[texture(2)]], texture2d<float> rays [[texture(3)]]) {
+                       depth2d<float> near [[texture(0)]], texture3d<float> sum [[texture(1)]], texture3d<float> suns [[texture(2)]], texture2d<float> rays [[texture(3)]], texture2d<float> map [[texture(4)]]) {
     const int2 p = int2(i.at.xy);
     const float z = near.read(uint2(p));
     float3 seen = seen_from(g, p, min(z, 0.99999));
@@ -491,7 +506,7 @@ fragment float4 fs_air(Full i [[stage_in]], float4 under [[color(0)]], constant 
         }
     }
     float3 c = under.rgb / max(1 - max3(under.rgb), 0.002);
-    c = min(max(air_over(g, a, sum, suns, sunny, c, (float2(p) + 0.5) * g.size.zw, deep, seen), 0), 500);
+    c = min(max(air_over(g, a, sum, suns, sunny, sun_shafts(g, map, normalize(world_way(g, seen))), c, (float2(p) + 0.5) * g.size.zw, deep, seen), 0), 500);
     return float4(c / (1 + max3(c)), under.a);
 }
 

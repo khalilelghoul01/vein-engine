@@ -3,17 +3,23 @@
 /// sun that is the whole day, and with a low one the evening and the morning.
 namespace stage
 
-/// The colours of the sky as the sun goes down, for the sine of its height. Above the first, the scene's own colours are there alone.
+/// The colours of the sky as the sun goes down, for the sine of its height. Above the first, the scene's own colours are there alone. `lux`: how much light
+/// 1.0 stands for at that hour, so that the numbers stay near 1 while the light outside falls to a millionth: 100,000 lux at noon, 700 at sunset, 5 when the
+/// street lamps have taken over, a quarter of one under a full moon.
 @derive(Copy)
-priv struct Hue { at: f32, own: f32, top: [f32; 3], horizon: [f32; 3], ground: [f32; 3] }
+priv struct Hue { at: f32, own: f32, top: [f32; 3], horizon: [f32; 3], ground: [f32; 3], lux: f32 }
 
-const HUES: [Hue; 6] = [
-    Hue { at: 0.42, own: 1.0, top: [0.045, 0.17, 0.50], horizon: [0.52, 0.67, 0.83], ground: [0.08, 0.08, 0.07] },
-    Hue { at: 0.14, own: 0.45, top: [0.045, 0.125, 0.36], horizon: [0.78, 0.60, 0.45], ground: [0.075, 0.066, 0.058] },
-    Hue { at: 0.01, own: 0.0, top: [0.026, 0.056, 0.185], horizon: [0.62, 0.285, 0.135], ground: [0.032, 0.026, 0.026] },
-    Hue { at: -0.11, own: 0.0, top: [0.0170, 0.031, 0.096], horizon: [0.165, 0.100, 0.125], ground: [0.020, 0.018, 0.024] },
-    Hue { at: -0.22, own: 0.0, top: [0.0078, 0.0150, 0.0460], horizon: [0.045, 0.050, 0.095], ground: [0.0110, 0.0112, 0.0160] },
-    Hue { at: -0.40, own: 0.0, top: [0.0026, 0.0045, 0.0155], horizon: [0.0150, 0.0215, 0.0530], ground: [0.0052, 0.0054, 0.0085] },
+/// What 1.0 stands for by night: a street under lamps has 0.3 to 0.7 then.
+const NIGHT: f32 = 30.0
+
+const HUES: [Hue; 7] = [
+    Hue { at: 0.42, own: 1.0, top: [0.045, 0.17, 0.50], horizon: [0.52, 0.67, 0.83], ground: [0.08, 0.08, 0.07], lux: 30000.0 },
+    Hue { at: 0.14, own: 0.45, top: [0.045, 0.125, 0.36], horizon: [0.78, 0.60, 0.45], ground: [0.075, 0.066, 0.058], lux: 22000.0 },
+    Hue { at: 0.01, own: 0.0, top: [0.026, 0.056, 0.185], horizon: [0.62, 0.285, 0.135], ground: [0.032, 0.026, 0.026], lux: 3000.0 },
+    Hue { at: -0.05, own: 0.0, top: [0.0215, 0.044, 0.142], horizon: [0.40, 0.195, 0.130], ground: [0.026, 0.022, 0.025], lux: 400.0 },
+    Hue { at: -0.11, own: 0.0, top: [0.0170, 0.031, 0.096], horizon: [0.165, 0.100, 0.125], ground: [0.020, 0.018, 0.024], lux: 50.0 },
+    Hue { at: -0.22, own: 0.0, top: [0.0022, 0.0042, 0.0129], horizon: [0.0126, 0.0140, 0.0266], ground: [0.0031, 0.0031, 0.0045], lux: NIGHT },
+    Hue { at: -0.40, own: 0.0, top: [0.0005, 0.0009, 0.0031], horizon: [0.0030, 0.0043, 0.0106], ground: [0.0010, 0.0011, 0.0017], lux: NIGHT },
 ]
 
 /// The colour of a closed sky.
@@ -35,7 +41,7 @@ priv fn hue(own: render.Surroundings, from: f32, y: f32) -> Hue {
     let t = if y >= a.at || a.at == b.at { 0.0 } else { std.num.clamp((a.at - y) / (a.at - b.at), 0.0, 1.0) }
     let away = (y - from) / 0.10
     let part = if from >= HIGH { a.own + (b.own - a.own) * t } else { std.f32.exp(-away * away) * between(y, -0.03, 0.06) }
-    Hue { at: y, own: part, top: blend(blend(a.top, b.top, t), own.top, part), horizon: blend(blend(a.horizon, b.horizon, t), own.horizon, part), ground: blend(blend(a.ground, b.ground, t), own.ground, part) }
+    Hue { at: y, own: part, top: blend(blend(a.top, b.top, t), own.top, part), horizon: blend(blend(a.horizon, b.horizon, t), own.horizon, part), ground: blend(blend(a.ground, b.ground, t), own.ground, part), lux: a.lux * std.f32.pow(b.lux / a.lux, t) }
 }
 
 /// What is left of white light that comes in at this height, as the air on its way takes the blue out first.
@@ -77,14 +83,21 @@ fn at_hour(k: core.Daytime, mut f: render.Frame) {
         f.around.horizon[c] = h.horizon[c] + (even * LEAD[c] * 1.08 - h.horizon[c]) * grey * 0.85
         f.around.ground[c] = h.ground[c] * lose
     }
+    f.unit = h.lux
+    // Lamps have the strength that they have by night, and by day the sun is a thousand times stronger. No eye and no film shows it like that: they lose less, or at sunset
+    // nobody would see that the lamps are on. What glows itself fades even less.
+    let left = std.num.min(NIGHT / h.lux, 1.0).sqrt()
+    f.glow = left.sqrt()
+    for i in 0..f.lamps.len() { if f.lamps[i].kind is .Sun { continue }; for c in 0..3u64 { f.lamps[i].color[c] *= left } }
     // A picture of a sky is as it was taken. It only gets darker.
     if a.picture.n > 0 { f.around.strength = a.strength * std.num.min((brightness(f.around.top) + brightness(f.around.horizon)) / std.num.max(brightness(a.top) + brightness(a.horizon), 1.0e-4), 1.0) }
     // Its light through the air, compared with what the scene says for its own height.
     let now = through_air(sun.y)
     let then = through_air(std.num.max(noon.y, 0.05))
     let day: [f32; 3] = [own.color[0] * now[0] / then[0], own.color[1] * now[1] / then[1], own.color[2] * now[2] / then[2]]
-    let pale = brightness(own.color) * 0.20
-    let night: [f32; 3] = [0.50 * pale, 0.66 * pale, pale]
+    // A quarter of a lux. That it looks blue is the eye's doing, see the finish of the picture.
+    let pale = 0.25 / NIGHT
+    let night: [f32; 3] = [0.86 * pale, 0.94 * pale, 1.10 * pale]
     let clear = 1.0 - 0.94 * grey
     // Under the horizon it lights nothing here any more, but still the sky and the clouds, from below. The moon takes over when all of that is gone.
     let set = between(sun.y, -0.16, -0.03)

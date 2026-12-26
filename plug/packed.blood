@@ -1,0 +1,76 @@
+/// A plugin in a zip file. Somebody else made the file, so every entry is looked at like a file in a folder, and nothing is written before all of
+/// them are fine. When one turns out to be damaged on the way, all of it is taken away again.
+namespace plug
+
+/// A larger file is not read at all.
+pub const MOST_PACKED: u64 = 268_435_456
+
+/// An entry that is unpacked: its number in the file, and its path in the plugin.
+struct Packed { at: u64, path: str }
+
+/// Unpacks the zip file into a folder that is not there yet. Afterwards `read` that folder: only that one counts.
+pub fn unpack(file: str, to: str) needs { std.sys.Fs } fails { core.Refused } {
+    if std.sys.Fs.exists(to) ?? true { fail core.Refused.one(to, "is there already", "") }
+    let size = if (try std.sys.Fs.stat(file)) is .Ok(st) { st.len } else { 0 }
+    if size > MOST_PACKED { fail core.Refused.one(file, "is larger than ${MOST_PACKED / 1_048_576} MB, which is more than a plugin may be", "") }
+    let raw = std.sys.Fs.read(file) catch { std.sys.IoError { kind, .. } => fail core.Refused.one(file, "cannot be read: ${kind.message()}", "") }
+    // Folders are entries too, and so is what Finder adds to each file.
+    let limits = zip.Options { max_entries: MOST_FILES * 4, max_archive_bytes: MOST_PACKED, max_entry_bytes: MOST_BYTES, max_inflated_bytes: MOST_BYTES, max_inflate_bytes: MOST_BYTES }
+    let all = zip.Archive.from_bytes_with(raw.view_of(), limits) catch { e => fail core.Refused.one(file, why_broken(e), "Pack the folder of the plugin again") }
+    let files = chosen(all.entries())?
+    let made = try {
+        for f in files {
+            let bytes = all.bytes_at(f.at, limits) catch { _ => fail core.Refused.one(f.path, "is damaged in the zip file", "Pack the folder of the plugin again") }
+            write_one("${to}/${f.path}", bytes)?
+        }
+    }
+    // Half a plugin is worse than none. The folder was made here, so nothing else is in it.
+    if made is .Err(e) { let _ = try std.sys.Fs.remove_tree(to); fail e.clone() }
+}
+
+fn write_one(path: str, bytes: Vec<u8>) needs { std.sys.Fs } fails { core.Refused } {
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(path) ?? "/")?
+        std.sys.Fs.write(path, bytes)?
+    } catch { std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be written: ${kind.message()}", "") }
+}
+
+fn why_broken(e: zip.Error) -> str {
+    match e {
+        .TooManyEntries { .. } => "has more than ${MOST_FILES} files, which is more than a plugin may have"
+        .EntryTooLarge { .. } => "is larger than ${MOST_BYTES / 1_048_576} MB when unpacked, which is more than a plugin may be"
+        .AggregateTooLarge { .. } => "is larger than ${MOST_BYTES / 1_048_576} MB when unpacked, which is more than a plugin may be"
+        _ => "is no zip file, or a damaged one"
+    }
+}
+
+/// Which entries become files. Refused as soon as any of them is something that a plugin may not have.
+fn chosen(all: [zip.Entry]) -> Vec<Packed> fails { core.Refused } {
+    // The folder itself may have been packed, or what is in it.
+    let top = ""
+    let sheets = 0u64
+    for e in all { if e.path == SHEET { top = ""; sheets = 1; break }; if e.path.ends_with("/${SHEET}") && std.text.split(e.path, "/").len() == 2 && !e.path.starts_with("__MACOSX") { top = e.path[0..e.path.len() - SHEET.len()].clone(); sheets += 1 } }
+    if sheets != 1 { fail core.Refused.one(SHEET, if sheets == 0 { "is not in this zip file" } else { "is in this zip file more than once" }, "A plugin is one folder with a ${SHEET} in it") }
+    let out: Vec<Packed> = []
+    let problems: Vec<core.Problem> = []
+    let seen: std.Set<str> = std.Set.new()
+    let bytes: u64 = 0
+    for i in 0..all.len() {
+        let path = all[i].path.clone()
+        if top.len() > 0 { if !path.starts_with(top) { if !path.starts_with("__MACOSX/") && !path.starts_with(".") { problems.push(core.Problem { at: path, reason: "is beside the folder of the plugin", fix: "Pack only that folder" }) }; continue }; path = path[top.len()..path.len()].clone() }
+        if path.len() == 0 || path.ends_with("/") { continue }
+        if why_not(path) is .Some(why) { problems.push(core.Problem { at: path, reason: why, fix: "Rename it" }); continue }
+        if std.text.split(path, "/").any({ part => part.starts_with(".") || part == "__MACOSX" }) { continue }
+        // The upper half says what a file was on the Mac or Linux where it was packed. 8 stands for a plain file, and 0 for nobody knows.
+        let sort = (all[i].external_attrs >> 28) & 15
+        if (all[i].version_made_by >> 8) == 3 && sort != 8 && sort != 0 { problems.push(core.Problem { at: path, reason: "is a link or something else that is not a plain file, and it could lead out of the plugin", fix: "Put the file itself there" }); continue }
+        if std.text.split(path, "/").len() > DEEPEST { problems.push(core.Problem { at: path, reason: "is too deep inside other folders", fix: "At most ${DEEPEST} inside each other" }); continue }
+        // On a Mac `A.glb` and `a.glb` are the same file, and one would take the place of the other.
+        if !seen.insert(std.text.lower(path)) { problems.push(core.Problem { at: path, reason: "is in this zip file twice", fix: "Pack the folder of the plugin again" }); continue }
+        bytes += all[i].uncompressed_size
+        out.push(Packed { at: i, path })
+        if too_much(out.len(), bytes) is .Some(why) { fail core.Refused.one(SHEET, why, "Take out what the plugin does not need") }
+    }
+    if problems.len() > 0 { if problems.len() > 20 { problems.truncate(20) }; fail core.Refused { problems } }
+    out
+}

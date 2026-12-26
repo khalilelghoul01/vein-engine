@@ -1,0 +1,164 @@
+/// What houses, streets and lamps are put together with: flat pieces, boxes and tubes, sorted by material. Pictures lie on them in metres.
+namespace town
+
+struct Mold {
+    vertices: Vec<f32> = []
+    lists: Vec<Vec<u32>> = []
+    materials: Vec<asset.Material> = []
+    pictures: Vec<asset.Picture> = []
+}
+
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// One part of a colour of a picture file as light: 16 is red, 8 green and 0 blue.
+pub fn tone(color: u32, by: u32) -> f32 { std.f32.pow(((color >> by) & 255).to_f32() / 255.0, 2.2) }
+
+/// A material without pictures. Colours as in a picture file.
+fn Mold.plain(mut m: Mold, name: str, color: u32, roughness: f32, metallic: f32) -> u32 {
+    m.materials.push(asset.Material { name: name.clone(), color: [tone(color, 16), tone(color, 8), tone(color, 0), 1.0], roughness, metallic })
+    m.lists.push([])
+    (m.materials.len() - 1).to_u32()
+}
+
+/// One with a picture and its relief.
+fn Mold.printed(mut m: Mold, name: str, move p: (asset.Picture, asset.Picture), roughness: f32) -> u32 {
+    let n = m.pictures.len().to_u32()
+    let (color, relief) = move p
+    m.pictures.push(move color)
+    m.pictures.push(move relief)
+    m.materials.push(asset.Material { name: name.clone(), roughness, color_map: .Some(n), normal_map: .Some(n + 1) })
+    m.lists.push([])
+    (m.materials.len() - 1).to_u32()
+}
+
+/// Four corners, the lower left one first and then around against the clock, as somebody in front of it sees them. `s`: how many times the picture fits
+/// into a metre, 0 for the whole picture once.
+fn Mold.face(mut m: Mold, of: u32, a: math.Vec3, b: math.Vec3, c: math.Vec3, d: math.Vec3, s: f32) {
+    let (x, y) = (b.sub(a), d.sub(a))
+    let n = x.cross(y).normalize_or_zero()
+    let t = x.normalize_or_zero()
+    let up = n.cross(t)
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    // The picture goes on over the edge to the next piece of the same wall.
+    let (u0, v0) = (a.dot(t) * s, -a.dot(up) * s)
+    for p in [a, b, c, d] {
+        let q = p.sub(a)
+        let (u, w) = if s == 0.0 { (q.dot(t) / std.num.max(x.length(), 0.001), 1.0 - q.dot(up) / std.num.max(y.dot(up).abs(), 0.001)) } else { (u0 + q.dot(t) * s, v0 - q.dot(up) * s) }
+        m.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, u, w, t.x, t.y, t.z, 1.0])
+    }
+    m.lists[of.to_u64()].append_copy([first, first + 1, first + 2, first, first + 2, first + 3])
+}
+
+/// Upright, looking along z: from `x0`, `y0` to `x1`, `y1`.
+fn Mold.front(mut m: Mold, of: u32, x0: f32, x1: f32, y0: f32, y1: f32, z: f32, s: f32) {
+    if x1 - x0 < 0.001 || y1 - y0 < 0.001 { return }
+    m.face(of, v(x0, y0, z), v(x1, y0, z), v(x1, y1, z), v(x0, y1, z), s)
+}
+
+/// Which sides of a box are there.
+const RIGHT: u32 = 1
+const LEFT: u32 = 2
+const TOP: u32 = 4
+const UNDER: u32 = 8
+const FRONT: u32 = 16
+const BACK: u32 = 32
+const ALL: u32 = 63
+
+fn Mold.box(mut m: Mold, of: u32, lo: math.Vec3, hi: math.Vec3, sides: u32, s: f32) {
+    let (a, b) = (lo, hi)
+    if sides & RIGHT != 0 { m.face(of, v(b.x, a.y, b.z), v(b.x, a.y, a.z), v(b.x, b.y, a.z), v(b.x, b.y, b.z), s) }
+    if sides & LEFT != 0 { m.face(of, v(a.x, a.y, a.z), v(a.x, a.y, b.z), v(a.x, b.y, b.z), v(a.x, b.y, a.z), s) }
+    if sides & TOP != 0 { m.face(of, v(a.x, b.y, b.z), v(b.x, b.y, b.z), v(b.x, b.y, a.z), v(a.x, b.y, a.z), s) }
+    if sides & UNDER != 0 { m.face(of, v(a.x, a.y, a.z), v(b.x, a.y, a.z), v(b.x, a.y, b.z), v(a.x, a.y, b.z), s) }
+    if sides & FRONT != 0 { m.face(of, v(a.x, a.y, b.z), v(b.x, a.y, b.z), v(b.x, b.y, b.z), v(a.x, b.y, b.z), s) }
+    if sides & BACK != 0 { m.face(of, v(b.x, a.y, a.z), v(a.x, a.y, a.z), v(a.x, b.y, a.z), v(b.x, b.y, a.z), s) }
+}
+
+/// A round bar from `a` to `b`, thick `ra` and `rb` at its ends. Closed at `b` when `cap`.
+fn Mold.bar(mut m: Mold, of: u32, a: math.Vec3, b: math.Vec3, ra: f32, rb: f32, sides: u32, cap: bool) {
+    let d = b.sub(a).normalize_or_zero()
+    let x = (if d.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }).cross(d).normalize_or_zero()
+    let y = d.cross(x)
+    let long = b.distance(a)
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    for k in 0..sides + 1 {
+        let (s, c) = std.f32.sin_cos((k % sides).to_f32() * std.f32.TAU / sides.to_f32())
+        let n = x.scale(c).add(y.scale(s))
+        let t = y.scale(c).sub(x.scale(s))
+        for (p, r, w) in [(a, ra, long), (b, rb, 0.0f32)] {
+            let q = p.add(n.scale(r))
+            m.vertices.append_copy([q.x, q.y, q.z, n.x, n.y, n.z, k.to_f32() / sides.to_f32(), w, t.x, t.y, t.z, 1.0])
+        }
+    }
+    for k in 0..sides { let i = first + k * 2; m.lists[of.to_u64()].append_copy([i, i + 2, i + 3, i, i + 3, i + 1]) }
+    if !cap { return }
+    let mid = (m.vertices.len() / asset.STRIDE).to_u32()
+    m.vertices.append_copy([b.x, b.y, b.z, d.x, d.y, d.z, 0.5, 0.5, x.x, x.y, x.z, 1.0])
+    for k in 0..sides {
+        let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / sides.to_f32())
+        let q = b.add(x.scale(c * rb)).add(y.scale(s * rb))
+        m.vertices.append_copy([q.x, q.y, q.z, d.x, d.y, d.z, 0.5 + c * 0.5, 0.5 + s * 0.5, x.x, x.y, x.z, 1.0])
+    }
+    for k in 0..sides { m.lists[of.to_u64()].append_copy([mid, mid + 1 + k, mid + 1 + (k + 1) % sides]) }
+}
+
+/// Pixels of one colour in the picture that all plain colours of a model share. Wide enough that a much smaller copy of the picture is still right.
+const SWATCH: u64 = 16
+
+/// A part of a colour as a picture has it.
+fn as_byte(x: f32) -> u8 { (std.num.clamp(if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }, 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+
+/// Every material is one more call to the graphics card for each thing in each picture. So all plain colours become one material with a small picture of them.
+/// Glass and what shines by itself stay as they are.
+fn Mold.together(mut m: Mold) {
+    let plain: Vec<u64> = []
+    for k in 0..m.lists.len() {
+        if m.lists[k].len() == 0 { continue }
+        let x: view asset.Material = m.materials[k]
+        if x.color_map is .None && x.normal_map is .None && x.glow_map is .None && x.cutoff == 0.0 && !x.see_through && !x.two_sided && x.roughness > 0.2 && x.glow[0] + x.glow[1] + x.glow[2] == 0.0 { plain.push(k) }
+    }
+    if plain.len() < 2 { return }
+    let wide = plain.len() * SWATCH
+    let (color, how): (Vec<u8>, Vec<u8>) = (Vec.with_capacity(wide * SWATCH * 4), Vec.with_capacity(wide * SWATCH * 4))
+    for _ in 0..SWATCH { for k in plain { for _ in 0..SWATCH {
+        let c = m.materials[k].color
+        color.append_copy([as_byte(c[0]), as_byte(c[1]), as_byte(c[2]), 255])
+        how.append_copy([255, (m.materials[k].roughness * 255.0 + 0.5).to_u8(), (m.materials[k].metallic * 255.0 + 0.5).to_u8(), 255])
+    } } }
+    let all: Vec<u32> = []
+    for n in 0..plain.len() {
+        let u = (n.to_f32() + 0.5) / plain.len().to_f32()
+        for i in m.lists[plain[n]] { let at = i.to_u64() * asset.STRIDE; m.vertices[at + 6] = u; m.vertices[at + 7] = 0.5 }
+        all.append_copy(m.lists[plain[n]])
+        m.lists[plain[n]] = []
+    }
+    let p = m.pictures.len().to_u32()
+    m.pictures.push(asset.Picture { w: wide.to_u32(), h: SWATCH.to_u32(), rgba: move color })
+    m.pictures.push(asset.Picture { w: wide.to_u32(), h: SWATCH.to_u32(), rgba: move how })
+    m.materials.push(asset.Material { name: "Colors", roughness: 1.0, metallic: 1.0, color_map: .Some(p), orm_map: .Some(p + 1) })
+    m.lists.push(move all)
+}
+
+/// Everything as a model, one part for each material that is used.
+fn Mold.model(move m: Mold) -> asset.Model {
+    m.together()
+    let out = asset.Model {}
+    let Mold { vertices, lists, materials, pictures } = move m
+    // What nobody wears needs no pictures.
+    let worn = Vec.filled<bool>(pictures.len(), false)
+    for k in 0..lists.len() {
+        if lists[k].len() == 0 { materials[k] = asset.Material {}; continue }
+        for map in [materials[k].color_map, materials[k].normal_map, materials[k].orm_map, materials[k].glow_map] { if map is .Some(n) { worn[n.to_u64()] = true } }
+    }
+    for n in 0..worn.len() { if !worn[n] { pictures[n] = asset.Picture { w: 0, h: 0, rgba: [] } } }
+    out.vertices = move vertices
+    for k in 0..lists.len() {
+        if lists[k].len() == 0 { continue }
+        out.parts.push(asset.Part { first: out.indices.len().to_u32(), count: lists[k].len().to_u32(), material: k.to_u32() })
+        out.indices.append_copy(lists[k])
+    }
+    out.materials = move materials
+    out.pictures = move pictures
+    asset.measure(mut out)
+    out
+}

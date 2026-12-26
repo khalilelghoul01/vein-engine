@@ -1,0 +1,83 @@
+/// The parts of the app that macOS wants to see.
+namespace ship
+
+/// The window and the gamepads, which lie in the app and not in Homebrew.
+const LIBRARY: str = "libSDL3.0.dylib"
+
+/// Who signs. A dash is this computer alone: the app runs here, and on another Mac only after its owner allowed it in the settings of macOS.
+///
+/// To give a game to others, macOS wants the name of an Apple developer here, such as `Developer ID Application: Studio (ABCDE12345)`, whose key is in
+/// the keychain, and then the app goes to Apple once: `xcrun notarytool submit --wait`, and `xcrun stapler staple` with its answer. Both need that
+/// person's account, so nothing of it is tried here.
+const SIGNER: str = "-"
+
+/// The folder with the program that plays: in the app of the engine, or beside the `engine` program where it was built. tools/make_alone.sh makes it.
+fn player() -> str needs { std.sys.Host } fails { core.Refused } {
+    let places: Vec<str> = []
+    if std.sys.Env.var("VEIN_ALONE") is .Some(told) { places.push(told) }
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let real = (try std.sys.Fs.resolve(me)).ok() ?? me
+    let here = std.path.parent(real) ?? "/"
+    places.push("${std.path.parent(here) ?? "/"}/Resources/alone")
+    places.push("${here}/alone")
+    for p in places { if (try std.sys.Fs.exists("${p}/alone")) is .Ok(true) && (try std.sys.Fs.exists("${p}/${LIBRARY}")) is .Ok(true) { return p.clone() } }
+    fail core.Refused.one("engine", "this engine was built without the program that plays finished games", "Build it with tools/make_app.sh")
+}
+
+/// Signs a program, or an app with everything in it. What lies inside comes first, and the app last: its signature is a sum over all the rest.
+fn sign_one(path: str) needs { std.sys.Host } fails { core.Refused } {
+    let cmd = std.sys.command("/usr/bin/codesign")
+    cmd.args = ["--force", "--sign", SIGNER, "--timestamp=none", path.clone()]
+    cmd.timeout_ns = 60_000_000_000
+    match try std.sys.Process.run_status(cmd) {
+        .Ok(o) if o.status is .Code(0) => ()
+        .Ok(o) => fail core.Refused.one(path, "cannot be signed: ${o.stderr.trim()}", "")
+        .Err(e) => fail core.Refused.one(path, "cannot be signed: ${e.kind.message()}", "")
+    }
+}
+
+/// Files that a program writes here are for its owner alone. An app is for everybody who sits at the Mac.
+fn everybody_reads(app: str) needs { std.sys.Host } fails { core.Refused } {
+    let cmd = std.sys.command("/bin/chmod")
+    cmd.args = ["-R", "go+rX", app.clone()]
+    cmd.timeout_ns = 60_000_000_000
+    match try std.sys.Process.run_status(cmd) { .Ok(o) if o.status is .Code(0) => (), _ => fail core.Refused.one(app, "cannot be made readable for everybody", "") }
+}
+
+/// What the system asks about an app before it starts.
+fn info(name: str) -> str {
+    let title = escaped(name)
+    """
+    <?xml version="1.0" encoding="UTF-8"?>
+    <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+    <plist version="1.0"><dict>
+    <key>CFBundleName</key><string>${title}</string>
+    <key>CFBundleDisplayName</key><string>${title}</string>
+    <key>CFBundleIdentifier</key><string>game.${label(name)}</string>
+    <key>CFBundleExecutable</key><string>${title}</string>
+    <key>CFBundleIconFile</key><string>icon</string>
+    <key>CFBundlePackageType</key><string>APPL</string>
+    <key>CFBundleShortVersionString</key><string>1.0</string>
+    <key>CFBundleVersion</key><string>1</string>
+    <key>LSMinimumSystemVersion</key><string>${OLDEST}</string>
+    <key>LSApplicationCategoryType</key><string>public.app-category.games</string>
+    <key>LSSupportsGameMode</key><true/>
+    <key>GCSupportsControllerUserInteraction</key><true/>
+    <key>NSHighResolutionCapable</key><true/>
+    </dict></plist>
+    """
+}
+
+fn escaped(t: str) -> str { std.text.replace(std.text.replace(std.text.replace(t, "&", "&amp;"), "<", "&lt;"), ">", "&gt;") }
+
+/// The name in small letters, digits and dashes. One without any gets a number, so that two games never share a place.
+pub fn label(name: str) -> str {
+    let out = ""
+    let low = std.text.lower(name)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(low[i..i + 1]) } else if out.len() > 0 && !out.ends_with("-") { out.push("-") }
+    }
+    if out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if out.len() == 0 { "game-${std.hash.fnv1a(name)}" } else { out }
+}

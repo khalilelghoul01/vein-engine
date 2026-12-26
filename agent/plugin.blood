@@ -1,0 +1,63 @@
+/// The tool for plugins.
+namespace agent
+
+const PLUGIN: str = """
+    Plugins: components with code, prefabs, shaders, models, sounds and scenes that were made elsewhere. `list` shows those of this project and
+    what each one brings. `add` copies the folder in `from` into the project as plugins/NAME and switches it on. `off` switches one off: what was
+    made with it stays and does nothing, until `on`. `remove` takes it out. `run` runs one of the `commands` that a plugin brings, with what it
+    `takes`; the same as {"do":"plugin.run"} among other commands.
+
+    What a plugin brings is named by its whole path, as in {"do":"entity.create","prefab":"plugins/dialogue/prefabs/trader"}. All of these are
+    changes with a place in the history, so `history` with `undo` takes them back. A plugin is a folder laid out like a project, with a
+    plugin.json: {"name":"dialogue","version":"1.0","about":"One sentence.","author":"Who made it"}.
+    """
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+struct PluginArgs {
+    /// `list`, `add`, `on`, `off`, `remove` or `run`.
+    action: str = "list"
+    /// For `on`, `off`, `remove` and `run`.
+    name: str = ""
+    /// For `add`: the folder, as an absolute path or from the project's folder.
+    from: str = ""
+    /// For `add`: take the place of the copy that is here, for a new version.
+    replace: bool = false
+    /// For `run`: the name of the command, and what to fill in, such as {"name": "Smith"}.
+    command: str = ""
+    @std.Json(raw: true) with: str = "{}"
+}
+
+fn plugin_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("plugin", tidy(PLUGIN), mcp.Schema.from_value(core.Shape.shape<PluginArgs>())?) }
+
+fn Desk.plugin(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { std.sys.Host } {
+    d.sign("")
+    try {
+        let args = std.json.decode<PluginArgs>(if arguments.len() > 0 { arguments.clone() } else { "{}" }) catch {
+            std.json.Bad { field, expected, .. } => fail core.Refused.one(field ?? "arguments", if expected == "a known field" { "is not something this tool takes" } else { "should be ${expected}" }, "It takes `action`, `name`, `from` and `replace`")
+        }
+        let known: Vec<str> = ["list", "add", "on", "off", "remove", "run"]
+        if !known.contains(args.action) { fail core.Refused.one("action", "there is no `${args.action}`", core.suggest(args.action, known)) }
+        if args.action == "list" { return tell(d.ask("plugins", "{}")?) }
+        let one = if args.action == "add" {
+            if args.from.len() == 0 { fail core.Refused.one("from", "is missing", "The folder of the plugin, with a plugin.json in it") }
+            core.object([("do", core.text("plugin.add")), ("from", core.text(args.from)), ("replace", std.json.Value.Bool(args.replace))])
+        } else if args.action == "run" {
+            if args.name.len() == 0 || args.command.len() == 0 { fail core.Refused.one("command", "`name` and `command` are both needed", "`list` shows what each plugin brings") }
+            core.object([("do", core.text("plugin.run")), ("plugin", core.text(args.name)), ("command", core.text(args.command)), ("with", core.parse(args.with, "with")?)])
+        } else {
+            if args.name.len() == 0 { fail core.Refused.one("name", "is missing", "The plugin. `list` shows them") }
+            core.object([("do", core.text("plugin.${args.action}")), ("plugin", core.text(args.name))])
+        }
+        let reply = d.ask("apply", std.json.encode(command.ApplyArgs { commands: std.json.Value.encode(core.list([one])) }))?
+        if !reply.ok { return tell(reply) }
+        reply.result = short(reply.result)
+        if args.action == "off" || args.action == "remove" || args.action == "run" { return tell(reply) }
+        // What is there now, so that nobody has to ask again.
+        let name = if args.name.len() > 0 { args.name.clone() } else { "" }
+        let all = std.json.decode<Vec<plug.Plugin>>(d.ask("plugins", "{}")?.result) ?? []
+        let mine = all.filter { p => p.name == name || (name.len() == 0 && std.text.contains(reply.result, "plugins/${p.name}")) }
+        reply.result = "{\"change\":${reply.result},\"plugin\":${if mine.len() > 0 { std.json.encode(mine[0]) } else { "null" }}}"
+        tell(reply)
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}

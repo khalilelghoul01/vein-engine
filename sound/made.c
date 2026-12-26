@@ -347,6 +347,24 @@ static void make_knock(float *o, uint32_t n, uint32_t form) {
     in_room(o, n, 0.3f, 0.6f, 0.15f);
 }
 
+/* The horn of a car: two plates of steel a third apart, that buzz for as long as somebody presses. */
+static void make_horn(float *o, uint32_t n, uint32_t form) {
+    static const float hz[2] = { 415, 508 };
+    float held = form ? 0.19f : 0.42f;
+    double phase[2] = { 0, 0 };
+    for (uint32_t i = 0; i < n; i++) {
+        float s = (float)i / HZ, e = soft(s / 0.012f) * (s > held ? expf(-(s - held) / 0.018f) : 1), x = 0;
+        if (s > held && e < 1e-5f) break;
+        for (int k = 0; k < 2; k++) {
+            phase[k] += hz[k] * (1 - 0.03f * expf(-s / 0.02f)) / HZ;
+            float p = (float)(phase[k] - floor(phase[k])) * TAU;
+            for (int h = 1; h <= 9; h++) x += sinf((float)h * p) / powf((float)h, 0.75f) * (h == 3 || h == 5 ? 1.5f : 1);
+        }
+        o[2 * i] += x * e * 0.085f; o[2 * i + 1] += x * e * 0.085f;
+    }
+    in_room(o, n, 0.7f, 0.45f, 0.22f);
+}
+
 /* Soft glass, three tones one after the other: something is safe now, or was given. */
 static void make_chime(float *o, uint32_t n, uint32_t form) {
     static const float notes[2][3] = { { 74, 81, 88 }, { 74, 81, 90 } };
@@ -650,6 +668,7 @@ static const Kind KINDS[] = {
     { .name = "knock", .seconds = 0.4f, .forms = 6, .make = make_knock },
     { .name = "whoosh", .seconds = 1.2f, .forms = 2, .make = make_whoosh },
     { .name = "chime", .seconds = 3.2f, .forms = 2, .make = make_chime },
+    { .name = "horn", .seconds = 0.9f, .forms = 2, .make = make_horn },
     { .name = "wind", .size = sizeof(Wind), .begin = wind_begin, .next = wind_next, .gain = 1.17f, .wide = 0.82f },
     { .name = "rain", .size = sizeof(Rain), .begin = rain_begin, .next = rain_next, .gain = 0.631f, .wide = 0.9f },
     { .name = "sea", .size = sizeof(Sea), .begin = sea_begin, .next = sea_next, .gain = 0.851f, .wide = 0.8f },

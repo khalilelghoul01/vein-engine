@@ -1,4 +1,4 @@
-/// Files: a small picture of every model and prefab, and dragging them into the scene.
+/// Files: a small picture of every model and prefab, every sound, and dragging them into the scene.
 namespace editor
 
 /// One model or prefab with its picture.
@@ -17,6 +17,9 @@ pub struct Good {
     pub due: u64 = 0
 }
 
+/// The slot to show. A prefab with nothing to see, such as a panel, has a sign instead of an empty picture.
+fn Good.shows(g: Good) -> u32 { if doc.is_prefab(g.what) && g.box.is_empty() { 0 } else { g.slot } }
+
 /// Ready things of the Add menu stand among the files as `make:coin`, while a project has no files of its own.
 const MAKE: str = "make:"
 /// A lamp has nothing to see. Its tile shows a sign instead of a picture.
@@ -27,7 +30,7 @@ fn ready() -> Vec<str> { ["player", "coin", "goal", "danger", "chaser", "lift", 
 /// What a tile is called.
 fn good_name(what: str) -> str {
     if is_code(what) { return name_of_file(what) }
-    if is_surface(what) { return surface_name(what) }
+    if is_surface(what) || stage.is_effect(what) { return surface_name(what) }
     if !std.text.starts_with(what, MAKE) { return stem(model_name(what)) }
     let all = offers()
     if all.find_index({ o => what[MAKE.len()..what.len()] == o.what }) is .Some(i) { all[i].name.clone() } else { what.clone() }
@@ -46,9 +49,11 @@ fn Editor.stock(mut e: Editor) needs { std.sys.Host } {
     for s in asset.shape_names() { now.push(Good { what: s.clone(), shape: true }) }
     for s in e.copy.scenes() { now.push(Good { what: s.clone() }) }
     for p in e.copy.prefabs() { now.push(Good { what: p.clone() }) }
-    if files.len() == 0 && e.copy.prefabs().len() == 0 && !e.surfaces.any({ f => !stage.is_effect(f) }) { for w in ready() { now.push(Good { what: "${MAKE}${w}" }) } }
+    if files.len() == 0 && e.copy.prefabs().len() == 0 && e.surfaces.len() == 0 { for w in ready() { now.push(Good { what: "${MAKE}${w}" }) } }
     for f in files { now.push(Good { what: f.model.clone(), stamp: f.changed }) }
-    for f in e.surfaces { if !stage.is_effect(f) { now.push(Good { what: f.clone(), stamp: stage.changed(e.root, f) }) } }
+    // Nothing to see, so it has a sign instead of a picture, and a place as large as a hand to be put down.
+    for f in asset.sounds(e.root) catch { core.Refused { .. } => [] } { now.push(Good { what: f.model.clone(), stamp: f.changed, box: math.Aabb { min: math.Vec3.splat(-0.1), max: math.Vec3.splat(0.1) } }) }
+    for f in e.surfaces { now.push(Good { what: f.clone(), stamp: stage.changed(e.root, f) }) }
     for i in 0..now.len() {
         for g in old { if g.what == now[i].what && g.stamp == now[i].stamp { now[i].slot = g.slot; now[i].box = g.box; now[i].old = g.old; now[i].due = g.due } }
     }
@@ -102,7 +107,7 @@ fn Editor.ask_tile(mut e: Editor, mut r: render.Renderer) -> bool needs { std.sy
     if !r.ready() { return false }
     // Pictures of scenes cost more, so they are only made where they are seen.
     let seen = e.dock is .Scenes && e.dock_h > TABS_H && e.grab is .None && !e.sliding && e.run is .None
-    let .Some(i) = e.goods.find_index { g => g.due <= e.now && (if doc.is_scene(g.what) { seen && (g.slot == 0 || g.old) } else { g.slot == 0 || (g.old && is_surface(g.what)) }) } else { return false }
+    let .Some(i) = e.goods.find_index { g => g.due <= e.now && !asset.is_sound(g.what) && (if doc.is_scene(g.what) { seen && (g.slot == 0 || g.old) } else { g.slot == 0 || (g.old && (is_surface(g.what) || stage.is_effect(g.what))) }) } else { return false }
     if i >= PICS { return false }
     let free = if e.goods[i].slot > 0 { e.goods[i].slot } else { 2 }
     while e.goods[i].slot == 0 && e.goods.find_index({ g => g.slot == free }) is .Some { free += 1 }
@@ -111,23 +116,29 @@ fn Editor.ask_tile(mut e: Editor, mut r: render.Renderer) -> bool needs { std.sy
     let had = e.goods[i].old
     e.goods[i].old = false
     e.goods[i].due = std.u64.MAX
-    let whole = doc.is_scene(what)
+    let effect = stage.is_effect(what)
+    // With its own light and floor, not cut out.
+    let whole = doc.is_scene(what) || effect
     let made = std.text.starts_with(what, MAKE)
     if what == LAMP { return false }
-    let s = if is_surface(what) { ball_of(what) } else if made { portrait(what[MAKE.len()..what.len()]) } else if whole || doc.is_prefab(what) { stage.Scene.of(e.copy, what) } else { stage.Scene.single(what) }
+    let s = if effect { stage.Scene.effect(what) } else if is_surface(what) { ball_of(what) } else if made { portrait(what[MAKE.len()..what.len()]) } else if whole || doc.is_prefab(what) { stage.Scene.of(e.copy, what) } else { stage.Scene.single(what) }
     if (try e.forms.prepare(s, mut r)) is .Err(_) { return true }
     // Something in it is still being made, or its shader is being compiled: the others go first.
     if e.forms.lacks(s) || (is_surface(what) && e.forms.compiling()) { e.goods[i].old = had; e.goods[i].due = e.now + LATER; return false }
     let marks = stage.Marks {}
     let first = stage.build(s, e.forms, stage.Eye {}.view(1.0, 1.0), [], marks)
-    let .Some(box) = stage.bounds(s, e.forms, first, []) else { return true }
-    e.goods[i].box = box
+    let .Some(box) = if effect { e.forms.effect_box(what) } else { stage.bounds(s, e.forms, first, []) } else { return true }
+    // An effect stands with its middle on the ground, however wide it is.
+    if !effect { e.goods[i].box = box }
     let eye = stage.Eye { yaw: 32.0, pitch: -20.0, fov: 28.0 }
     eye.frame(box, PIC_W.to_f32(), PIC_H.to_f32())
     eye.distance = eye.distance * 0.86
     let w = PIC_W * 2
     let h = PIC_H * 2
-    let shown = stage.build(s, e.forms, eye.view(w.to_f32(), h.to_f32()), [], marks)
+    let look = eye.view(w.to_f32(), h.to_f32())
+    if effect { look.flow = e.forms.effect_time(what) }
+    let shown = stage.build(s, e.forms, look, [], marks)
+    if effect { shown.frame.around = render.Surroundings { top: [0.1, 0.11, 0.14], horizon: [0.06, 0.06, 0.08], ground: [0.02, 0.02, 0.02] } }
     // Plain colours show their form only by shade, so they get less light than models with a surface of their own.
     let plain = made || e.goods[i].shape
     if !whole {

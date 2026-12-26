@@ -1,0 +1,108 @@
+/// Talks with choices. Put a Talker on somebody, and what the player can ask on things below it, each with a Choice. What can only be asked after
+/// something else stands below that one. So the talk is the tree of the scene, and can be read there.
+namespace dialogue
+
+/// The letters for the choices, in their order. The last one that is shown is the goodbye.
+const KEYS: Vec<str> = ["e", "f", "g", "h", "j", "k"]
+/// Metres at which the talk ends by itself.
+const TOO_FAR: f32 = 5.0
+
+/// Somebody who can be talked to. What the player can ask stands on things below, each with a Choice.
+@derive(game.Component)
+struct Talker {
+    /// What it says first.
+    opening: str = "Good evening. What can I do for you?"
+    /// The last of the choices. It ends the talk.
+    goodbye: str = "Goodbye"
+    /// What it says to that.
+    farewell: str = "Safe travels."
+    /// Turns to the player while they talk.
+    turns: bool = true
+    priv talks: bool = false
+    /// The things that show a key now, and which choice each of them stands for. Nobody is the goodbye.
+    priv keys: Vec<game.Entity> = []
+    priv means: Vec<game.Entity> = []
+}
+
+/// Something that the player can ask, below a Talker or below another Choice.
+@derive(game.Component)
+struct Choice {
+    /// What the player asks.
+    asks: str = "Who are you?"
+    /// What the answer is.
+    says: str = "Nobody you know."
+    /// A signal it sends, for a door, a light or whatever waits for this word.
+    sends: str = ""
+    /// It can be asked a single time.
+    once: bool = false
+    /// The talk is over after it.
+    ends: bool = false
+    priv asked: bool = false
+}
+
+fn Talker.start(t: Talker, me: game.Entity, mut s: game.Scene) { t.waits(me, mut s) }
+
+fn Talker.step(mut t: Talker, me: game.Entity, mut s: game.Scene) {
+    let name = s.name(me)
+    if !t.talks {
+        if s.answered(me) { t.talks = true; s.says(name, t.opening); t.offer(me, me, mut s) }
+        return
+    }
+    if t.turns { let there = s.at(s.player); s.face(me, there) }
+    if s.far(me, s.player) > TOO_FAR { s.says("", ""); t.leave(me, mut s); return }
+    for n in 0..t.keys.len() {
+        if !s.answered(t.keys[n]) { continue }
+        let choice = t.means[n]
+        let .Some(c) = s.get<Choice>(choice) else { s.says(name, t.farewell); t.leave(me, mut s); return }
+        s.says(name, c.says)
+        if c.sends.len() > 0 { s.send(c.sends) }
+        if c.once { s.change<Choice>(choice) { mut x => x.asked = true } }
+        if c.ends { t.leave(me, mut s) } else { t.offer(me, choice, mut s) }
+        return
+    }
+}
+
+/// Nobody talks to it: one key, with its name above.
+fn Talker.waits(t: Talker, me: game.Entity, mut s: game.Scene) {
+    let name = s.name(me)
+    s.ask(me, "Talk", KEYS[0])
+    s.change<game.Prompt>(me) { mut p => p.title = name.clone() }
+}
+
+fn Talker.leave(mut t: Talker, me: game.Entity, mut s: game.Scene) {
+    for k in t.keys { if k != me { s.take<game.Prompt>(k) } }
+    t.keys = []
+    t.means = []
+    t.talks = false
+    t.waits(me, mut s)
+}
+
+/// Shows what can be asked below `from`. When nothing is left there, the talk goes on from its beginning.
+///
+/// Every line needs a thing that shows its key. They only stand under each other when all of them are below the one who talks, so the choices
+/// lend their places, whichever they are, and `means` says what a key stands for.
+fn Talker.offer(mut t: Talker, me: game.Entity, from: game.Entity, mut s: game.Scene) {
+    let list = open_below(from, mut s)
+    if list.len() == 0 { list = open_below(me, mut s) }
+    while list.len() >= KEYS.len() { let _ = list.pop() ?? me }
+    let keys: Vec<game.Entity> = [me]
+    let below: Vec<game.Entity> = []
+    all_below(me, s, mut below)
+    for b in below { if keys.len() <= list.len() { keys.push(b) } }
+    for old in t.keys { if !keys.contains(old) { s.take<game.Prompt>(old) } }
+    for n in 0..keys.len() {
+        let words = if n < list.len() { if s.get<Choice>(list[n]) is .Some(c) { c.asks.clone() } else { "" } } else { t.goodbye.clone() }
+        s.ask(keys[n], words, KEYS[n])
+    }
+    list.push(game.NOBODY)
+    t.means = list
+    t.keys = keys
+}
+
+fn open_below(from: game.Entity, mut s: game.Scene) -> Vec<game.Entity> {
+    let out: Vec<game.Entity> = []
+    for k in s.children(from) { if s.get<Choice>(k) is .Some(c) { if !c.asked { out.push(k) } } }
+    out
+}
+
+fn all_below(from: game.Entity, s: game.Scene, mut out: Vec<game.Entity>) { for k in s.children(from) { out.push(k); all_below(k, s, mut out) } }

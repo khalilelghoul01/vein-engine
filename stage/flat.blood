@@ -64,14 +64,26 @@ fn Prints.shape_of(p: Prints, name: str) -> f32 { if p.of(name) is .Some(k) { k.
 fn Prints.has_holes(p: Prints, name: str) -> bool { if p.of(name) is .Some(k) { k.holes } else { false } }
 
 fn Prints.want_all(mut p: Prints, things: Vec<Thing>) needs { std.sys.Host } {
-    for t in things { if t.parts.sprite is .Some(k) { p.want(k.image, .Card) } }
+    for t in things {
+        if t.parts.sprite is .Some(k) { p.want(k.image, .Card) }
+        if t.parts.finish is .Some(k) { if ready_look(k.colors) is .None { p.want(k.colors, .Card) } }
+    }
 }
 
 fn read_print(root: str, name: str) -> Print needs { std.sys.Host } {
     let p = Print { name: name.clone(), stamp: stamp_of(root, name) }
     try {
         if name.starts_with("/") || name.contains(":") || std.text.split(name, "/").contains("..") { fail core.Refused.one(name, "is not a file of this project", "Name it from the folder of the project, as in assets/hero.png") }
-        let bytes = std.sys.Fs.read("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such image", "Put the file there, or name one that is there, as in assets/hero.png") }
+        if is_table(name) {
+            let text = pack.read_text("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such table of colors", "Put the file there, or take a ready look: ${std.text.join(LOOKS, ", ")}") }
+            let (size, pixels) = read_table(name, text)?
+            p.w = size * size
+            p.h = size
+            p.waiting = pixels
+            return p
+        }
+        if !name.contains(".") { fail core.Refused.one(name, "is neither a file of this project nor a ready look", core.suggest(name, LOOKS)) }
+        let bytes = pack.read("${root}/${name}") catch { _ => { if doc.not_here(root, name) is .Some(p) { fail core.Refused { problems: [p] } }; fail core.Refused.one(name, "there is no such image", "Put the file there, or name one that is there, as in assets/hero.png") } }
         let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
         let got = image.decode(bytes, caps) catch {
             image.Error.Unsupported => fail core.Refused.one(name, "is in a format that cannot be read", "Save it as PNG, JPEG or WebP")
@@ -107,7 +119,7 @@ fn Prints.send(mut p: Prints, mut r: render.Renderer) needs { render.Native } fa
     while (try p.old.pop()).ok() is .Some(id) { r.drop_image(id) }
     for k in mut p.all {
         if k.waiting.len() == 0 { continue }
-        if k.flat && k.id == 0 { k.id = r.flat_image(k.waiting, k.w, k.h)? }
+        if k.flat && k.id == 0 { k.id = if is_table(k.name) { r.colors(k.waiting, k.h)? } else { r.flat_image(k.waiting, k.w, k.h)? } }
         if k.worn && k.cloth == 0 { k.cloth = r.image(k.waiting, k.w, k.h)? }
         k.waiting = []
     }

@@ -54,15 +54,15 @@ typedef struct {
 typedef struct { bool there; uint32_t number; float low, high, flow, level[RUN_ACROSS * RUN_ALONG]; } Running;
 typedef struct { Waves sea, breeze; Basins basins; SDL_GPUTexture *sky; uint64_t sky_from; } Moment;    /* sky: as it is mirrored */
 
-struct WaterView { uint32_t w, h; SDL_GPUTexture *wet, *face, *far, *lit, *mirror, *since; };
+struct WaterView { uint32_t w, h; SDL_GPUTexture *wet, *face, *far, *lit, *mirror, *since, *steps; };
 
 struct Water {
     SDL_GPUDevice *device;
     float at[MOST][NUMBERS]; uint32_t n;
     float (*stirs)[STIR + 1]; uint32_t stirs_n, stirs_room;
     uint64_t number;
-    SDL_GPUComputePipeline *begins, *rows, *columns, *foam_made, *sky, *mirror, *swings, *pool_rows, *pool_columns, *shows, *whitens, *whitened;
-    SDL_GPUGraphicsPipeline *face, *glass, *moves, *lit, *tag;
+    SDL_GPUComputePipeline *begins, *rows, *columns, *foam_made, *sky, *mirror, *steps, *swings, *pool_rows, *pool_columns, *shows, *whitens, *whitened;
+    SDL_GPUGraphicsPipeline *face, *glass, *bed, *lit, *tag;
     SDL_GPUBuffer *fan;
     SDL_GPUTexture *foam; bool foam_there;
     SDL_GPUSampler *smooth, *still;                          /* both soft; the second does not repeat */
@@ -72,6 +72,8 @@ struct Water {
 };
 
 static bool refuse(const char *what) { return render_refuse(what); }
+
+enum { BEAM_ROWS = 8 };                                     /* as in water.metal, see cs_water_steps */
 
 enum { READ_AND_WRITTEN = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE };
 
@@ -90,15 +92,16 @@ static SDL_GPUComputePipeline *computer(Water *w, const char *code, size_t size,
 static SDL_GPUGraphicsPipeline *drawer(Water *w, const char *code, size_t size, const char *vs, const char *fs, uint32_t vs_uniforms, uint32_t vs_textures, uint32_t fs_textures, uint32_t fs_buffers, const SDL_GPUTextureFormat *to, bool depth) {
     SDL_GPUShaderCreateInfo i = { .code = (const Uint8 *)code, .code_size = size, .entrypoint = vs, .format = SDL_GPU_SHADERFORMAT_MSL, .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_uniform_buffers = vs_uniforms, .num_samplers = vs_textures };
     SDL_GPUShader *v = SDL_CreateGPUShader(w->device, &i);
-    i.entrypoint = fs; i.stage = SDL_GPU_SHADERSTAGE_FRAGMENT; i.num_uniform_buffers = 2; i.num_samplers = fs_textures; i.num_storage_buffers = fs_buffers;
+    i.entrypoint = fs; i.stage = SDL_GPU_SHADERSTAGE_FRAGMENT; i.num_uniform_buffers = fs_buffers ? 3 : 2; i.num_samplers = fs_textures; i.num_storage_buffers = fs_buffers;
     SDL_GPUShader *p = SDL_CreateGPUShader(w->device, &i);
     SDL_GPUColorTargetDescription ct[4] = { { .format = to[0] }, { .format = to[1] }, { .format = to[2] }, { .format = to[3] } };
     uint32_t n = 0;
-    while (n < 4 && to[n]) n++;
+    const bool bed = depth && !vs_uniforms;                  /* only the depth of what is dry */
+    while (n < 4 && to[n]) ct[n++].blend_state = (SDL_GPUColorTargetBlendState){ .enable_color_write_mask = bed };
     /* No clipping at the far end: the last ring lies at the horizon, behind everything. */
     SDL_GPUGraphicsPipeline *made = v && p ? SDL_CreateGPUGraphicsPipeline(w->device, &(SDL_GPUGraphicsPipelineCreateInfo){ .vertex_shader = v, .fragment_shader = p, .primitive_type = SDL_GPU_PRIMITIVETYPE_TRIANGLELIST,
         .rasterizer_state = { .cull_mode = SDL_GPU_CULLMODE_NONE, .enable_depth_clip = false },
-        .depth_stencil_state = { .compare_op = SDL_GPU_COMPAREOP_LESS_OR_EQUAL, .enable_depth_test = depth, .enable_depth_write = depth },
+        .depth_stencil_state = { .compare_op = bed ? SDL_GPU_COMPAREOP_ALWAYS : SDL_GPU_COMPAREOP_LESS_OR_EQUAL, .enable_depth_test = depth, .enable_depth_write = depth },
         .target_info = { .color_target_descriptions = ct, .num_color_targets = n, .depth_stencil_format = DEPTH, .has_depth_stencil_target = depth } }) : NULL;
     if (v) SDL_ReleaseGPUShader(w->device, v);
     if (p) SDL_ReleaseGPUShader(w->device, p);
@@ -138,7 +141,7 @@ Water *water_open(SDL_GPUDevice *device, const char *code, size_t size) {
     if (!w) return NULL;
     w->device = device;
     const size_t own = sizeof WAVES - 1;
-    const SDL_GPUTextureFormat face[4] = { HDR, NUMBER, WHAT, HDR }, lit[4] = { HDR }, tag[4] = { WHAT };
+    const SDL_GPUTextureFormat face[4] = { HDR, NUMBER, HDR }, lit[4] = { HDR }, tag[4] = { WHAT };
     const SDL_GPUTextureUsageFlags computed = SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE;
     bool ok = (w->begins = computer(w, WAVES, own, "water_begins", 1, 0, 0, 1, 0, 8, 8))
         && (w->rows = computer(w, WAVES, own, "water_rows", 1, 0, 1, 1, 0, 64, 1))
@@ -146,6 +149,7 @@ Water *water_open(SDL_GPUDevice *device, const char *code, size_t size) {
         && (w->foam_made = computer(w, WAVES, own, "water_foam", 0, 0, 0, 0, 1, 8, 8))
         && (w->sky = computer(w, code, size, "cs_water_sky", 1, 1, 0, 0, 1, 8, 8))
         && (w->mirror = computer(w, code, size, "cs_water_mirror", 2, 8, 5, 0, 1, 8, 8))
+        && (w->steps = computer(w, code, size, "cs_water_steps", 2, 16, 1, 0, 4, 8, 8))
         && (w->swings = computer(w, BASIN_WAVES, sizeof BASIN_WAVES - 1, "pool_swings", 1, 0, 2, 1, 0, 8, 8))
         && (w->pool_rows = computer(w, BASIN_WAVES, sizeof BASIN_WAVES - 1, "pool_rows", 0, 0, 1, 1, 0, 64, 1))
         && (w->pool_columns = computer(w, BASIN_WAVES, sizeof BASIN_WAVES - 1, "pool_columns", 0, 0, 1, 1, 0, 64, 1))
@@ -155,8 +159,8 @@ Water *water_open(SDL_GPUDevice *device, const char *code, size_t size) {
         && (w->face = drawer(w, code, size, "vs_water", "fs_water_face", 2, 5, 4, 0, face, true))
         && (w->glass = drawer(w, code, size, "vs_water", "fs_water_glass", 2, 5, 4, 0, face, true))
         && (w->tag = drawer(w, code, size, "vs_water", "fs_water_tag", 2, 5, 0, 0, tag, true))
-        && (w->moves = drawer(w, code, size, "vs_full", "fs_water_moves", 0, 0, 3, 0, lit, false))
-        && (w->lit = drawer(w, code, size, "vs_full", "fs_water", 0, 0, 15, 1, lit, false))
+        && (w->bed = drawer(w, code, size, "vs_full", "fs_water_bed", 0, 0, 1, 0, face, true))
+        && (w->lit = drawer(w, code, size, "vs_full", "fs_water", 0, 0, 16, 3, lit, false))
         && (w->smooth = SDL_CreateGPUSampler(device, &(SDL_GPUSamplerCreateInfo){ .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR, .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
             .enable_anisotropy = true, .max_anisotropy = 8, .max_lod = 1000 }))
         && (w->still = SDL_CreateGPUSampler(device, &(SDL_GPUSamplerCreateInfo){ .min_filter = SDL_GPU_FILTER_LINEAR, .mag_filter = SDL_GPU_FILTER_LINEAR, .mipmap_mode = SDL_GPU_SAMPLERMIPMAPMODE_LINEAR,
@@ -170,7 +174,7 @@ Water *water_open(SDL_GPUDevice *device, const char *code, size_t size) {
 static void drop(Water *w, SDL_GPUTexture **t) { if (*t) SDL_ReleaseGPUTexture(w->device, *t); *t = NULL; }
 void water_view_close(Water *w, WaterView *v) {
     if (!w || !v) return;
-    drop(w, &v->wet); drop(w, &v->face); drop(w, &v->far); drop(w, &v->lit); drop(w, &v->mirror); drop(w, &v->since);
+    drop(w, &v->wet); drop(w, &v->face); drop(w, &v->far); drop(w, &v->lit); drop(w, &v->mirror); drop(w, &v->since); drop(w, &v->steps);
     SDL_free(v);
 }
 static void lose(Water *w, SDL_GPUBuffer **b) { if (*b) SDL_ReleaseGPUBuffer(w->device, *b); *b = NULL; }
@@ -193,9 +197,9 @@ void water_close(Water *w) {
     if (w->carries) SDL_ReleaseGPUTransferBuffer(w->device, w->carries);
     if (w->smooth) SDL_ReleaseGPUSampler(w->device, w->smooth);
     if (w->still) SDL_ReleaseGPUSampler(w->device, w->still);
-    SDL_GPUComputePipeline *c[] = { w->begins, w->rows, w->columns, w->foam_made, w->sky, w->mirror, w->swings, w->pool_rows, w->pool_columns, w->shows, w->whitens, w->whitened };
+    SDL_GPUComputePipeline *c[] = { w->begins, w->rows, w->columns, w->foam_made, w->sky, w->mirror, w->steps, w->swings, w->pool_rows, w->pool_columns, w->shows, w->whitens, w->whitened };
     for (size_t k = 0; k < SDL_arraysize(c); k++) if (c[k]) SDL_ReleaseGPUComputePipeline(w->device, c[k]);
-    SDL_GPUGraphicsPipeline *d[] = { w->face, w->glass, w->moves, w->lit, w->tag };
+    SDL_GPUGraphicsPipeline *d[] = { w->face, w->glass, w->bed, w->lit, w->tag };
     for (size_t k = 0; k < SDL_arraysize(d); k++) if (d[k]) SDL_ReleaseGPUGraphicsPipeline(w->device, d[k]);
     SDL_free(w->stirs);
     SDL_free(w);
@@ -479,10 +483,10 @@ static bool basins(Water *w, SDL_GPUCommandBuffer *c, Basins *b, bool live, cons
     first[n] = all;
     SDL_UnmapGPUTransferBuffer(w->device, w->carries);
     if (all) {
-        SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+        SDL_GPUCopyPass *p = render_sends(c);
         if (!p) return refuse("a pool");
         SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ w->carries, 0 }, &(SDL_GPUBufferRegion){ w->stirred, 0, all * STIR * 4 }, true);
-        SDL_EndGPUCopyPass(p);
+        render_sent(p);
     }
     b->now ^= 1;
     for (uint32_t k = 0; k < n; k++) {
@@ -570,6 +574,12 @@ static void way_through(const float *g, float x, float y, float *out) {
     for (int k = 0; k < 3; k++) out[k] /= n;
 }
 
+/* How high a river stands here over the place of its middle. Only for a place in it. */
+static float river_level(const Water *w, const float *s, const float *eye) {
+    const float x = eye[0] - s[PLACE], z = eye[2] - s[PLACE + 2], c = cosf(s[TURNED]), v = sinf(s[TURNED]), a = (c * x - v * z) / s[HALF] * 0.5f + 0.5f, b = (v * x + c * z) / s[HALF + 1] * 0.5f + 0.5f;
+    return w->running[(uint32_t)s[RUN] - 1].level[(size_t)(b * RUN_ALONG) * RUN_ACROSS + (size_t)(a * RUN_ACROSS)];
+}
+
 /* Whether the eye is in this water: 2 when it surely is, 1 when it may be, as the waves pass over it. */
 static int within(const Water *w, const float *s, const float *eye) {
     if (s[RUN] > 0) {
@@ -591,8 +601,16 @@ static int within(const Water *w, const float *s, const float *eye) {
 /* For measuring: RENDER_WATER names parts to leave out. m the mirror, l the light, f the surface, a the cheaper lookups. */
 static bool without(char part) { static const char *names; if (!names && !(names = SDL_getenv("RENDER_WATER"))) names = ""; return strchr(names, part) != NULL; }
 
-bool water_covers(const Water *w, const float *globals) {
-    for (uint32_t k = 0; w && k < w->n; k++) if (within(w, w->at[k], globals + 48) == 2) return true;
+bool water_covers(const Water *w, const float *globals, float wet[8]) {
+    memset(wet, 0, 8 * sizeof *wet);
+    const float *eye = globals + 48;
+    for (uint32_t k = 0; w && k < w->n; k++) {
+        const float *s = w->at[k];
+        if (within(w, s, eye) != 2) continue;
+        memcpy(wet, s + COLOR, 12); wet[3] = SDL_max(s[CLEAR], 0.02f);
+        wet[4] = s[PLACE + 1] + (s[RUN] > 0 ? river_level(w, s, eye) : 0); wet[5] = SDL_max(wet[4] - eye[1], 0.0f);
+        return true;
+    }
     return false;
 }
 
@@ -624,6 +642,9 @@ static bool looked(const Water *w, const Waves *a, const float *s, const float *
     memcpy(o->wind, a->f.wind, 8); o->wind[2] = s[BLOWS]; o->wind[3] = SDL_clamp((s[BLOWS] - 12.5f) / 9, 0.0f, 1.0f) * SDL_min(s[AMOUNT] / 0.4f, 1.5f);
     o->rain[0] = s[RAIN]; o->rain[3] = without('a');
     const bool basin = s[KIND] != SEA;
+    /* The wind over a bay blows harder than its waves tell, as they have no room to grow: about 3.3 metres per second more, with the slopes that Cox and Munk measured for that. Calm water
+       stays smooth, and pools and rivers lie between their banks. */
+    o->rain[1] = 0.00512f * 3.3f * (0.2f + 0.8f * SDL_min(tall / 0.25f, 1.0f)) * (s[KIND] == SEA ? 1 : s[RUN] > 0 ? 0.3f : 0.2f);
     o->rect[0] = s[HALF]; o->rect[1] = s[HALF + 1]; o->rect[2] = cosf(s[TURNED]); o->rect[3] = sinf(s[TURNED]);
     o->mesh[0] = ACROSS; o->mesh[1] = basin ? ROWS_POOL : ROWS; o->mesh[2] = (uint32_t)s[TAG];
     o->mesh[3] = basin ? BASIN : 0;                           /* also when nothing of it is in view: the eye may be in it */
@@ -707,7 +728,18 @@ static bool looked(const Water *w, const Waves *a, const float *s, const float *
         o->place[3] = far * 1.01f;
         o->fan[2] = SDL_min(o->fan[2], o->place[3] * 0.95f);
         o->mesh[3] = BASIN;
-    } else o->fan[2] = SDL_min(o->fan[2], o->place[3] * 0.1f);
+    } else {
+        /* From below less than a two thousandth of anything comes through 1.94 times as many metres as one can see, which water_within takes for nothing (see water_left): there the rings end, as
+           close to each other as before, and one large one goes on to the horizon. */
+        const float end = s[CLEAR] * 1.94f + tall;
+        o->fan[2] = SDL_min(o->fan[2], o->place[3] * 0.1f);
+        if (in == 2 && end < o->place[3]) {
+            const float grow = SDL_logf(o->place[3] / o->fan[2]) / (float)(ROWS - 1);
+            o->fan[2] = SDL_min(o->fan[2], end * 0.5f);
+            o->mesh[1] = SDL_clamp((uint32_t)SDL_ceilf(SDL_logf(end / o->fan[2]) / grow) + 1, 2, ROWS);
+            o->place[3] = end;
+        }
+    }
     return true;
 }
 
@@ -758,16 +790,9 @@ static void draw_fan(Water *w, SDL_GPUCommandBuffer *c, SDL_GPURenderPass *r, SD
     if (rows) SDL_DrawGPUIndexedPrimitives(r, ACROSS * rows * 6, 1, (ROWS - rows) * ACROSS * 6, 0, 0);
 }
 
-bool water_moves(Water *w, SDL_GPUCommandBuffer *c, const WaterView *v, SDL_GPUTexture *move, uint32_t iw, uint32_t ih, const float *globals, size_t bytes, const void *from, size_t from_bytes) {
-    if (!v || !v->since) return true;
-    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, &(SDL_GPUColorTargetInfo){ .texture = move, .load_op = SDL_GPU_LOADOP_LOAD }, 1, NULL);
-    if (!r) { refuse("water"); return false; }
-    SDL_SetGPUViewport(r, &(SDL_GPUViewport){ 0, 0, (float)iw, (float)ih, 0, 1 }); SDL_SetGPUScissor(r, &(SDL_Rect){ 0, 0, (int)iw, (int)ih });
-    SDL_PushGPUFragmentUniformData(c, 0, globals, (uint32_t)bytes); SDL_PushGPUFragmentUniformData(c, 1, from, (uint32_t)from_bytes);
-    SDL_BindGPUGraphicsPipeline(r, w->moves);
-    SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[3]){ { v->wet, w->smooth }, { v->far, w->smooth }, { v->since, w->smooth } }, 3);
-    SDL_DrawGPUPrimitives(r, 3, 1, 0, 0);
-    SDL_EndGPURenderPass(r);
+bool water_moves(const WaterView *v, SDL_GPUTexture *of[3]) {
+    if (!v || !v->since) return false;
+    of[0] = v->wet; of[1] = v->far; of[2] = v->since;
     return true;
 }
 
@@ -796,20 +821,17 @@ SDL_GPUTexture *water_draw(Water *w, SDL_GPUCommandBuffer *c, WaterView **of, co
         v->mirror = picture(w, HDR, (v->w + 1) / 2, (v->h + 1) / 2, 1, 4, SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE | to);
         if (!v->wet || !v->face || !v->far || !v->lit || !v->mirror || !v->since) { refuse("no memory for a picture of this size"); water_view_close(w, v); *of = NULL; return NULL; }
     }
-    /* The depth is copied: what is under water stays known, both for the light and for finding out what is hidden. */
-    SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(c);
-    if (!copy) { refuse("water"); return NULL; }
-    SDL_CopyGPUTextureToTexture(copy, &(SDL_GPUTextureLocation){ .texture = f->near }, &(SDL_GPUTextureLocation){ .texture = v->wet }, f->room_w, f->room_h, 1, false);
-    SDL_EndGPUCopyPass(copy);
-
-    SDL_GPUColorTargetInfo ct[4] = { { .texture = v->face, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = v->far, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = f->what, .load_op = SDL_GPU_LOADOP_LOAD },
-        { .texture = v->since, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = true } };
-    SDL_GPUDepthStencilTargetInfo dt = { .texture = v->wet, .load_op = SDL_GPU_LOADOP_LOAD, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE };
-    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, ct, 4, &dt);
+    /* The depth is its own: what is under water stays known, both for the light and for finding out what is hidden. */
+    SDL_GPUColorTargetInfo ct[3] = { { .texture = v->face, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = v->far, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = v->since, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true } };
+    SDL_GPUDepthStencilTargetInfo dt = { .texture = v->wet, .clear_depth = 1, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = true };
+    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, ct, 3, &dt);
     if (!r) { refuse("water"); return NULL; }
     const SDL_GPUViewport view = { 0, 0, (float)f->w, (float)f->h, 0, 1 };
     const SDL_Rect part = { 0, 0, (int)f->w, (int)f->h };
     SDL_SetGPUViewport(r, &view); SDL_SetGPUScissor(r, &part);
+    SDL_BindGPUGraphicsPipeline(r, w->bed);
+    SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ f->near, f->clamp }, 1);
+    SDL_DrawGPUPrimitives(r, 3, 1, 0, 0);
     for (uint32_t k = 0; k < n && !without('f'); k++) draw_fan(w, c, r, looks[0].mesh[3] & NEARLY ? w->glass : w->face, m, &looks[k], f->globals, f->bytes);
     SDL_EndGPURenderPass(r);
 
@@ -828,16 +850,30 @@ SDL_GPUTexture *water_draw(Water *w, SDL_GPUCommandBuffer *c, WaterView **of, co
     }
 
     if (without('l')) return v->wet;
+    SDL_GPUTexture *some = m->sea.tilt ? m->sea.tilt : m->breeze.tilt, *sea = some, *breeze = m->breeze.tilt ? m->breeze.tilt : some, *pool = m->basins.shown[m->basins.now] ? m->basins.shown[m->basins.now] : some;
+    /* With the eye in the water and the sun in the sky: the light between, in a small picture. The place for it is made once somebody dives. */
+    const bool between = looks[0].mesh[3] >> 8 & 255 && f->globals[71] > 0 && f->globals[69] > 0;
+    if (between && !v->steps && !(v->steps = picture(w, HDR, (v->w + 3) / 4, (v->h + 3) / 4 + BEAM_ROWS, 4, 1, SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE))) { refuse("no memory for a picture of this size"); return NULL; }
+    SDL_GPUTextureSamplerBinding maps[16] = { { *f->hdr, f->clamp }, { f->near, f->clamp }, { v->face, f->clamp }, { v->far, f->clamp }, { m->sky, f->clamp },
+        { v->mirror, w->still }, { w->foam, f->wrap }, { f->sun, f->compare }, { sea, w->smooth }, { v->since, f->clamp }, { breeze, w->smooth }, { pool, w->still },
+        { m->sea.lift[0] ? m->sea.lift[m->sea.now] : some, w->smooth }, { m->breeze.lift[0] ? m->breeze.lift[m->breeze.now] : some, w->smooth }, { w->runs ? w->runs : some, w->still }, { some, f->clamp } };
+    if (between) {
+        SDL_PushGPUComputeUniformData(c, 0, f->globals, (uint32_t)f->bytes); SDL_PushGPUComputeUniformData(c, 1, looks, n * (uint32_t)sizeof *looks);
+        SDL_GPUComputePass *p = computing(c, w->steps, (SDL_GPUStorageTextureReadWriteBinding[4]){ { v->steps, 0, 0, true }, { v->steps, 0, 1 }, { v->steps, 0, 2 }, { v->steps, 0, 3 } }, 4, NULL, f->shadows);
+        if (!p) return NULL;
+        SDL_BindGPUComputeSamplers(p, 0, maps, 16);
+        SDL_DispatchGPUCompute(p, ((v->w + 3) / 4 + 7) / 8, ((v->h + 3) / 4 + BEAM_ROWS + 7) / 8, 1);
+        SDL_EndGPUComputePass(p);
+        maps[15].texture = v->steps;
+    }
     SDL_GPUColorTargetInfo to = { .texture = v->lit, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = true };
     if (!(r = SDL_BeginGPURenderPass(c, &to, 1, NULL))) { refuse("water"); return NULL; }
     SDL_SetGPUViewport(r, &view); SDL_SetGPUScissor(r, &part);
     SDL_PushGPUFragmentUniformData(c, 0, f->globals, (uint32_t)f->bytes); SDL_PushGPUFragmentUniformData(c, 1, looks, n * (uint32_t)sizeof *looks);
+    SDL_PushGPUFragmentUniformData(c, 2, f->shows, 72 * 4);
     SDL_BindGPUGraphicsPipeline(r, w->lit);
-    SDL_BindGPUFragmentStorageBuffers(r, 0, &f->shadows, 1);
-    SDL_GPUTexture *some = m->sea.tilt ? m->sea.tilt : m->breeze.tilt, *sea = some, *breeze = m->breeze.tilt ? m->breeze.tilt : some, *pool = m->basins.shown[m->basins.now] ? m->basins.shown[m->basins.now] : some;
-    SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[]){ { *f->hdr, f->clamp }, { f->near, f->clamp }, { v->face, f->clamp }, { v->far, f->clamp }, { m->sky, f->clamp },
-        { v->mirror, w->still }, { w->foam, f->wrap }, { f->sun, f->compare }, { sea, w->smooth }, { v->since, f->clamp }, { breeze, w->smooth }, { pool, w->still },
-        { m->sea.lift[0] ? m->sea.lift[m->sea.now] : some, w->smooth }, { m->breeze.lift[0] ? m->breeze.lift[m->breeze.now] : some, w->smooth }, { w->runs ? w->runs : some, w->still } }, 15);
+    SDL_BindGPUFragmentStorageBuffers(r, 0, (SDL_GPUBuffer *[3]){ f->shadows, f->lamps, f->masks }, 3);
+    SDL_BindGPUFragmentSamplers(r, 0, maps, 16);
     SDL_DrawGPUPrimitives(r, 3, 1, 0, 0);
     SDL_EndGPURenderPass(r);
     SDL_GPUTexture *dry = *f->hdr;

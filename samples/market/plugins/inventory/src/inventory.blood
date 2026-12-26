@@ -1,0 +1,117 @@
+/// A bag. Items go into it, a Panel with a Bag shows it, and whatever has a Wants asks for something out of it. The bag comes along into the
+/// next scene and is saved with the game.
+///
+/// The code of a game can use it too: `inventory.count(s, "Key")`, `inventory.put(mut s, "Key", 1)` and `inventory.take(mut s, "Key", 1)`.
+namespace inventory
+
+/// Something to pick up. It goes into the bag.
+@derive(game.Component)
+struct Item {
+    /// What it is called in the bag.
+    what: str = "Apple"
+    /// How many of them.
+    count: i32 = 1
+}
+
+/// Shows what is in the bag, in the Text below it.
+@derive(game.Component)
+struct Bag {
+    /// What stands there while the bag is empty.
+    empty: str = "Nothing yet"
+    priv shown: str = "?"
+}
+
+/// Asks for something from the bag.
+@derive(game.Component)
+struct Wants {
+    /// What it wants, as it is called in the bag.
+    what: str = "Apple"
+    count: i32 = 1
+    /// The signal it sends when it has them, for a door, a light or whatever waits for this word.
+    sends: str = ""
+    /// What it says then. Empty says nothing.
+    thanks: str = "Thank you."
+    /// They stay in the bag, as a key does.
+    leaves: bool = false
+    priv done: bool = false
+    priv asked: str = ""
+}
+
+/// What is in the bag: a name, and how many of it.
+pub fn all(s: game.Scene) -> Vec<(str, i32)> {
+    let out: Vec<(str, i32)> = []
+    let what = s.kept<Vec<str>>("bag") ?? []
+    let many = s.kept<Vec<i32>>("bag counts") ?? []
+    for i in 0..what.len() { if i < many.len() { out.push((what[i].clone(), many[i])) } }
+    out
+}
+
+pub fn count(s: game.Scene, what: str) -> i32 {
+    for (name, n) in all(s) { if name == what { return n } }
+    0
+}
+
+pub fn put(mut s: game.Scene, what: str, count: i32) {
+    let list = all(s)
+    if list.find_index({ x => x.0 == what }) is .Some(i) { list[i].1 += count } else { list.push((what.clone(), count)) }
+    keep(mut s, list)
+}
+
+/// Takes them out. `false`, and nothing happens, when there are not so many.
+pub fn take(mut s: game.Scene, what: str, count: i32) -> bool {
+    let list = all(s)
+    let .Some(i) = list.find_index({ x => x.0 == what }) else { return count <= 0 }
+    if list[i].1 < count { return false }
+    list[i].1 -= count
+    keep(mut s, list.filter { x => x.1 > 0 })
+    true
+}
+
+fn keep(mut s: game.Scene, list: Vec<(str, i32)>) {
+    s.keep("bag", list.map { x => x.0.clone() })
+    s.keep("bag counts", list.map { x => x.1 })
+}
+
+fn called(what: str, count: i32) -> str { if count == 1 { what.clone() } else { "${count} × ${what}" } }
+
+fn Item.start(i: Item, me: game.Entity, mut s: game.Scene) {
+    let title = called(i.what, i.count)
+    s.ask(me, "Take", "e")
+    s.change<game.Prompt>(me) { mut p => p.title = title.clone() }
+}
+
+fn Item.step(i: Item, me: game.Entity, mut s: game.Scene) {
+    if !s.answered(me) { return }
+    put(mut s, i.what, i.count)
+    s.sound("coin")
+    s.remove(me)
+}
+
+fn Bag.step(mut b: Bag, me: game.Entity, mut s: game.Scene) {
+    let lines: Vec<str> = all(s).map { x => called(x.0, x.1) }
+    let text = if lines.len() == 0 { b.empty.clone() } else { std.text.join(lines, "\n") }
+    if text == b.shown { return }
+    b.shown = text.clone()
+    for k in s.children(me) { if s.name(k) == "What is in it" { s.change<game.Text>(k) { mut t => t.text = text.clone() } } }
+}
+
+fn Wants.step(mut w: Wants, me: game.Entity, mut s: game.Scene) {
+    if w.done { return }
+    let have = count(s, w.what)
+    let words = if have >= w.count { if w.leaves { "Use" } else { "Give" } } else { "Needs ${called(w.what, w.count)}" }
+    if words != w.asked {
+        w.asked = words.clone()
+        let name = s.name(me)
+        s.ask(me, words, "e")
+        s.change<game.Prompt>(me) { mut p => p.title = name.clone() }
+    }
+    if !s.answered(me) || have < w.count { return }
+    if !w.leaves { let _ = take(mut s, w.what, w.count) }
+    w.done = true
+    s.take<game.Prompt>(me)
+    s.sound("chime")
+    if w.thanks.len() > 0 { let name = s.name(me); s.says(name, w.thanks) }
+    if w.sends.len() > 0 { s.send(w.sends) }
+}
+
+test "called by how many there are" { assert called("Apple", 1) == "Apple" && called("Apple", 3) == "3 Apple" }

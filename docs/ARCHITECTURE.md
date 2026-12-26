@@ -23,6 +23,7 @@ my-game/
   assets/robot.glb               models, pictures, sounds
   materials/ shaders/ effects/   looks that several things share
   src/                           game code in Blood
+  plugins/dialogue/              what somebody else made, laid out like a project
   .engine/                       journal and caches, never in Git
 ```
 
@@ -34,16 +35,25 @@ Every folder is a Blood package. Arrows go one way only: `core` knows nobody.
 
 | Layer | Packages |
 |---|---|
-| Project | `core` component types, `doc` files, `command` every change there is, `host` the program that applies them, `wire` and `client` the connection to it, `mirror` a live copy for readers |
+| Project | `core` component types, `doc` files, `command` every change there is, `host` the program that applies them, `wire` and `client` the connection to it, `plug` and `zip` plugins, `mirror` a live copy for readers |
 | Doors to it | `editor` the window, `agent` the tools over MCP, `words` commands as people type them, `cli` the `engine` program |
-| Picture | `render` the renderer, `stage` from a scene to what is drawn, `shade` shader and material files, `asset` models, `grow` plants, bark and stone, `bone` people, animals and movement |
-| Game | `play` the running game, `physics`, `mind` creatures and path finding, `sound`, `face` the interface in a game, `keep` saved games, `pad` keyboard, mouse and gamepad, `game` and `code` your own code |
+| Picture | `render` the renderer, `stage` from a scene to what is drawn, `shade` shader and material files, `asset` models, `grow` plants, bark and stone, `relief` mountains out of rain and time, `bone` people, animals and movement |
+| Game | `play` the running game, `physics`, `mind` creatures and path finding, `sound`, `face` the interface in a game, `keep` saved games, `pad` keyboard, mouse and gamepad, `film` films of a game, `game` and `code` your own code |
+| A finished game | `pack` all its files in one, `ship` makes the app, `alone` the program that plays in it |
 
 ## Playing
 
 The game runs in fixed steps, 60 a second, with one source of chance. The same orders give the same result on the same Mac. That is why an agent can play without a window and much faster than real time, and trust what it is told.
 
 Your game code is built as a program of its own beside the engine, so an endless loop or a crash in it never takes the editor or unsaved work along. A project that somebody else wrote does not run its code until a person has allowed it.
+
+## A finished game
+
+`engine ship` makes an app that plays without the engine. The program in it, `alone`, is built once with the engine and only copied, so nobody needs a compiler. It uses the same `play`, `stage` and `render` as the editor, and none of `editor`, `host`, `agent` and `cli`. It draws straight into its window, in step with the screen.
+
+`ship` follows the game from its first scene: passages, goals, spawners, prefabs, models, pictures, sounds, shader files, and names in the code. All of that goes into one file with a sum over each part, and what nothing leads to is named and left out. Models lie in it as the cache has them, ready to draw. A file that is damaged or cut is refused in words before the first scene opens. Settings and saved games of a player lie in their own folder, under the name of the game.
+
+Code of the game goes along as the finished program that the editor built, and only if a person has allowed it there. How to make one and pass it on: [APPS.md](APPS.md).
 
 ## Drawing
 

@@ -1,0 +1,344 @@
+/// What stands and lies between the trunks of a wood: herbs with broad leaves, bare shoots, dead sticks with needles and cones, and an old stump.
+namespace grow
+
+const HERB_SALT: u32 = 25
+const BRUSH_SALT: u32 = 26
+const STICKS_SALT: u32 = 27
+const STUMP_SALT: u32 = 28
+
+/// Oval with a point, as long as a finger, on a short stalk.
+fn herb_blade() -> Blade {
+    Blade { salt: 81, stalk: 0.10, wide: 0.265, belly: 0.40, tip: 0.42, foot: 0.85, teeth: 0.05, ribs: 6.0, climb: 0.95, fold: 0.16, curl: 0.30,
+        dark: [44.0, 78.0, 32.0], light: [92.0, 128.0, 46.0], rib: [138.0, 164.0, 88.0] }
+}
+
+/// The right half of the picture is another green: young leaves are yellower and lighter than those below them.
+fn herb_paint() -> Cover {
+    let q = herb_blade().paint()
+    let w = q.color.w.to_u64()
+    for y in 0..q.color.h.to_u64() {
+        for x in w / 2..w {
+            let i = (y * w + x) * 4
+            q.color.rgba[i] = byte(q.color.rgba[i].to_f32() * 0.84)
+            q.color.rgba[i + 1] = byte(q.color.rgba[i + 1].to_f32() * 0.98)
+        }
+    }
+    q
+}
+
+/// Undergrowth: a few thin stalks out of one root, and on each of them oval leaves two by two, which lie flat to the light. They stand higher and closer the nearer to the top.
+fn herb(p: core.Plant) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, HERB_SALT)
+    let shape = herb_blade().shapes()
+    let stalks: Vec<(Arc, f32, f32)> = []
+    let leaves: Vec<Set> = []
+    let count: u32 = 5 + (c.one() * 4.6).to_u32()
+    let start = c.one() * std.f32.TAU
+    let full = std.f32.clamp(p.leaves / 0.8, 0.1, 1.25)
+    for i in 0..count {
+        let (s, k) = std.f32.sin_cos(start + (i.to_f32() + c.about() * 0.6) * std.f32.TAU / count.to_f32())
+        let lean = if i == 0 { 0.10 } else { c.between(0.25, 0.85) }
+        let l = h * (if i == 0 { 1.0 } else { c.between(0.55, 1.0) })
+        let a = arc(math.Vec3.new(k * h * 0.03, -0.03 * h, s * h * 0.03), unit(math.Vec3.new(k * lean, 1.0, s * lean), math.Vec3.Y), l, 8, c.between(0.15, 0.75))
+        a.bend(l * 0.03, c.one() * 6.28, c.way())
+        let phase = c.one()
+        stalks.push((a.clone(), phase, l))
+        // Pairs, each turned against the one below it.
+        let pairs: u32 = 4 + (c.one() * 2.4).to_u32()
+        let turn = c.one() * std.f32.TAU
+        for j in 0..pairs {
+            let u = (j.to_f32() + 0.5 + c.about() * 0.25) / pairs.to_f32()
+            let (at, way) = a.on(0.30 + 0.68 * u)
+            for side in 0u32..2 {
+                if c.one() > full * 0.96 { continue }
+                let (sn, cs) = std.f32.sin_cos(turn + j.to_f32() * 1.75 + side.to_f32() * std.f32.PI + c.about() * 0.5)
+                let flat = aside(way)
+                let out = unit(flat.scale(cs).add(way.cross(flat).scale(sn)), flat)
+                // Lower ones hang, the last two stand up a little.
+                let go = unit(math.Vec3.new(out.x, out.y * 0.4 + blend(-0.18, 0.42, u) + c.about() * 0.18, out.z), out)
+                let size = h * (0.24 - 0.10 * (2.0 * u - 0.9).abs()) * c.between(0.75, 1.15)
+                leaves.push(Set { at, way: go, front: math.Vec3.new(c.about() * 0.28, 1.0, c.about() * 0.28), long: size, wide: c.between(0.88, 1.10), u: if u > 0.62 || c.one() < 0.16 { 0.5 } else { 0.0 }, bough: 0.9 * (0.30 + 0.68 * u), phase })
+            }
+        }
+        // At its end two or three small ones.
+        let (at, way) = a.on(1.0)
+        for j in 0u32..3 {
+            let (sn, cs) = std.f32.sin_cos(turn + 1.0 + j.to_f32() * 2.2)
+            leaves.push(Set { at, way: unit(way.scale(0.7).add(math.Vec3.new(cs, 0.0, sn)), way), front: math.Vec3.Y, long: h * c.between(0.09, 0.15), wide: 0.9, u: 0.5, bough: 0.9, phase })
+        }
+    }
+    let out = Cloth {}
+    for form in 0u64..5 {
+        for (a, phase, l) in stalks { if form < 4 { out.stalk(a, l * 0.0065 + 0.0006, [6u32, 4, 3, 3, 3][form], [1u64, 2, 4, 8, 8][form], 0.9, phase, GREEN) } }
+        let of: u32 = [1u32, 1, 1, 2, 5][form]
+        for i in 0..leaves.len() {
+            if i.to_u32() % of != 0 { continue }
+            let x = leaves[i]
+            x.long *= [1.0f32, 1.0, 1.0, 1.36, 2.1][form]
+            out.set(shape[std.num.min(form, 3)], x, false)
+        }
+        out.done(h * [0.0f32, 0.005, 0.012, 0.030, 0.070][form])
+    }
+    out
+}
+
+/// Red-brown, as young shoots are, with small lighter spots.
+fn shoot_red() -> Cover {
+    let w: u32 = 64
+    let c = Chance { s: 91 }
+    let rgba: Vec<u8> = []
+    let relief: Vec<u8> = []
+    for _ in 0..w * w {
+        let light = 0.86 + 0.20 * c.one() + (if c.one() < 0.03 { 0.35 } else { 0.0 })
+        rgba.append_copy([byte(98.0 * light), byte(58.0 * light), byte(42.0 * light), 255])
+        relief.append_copy([128, 128, 255, 160])
+    }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief: asset.Picture { w, h: w, rgba: relief } }
+}
+
+/// The last leaves of autumn, yellow, some of them brown.
+fn last_blade() -> Blade {
+    Blade { salt: 83, dark: [150.0, 112.0, 30.0], light: [196.0, 156.0, 48.0], rib: [186.0, 150.0, 74.0], dry: 0.6, curl: 0.42, fold: 0.30, ..birch_blade() }
+}
+
+/// Bare thin shoots that come out of the ground together, bend over and fork. `leaves` is how many of its few yellow leaves still hang there: at 0.8 a handful.
+fn brush(p: core.Plant) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, BRUSH_SALT)
+    // An arc, half how thick it is at its foot, when it sways, how far its foot goes with the wind, and how fine it is: 0 for a shoot, then its forks.
+    let arcs: Vec<(Arc, f32, f32, u32)> = []
+    let count: u32 = 9 + (c.one() * 8.0).to_u32()
+    let start = c.one() * std.f32.TAU
+    let hang: Vec<Set> = []
+    for i in 0..count {
+        let (s, k) = std.f32.sin_cos(start + i.to_f32() * GOLDEN + c.about() * 0.4)
+        let lean = c.between(0.05, 0.75)
+        let r = h * 0.07 * std.f32.sqrt((i.to_f32() + 0.4) / count.to_f32())
+        let l = h * c.between(0.60, 1.08)
+        let a = arc(math.Vec3.new(k * r, -0.03 * h, s * r), unit(math.Vec3.new(k * lean, 1.0, s * lean), math.Vec3.Y), l, 10, c.between(0.10, 1.05))
+        a.bend(l * c.between(0.025, 0.065), c.one() * 6.28, c.way())
+        let phase = c.one()
+        let thick = l * c.between(0.0017, 0.0032)
+        // Forks, and forks of those.
+        for _ in 0..3 + (c.one() * 4.0).to_u32() {
+            let t = c.between(0.28, 0.86)
+            let (at, way) = a.on(t)
+            let go = unit(way.add(c.way().scale(0.75)).add(math.Vec3.Y.scale(0.15)), way)
+            let far = l * (1.08 - t) * c.between(0.45, 0.95)
+            let b = arc(at, go, far, 5, c.between(-0.15, 0.55))
+            b.bend(far * 0.05, c.one() * 6.28, c.way())
+            if c.one() < 0.65 {
+                let (at2, way2) = b.on(c.between(0.35, 0.7))
+                arcs.push((arc(at2, unit(way2.add(c.way().scale(0.8)), way2), far * c.between(0.25, 0.5), 3, 0.2), thick * 0.36, phase, 2))
+            }
+            if c.one() < p.leaves * 0.36 {
+                let (tip, on) = b.on(c.between(0.6, 1.0))
+                hang.push(Set { at: tip, way: unit(on.scale(0.5).add(c.way()).sub(math.Vec3.Y.scale(0.7)), on), front: math.Vec3.new(c.about(), 1.0, c.about()), long: 0.038 + 0.026 * c.one(), wide: 1.0, u: if c.one() < 0.35 { 0.5 } else { 0.0 }, bough: 0.9, phase })
+            }
+            arcs.push((b, thick * 0.60, phase, 1))
+        }
+        arcs.push((a, thick, phase, 0))
+    }
+    let shape = last_blade().shapes()
+    let out = Cloth {}
+    for form in 0u64..5 {
+        for j in 0..arcs.len() {
+            let (a, thick, phase, fine) = arcs[j].clone()
+            if form == 2 && fine > 1 || form >= 3 && fine > 0 { continue }
+            // What stands for finer ones is a little thicker, so that as much of the sky is covered.
+            let wide = thick * [1.0f32, 1.0, 1.25, 2.1, 3.4][form]
+            if form == 4 && j % 2 != 0 { continue }
+            out.stalk(a, wide, [6u32, 4, 3, 3, 3][form], [1u64, 2, 3, 5, 10][form], if fine == 0 { 0.8 } else { 0.95 }, phase, GREEN)
+        }
+        if form < 4 { for x in hang { out.set(shape[std.num.min(form, 3)], x, false) } }
+        out.done(h * [0.0f32, 0.0016, 0.0045, 0.013, 0.036][form])
+    }
+    out
+}
+
+/// Left dry brown needles, right the scales of a cone.
+fn fallen_paint() -> Cover {
+    let q = needles([84.0, 62.0, 43.0], [-14.0, -14.0, -8.0])
+    // No light passes through what is dead.
+    for i in 0..q.relief.rgba.len() { if i % 4 == 3 { q.relief.rgba[i] = 0 } }
+    q
+}
+
+/// Dead twigs and small boughs that came down, a patch about 1.6 m wide, with brown needles and some cones between them. Its height says how large the patch is.
+fn sticks_down(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let size = height_of(p) / usual_height(.Sticks)
+    let c = Chance.of(p.seed, STICKS_SALT)
+    // Rings from the thick end to the thin one, and how thick that is.
+    let wood: Vec<(Vec<Ring>, f32)> = []
+    for i in 0u32..30 {
+        // Two or three boughs, and the rest are twigs.
+        let large = i < 2 + (p.seed.to_bits() >> 5) % 2
+        let thin = size * (if large { c.between(0.007, 0.014) } else { c.between(0.0013, 0.0040) })
+        let l = size * (if large { c.between(0.7, 1.25) } else { c.between(0.10, 0.52) })
+        let (s, k) = std.f32.sin_cos(c.one() * std.f32.TAU)
+        let r = size * 0.72 * std.f32.sqrt(c.one()) * (if large { 0.5 } else { 1.0 })
+        let (fs, fk) = std.f32.sin_cos(i.to_f32() * GOLDEN)
+        let at = math.Vec3.new(fk * r - k * l * 0.5, thin * 0.6, fs * r - s * l * 0.5)
+        let way = math.Vec3.new(k, 0.0, s)
+        let bow = c.about() * 0.8
+        let rings: Vec<Ring> = []
+        let n: u32 = if large { 7 } else { 4 }
+        let across = math.Vec3.new(0.0 - s, 0.0, k)
+        let lift = if large { size * c.between(0.0, 0.05) } else { size * c.between(0.0, 0.02) }
+        for j in 0..=n {
+            let t = j.to_f32() / n.to_f32()
+            let y = thin * (0.7 - 0.3 * t) + lift * std.f32.sin(t * 3.0) + c.one() * thin * 0.5
+            let q = at.add(way.scale(l * t)).add(across.scale((std.f32.sin(t * 3.1) * bow + c.about() * 0.05) * l * 0.22))
+            rings.push(Ring { at: math.Vec3.new(q.x, y, q.z), r: thin * (1.0 - 0.72 * t), bough: 0.0, phase: 0.5 })
+        }
+        // Side twigs, mostly on one plane, as the ground pressed them flat.
+        if large || c.one() < 0.6 {
+            for j in 1..n {
+                if c.one() < 0.35 { continue }
+                let from = rings[j.to_u64()]
+                let turn: f32 = if j % 2 == 0 { 1.0 } else { -1.0 }
+                let far = l * c.between(0.14, 0.38)
+                let go = unit(way.scale(0.8).add(across.scale(turn * c.between(0.5, 0.9))), way)
+                let own: Vec<Ring> = []
+                for m in 0u32..4 {
+                    let t = m.to_f32() / 3.0
+                    let q = from.at.add(go.scale(far * t)).add(way.scale(far * 0.18 * t * t))
+                    own.push(Ring { at: math.Vec3.new(q.x, (from.at.y + c.between(-0.2, 0.5) * size * 0.03 * t).max(from.r * 0.3), q.z), r: from.r * (0.55 - 0.40 * t), bough: 0.0, phase: 0.5 })
+                }
+                wood.push((own, from.r * 0.55))
+            }
+        }
+        wood.push((rings, thin))
+    }
+    let thin: Vec<Set> = []
+    for i in 0u32..440 {
+        let (ws, wk) = std.f32.sin_cos(c.one() * std.f32.TAU)
+        let (s, k) = std.f32.sin_cos(i.to_f32() * GOLDEN)
+        let r = size * 0.80 * std.f32.sqrt((i.to_f32() + c.one()) / 440.0)
+        thin.push(Set { at: math.Vec3.new(k * r, size * c.between(0.001, 0.006), s * r), way: unit(math.Vec3.new(wk, c.about() * 0.14, ws), math.Vec3.X), front: math.Vec3.new(c.about() * 0.4, 1.0, c.about() * 0.4), long: size * c.between(0.018, 0.034), wide: 1.0, u: 0.02 + 0.4 * c.one(), bough: 0.0, phase: 0.5 })
+    }
+    let cones: Vec<(math.Vec3, math.Vec3, f32)> = []
+    for _ in 0..3 + (c.one() * 3.6).to_u32() {
+        let (s, k) = std.f32.sin_cos(c.one() * std.f32.TAU)
+        let l = size * c.between(0.07, 0.11)
+        cones.push((math.Vec3.new(c.about() * 0.6 * size, l * 0.17, c.about() * 0.6 * size), unit(math.Vec3.new(k, c.about() * 0.1, s), math.Vec3.X), l))
+    }
+    let needle = asset.LeafShape { points: [-0.035, 0.0, 0.0, 0.0, 0.9, 0.035, 0.0, 0.0, 0.02, 0.9, 0.0, 1.0, 0.0, 0.01, 0.1], corners: [0, 1, 2] }
+    let none = asset.Picture { w: 0, h: 0, rgba: [] }
+    let q = Bark { tile: 0.12 }
+    let out = Cloth {}
+    for form in 0u64..5 {
+        let least = size * [0.0f32, 0.0012, 0.0030, 0.0055, 0.0085][form]
+        for (rings, thick) in wood {
+            if thick < least { continue }
+            let some: Vec<Ring> = []
+            let every: u64 = [1u64, 1, 2, 4, 8][form]
+            for j in 0..rings.len() { if j % every == 0 || j + 1 == rings.len() { some.push(rings[j]) } }
+            out.tube(if form == 0 { curved(some, 3) } else { some }, [7u32, 4, 3, 3, 3][form], q, mut Run {}, Look { cap: form < 2, tail: form < 2 }, none)
+        }
+        let of: u32 = [1u32, 3, 10, 1000, 1000][form]
+        for i in 0..thin.len() {
+            if i.to_u32() % of != 0 || form > 2 { continue }
+            let x = thin[i]
+            x.wide = [1.0f32, 2.2, 4.5, 1.0, 1.0][form]
+            x.long *= [1.0f32, 1.1, 1.5, 1.0, 1.0][form]
+            out.set(needle, x, false)
+        }
+        for (at, way, l) in cones { out.cone(at, way, l, form) }
+        out.done(size * [0.0f32, 0.0014, 0.004, 0.011, 0.030][form])
+    }
+    out
+}
+
+/// A cone of a spruce that lies on the ground: a spindle, and near by with scales that lie over each other like tiles.
+fn Cloth.cone(mut c: Cloth, at: math.Vec3, way: math.Vec3, l: f32, form: u64) {
+    let side = aside(way)
+    let up = way.cross(side)
+    let foot = at.sub(way.scale(l * 0.5))
+    let rows: u32 = [13u32, 8, 4, 2, 1][form]
+    let round: u32 = [7u32, 5, 4, 3, 3][form]
+    if form > 1 {
+        let first = c.next()
+        for j in 0..=rows {
+            let t = j.to_f32() / rows.to_f32()
+            let r = l * 0.17 * std.f32.sqrt((1.0 - (2.0 * t - 0.9) * (2.0 * t - 0.9) * 0.82).max(0.02))
+            for i in 0..round {
+                let (s, k) = std.f32.sin_cos(i.to_f32() * std.f32.TAU / round.to_f32())
+                let out = side.scale(k).add(up.scale(s))
+                c.corner(foot.add(way.scale(l * t)).add(out.scale(r)), out, 0.55 + 0.05 * i.to_f32(), 0.6, way, 0.0, 0.5)
+                if j == 0 { continue }
+                let a = first + (j - 1) * round + i
+                let b = first + (j - 1) * round + (i + 1) % round
+                c.leaf.append_copy([a, b, b + round, a, b + round, a + round])
+            }
+        }
+        return
+    }
+    let scale = asset.LeafShape { points: [-0.5, 0.0, 0.0, 0.0, 0.95, 0.5, 0.0, 0.0, 0.08, 0.95, 0.42, 0.72, 0.10, 0.08, 0.3, 0.0, 1.0, 0.06, 0.04, 0.05, -0.42, 0.72, 0.10, 0.0, 0.3], corners: [0, 1, 2, 0, 2, 3, 0, 3, 4] }
+    for j in 0..rows {
+        let t = (j.to_f32() + 0.2) / rows.to_f32()
+        let r = l * 0.135 * std.f32.sqrt((1.0 - (2.0 * t - 0.75) * (2.0 * t - 0.75) * 0.62).max(0.02))
+        for i in 0..round {
+            let (s, k) = std.f32.sin_cos((i.to_f32() + 0.5 * (j % 2).to_f32()) * std.f32.TAU / round.to_f32())
+            let out = side.scale(k).add(up.scale(s))
+            c.set(scale, Set { at: foot.add(way.scale(l * t)).add(out.scale(r * 0.72)), way: unit(way.add(out.scale(0.42)), way), front: out, long: l * 1.9 / rows.to_f32(), wide: 7.0 / round.to_f32() * 0.95, u: 0.55 + 0.05 * i.to_f32(), bough: 0.0, phase: 0.5 }, false)
+        }
+    }
+}
+
+const STUMP: [Gross; 5] = [
+    Gross { least: 0.0, sides: 30, coarse: 0.006, error: 0.0, fine: true },
+    Gross { least: 0.010, sides: 18, coarse: 0.014, error: 0.008 },
+    Gross { least: 0.03, sides: 11, coarse: 0.03, error: 0.022 },
+    Gross { least: 0.06, sides: 9, coarse: 0.05, error: 0.055 },
+    Gross { least: 0.10, sides: 7, coarse: 0.11, error: 0.14 },
+]
+
+/// The bark of a fallen trunk. Its torn wood has been in the rain for years, so it is grey and dark.
+fn stump_bark() -> Cover {
+    let q = log_bark()
+    let w = q.color.w.to_u64()
+    for i in 0..q.color.rgba.len() / 4 {
+        let x = (i % w).to_f32() / w.to_f32()
+        let old = 1.0 - step(0.12, 0.16, (x - 0.25).abs())
+        for k in 0u64..3 { q.color.rgba[i * 4 + k] = byte(q.color.rgba[i * 4 + k].to_f32() * blend(1.0, [0.52f32, 0.56, 0.62][k], old)) }
+    }
+    q
+}
+
+/// Half of how thick it is above its roots.
+fn stump_size(p: core.Plant) -> f32 {
+    let c = Chance.of(p.seed, STUMP_SALT + 100)
+    height_of(p) * c.between(0.30, 0.44)
+}
+
+/// What a trunk left that broke long ago: torn at its end, rotten, with moss on one side and strong roots.
+fn stump(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let h = height_of(p)
+    let r = stump_size(p)
+    let c = Chance.of(p.seed, STUMP_SALT)
+    let w = Wood {}
+    let last = NONE
+    let lean = c.way()
+    let pieces: u32 = 9
+    for i in 0..=pieces {
+        let t = i.to_f32() / pieces.to_f32()
+        let k = w.add(math.Vec3.new(lean.x * 0.10 * h * t * t, h * (-0.35 + 1.05 * t), lean.z * 0.10 * h * t * t), last)
+        w.knots[k.to_u64()].r = r * (1.0 - 0.14 * t) * (1.0 + 0.04 * std.f32.sin(t * 9.0 + lean.x * 3.0))
+        if last != NONE { w.knots[last.to_u64()].on = k }
+        last = k
+    }
+    w.knots[last.to_u64()].bare = true
+    for _ in 0..1 + (c.one() * 2.6).to_u32() {
+        let k = 4 + (c.one() * 4.0).to_u32()
+        w.stub(k, unit(c.way().add(math.Vec3.Y.scale(c.about() * 0.4)), math.Vec3.X), r * c.between(0.06, 0.13), r * c.between(1.15, 1.8))
+    }
+    let out = Cloth {}
+    let roots = feet(mut c, 6, 1.15, h * 0.26, 0.12)
+    for g in STUMP {
+        w.bark(mut out, g, h, Bark { tile: 1000.0, deep: r * 0.16, raw: 0.25, apart: 0.25 }, roots, skin)
+        out.done(h * g.error)
+    }
+    out
+}

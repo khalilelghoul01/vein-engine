@@ -1,0 +1,38 @@
+/// The project read straight from its files, by a program that runs without the host: a finished game, and whoever makes one.
+namespace mirror
+
+/// Reads all of it. `root` may be the pack of a finished game.
+pub fn from_folder(root: str) -> Mirror needs { std.sys.Host } fails { core.Refused } {
+    let m = Mirror.new()
+    for (key, value) in doc.read_project(text_of(root, "project.json")?)? { m.tree.write(key, .Some(value.clone())) }
+    if pack.stamp("${root}/schema.json") is .Some { m.types.load_game(text_of(root, "schema.json")?)? }
+    for path in all_docs(root) {
+        let .Some(d) = doc.doc_of(path) else { continue }
+        for (key, value) in doc.read(d, text_of(root, path)?, m.types)? { m.tree.write(key, .Some(value.clone())) }
+    }
+    m
+}
+
+fn all_docs(root: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    if pack.is_pack(root) { return (pack.all(root) ?? []).filter { p => doc.doc_of(p) is .Some } }
+    for top in ["scenes", "prefabs"] { find_docs(root, top, 0, mut out) }
+    out
+}
+
+fn text_of(root: str, path: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    try { pack.read_text("${root}/${path}")? } catch {
+        std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be read: ${kind.message()}", "")
+        std.Malformed { .. } => fail core.Refused.one(path, "is not text", "")
+    }
+}
+
+fn find_docs(root: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Host } {
+    if depth > 8 { return }
+    let here = std.sys.Fs.list("${root}/${dir}") ?? []
+    here.sort_by { a, b => a.name.cmp(b.name) }
+    for e in here {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { find_docs(root, "${dir}/${e.name}", depth + 1, mut out) } else { out.push("${dir}/${e.name}") }
+    }
+}

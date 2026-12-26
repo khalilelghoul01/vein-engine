@@ -1,0 +1,126 @@
+/// Where two Terrains meet. A fine one may lie within a wide one, for the ground where one walks, or beside one of its own size. Then the wider one, or the
+/// later one of two alike, comes to meet the other if it has mountains: along the edge of the other it is as high as that, from there it goes softly over
+/// into its own form, and under the other it stays below. So there is no step between them and nothing shines through.
+namespace stage
+
+/// Another Terrain as this one sees it, in its own metres.
+struct Met {
+    x: f32, y: f32, z: f32
+    /// Where one metre along the x and the z of the other leads, and one metre up.
+    ax: f32, az: f32, bx: f32, bz: f32, up: f32
+    /// The name of its model without spaces.
+    name: str
+    /// Its form, once somebody needs it, its lowest place, and half of its size.
+    high: relief.Sheet = relief.Sheet { across: 0, cell: 1.0, v: [] }
+    low: f32 = 0.0
+    half: f32 = 0.0
+}
+
+/// What the name of the ground of thing `i` says about the Terrains that it has to meet. `plain`: the names of all without this.
+fn Scene.meetings_of(s: Scene, places: Vec<math.Mat4>, plain: Vec<str>, i: u64, back: math.Mat4) -> str {
+    let .Some(t) = s.things[i].parts.terrain.clone() else { return "" }
+    let out = ""
+    let own = t.size * places[i].x_axis.length()
+    for k in 0..places.len() {
+        if k == i || plain[k].len() == 0 || !places[k].is_finite() { continue }
+        let .Some(o) = s.things[k].parts.terrain.clone() else { continue }
+        let wide = o.size * places[k].x_axis.length()
+        if wide > own || (wide == own && k > i) { continue }
+        let m = back.mul(places[k])
+        let (at, a, b, up) = (origin(m), m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Z), m.transform_vector3(math.Vec3.Y))
+        let reach = (t.size + o.size * (a.length() + b.length())) * 0.5
+        // Hills stand upright, and what floats far above is an island.
+        if at.x.abs() > reach || at.z.abs() > reach || up.y <= 0.0 || up.x.abs() + up.z.abs() > up.y * 0.01 { continue }
+        out.push(" meets")
+        for x in [at.x, at.y, at.z, a.x, a.z, b.x, b.z, up.y] { out = "${out} ${x}" }
+        out = "${out} ${std.text.replace(plain[k], " ", "_")}"
+    }
+    out
+}
+
+/// The form of a ground with its rivers and trails, in rows.
+fn lie_of(g: Soil) -> relief.Sheet {
+    if !is_high(g.land) {
+        let h = hills_of(g.land)
+        h.dig(g.rivers)
+        let l = h.lanes(g)
+        if l.all.len() > 0 { h.tread(l) }
+        return relief.Sheet { across: h.across, cell: h.square, v: h.high.clone() }
+    }
+    let relief.Made { land: s, .. } = shape_of(g.land)
+    if g.rivers.len() + g.trails.len() > 0 {
+        let before = relief.Sheet { across: s.across, cell: s.cell, v: s.v.clone() }
+        let _ = lay_ways(mut s, g, before)
+    }
+    s
+}
+
+fn Met.look(mut m: Met) {
+    let .Some(g) = ground_named(std.text.replace(m.name, "_", " ")) else { return }
+    m.high = lie_of(g)
+    m.half = (m.high.across - 1).to_f32() * 0.5 * m.high.cell
+    m.low = 1.0e30
+    for h in m.high.v { m.low = std.num.min(m.low, h) }
+}
+
+/// Over how many metres one goes over into the other, for each metre that they differ.
+const MEETING: f32 = 2.5
+
+/// How far a place is from the edge of the other, below 0 inside of it, and how high that is at the nearest place of it.
+fn Met.near(m: Met, x: f32, z: f32) -> (f32, f32) {
+    let area = m.ax * m.bz - m.bx * m.az
+    let (dx, dz) = (x - m.x, z - m.z)
+    let (u, v) = ((dx * m.bz - m.bx * dz) / area, (m.ax * dz - dx * m.az) / area)
+    let (p, q) = (std.num.clamp(u, 0.0 - m.half, m.half), std.num.clamp(v, 0.0 - m.half, m.half))
+    let y = m.y + m.up * m.high.flat(p / m.high.cell + (m.high.across - 1).to_f32() * 0.5, q / m.high.cell + (m.high.across - 1).to_f32() * 0.5)
+    let per = area.abs().sqrt()
+    if p == u && q == v { return ((std.num.max(u.abs(), v.abs()) - m.half) * per, y) }
+    (((u - p) * (u - p) + (v - q) * (v - q)).sqrt() * per, y)
+}
+
+/// How high this ground is there, when it was `y` high before. `under`: how it is made, not how it looks from above: below the other one.
+fn met_at(all: Vec<Met>, x: f32, z: f32, y: f32, under: bool) -> f32 {
+    let h = y
+    for k in 0..all.len() {
+        if all[k].half <= 0.0 { continue }
+        let (off, edge) = all[k].near(x, z)
+        if off > 0.0 {
+            let reach = std.num.clamp(20.0 + (h - edge).abs() * MEETING, 20.0, 900.0)
+            if off < reach { h = edge + (h - edge) * smooth(0.0, reach, off) }
+        } else if under {
+            let deep = all[k].y + all[k].up * all[k].low - 3.0
+            // Its triangles go a little way in below the other before they fall, or a furrow would run along the edge.
+            h = edge - 0.02 + std.num.min(off + 2.0, 0.0) * 0.5
+            h += (deep - h) * smooth(6.0, 18.0, 0.0 - off)
+        } else { h = edge }
+    }
+    h
+}
+
+fn Met.place(m: Met, u: f32, v: f32) -> (f32, f32) { (m.x + m.ax * u + m.bx * v, m.z + m.az * u + m.bz * v) }
+
+/// Along the edges of the others its triangles have to be small.
+fn Met.edges(m: Met, mut lines: Vec<relief.Fine>) {
+    let h = m.half
+    for (a, b, c, d) in [(-h, -h, h, -h), (h, -h, h, h), (h, h, -h, h), (-h, h, -h, -h)] {
+        let ((x0, z0), (x1, z1)) = (m.place(a, b), m.place(c, d))
+        lines.push(relief.Fine { x0, z0, x1, z1, reach: 3.5, fine: std.num.clamp(m.high.cell * (m.ax * m.ax + m.az * m.az).sqrt(), 0.7, 3.0) })
+    }
+}
+
+/// Beside fine ground one stands as near to this one as to that. So for some metres it has the same turf, or the same sand.
+fn lay_meetings(mut m: asset.Model, all: Vec<Met>) {
+    for k in 0..all.len() {
+        let .Some(g) = ground_named(std.text.replace(all[k].name, "_", " ")) else { continue }
+        if is_high(g.land) || all[k].half <= 0.0 { continue }
+        let count = m.vertices.len() / asset.STRIDE
+        let inside: Vec<f32> = Vec.with_capacity(count)
+        for i in 0..count {
+            let (x, z) = (m.vertices[i * asset.STRIDE], m.vertices[i * asset.STRIDE + 2])
+            let (off, _) = all[k].near(x, z)
+            inside.push(14.0 + 9.0 * waves(x / 23.0, z / 23.0, 0x3e1).0 + 4.0 * waves(x / 7.0, z / 7.0, 0x3e2).0 - off)
+        }
+        let (cover, color) = ground_cover(g.land)
+        lay_over(mut m, inside, move cover, color, "ground")
+    }
+}

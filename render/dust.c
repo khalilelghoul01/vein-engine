@@ -8,7 +8,7 @@
    gets its place in the list in the same order every time (dust_sums, dust_totals), writes the list with the light that reaches each one (dust_put). `dust_draw` draws it.
 
    Smoke and flames go another way: dust_puff turns them to the camera, dust_shade puts them in order from back to front and lets light fall on them. Their pictures come from a
-   small fluid simulation (dust_bake) and are unpacked when the first one is to be seen. Smoke is drawn at half the size each way and then laid over the picture. */
+   small fluid simulation (dust_bake) and are unpacked when the first one is to be seen. Smoke is drawn at half the size each way, or smaller when it fills the picture, and then laid over it. */
 #include "dust.h"
 #include "dust_unpack.h"
 #include "many.h"
@@ -19,6 +19,8 @@ static const char SHADERS[] = {
 #embed "common.metal"
     ,
 #embed "sky.metal"
+    ,
+#embed "wet.metal"
     ,
 #embed "trace.metal"
     ,
@@ -32,9 +34,9 @@ static const unsigned char PICTURES[] = {
 #embed "dust_pictures.bin"
 };
 
-enum { K_GO, K_LOOK, K_SUMS, K_TOTALS, K_PUT, K_PUFF, K_SHADE, K_PIECES, KERNELS };
-enum { SPECKS, FRESH, LAYERS, CHUNKS, TALLY, SUMS, SEEN, ARGS, PUFFS, ORDER, BUFFERS };       /* SPECKS: those of the window, which go on. FRESH: those of a picture that knows none before */
-enum { CHUNK = 64, BLOCK = 256, STEPS = 60, SPECK = 32, SEEN_SIZE = 32, PUFF_SIZE = 108, MOST_PLACES = 1 << 22, WIDEST = 1 << 20 };
+enum { K_GO, K_LOOK, K_SUMS, K_TOTALS, K_PUT, K_PUFF, K_SHADE, K_PIECES, K_SHINE, K_TILES, K_BODY, KERNELS };
+enum { SPECKS, FRESH, LAYERS, CHUNKS, TALLY, SUMS, SEEN, ARGS, PUFFS, ORDER, SHINES, TILES, BODIES, BUFFERS };       /* SPECKS: those of the window, which go on. FRESH: those of a picture that knows none before */
+enum { CHUNK = 64, BLOCK = 256, STEPS = 60, SPECK = 32, SEEN_SIZE = 32, PUFF_SIZE = 108, SHINE = 32, MOST_SHINES = 64, SHINES_IN = 28, TILE = 32, MOST_PLACES = 1 << 22, WIDEST = 1 << 20, ON_SURFACE = 7, BODY = 1024, MOST_BODIES = 16 };
 
 typedef struct {                                             /* as `DustLayer` in dust.metal */
     uint32_t what[4], born[4], go[4]; int32_t at[4]; float when[4], rows[12], way[4], more[52];
@@ -44,17 +46,18 @@ typedef struct { uint32_t tag, seed, rate, places, first; int64_t step; bool on,
 struct Dust {
     SDL_GPUDevice *device;
     SDL_GPUComputePipeline *kernels[KERNELS];
-    SDL_GPUGraphicsPipeline *thin, *thick, *lay, *flame;
+    SDL_GPUGraphicsPipeline *plain, *rest;
+    SDL_GPUGraphicsPipeline *thin, *thick, *lay, *flame, *shine, *shone;
     SDL_GPUTexture *flames, *puffs;                          /* see dust_unpack.h: one sheet, and two for each kind of puff */
     SDL_GPUTexture *prints; bool printed;                    /* pictures of the project; whether any was sent */
-    SDL_GPUTexture *half; uint32_t half_w, half_h;           /* smoke at half the size, and how large that picture is */
+    SDL_GPUTexture *half, *light; uint32_t half_w, half_h;   /* smoke at half the size, the light of sparks on things, and how large these pictures are */
     SDL_GPUSampler *smooth;
     SDL_GPUBuffer *buffers[BUFFERS]; uint32_t rooms[BUFFERS];
     SDL_GPUTransferBuffer *send; uint32_t send_size;
     DustIs is[DUST_LAYERS]; uint32_t n;
     uint64_t number;
     Kept kept[DUST_LAYERS]; uint32_t kept_n;
-    struct { uint32_t chunks, layers, borders[5], solid; } all;
+    struct { uint32_t chunks, layers, borders[DUST_CLASSES + 1], solid, shines, per, from; } all;      /* from: where the parts of layers that give light begin among the chunks, each `per` specks */
     int specks;                                              /* the store of this picture: SPECKS or FRESH */
     uint32_t firsts[DUST_LAYERS], places[DUST_LAYERS];       /* where each layer is in it */
 };
@@ -65,27 +68,42 @@ static bool room(Dust *d, int which, uint64_t need) {
     if (need > UINT32_MAX) return SDL_SetError("too many particles for this graphics card");
     if (d->buffers[which]) SDL_ReleaseGPUBuffer(d->device, d->buffers[which]);
     d->buffers[which] = SDL_CreateGPUBuffer(d->device, &(SDL_GPUBufferCreateInfo){ .size = (uint32_t)need, .usage = SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE
-        | (which == SEEN || which == PUFFS || which == ORDER ? SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ : which == ARGS ? SDL_GPU_BUFFERUSAGE_INDIRECT : 0) });
+        | (which == SEEN || which == SHINES || which == TILES || which == PUFFS || which == ORDER ? SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ : which == ARGS ? SDL_GPU_BUFFERUSAGE_INDIRECT | SDL_GPU_BUFFERUSAGE_GRAPHICS_STORAGE_READ : 0) });
     d->rooms[which] = d->buffers[which] ? (uint32_t)need : 0;
     return d->buffers[which] != NULL;
 }
 
 /* `lists`: buffers the vertices read. A fragment shader with `globals` reads those and the first list too. `blends`: over what is there, by the card itself; else the shader does it. */
-static SDL_GPUGraphicsPipeline *pipeline(Dust *d, const char *vs, const char *fs, uint32_t lists, uint32_t pictures, bool globals, uint32_t reads, bool blends) {
-    SDL_GPUShaderCreateInfo i = { .code = (const Uint8 *)SHADERS, .code_size = sizeof SHADERS - 1, .format = SDL_GPU_SHADERFORMAT_MSL,
+static SDL_GPUGraphicsPipeline *pipeline_of(SDL_GPUDevice *device, const char *code, size_t size, const char *vs, const char *fs, uint32_t lists, uint32_t pictures, bool globals, uint32_t reads, bool blends) {
+    SDL_GPUShaderCreateInfo i = { .code = (const Uint8 *)code, .code_size = size, .format = SDL_GPU_SHADERFORMAT_MSL,
         .entrypoint = vs, .stage = SDL_GPU_SHADERSTAGE_VERTEX, .num_uniform_buffers = lists > 0, .num_storage_buffers = lists };
-    SDL_GPUShader *v = SDL_CreateGPUShader(d->device, &i);
+    SDL_GPUShader *v = SDL_CreateGPUShader(device, &i);
     i.entrypoint = fs; i.stage = SDL_GPU_SHADERSTAGE_FRAGMENT; i.num_uniform_buffers = globals; i.num_storage_buffers = reads; i.num_samplers = pictures;
-    SDL_GPUShader *f = SDL_CreateGPUShader(d->device, &i);
+    SDL_GPUShader *f = SDL_CreateGPUShader(device, &i);
     const SDL_GPUColorTargetDescription ct = { .format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, .blend_state = { .enable_blend = blends, .src_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
         .dst_color_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, .color_blend_op = SDL_GPU_BLENDOP_ADD, .src_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE,
         .dst_alpha_blendfactor = SDL_GPU_BLENDFACTOR_ONE_MINUS_SRC_ALPHA, .alpha_blend_op = SDL_GPU_BLENDOP_ADD } };
-    SDL_GPUGraphicsPipeline *p = v && f ? SDL_CreateGPUGraphicsPipeline(d->device, &(SDL_GPUGraphicsPipelineCreateInfo){ .vertex_shader = v, .fragment_shader = f,
+    SDL_GPUGraphicsPipeline *p = v && f ? SDL_CreateGPUGraphicsPipeline(device, &(SDL_GPUGraphicsPipelineCreateInfo){ .vertex_shader = v, .fragment_shader = f,
         .primitive_type = lists ? SDL_GPU_PRIMITIVETYPE_TRIANGLESTRIP : SDL_GPU_PRIMITIVETYPE_TRIANGLELIST, .rasterizer_state = { .enable_depth_clip = true },
         .target_info = { .color_target_descriptions = &ct, .num_color_targets = 1 } }) : NULL;
-    if (v) SDL_ReleaseGPUShader(d->device, v);
-    if (f) SDL_ReleaseGPUShader(d->device, f);
+    if (v) SDL_ReleaseGPUShader(device, v);
+    if (f) SDL_ReleaseGPUShader(device, f);
     return p;
+}
+static SDL_GPUGraphicsPipeline *pipeline(Dust *d, const char *vs, const char *fs, uint32_t lists, uint32_t pictures, bool globals, uint32_t reads, bool blends) {
+    return pipeline_of(d->device, (const char *)SHADERS, sizeof SHADERS - 1, vs, fs, lists, pictures, globals, reads, blends);
+}
+SDL_GPUGraphicsPipeline *dust_own(SDL_GPUDevice *device, const char *code) { return pipeline_of(device, code, SDL_strlen(code), "vs_own_dust", "fs_own_dust", 1, 2, true, 1, false); }
+
+uint32_t dust_looks(const Dust *d, uint32_t *out) {
+    uint32_t n = 0;
+    for (uint32_t k = 0; d && k < d->n; k++) {
+        const uint32_t look = d->is[k].flags >> 16;
+        uint32_t j = 0;
+        while (j < n && out[j] != look) j++;
+        if (look && j == n && n < DUST_OWNS) out[n++] = look;
+    }
+    return n;
 }
 
 typedef struct { const DustSheet *s; uint32_t part; uint8_t *out, *line; } Unpacks;
@@ -128,12 +146,13 @@ static bool pictures_of(Dust *d) {
     return true;
 }
 static bool half_of(Dust *d, uint32_t w, uint32_t h) {
-    if (d->half && d->half_w >= w && d->half_h >= h) return true;
+    if (d->half && d->light && d->half_w >= w && d->half_h >= h) return true;
     if (d->half) SDL_ReleaseGPUTexture(d->device, d->half);
+    if (d->light) SDL_ReleaseGPUTexture(d->device, d->light);
     d->half_w = SDL_max(d->half_w, w); d->half_h = SDL_max(d->half_h, h);
-    d->half = SDL_CreateGPUTexture(d->device, &(SDL_GPUTextureCreateInfo){ .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
+    for (int k = 0; k < 2; k++) *(k ? &d->light : &d->half) = SDL_CreateGPUTexture(d->device, &(SDL_GPUTextureCreateInfo){ .type = SDL_GPU_TEXTURETYPE_2D, .format = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, .usage = SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET,
         .width = d->half_w, .height = d->half_h, .layer_count_or_depth = 1, .num_levels = 1 });
-    return d->half != NULL;
+    return d->half && d->light;
 }
 
 static SDL_GPUTexture *prints_for(Dust *d, uint32_t side, uint32_t n) {
@@ -173,9 +192,9 @@ Dust *dust_open(SDL_GPUDevice *device) {
     if (!d) return NULL;
     d->device = device;
     static const struct { const char *name; uint32_t in, out, x, pictures; } make[KERNELS] = {
-        [K_GO] = { "dust_go", 6, 1, CHUNK, 0 }, [K_LOOK] = { "dust_look", 3, 1, CHUNK, 0 }, [K_SUMS] = { "dust_sums", 0, 2, BLOCK, 0 }, [K_TOTALS] = { "dust_totals", 1, 2, 1, 0 },
+        [K_GO] = { "dust_go", 7, 1, CHUNK, 0 }, [K_LOOK] = { "dust_look", 3, 1, CHUNK, 0 }, [K_SUMS] = { "dust_sums", 0, 2, BLOCK, 0 }, [K_TOTALS] = { "dust_totals", 1, 2, 1, 0 },
         [K_PUT] = { "dust_put", 7, 1, CHUNK, 8 },
-        [K_PUFF] = { "dust_puff", 5, 1, CHUNK, 0 }, [K_SHADE] = { "dust_shade", 3, 2, CHUNK, 8 }, [K_PIECES] = { "dust_pieces", 2, 1, CHUNK, 0 } };
+        [K_PUFF] = { "dust_puff", 5, 2, CHUNK, 0 }, [K_SHADE] = { "dust_shade", 3, 2, CHUNK, 8 }, [K_PIECES] = { "dust_pieces", 2, 1, CHUNK, 0 }, [K_SHINE] = { "dust_shine", 3, 1, CHUNK, 0 }, [K_TILES] = { "dust_tiles", 1, 1, CHUNK, 1 }, [K_BODY] = { "dust_body", 2, 1, CHUNK, 0 } };
     for (int k = 0; k < KERNELS; k++) {
         d->kernels[k] = SDL_CreateGPUComputePipeline(device, &(SDL_GPUComputePipelineCreateInfo){ .code = (const Uint8 *)SHADERS, .code_size = sizeof SHADERS - 1, .entrypoint = make[k].name,
             .format = SDL_GPU_SHADERFORMAT_MSL, .num_samplers = make[k].pictures, .num_readonly_storage_buffers = make[k].in, .num_readwrite_storage_buffers = make[k].out,
@@ -186,19 +205,23 @@ Dust *dust_open(SDL_GPUDevice *device) {
         .address_mode_u = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, .address_mode_v = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, .address_mode_w = SDL_GPU_SAMPLERADDRESSMODE_CLAMP_TO_EDGE, .max_lod = 8 });
     d->prints = prints_for(d, 1, 1);
     d->thin = pipeline(d, "vs_dust_thin", "fs_dust_thin", 1, 2, true, 0, false);
-    d->thick = pipeline(d, "vs_dust_sheet", "fs_dust_thick", 2, 2, true, 1, true);
+    d->plain = pipeline(d, "vs_dust_plain", "fs_dust_plain", 1, 1, false, 0, false);
+    d->rest = pipeline(d, "vs_dust_rest", "fs_dust_thin", 1, 2, true, 0, false);
+    d->thick = pipeline(d, "vs_dust_smoke", "fs_dust_thick", 3, 2, true, 1, true);
     d->flame = pipeline(d, "vs_dust_sheet", "fs_dust_flame", 2, 2, true, 1, false);
-    d->lay = pipeline(d, "vs_dust_whole", "fs_dust_lay", 0, 2, true, 0, false);
-    if (!d->smooth || !d->prints || !d->thin || !d->thick || !d->flame || !d->lay) { dust_close(d); return NULL; }
+    d->lay = pipeline(d, "vs_dust_whole", "fs_dust_lay", 0, 2, true, 1, false);
+    d->shine = pipeline(d, "vs_dust_shine", "fs_dust_shine", 1, 2, true, 1, true);
+    d->shone = pipeline(d, "vs_dust_shone", "fs_dust_shone", 1, 4, true, 0, false);
+    if (!d->smooth || !d->prints || !d->shine || !d->shone || !d->thin || !d->plain || !d->rest || !d->thick || !d->flame || !d->lay) { dust_close(d); return NULL; }
     return d;
 }
 void dust_close(Dust *d) {
     if (!d) return;
     for (int k = 0; k < KERNELS; k++) if (d->kernels[k]) SDL_ReleaseGPUComputePipeline(d->device, d->kernels[k]);
-    SDL_GPUGraphicsPipeline *const drawn[] = { d->thin, d->thick, d->lay, d->flame };
-    for (int k = 0; k < 4; k++) if (drawn[k]) SDL_ReleaseGPUGraphicsPipeline(d->device, drawn[k]);
-    SDL_GPUTexture *const pictures[] = { d->flames, d->puffs, d->half, d->prints };
-    for (int k = 0; k < 4; k++) if (pictures[k]) SDL_ReleaseGPUTexture(d->device, pictures[k]);
+    SDL_GPUGraphicsPipeline *const drawn[] = { d->plain, d->rest, d->thin, d->thick, d->lay, d->flame, d->shine, d->shone };
+    for (int k = 0; k < 6; k++) if (drawn[k]) SDL_ReleaseGPUGraphicsPipeline(d->device, drawn[k]);
+    SDL_GPUTexture *const pictures[] = { d->flames, d->puffs, d->half, d->light, d->prints };
+    for (int k = 0; k < 5; k++) if (pictures[k]) SDL_ReleaseGPUTexture(d->device, pictures[k]);
     if (d->smooth) SDL_ReleaseGPUSampler(d->device, d->smooth);
     for (int k = 0; k < BUFFERS; k++) if (d->buffers[k]) SDL_ReleaseGPUBuffer(d->device, d->buffers[k]);
     if (d->send) SDL_ReleaseGPUTransferBuffer(d->device, d->send);
@@ -253,11 +276,11 @@ static bool upload(Dust *d, SDL_GPUCommandBuffer *c, const Layer *layers, uint32
     if (!at) return false;
     memcpy(at, layers, a); memcpy(at + a, chunks, b);
     SDL_UnmapGPUTransferBuffer(d->device, d->send);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+    SDL_GPUCopyPass *p = render_sends(c);
     if (!p) return false;
     SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, 0 }, &(SDL_GPUBufferRegion){ d->buffers[LAYERS], 0, a }, true);
     SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, a }, &(SDL_GPUBufferRegion){ d->buffers[CHUNKS], 0, b }, true);
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     return true;
 }
 
@@ -273,7 +296,7 @@ static bool run(Dust *d, SDL_GPUCommandBuffer *c, int kernel, const int *in, SDL
     if (!p) return false;
     SDL_BindGPUComputePipeline(p, d->kernels[kernel]);
     if (ins) SDL_BindGPUComputeStorageBuffers(p, 0, ro, ins);
-    if (pictures) SDL_BindGPUComputeSamplers(p, 0, pictures, 8);
+    if (pictures) SDL_BindGPUComputeSamplers(p, 0, pictures, kernel == K_TILES ? 1 : 8);
     SDL_DispatchGPUCompute(p, groups, 1, 1);
     SDL_EndGPUComputePass(p);
     return true;
@@ -291,11 +314,25 @@ static bool there(const Dust *d) {
     return d->n == d->kept_n;
 }
 
+/* The way back from the three rows of a place. False when it is flat. */
+static bool back_of(const float *m, float *out) {
+    const float a = m[5] * m[10] - m[6] * m[9], b = m[6] * m[8] - m[4] * m[10], c = m[4] * m[9] - m[5] * m[8], all = m[0] * a + m[1] * b + m[2] * c;
+    if (!(SDL_fabsf(all) > 1e-12f)) return false;
+    const float to[9] = { a, m[2] * m[9] - m[1] * m[10], m[1] * m[6] - m[2] * m[5], b, m[0] * m[10] - m[2] * m[8], m[2] * m[4] - m[0] * m[6], c, m[1] * m[8] - m[0] * m[9], m[0] * m[5] - m[1] * m[4] };
+    for (int r = 0; r < 3; r++) {
+        for (int k = 0; k < 3; k++) out[r * 4 + k] = to[r * 3 + k] / all;
+        out[r * 4 + 3] = -(out[r * 4] * m[3] + out[r * 4 + 1] * m[7] + out[r * 4 + 2] * m[11]);
+    }
+    return true;
+}
+
 bool dust_go(Dust *d, SDL_GPUCommandBuffer *c, const DustWorld *w, int whose) {
     const bool live = whose == DUST_WINDOW || (whose == DUST_BESIDE && there(d));
     memset(&d->all, 0, sizeof d->all);
     if (!d->n) { if (live) d->kept_n = 0; return true; }
     static Layer layers[DUST_LAYERS];
+    struct { DustBody is; struct { float back[12]; uint32_t first, corners, base, unused; } job; } bodies[MOST_BODIES] = { 0 };    /* what walks or bends while something begins on it */
+    uint32_t bodies_n = 0;
     uint32_t *const firsts = d->firsts, *const places = d->places, end = 0;
     uint64_t chunks_n = 0;
     bool any = false;
@@ -325,6 +362,15 @@ bool dust_go(Dust *d, SDL_GPUCommandBuffer *c, const DustWorld *w, int whose) {
         *l = (Layer){ .what = { q->seed, q->look, q->flags, 0 }, .born = { (uint32_t)born, (uint32_t)(born % places[i]), (uint32_t)SDL_min(born, (uint64_t)1 << 30), (uint32_t)(all & 65535) },
             .go = { rate, (uint32_t)(int32_t)SDL_clamp(open, -((int64_t)1 << 30), INT32_MAX), (uint32_t)go, places[i] }, .at = { (int32_t)step }, .when = { (1 - q->part) / STEPS } };
         memcpy(l->rows, q->rows, sizeof l->rows + sizeof l->way + sizeof l->more);
+        if (l->more[0] == ON_SURFACE) {
+            uint32_t mesh, of[2] = { 0, 0 };
+            memcpy(&mesh, &l->way[3], 4);
+            if (w && w->body_of && bodies_n < MOST_BODIES && w->body_of(w->gpu, mesh, &bodies[bodies_n].is) && back_of(l->rows, bodies[bodies_n].job.back)) {
+                of[0] = bodies[bodies_n].job.first = bodies_n * BODY; of[1] = BODY; l->at[1] = 1;
+                bodies[bodies_n].job.corners = bodies[bodies_n].is.order_n; bodies[bodies_n].job.base = bodies[bodies_n].is.base; bodies_n++;
+            } else if (w && w->in[0] && w->triangles_of) w->triangles_of(w->gpu, mesh, of);
+            if (of[1]) memcpy(l->more + 2, of, 8); else { l->more[0] = 1; l->more[2] = l->more[3] = 0; }      /* nothing there: from a ball */
+        }
     }
     if (chunks_n * CHUNK > MOST_PLACES) return SDL_SetError("more than %d particles", MOST_PLACES);
     if (live) {
@@ -343,13 +389,18 @@ bool dust_go(Dust *d, SDL_GPUCommandBuffer *c, const DustWorld *w, int whose) {
         if (d->rooms[SPECKS] < (uint64_t)end * SPECK) for (uint32_t i = 0; i < d->n; i++) layers[i].go[2] = (uint32_t)SDL_min((int64_t)layers[i].at[0], (int64_t)ceilf(d->is[i].longest * STEPS) + 1);
     }
     const int specks = d->specks = live ? SPECKS : FRESH;
-    if (!room(d, specks, (uint64_t)end * SPECK) || !room(d, LAYERS, d->n * sizeof(Layer)) || !room(d, CHUNKS, chunks_n * 8) || !room(d, TALLY, chunks_n * 16)
-        || !room(d, SUMS, (chunks_n / BLOCK + 1) * 4) || !room(d, SEEN, chunks_n * CHUNK * SEEN_SIZE) || !room(d, ARGS, 4 * sizeof(SDL_GPUIndirectDrawCommand))) return false;
-    uint32_t *chunks = SDL_malloc(chunks_n * 8), n = 0;
+    if (!room(d, specks, (uint64_t)end * SPECK) || !room(d, LAYERS, d->n * sizeof(Layer)) || !room(d, CHUNKS, (chunks_n + MOST_SHINES) * 8) || !room(d, SHINES, (MOST_SHINES + 1) * SHINE) || !room(d, TALLY, chunks_n * 16)
+        || !room(d, SUMS, (chunks_n / BLOCK + 1) * 4) || !room(d, SEEN, chunks_n * CHUNK * SEEN_SIZE) || !room(d, ARGS, (DUST_CLASSES + 1) * sizeof(SDL_GPUIndirectDrawCommand))) return false;
+    uint32_t *chunks = SDL_malloc((chunks_n + MOST_SHINES) * 8), n = 0;
     if (!chunks) return false;
+    uint32_t looks[DUST_OWNS];
+    const uint32_t looks_n = dust_looks(d, looks);
     for (uint32_t way = 0; way <= DUST_CLASSES; way++) {     /* the pieces come last: they are only moved here */
         d->all.borders[way] = n;
-        for (uint32_t i = 0; i < d->n; i++) if ((d->is[i].pieces ? DUST_CLASSES : d->is[i].flags & DUST_CLASS) == way) {
+        for (uint32_t i = 0; i < d->n; i++) {
+            uint32_t own = 0;
+            while (own < looks_n && looks[own] != d->is[i].flags >> 16) own++;
+            if ((d->is[i].pieces ? DUST_CLASSES : own < looks_n ? DUST_OWN + own : d->is[i].flags & DUST_CLASS) != way) continue;
             layers[i].what[3] = firsts[i];
             for (uint32_t p = 0; p < places[i]; p += CHUNK) { chunks[n * 2] = i; chunks[n++ * 2 + 1] = p; }
         }
@@ -357,14 +408,28 @@ bool dust_go(Dust *d, SDL_GPUCommandBuffer *c, const DustWorld *w, int whose) {
     const uint32_t sorted = d->all.borders[DUST_SOLID] * CHUNK;     /* at most so many puffs and flames */
     if (sorted && (!pictures_of(d) || !room(d, PUFFS, (uint64_t)sorted * PUFF_SIZE) || !room(d, ORDER, (uint64_t)sorted * 4))) { SDL_free(chunks); return false; }
     d->all.chunks = n; d->all.layers = d->n; d->all.solid = w && w->in[0];
-    const bool sent = upload(d, c, layers, d->n, chunks, n);
+    /* As few lights as show where they are: the more there are of them, the more go into one. */
+    uint64_t glow = 0; uint32_t shines = 0;
+    for (uint32_t i = 0; i < d->n; i++) if (d->is[i].more[SHINES_IN - 1] > 0 && !d->is[i].pieces) glow += places[i];
+    d->all.from = n; const uint32_t most = 48;
+    d->all.per = (uint32_t)SDL_max(16, (glow + most - 1) / most);
+    for (uint32_t i = 0; i < d->n; i++) if (d->is[i].more[SHINES_IN - 1] > 0 && !d->is[i].pieces)
+        for (uint32_t p = 0; p < places[i] && shines < MOST_SHINES; p += d->all.per, shines++) { chunks[(n + shines) * 2] = i; chunks[(n + shines) * 2 + 1] = p; }
+    d->all.shines = shines;
+    const bool sent = upload(d, c, layers, d->n, chunks, n + shines);
     SDL_free(chunks);
     if (!sent) return false;
     const uint32_t drawn = d->all.borders[DUST_CLASSES];
     if (!any) { d->all.chunks = drawn; return true; }
+    if (bodies_n && !room(d, BODIES, (uint64_t)bodies_n * BODY * 48)) return false;
+    for (uint32_t k = 0; k < bodies_n; k++) {
+        SDL_PushGPUComputeUniformData(c, 0, &bodies[k].job, sizeof bodies[k].job);
+        if (!run(d, c, K_BODY, LIST(), (SDL_GPUBuffer *[]){ bodies[k].is.corners, bodies[k].is.order, NULL }, LIST(BODIES), NULL, BODY / CHUNK)) return false;
+    }
     SDL_PushGPUComputeUniformData(c, 0, &d->all, sizeof d->all);
-    SDL_GPUBuffer *world[5] = { 0 };
+    SDL_GPUBuffer *world[6] = { 0 };
     for (int k = 0; k < 4; k++) world[k] = d->all.solid ? w->in[k] : d->buffers[CHUNKS];
+    world[4] = d->buffers[bodies_n ? BODIES : CHUNKS];
     const bool good = run(d, c, K_GO, LIST(LAYERS, CHUNKS), world, LIST(specks), NULL, n);
     d->all.chunks = drawn;
     return good;
@@ -388,6 +453,9 @@ bool dust_pieces(Dust *d, SDL_GPUCommandBuffer *c, Many *m) {
     return true;
 }
 
+/* As dust_tiled in dust.metal. */
+static uint32_t tiles_of(const DustFor *f) { return ((f->w + 1) / 2 + TILE / 2 - 1) / (TILE / 2) * (((f->h + 1) / 2 + TILE / 2 - 1) / (TILE / 2)); }
+
 bool dust_find(Dust *d, SDL_GPUCommandBuffer *c, const DustFor *f) {
     if (!d->n || !d->all.chunks) return true;
     const int specks = d->specks;
@@ -402,9 +470,16 @@ bool dust_find(Dust *d, SDL_GPUCommandBuffer *c, const DustFor *f) {
     SDL_PushGPUComputeUniformData(c, 2, f->air, f->air_bytes);
     const SDL_GPUTextureSamplerBinding pictures[8] = { { f->sun, f->compare }, { f->views, f->compare }, { f->soft, f->clamp }, { f->sharp, f->clamp }, { f->far, f->clamp }, { f->around, f->clamp },
         { f->air_sum, f->clamp }, { f->air_sunny, f->clamp } };
+    if (d->all.shines) {
+        SDL_PushGPUComputeUniformData(c, 0, &d->all, sizeof d->all);
+        if (!run(d, c, K_SHINE, LIST(LAYERS, CHUNKS, specks), NULL, LIST(SHINES), NULL, d->all.shines + 1)) return false;
+        SDL_PushGPUComputeUniformData(c, 0, f->globals, f->globals_bytes);
+        const uint32_t tiles = tiles_of(f);
+        if (!room(d, TILES, tiles * 8) || !run(d, c, K_TILES, LIST(SHINES), NULL, LIST(TILES), &(SDL_GPUTextureSamplerBinding){ f->near, f->clamp }, tiles)) return false;
+    }
     const uint32_t sorted = d->all.borders[DUST_SOLID];
     if (sorted < n && !run(d, c, K_PUT, LIST(LAYERS, CHUNKS, specks, TALLY, SUMS), (SDL_GPUBuffer *[]){ f->lamps, f->shadows, NULL }, LIST(SEEN), pictures, n)) return false;
-    return !sorted || (run(d, c, K_PUFF, LIST(LAYERS, CHUNKS, specks, TALLY, SUMS), NULL, LIST(PUFFS), NULL, sorted)
+    return !sorted || (run(d, c, K_PUFF, LIST(LAYERS, CHUNKS, specks, TALLY, SUMS), NULL, LIST(PUFFS, ARGS), NULL, sorted)
         && run(d, c, K_SHADE, LIST(ARGS), (SDL_GPUBuffer *[]){ f->lamps, f->shadows, NULL }, LIST(PUFFS, ORDER), pictures, sorted));
 }
 
@@ -419,18 +494,36 @@ static SDL_GPURenderPass *onto(SDL_GPUCommandBuffer *c, SDL_GPUTexture *t, bool 
 static void all_of(Dust *d, SDL_GPURenderPass *r, int which) { SDL_DrawGPUPrimitivesIndirect(r, d->buffers[ARGS], (uint32_t)which * sizeof(SDL_GPUIndirectDrawCommand), 1); }
 
 bool dust_draw(Dust *d, SDL_GPUCommandBuffer *c, const DustFor *f) {
-    if (!d->n || !d->all.chunks) return true;
+    if (!d->n) return true;
+    /* Asked for before the first one is born, as compiling takes a while. */
+    uint32_t looks[DUST_OWNS];
+    const uint32_t looks_n = dust_looks(d, looks);
+    SDL_GPUGraphicsPipeline *own[DUST_OWNS] = { 0 };
+    SDL_GPUBuffer *numbers[DUST_OWNS] = { 0 };
+    for (uint32_t k = 0; k < looks_n && f->own; k++) own[k] = f->own(f->gpu, looks[k], &numbers[k]);
+    if (!d->all.chunks) return true;
     const uint32_t *from = d->all.borders, hw = (f->w + 1) / 2, hh = (f->h + 1) / 2;
     const bool smoke = from[DUST_THICK + 1] > from[DUST_THICK], flames = from[DUST_FLAMES + 1] > from[DUST_FLAMES];
     SDL_PushGPUVertexUniformData(c, 0, f->globals, f->globals_bytes);
     SDL_PushGPUFragmentUniformData(c, 0, f->globals, f->globals_bytes);
     const SDL_GPUTextureSamplerBinding near = { f->near, f->clamp };
+    const bool shines = d->all.shines && f->ways;
+    if ((smoke || shines) && !half_of(d, hw, hh)) return false;
+    if (shines) {
+        SDL_GPURenderPass *r = onto(c, d->light, false, hw, hh);
+        if (!r) return false;
+        SDL_BindGPUGraphicsPipeline(r, d->shine);
+        SDL_BindGPUVertexStorageBuffers(r, 0, &d->buffers[TILES], 1);
+        SDL_BindGPUFragmentStorageBuffers(r, 0, &d->buffers[SHINES], 1);
+        SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[2]){ near, { f->ways, f->clamp } }, 2);
+        SDL_DrawGPUPrimitives(r, 4, tiles_of(f), 0, 0);
+        SDL_EndGPURenderPass(r);
+    }
     if (smoke) {
-        if (!half_of(d, hw, hh)) return false;
         SDL_GPURenderPass *r = onto(c, d->half, false, hw, hh);
         if (!r) return false;
         SDL_BindGPUGraphicsPipeline(r, d->thick);
-        SDL_BindGPUVertexStorageBuffers(r, 0, (SDL_GPUBuffer *[]){ d->buffers[PUFFS], d->buffers[ORDER] }, 2);
+        SDL_BindGPUVertexStorageBuffers(r, 0, (SDL_GPUBuffer *[]){ d->buffers[PUFFS], d->buffers[ORDER], d->buffers[ARGS] }, 3);
         SDL_BindGPUFragmentStorageBuffers(r, 0, &d->buffers[PUFFS], 1);
         SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[2]){ near, { d->puffs, d->smooth } }, 2);
         all_of(d, r, DUST_THICK);
@@ -438,8 +531,15 @@ bool dust_draw(Dust *d, SDL_GPUCommandBuffer *c, const DustFor *f) {
     }
     SDL_GPURenderPass *r = onto(c, f->hdr, true, f->w, f->h);
     if (!r) return false;
+    if (shines) {
+        SDL_BindGPUGraphicsPipeline(r, d->shone);
+        SDL_BindGPUVertexStorageBuffers(r, 0, &d->buffers[TILES], 1);
+        SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[4]){ near, { d->light, f->clamp }, { f->base, f->clamp }, { f->what, f->clamp } }, 4);
+        SDL_DrawGPUPrimitives(r, 4, tiles_of(f), 0, 0);
+    }
     if (smoke) {
         SDL_BindGPUGraphicsPipeline(r, d->lay);
+        SDL_BindGPUFragmentStorageBuffers(r, 0, &d->buffers[ARGS], 1);
         SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[2]){ near, { d->half, f->clamp } }, 2);
         SDL_DrawGPUPrimitives(r, 3, 1, 0, 0);
     }
@@ -455,7 +555,22 @@ bool dust_draw(Dust *d, SDL_GPUCommandBuffer *c, const DustFor *f) {
         SDL_BindGPUVertexStorageBuffers(r, 0, &d->buffers[SEEN], 1);
         SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[2]){ near, { d->prints, d->smooth } }, 2);
         all_of(d, r, DUST_SOLID);
-        all_of(d, r, DUST_THIN);
+        if (from[DUST_THIN + 1] > from[DUST_THIN]) {
+            SDL_BindGPUGraphicsPipeline(r, d->plain);
+            SDL_BindGPUVertexStorageBuffers(r, 0, &d->buffers[SEEN], 1);
+            SDL_BindGPUFragmentSamplers(r, 0, &near, 1);
+            all_of(d, r, DUST_THIN);
+            SDL_BindGPUGraphicsPipeline(r, d->rest);
+            SDL_BindGPUVertexStorageBuffers(r, 0, &d->buffers[SEEN], 1);
+            SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[2]){ near, { d->prints, d->smooth } }, 2);
+            all_of(d, r, DUST_THIN);
+        }
+        for (uint32_t k = 0; k < looks_n; k++) {
+            if (from[DUST_OWN + k + 1] == from[DUST_OWN + k]) continue;
+            SDL_BindGPUGraphicsPipeline(r, own[k] ? own[k] : d->thin);
+            if (own[k]) SDL_BindGPUFragmentStorageBuffers(r, 0, &numbers[k], 1);
+            all_of(d, r, (int)(DUST_OWN + k));
+        }
     }
     SDL_EndGPURenderPass(r);
     return true;

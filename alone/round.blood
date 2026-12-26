@@ -1,0 +1,285 @@
+/// One picture of the game after the other: what the hands do goes into its steps, and what came of them onto the screen.
+///
+/// The editor plays with the same calls in editor/playing.blood, where the game also has to share the keys and the mouse with a window full of tools.
+namespace alone
+
+struct App {
+    name: str
+    root: str
+    home: str
+    copy: mirror.Mirror
+    forms: stage.Models
+    game: play.Game
+    /// What stands on the screen.
+    face: face.Face
+    hands: Hands = Hands {}
+    /// The window: how large it is, where the pointer is.
+    look: render.Glance = render.Glance {}
+    now: u64 = 0
+    last: u64 = 0
+    /// Time that is not yet a whole step, in steps.
+    left: f32 = 0.0
+    paused: bool = false
+    /// The menu while the game holds still, see settings.blood, and what was set in it.
+    page: Page = .Rest
+    menu: face.Menu = face.Menu {}
+    does: Vec<Does> = []
+    set: Settings = Settings {}
+    /// Seconds since the last picture.
+    passed: f32 = 0.0
+    /// The plants of this scene still grow, and since when. Nothing is played before they stand there.
+    grows: bool = true
+    waits: u64 = 0
+    /// The mouse belongs to the game, and goes back to it when the menu closes.
+    caught: bool = false
+    again: bool = false
+    /// What the mouse did in a picture without a step.
+    turned_x: f32 = 0.0
+    turned_y: f32 = 0.0
+    /// The mouse button is down on something of the interface, and was let go of, which counts after somebody saw it down.
+    press: bool = false
+    lift: bool = false
+    /// A click into the scene, for the next step.
+    click: Option<play.Pointed> = .None
+    /// The use key was meant for words that were still coming.
+    used: bool = false
+    /// The mouse button is still down from a click that was for something else than shooting.
+    spent: bool = true
+    /// The jump key is still down from a menu, where it said yes.
+    said: bool = false
+    hand: bool = false
+    /// `Game.cuts` in the newest picture. Another number now, and nothing of that picture is mixed into the next one.
+    seen: u64 = std.u64.MAX
+    /// Which game it is, from 1, for the ears and for the saved games.
+    round: u64 = 1
+    /// What happened in the steps that nobody has listened to yet.
+    told: Vec<play.Told> = []
+    /// There is code, and it wants to know of a new game.
+    coded: bool = false
+    news: bool = true
+    /// The scene has to be handed to the renderer, and the one that was handed over last.
+    stale: bool = true
+    shows: str = ""
+    /// What the graphics card needed for a picture, and how much of the picture it had time for.
+    took: u32 = 0
+    share: u32 = 0
+    // Saved games, see saves.blood.
+    keeper: Option<play.Keeper> = .None
+    kept_round: u64 = 0
+    wishes: Vec<Wish> = []
+    word: Option<str> = .None
+    /// Seconds since the first picture of the scene, which comes softly.
+    age: f32 = 0.0
+    quits: bool = false
+}
+
+/// More steps than this in one picture are left out: the game slows down instead of jumping.
+const MOST_STEPS: f32 = 5.0
+/// No game waits longer for its plants.
+const LONGEST_NS: u64 = 15_000_000_000
+/// So long the picture waits for an answer of the code. Without one the game goes on with the next picture.
+const SHORT_NS: u64 = 2_000_000
+
+fn App.new(about: About, move copy: mirror.Mirror, scene: str, wants: Vec<str>) -> App needs { std.sys.Host } fails { core.Refused } {
+    let forms = stage.Models.new(about.root)
+    forms.beside = true
+    let game = play.open_scene(copy, scene, wants, mut forms)?
+    let f = face.Face.new(game.scene())
+    f.leave = "Quit"
+    let turns = turned_by_mouse(game.scene())
+    App { name: about.name.clone(), root: about.root.clone(), home: about.home.clone(), copy: move copy, forms: move forms, game: move game, face: move f, caught: turns, set: Settings.read(about.home) }
+}
+
+/// Whether plants of a scene that just began are still missing.
+fn App.growing(mut a: App) -> bool {
+    if !a.grows { return false }
+    if a.waits == 0 { a.waits = a.now }
+    if !a.forms.growing() || a.now > a.waits + LONGEST_NS { a.grows = false; a.waits = 0 }
+    a.grows
+}
+
+/// Goes over to the scene that the game wants to be in, once the picture is covered.
+fn App.go_over(mut a: App, mut b: code.Runner) needs { std.sys.Host } {
+    if a.game.next is .None || !a.game.leaves(mut a.face) { return }
+    // What the code answers to the last step still belongs to the old scene.
+    if !b.holds() { let _ = b.answer(mut a.game, code.PATIENCE_NS) }
+    let again = if a.game.next is .Some(n) { n.again } else { false }
+    match try a.game.enter(a.copy, b.wants(), mut a.forms) {
+        .Err(x) => complain(x)
+        .Ok(_) => {
+            a.news = true
+            // For the ears a new game, but no saved one is opened in its place.
+            if again { a.round += 1; a.kept_round = a.round }
+        }
+    }
+    a.begin()
+}
+
+/// The scene is another one now.
+fn App.begin(mut a: App) {
+    a.face.start(a.game.scene())
+    a.left = 0.0
+    a.again = turned_by_mouse(a.game.scene()) && !a.hands.now.away
+    a.caught = false
+    a.stale = true
+    a.grows = true
+    a.waits = 0
+}
+
+/// Runs the game up to now.
+fn App.play_on(mut a: App, mut b: code.Runner, mut s: Script) needs { std.sys.Host, pad.Native } {
+    let h = a.hands.now
+    // Somebody went to another app: the pointer is theirs again, and the game waits.
+    if h.away && a.caught { a.caught = false; a.again = true }
+    let asks = a.face.asks_password()
+    if s.on { a.face.type_in(std.mem.take(mut s.text)) } else { pad.typing(asks && !h.away); if asks { a.face.type_in(pad.typed()) } }
+    let over = a.game.state != play.State.Playing
+    let menu = a.face.menu(a.game.scene())
+    if (over || menu || a.paused) && a.caught { a.caught = false; a.again = !over }
+    if !menu && !over && !a.paused && !h.away && a.again { a.again = false; a.caught = turned_by_mouse(a.game.scene()) }
+    if !s.on { pad.mode(true, a.caught) }
+    let dt = (a.now - a.last).to_f32() / 1.0e9
+    a.last = a.now
+    a.passed = std.num.min(dt, 0.1)
+    let deeds: Vec<face.Deed> = []
+    a.menu_button(h, menu, mut deeds)
+    if a.paused || (h.away && !s.on) { a.left = 0.0 } else { a.left = std.f32.min(a.left + dt * play.RATE.to_f32(), MOST_STEPS) }
+    let count = a.left.floor()
+    a.left -= count
+    let first = true
+    if menu || a.paused { a.said = h.jump } else if !h.jump { a.said = false }
+    let wanted = a.game.wanted_letters()
+    a.name_buttons(wanted)
+    let letters = h.letters | a.hands.letters_for(wanted, h.buttons)
+    let fast = times(a.set.mouse, 4.0) * TURNS
+    let stick = times(a.set.stick, 2.0) / play.RATE.to_f32()
+    let up: f32 = if a.set.turned { -1.0 } else { 1.0 }
+    let (looks, drives) = (turned_by_mouse(a.game.scene()), a.game.drives())
+    if !h.shoot { a.spent = false } else if !a.caught { a.spent = true }
+    // While the pointer is on a screen in the scene, the use key and the mouse are for that.
+    let board = !menu && !over && a.face.at_board()
+    if !h.up { a.used = false } else if !a.used && (board || a.face.hurry()) { a.used = true }
+    for _i in 0..count.to_u64() {
+        if a.face.holds(a.game.scene()) || a.game.next is .Some { break }
+        let input = play.Input {
+            right: std.num.clamp(pad.axis(h.right, h.left) + h.go_x, -1.0, 1.0)
+            // In a car the triggers are the gas, so that steering with the stick does not drive.
+            forward: std.num.clamp(pad.axis(h.forward, h.back) + (if drives { h.gas } else { h.go_y }), -1.0, 1.0)
+            turn: (if a.caught && first { (a.turned_x + h.x) * fast } else { 0.0 }) + (if looks { h.see_x * PAD_TURNS * stick } else { 0.0 })
+            tilt: (if a.caught && first { 0.0 - (a.turned_y + h.y) * fast * up } else { 0.0 }) + (if looks { h.see_y * PAD_TILTS * stick * up } else { 0.0 })
+            jump: h.jump && !a.said, run: h.run, use: h.up && !a.used, shoot: (h.shoot && !a.spent) || h.pull
+            keys: if a.used { letters & ~play.USE } else { letters }
+            click: move a.click.take()
+        }
+        if !a.one_step(mut b, input) { break }
+        first = false
+    }
+    // What the mouse did in a picture without a step counts in the next.
+    if a.caught && first { a.turned_x += h.x; a.turned_y += h.y } else { a.turned_x = 0.0; a.turned_y = 0.0 }
+    let (x, y) = (a.look.x, a.look.y)
+    if a.paused { a.hand = a.menu.at_row(x, y); a.heed(move deeds); return }
+    for d in a.face.pass(a.game.scene(), a.passed, a.for_buttons(letters, board && h.up)) { deeds.push(d.clone()) }
+    if a.lift { a.press = false; a.lift = false }
+    a.hand = false
+    if !a.caught {
+        a.hand = a.face.at_button(x, y) || a.face.on_board_button()
+        if !a.hand && !menu && !over { let line = a.line_at(); a.hand = a.game.can_click(line.from, line.way) }
+    }
+    a.heed(move deeds)
+}
+
+/// The hands as buttons and menus want them.
+fn App.for_buttons(a: App, letters: u32, take: bool) -> face.Hands {
+    let h = a.hands.now
+    face.Hands {
+        up: h.forward || h.go_y > 0.6, down: h.back || h.go_y < -0.6, left: h.left || h.go_x < -0.6, right: h.right || h.go_x > 0.6, ok: h.ok, space: h.jump
+        mouse: !a.caught, x: a.look.x, y: a.look.y, press: a.press, take, wheel: a.look.wheel, letters
+    }
+}
+
+/// One step of the game with its code. Without an answer from the code nothing happens.
+fn App.one_step(mut a: App, mut b: code.Runner, i: play.Input) -> bool needs { std.sys.Host } {
+    if b.holds() || !b.answer(mut a.game, SHORT_NS) { return false }
+    a.game.step(i)
+    let t = a.game.told()
+    b.tell(mut a.game, t)
+    a.told.push(t)
+    a.game.tell_face(mut a.face)
+    true
+}
+
+/// The menu button opens and closes the menu of the game, and where there is none it stops the time. B goes back in a menu.
+fn App.menu_button(mut a: App, h: pad.Held, menu: bool, mut deeds: Vec<face.Deed>) needs { pad.Native } {
+    let (go, back) = (h.menu && !a.hands.menued, h.no && !a.hands.backed)
+    a.hands.menued = h.menu
+    a.hands.backed = h.no
+    if go && a.paused { a.go_on() } else if go { a.escape(mut deeds) } else if back && a.paused { a.menu_back() } else if back && menu { let _ = a.face.back(a.game.scene(), mut deeds) }
+}
+
+/// Escape: a menu of the game closes, or opens, if Escape does that in this game. Otherwise the game holds still, and goes on with the next one.
+fn App.escape(mut a: App, mut deeds: Vec<face.Deed>) needs { pad.Native } {
+    if a.paused { a.menu_back(); return }
+    if !a.face.back(a.game.scene(), mut deeds) && a.game.state == play.State.Playing { a.rest() }
+}
+
+/// The mouse button went down: it is for a button of the interface, for something in the scene, or it gives the mouse to the game.
+fn App.press_down(mut a: App) {
+    if a.paused { a.press = true; a.lift = false; a.spent = true; return }
+    if a.face.menu(a.game.scene()) || (!a.caught && a.face.at_button(a.look.x, a.look.y)) || (if a.caught { a.face.at_board() } else { a.face.on_board_button() }) { a.press = true; a.lift = false; a.spent = true; return }
+    if a.game.state != play.State.Playing { return }
+    let turns = turned_by_mouse(a.game.scene())
+    let line = a.line_at()
+    if a.caught || !turns { a.click = .Some(line) }
+    a.spent = (turns && !a.caught) || a.game.can_click(line.from, line.way)
+    if turns { a.caught = true }
+}
+
+/// From the camera through the pointer, or through the middle while the mouse turns the view.
+fn App.line_at(a: App) -> play.Pointed {
+    let v = a.game.view(1.0, a.look.w.to_f32(), a.look.h.to_f32())
+    let line = if a.caught { v.ray(v.w * 0.5, v.h * 0.5) } else { v.ray(a.look.x, a.look.y) }
+    play.Pointed { from: line.origin, way: line.dir }
+}
+
+/// Does what was pressed on the screen.
+fn App.heed(mut a: App, move deeds: Vec<face.Deed>) {
+    for d in a.game.heed(move deeds) { match d { .Quit => a.quits = true, .Unlock { word } => a.word = .Some(word.clone()), _ => () } }
+}
+
+/// Draws the game as it stands now, straight into the window.
+fn App.draw(mut a: App, mut r: render.Renderer, mut front: face.Painter) needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    let (w, h) = (a.look.w, a.look.h)
+    if w == 0 || h == 0 { return }
+    let between = if a.paused { 1.0 } else { a.left }
+    let v = a.game.view(between, w.to_f32(), h.to_f32())
+    v.unit = a.look.scale
+    // The picture itself may be smaller than the window. What stands over it never is.
+    let (pw, ph) = ((w.to_f32() * a.set.size()).to_u32(), (h.to_f32() * a.set.size()).to_u32())
+    let seen = a.game.view(between, pw.to_f32(), ph.to_f32())
+    seen.unit = a.look.scale * a.set.size()
+    if a.face.has_boards() {
+        a.face.lay_boards(a.game.scene(), v, a.game.places(between), a.game.gone(), a.forms)
+        let _ = a.face.paint_boards(a.game.scene(), mut a.forms, mut front, mut r, false)?
+    }
+    let _ = a.game.paint(mut a.forms, seen, between, .Some(a.now.to_f64() * 1.0e-9), mut r, a.face.screens(a.game.scene()))?
+    // The interface is painted while the list of the picture under it is made.
+    let l = if a.paused { a.menu.list(w.to_f32(), h.to_f32()) } else { a.face.list(a.game.scene(), v, a.game.places(between), a.game.gone()) }
+    let on_way = front.through(l, a.forms, w, h, mut r)?
+    seen.cut = a.game.cuts() != a.seen
+    let shown = stage.build_at(a.game.scene(), a.forms, seen, a.game.places(between), a.game.gone(), stage.Marks { hover: a.game.meant(), called: .Some(a.game.swarms_called()), noises: a.game.noises() })
+    shown.frame.stirs = a.game.stirs()
+    a.game.drape(a.forms, between, mut shown.frame)
+    for b in a.game.beams() { shown.beam(b.way, b.thick, b.color) }
+    shown.frame.wakes = a.game.wakes()
+    a.game.dust(a.forms, between, mut shown.frame)
+    a.seen = a.game.cuts()
+    if on_way { front.through_done(mut r)? }
+    a.set.simpler(mut shown.frame.film)
+    let got = r.show(shown.frame, pw, ph)?
+    a.took = got.took
+    a.share = got.share
+    a.game.brushed(r.touched())
+    a.game.flocked(r.flocks())
+}
+
+fn complain(x: core.Refused) needs { std.sys.Host } { for p in x.problems { std.sys.Stdio.eprintln("${if p.at.len() > 0 { "${p.at}: " } else { "" }}${p.reason}. ${p.fix}") } }

@@ -18,19 +18,21 @@ On keyboards with another order of letters, the keys for walking are at the same
 
 ## Fill a scene
 
-The + over the list has a group "Nature": hills, forest, meadow, sea, mist and more, ready to walk into. Everything in it is made of components, which you also find under "Add component":
+The + over the list has a group "Nature": hills, a mountain valley, forest, meadow, sea, mist and more, ready to walk into. Everything in it is made of components, which you also find under "Add component":
 
 | Component | Makes | First thing to change |
 |---|---|---|
 | `Water` | A sea to the horizon, a pool to swim in, or a river | `waves`, `clear` |
 | `Fog` | Fog, mist or haze with real shafts of light | `kind`, `thick` |
 | `Plant`, `Scatter` | A tree, or a whole wood, meadow or field of rocks | `kind`, how many |
-| `Terrain` | Hills one can walk on | `height`, `hills` |
+| `Terrain` | Hills one can walk on, or mountains: everywhere with `peaks`, or each at a place of its own with `mountains` | `height`, `hills`; for mountains a `size` of 3000 to 10000 |
+| `Trail` | A path or a road over a Terrain, level from side to side, with a gap for a bridge where it meets water | `points`, `width` |
 | `Swarm` | A flock of birds or a shoal of fish, up to a million | `model`, `count` |
 | `Animated` | A person or an animal that walks, runs, sits and waves by what it really does. With `Rig` also for models without bones | `Mesh.model`: `man`, `woman` and hundreds of others by a number (`man-12`, `woman-7`), the doll `person`, `wolf`, `dog`, `deer`, `stag` |
 | `Creature` | An enemy, a guard, a shy deer, a herd, a friend. It finds its way by itself | `mind`, or rules in words: `sees player: chase` |
 | `Passage` | A door to another scene. Points, keys and lives go along | `scene` |
-| `Minimap`, `Marker` | A small map, and signs on it | |
+| `Minimap`, `Marker` | A small map, and signs on it. In open land with `look` set to `paper` it is ink on torn paper: hills, water and trails, drawn from the land itself | `reach`, `look`, `symbol` |
+| `Panel`, `Text`, `Button`, `Bar` | Menus, words, buttons, and bars for health or time. A `Bar` with `look` set to `brush` is one stroke of a dry brush | `at`, `shows`, `look` |
 
 `engine describe` lists every component, and `engine describe Water` explains one with all its fields.
 

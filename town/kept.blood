@@ -1,0 +1,57 @@
+/// What a saved game needs to go on in a town exactly as if it had never stopped.
+namespace town
+
+/// Of a crossing for people: how many are on it and how many want to be, for the cars.
+@derive(Copy, Eq, std.Json)
+pub struct Mark { pub at: u32 = 0, pub over: u8 = 0, pub want: u8 = 0 }
+
+/// People and cars, and what one step leaves for the next. The places of `near` and `round` say around where new ones are put.
+@derive(Eq, std.Json)
+pub struct Kept {
+    pub people: Vec<Person> = []
+    pub came: u32 = 0
+    pub near_x: f32 = 0.0
+    pub near_z: f32 = 0.0
+    pub marks: Vec<Mark> = []
+    pub loose: Vec<u32> = []
+    pub cars: Vec<Car> = []
+    pub drove: u32 = 0
+    pub round_x: f32 = 0.0
+    pub round_z: f32 = 0.0
+    pub rush: Vec<u32> = []
+    /// Cars at the kerb that somebody drove away.
+    pub towed: Vec<u32> = []
+}
+
+pub fn keep(p: People, c: Cars) -> Kept {
+    let marks: Vec<Mark> = []
+    for z in p.marked { if !marks.any({ m => m.at == z }) { marks.push(Mark { at: z, over: p.over[z.to_u64()], want: p.want[z.to_u64()] }) } }
+    Kept { people: p.all.clone(), came: p.ever, near_x: p.near.x, near_z: p.near.z, marks, loose: p.loose.clone(), cars: c.all.clone(), drove: c.ever, round_x: c.near.x, round_z: c.near.z, rush: c.marked.clone() }
+}
+
+/// Puts them back. What does not fit into this town is left out, and then everything begins a little differently but nothing breaks.
+pub fn take(k: Kept, t: Town, mut p: People, mut c: Cars) {
+    let (walks, lanes, zebras) = (t.walks.all.len().to_u32(), t.lanes.len().to_u32(), (t.streets.len() * 2).to_u32())
+    p.all = k.people.clone()
+    p.all.retain { a => a.walk < walks && a.next < walks && std.f32.is_finite(a.x + a.y + a.z + a.vx + a.vz + a.turn + a.step + a.lift) && a.x.abs() + a.z.abs() < 1.0e6 }
+    p.all.truncate(p.most)
+    p.ever = k.came
+    p.near = Near {}
+    if std.f32.is_finite(k.near_x + k.near_z) && k.near_x < 1.0e8 { p.look_around(t.walks, Eye { place: math.Vec3.new(k.near_x, 0.0, k.near_z) }) }
+    p.over = Vec.filled(zebras.to_u64(), 0u8)
+    p.want = p.over.clone()
+    p.marked = []
+    for m in k.marks { if m.at < zebras { p.over[m.at.to_u64()] = m.over; p.want[m.at.to_u64()] = m.want; p.marked.push(m.at) } }
+    p.loose = if p.all.len() == k.people.len() { k.loose.clone() } else { [] }
+    let most = p.all.len().to_u32()
+    p.loose.retain { n => n < most }
+    c.all = k.cars.clone()
+    c.all.retain { a => a.lane < lanes && (a.was < lanes || a.was == NONE) && (a.next < lanes || a.next == NONE) && (a.holds < lanes || a.holds == NONE) && std.f32.is_finite(a.x + a.z + a.s + a.v + a.a + a.half + a.turn + a.steer + a.gone) && a.s >= 0.0 && a.v >= 0.0 }
+    c.all.truncate(c.most)
+    c.ever = k.drove
+    c.near = Near {}
+    if std.f32.is_finite(k.round_x + k.round_z) && k.round_x < 1.0e8 { c.look_around(t, Eye { place: math.Vec3.new(k.round_x, 0.0, k.round_z) }) }
+    c.rush = Vec.filled(zebras.to_u64(), 0u8)
+    c.marked = []
+    for z in k.rush { if z < zebras { c.mark(z) } }
+}

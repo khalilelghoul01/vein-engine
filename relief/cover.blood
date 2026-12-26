@@ -1,0 +1,189 @@
+/// What lies on a land: woods, meadows, rock in layers, broken stones and snow. Height, steepness and water decide, and chance a little, so nothing ends in a line.
+///
+/// It becomes three pictures over the whole land. `shaders/land.shader` reads out of them what lies where, and adds what one sees from near.
+namespace relief
+
+/// Colours are linear.
+@derive(Copy)
+pub struct Dress {
+    pub grass: [f32; 3]
+    pub rock: [f32; 3]
+    /// How much of it is woods, from 0 to 1.
+    pub woods: f32
+    /// From this height on snow lies, in the land's own metres. Much is never.
+    pub snow: f32
+    pub rough: f32
+    /// Between the low land and the highest place.
+    pub tall: f32
+    pub seed: u32
+}
+
+/// Pictures with `side` rows and columns, four bytes for each place, the first row at the smallest z. `kinds` has half as many rows and columns.
+pub struct Cover {
+    pub side: u64
+    pub color: Vec<u8>
+    /// Which way the ground looks, seen from the normals that `soft_slopes` gives the corners.
+    pub relief: Vec<u8>
+    /// Red falls from 1 to 0.6 where there is rock, green rises from 0.8 to 1 where there are woods, blue is snow.
+    pub kinds: Vec<u8>
+}
+
+/// How the ground rises along x and z, in pairs.
+fn slopes(s: Sheet) -> Vec<f32> {
+    let n = s.across
+    let per = 0.5 / s.cell
+    let out: Vec<f32> = Vec.filled(n * n * 2, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), n * 2, |j: u64, mut row: [f32]| -> () {
+        let (up, mid, down) = ((if j > 0 { j - 1 } else { j }) * n, j * n, (if j + 1 < n { j + 1 } else { j }) * n)
+        for i in 0..n {
+            let (l, r) = (if i > 0 { i - 1 } else { i }, if i + 1 < n { i + 1 } else { i })
+            row[i * 2] = (s.v[mid + r] - s.v[mid + l]) * per
+            row[i * 2 + 1] = (s.v[down + i] - s.v[up + i]) * per
+        }
+    })
+    out
+}
+
+/// The same of the land without its small forms: for the normals of the corners, which have to be the same all over a triangle.
+pub fn soft_slopes(s: Sheet) -> Vec<f32> {
+    let soft = Sheet { across: s.across, cell: s.cell, v: s.v.clone() }
+    let none: Vec<bool> = Vec.filled(s.v.len(), false)
+    for _ in 0u32..2 { soft.creep(none, 3.6) }
+    slopes(soft)
+}
+
+/// How a land rises there along x and z, out of what `soft_slopes` gave. `u` and `v` count its squares.
+pub fn slope_at(slopes: Vec<f32>, across: u64, u: f32, v: f32) -> (f32, f32) {
+    let (i, j) = (std.num.min(u.to_u64(), across - 2), std.num.min(v.to_u64(), across - 2))
+    let (p, q, k) = (u - i.to_f32(), v - j.to_f32(), (j * across + i) * 2)
+    (mixed_at(slopes, k, 2, across * 2, p, q), mixed_at(slopes, k + 1, 2, across * 2, p, q))
+}
+
+/// Between four numbers of rows of pairs or of single ones.
+@inline
+fn mixed_at(v: Vec<f32>, k: u64, right: u64, down: u64, p: f32, q: f32) -> f32 {
+    let (a, b) = (v[k] + (v[k + right] - v[k]) * p, v[k + down] + (v[k + down + right] - v[k + down]) * p)
+    a + (b - a) * q
+}
+
+/// Rock is not smooth where the grid of the land is. This is how much higher it is at a place between its corners.
+fn broken(s: Sheet, steep: Vec<f32>, seed: u32) -> Sheet {
+    let out = s.finer()
+    let (n, m, cell) = (s.across, out.across, out.cell)
+    std.slice.chunks_mut_each(mut out.v.view_of_mut(), m, |j: u64, mut row: [f32]| -> () {
+        let jj = std.num.min(j / 2, n - 2)
+        let q = (j - jj * 2).to_f32() * 0.5
+        for i in 0..row.len() {
+            let ii = std.num.min(i / 2, n - 2)
+            let p = (i - ii * 2).to_f32() * 0.5
+            let k = (jj * n + ii) * 2
+            let (gx, gz) = (mixed_at(steep, k, 2, n * 2, p, q), mixed_at(steep, k + 1, 2, n * 2, p, q))
+            let much = step(0.45, 1.0, std.f32.sqrt(gx * gx + gz * gz))
+            if much <= 0.0 { continue }
+            // Ribs run down the slope: finer across it than along it.
+            let (x, z) = (i.to_f32() * cell, j.to_f32() * cell)
+            row[i] = row[i] + much * cell * (0.55 * waves(x / cell * 0.21, z / cell * 0.21, seed ^ 0x711, 2) + 0.35 * wave(x / cell * 0.47, z / cell * 0.47, seed ^ 0x712))
+        }
+    })
+    out
+}
+
+/// `water` and `soft` as `mountains` and `soft_slopes` gave them, `soft` for the same land.
+pub fn cover(land: Sheet, water: Vec<f32>, soft: Vec<f32>, d: Dress) -> Cover {
+    let n = land.across
+    let side = (n - 1) * 2
+    let fine = broken(land, slopes(land), d.seed)
+    let steep = slopes(fine)
+    let (wide, cell) = (fine.across, fine.cell)
+    let shown = shown_table()
+    let young = std.num.max((std.num.clamp(d.rough, 0.0, 1.0) - 0.35) / 0.65, 0.0)
+    // Where it is steeper than that there is no earth, and above that no tree.
+    let bare = blend(1.08, 0.80, young)
+    let line = d.tall * blend(1.7, 0.55, young)
+    let layer = std.num.clamp(d.tall * 0.045, 6.0, 60.0)
+    // Woods are dark, and take their tone from the grass: in an autumn of gold they are brown.
+    let tree: [f32; 3] = [d.grass[0] * 0.17, d.grass[1] * 0.225, d.grass[2] * 0.33]
+    let all: Vec<u8> = Vec.filled(side * side * 12, 255u8)
+    std.slice.chunks_mut_each(mut all.view_of_mut(), side * 12, |j: u64, mut row: [u8]| -> () {
+        let z = j.to_f32() * cell
+        let jj = j / 2
+        let q = (j - jj * 2).to_f32() * 0.5
+        for i in 0..side {
+            let x = i.to_f32() * cell
+            let ii = i / 2
+            let p = (i - ii * 2).to_f32() * 0.5
+            let (k, f) = (jj * n + ii, j * wide + i)
+            let h = fine.v[f]
+            let (gx, gz) = (steep[f * 2], steep[f * 2 + 1])
+            let (sx, sz) = (mixed_at(soft, k * 2, 2, n * 2, p, q), mixed_at(soft, k * 2 + 1, 2, n * 2, p, q))
+            let g = std.f32.sqrt(gx * gx + gz * gz)
+            let wet = std.num.clamp((water[k] - land.cell * land.cell) / 30000.0, 0.0, 1.0)
+            let (broad, small) = (waves(x / 420.0, z / 420.0, d.seed ^ 0x701, 4), waves(x / 70.0, z / 70.0, d.seed ^ 0x702, 3))
+
+            // Rock lies in layers. Hard ones stand as steps, and what is between them is less steep.
+            let at = h / layer + 1.6 * waves(x / 900.0, z / 900.0, d.seed ^ 0x703, 2) + 0.5 * small
+            let lay = blend(0.4, 1.0, young) * (wave(at, 0.37, d.seed ^ 0x704) + 0.5 * wave(at * 2.7, 0.71, d.seed ^ 0x705))
+            let rock = step(bare - 0.16, bare + 0.16, g + 0.52 * small + 0.25 * broad + 0.10 * lay)
+            // Broken stones lie below it, where a slope is as steep as they hold.
+            let stones = young * step(0.42, 0.56, g + 0.12 * small) * (1.0 - rock) * step(0.25, 0.5, h / d.tall + 0.35 * broad) * (1.0 - wet)
+            let bareness = std.num.max(rock, stones * 0.85)
+
+            let high = (h - line) / (d.tall * 0.16 + 20.0)
+            let grows = d.woods * 1.25 - 0.2 + 0.55 * broad + 0.30 * small + 0.12 * wet - 0.45 * (1.0 - step(0.05, 0.22, g)) - 0.9 * step(-1.0, 1.0, high + 0.8 * small)
+            let wood = if d.woods > 0.0 { step(0.30, 0.52, grows) * (1.0 - bareness) } else { 0.0f32 }
+
+            let deep = (h - d.snow) / (d.tall * 0.05 + 15.0) + 1.6 * small + 0.6 * broad
+            let snow = step(-0.6, 0.8, deep) * (1.0 - step(0.95, 1.35, g + 0.8 * small + 0.3 * broad - 0.22 * std.num.clamp(deep, 0.0, 3.0)))
+
+            // Meadows get dry where water runs off, and pale high up.
+            let dry = std.num.clamp(0.45 + 0.7 * broad + 0.5 * small - 0.5 * wet + 0.35 * h / d.tall, 0.0, 1.0)
+            let (tone, light) = (1.0 + 0.30 * small, 1.0 + (0.22 + 0.25 * small) * lay + 0.35 * broad)
+            for c in 0u64..3 {
+                let meadow = d.grass[c] * blend([0.92f32, 0.97, 1.04][c], [1.13f32, 1.04, 0.95][c], dry) * tone
+                let stone = blend(meadow * 0.8, d.rock[c] * light * blend(1.0, 1.18, stones), std.num.max(blend(0.68, 1.0, young), step(1.2, 1.9, g)))
+                let y = blend(blend(meadow, tree[c] * (1.0 + 0.45 * broad + 0.35 * small), wood), stone, bareness)
+                row[i * 4 + c] = shown[(std.num.clamp(blend(y, [0.80f32, 0.83, 0.88][c], snow), 0.0, 1.0) * 4095.0).to_u64()]
+            }
+
+            // Which way it looks: steeper on the hard layers, seen from the soft normal of the corners.
+            let steps = (1.0 + 0.55 * lay * rock) * (1.0 - 0.35 * snow)
+            let (nx, nz) = (0.0 - gx * steps, 0.0 - gz * steps)
+            let l = 1.0 / std.f32.sqrt(nx * nx + nz * nz + 1.0)
+            let sl = 1.0 / std.f32.sqrt(sx * sx + sz * sz + 1.0)
+            let tl = 1.0 / std.f32.sqrt(1.0 + sx * sx)
+            // The three ways that a relief picture counts in: `o` away from the soft land, `t` along x on it, and `b` across both.
+            let (ox, oy, oz) = (0.0 - sx * sl, sl, 0.0 - sz * sl)
+            let (tx, ty) = (tl, sx * tl)
+            let (bx, by, bz) = (oz * ty, 0.0 - oz * tx, oy * tx - ox * ty)
+            let w = side * 4 + i * 4
+            row[w] = std.num.clamp((nx * tx + ty) * l * 127.5 + 128.0, 0.0, 255.0).to_u8()
+            row[w + 1] = std.num.clamp((nx * bx + by + nz * bz) * l * 127.5 + 128.0, 0.0, 255.0).to_u8()
+            row[w + 2] = std.num.clamp((nx * ox + oy + nz * oz) * l * 127.5 + 128.0, 0.0, 255.0).to_u8()
+            let o = side * 8 + i * 4
+            row[o] = (255.0 - 102.0 * bareness * (1.0 - snow)).to_u8()
+            row[o + 1] = (204.0 + 51.0 * wood * (1.0 - snow)).to_u8()
+            row[o + 2] = (snow * 255.0).to_u8()
+        }
+    })
+    // Each row has all three behind one another, so that one pass makes them.
+    let out = Cover { side, color: Vec.with_capacity(side * side * 4), relief: Vec.with_capacity(side * side * 4), kinds: Vec.with_capacity(side * side) }
+    for j in 0..side {
+        let k = j * side * 12
+        out.color.push_bytes(all.view_of()[k..k + side * 4])
+        out.relief.push_bytes(all.view_of()[k + side * 4..k + side * 8])
+        if j % 2 == 0 { for i in 0..side / 2 { let o = k + side * 8 + i * 8; for c in 0u64..4 { out.kinds.push(all[o + c]) } } }
+    }
+    out
+}
+
+/// How a picture holds an amount of light, for 4096 of them.
+fn shown_table() -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(4096)
+    for i in 0u32..4096 {
+        let x = i.to_f32() / 4095.0
+        let s = std.f32.sqrt(x)
+        for _ in 0u32..5 { s = std.num.clamp(s - (s * (s * (s * 0.305306 + 0.682171) + 0.012523) - x) / (s * (s * 0.915918 + 1.364342) + 0.012523), 0.0, 1.0) }
+        out.push((s * 255.0 + 0.5).to_u8())
+    }
+    out
+}

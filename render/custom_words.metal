@@ -35,6 +35,7 @@ struct Place {
     bool back;         // it is the side turned away from the front
     float behind;      // how many metres behind it the next thing is, in a file with `see-through`
     float4 turn;       // how the thing is turned, for `in_scene` and `on_thing`
+    float age;         // of a particle: 0 at its birth, 1 at its end
 };
 
 static uint3 own_mix(uint3 v) {

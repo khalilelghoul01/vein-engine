@@ -116,7 +116,7 @@ Lengths are metres, times are seconds, `y` is up. A place is `game.at(x, y, z)`,
 | Signals | `s.send("gate")`, `s.heard("gate")`: the same words as in a Switch or a Mover |
 | Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot` |
 | Time and chance | `s.time`, `s.step`, `s.every(0.5)`, `s.random()`, `s.between(1.0, 6.0)`. The same game gets the same numbers |
-| The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
+| The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.says("Smith", "Good evening")` with the name above it, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
 
 Something that is not there does no harm: `s.find` of a wrong name gives `game.NOBODY`, says so once in the console, and all you do with it does nothing.
 

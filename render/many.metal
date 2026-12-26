@@ -631,7 +631,8 @@ kernel void many_look(uint at [[threadgroup_position_in_grid]], uint k [[thread_
         const uint v = ctz(left), f = forms[v >> 3] >> ((v & 7) * 4) & 15;
         const bool here = wants >> v & 1 && fits && !(v == 0 && front);
         const uint list = f >= MANY_SQUARE ? v * 2 + f - MANY_SQUARE : m.first[v] + f;
-        if (here) entries[first_entry++] = uint2(slot | (v && v < 5 ? grown >> ((v - 1) * 8) << 24 : 0), list);
+        // How much larger it is in a picture of the sun goes along above the number of its place, for dots only: all others take the whole as the number.
+        if (here) entries[first_entry++] = uint2(slot | (v && v < 5 && f >= MANY_SQUARE ? grown >> ((v - 1) * 8) << 24 : 0), list);
         for (uint d = 0; d < 2; d++) {
             const uint n = simd_sum(uint(here && f == MANY_SQUARE + d));
             if (n && simd_is_first()) atomic_fetch_add_explicit((device atomic_uint *)&lists[v * 2 + d].count, n, memory_order_relaxed);
@@ -748,54 +749,51 @@ static float3 many_field(device const ManySwarm &m, uint who) {
     return mix(0.78, 1.18, many_chance(s, 12)) * mix(float3(1), float3(1.5, 1.12, 0.7), dry * dry * 0.6);
 }
 
-struct ManyDot {
-    float4 at [[position]];
-    float size [[point_size]];
-    float3 x [[flat]], y [[flat]], z [[flat]];               // to the right, down, and how its middle faces
-    half3 color [[flat]], glow [[flat]];
-    half2 look [[flat]];                                     // metallic, roughness
-    uint item [[flat]];
-};
+// There are hundreds of thousands of them, most of them a pixel or two large, so a corner says only where and how large, and the pixel looks up itself what it shows.
+struct ManyDot { float4 at [[position]]; float size [[point_size]]; float wide [[flat]]; uint slot [[flat]]; };         // wide: the size once more, for the pixel
+static float3 many_middle(ManySeen s, device const ManySwarm &m) { return float3(s.place) + many_spin(float4(short4(s.turn)) / 32767, m.ball.xyz) * float(s.size); }
 static ManyDot many_dot(uint slot, bool disc, constant Globals &g, device const ManySeen *seen, device const ManySwarm *swarms) {
     const ManySeen s = seen[slot];
     device const ManySwarm &m = swarms[s.who & 255];
     const float size = s.size;
-    float3 p = float3(s.place) + many_spin(float4(short4(s.turn)) / 32767, m.ball.xyz) * size;
-    ManyDot o;
+    float3 p = many_middle(s, m);
     const float3 to = g.eye.xyz - p * g.eye.w;
-    o.z = normalize(to);
-    o.x = normalize(cross(float3(g.view[0].y, g.view[1].y, g.view[2].y), o.z));
-    o.y = cross(o.x, o.z);
-    const float4 turn = float4(short4(s.turn)) / 32767;
-    const float3 back = many_back(turn, o.z);
-    const float side = disc ? 2 * m.ball.w : many_side(m, back);
-    p += o.z * min(m.ball.w * size, 0.5 * length(to));       // its front, so that it is lit there and not in its own shadow
+    const float away = length(to);
+    const float side = disc ? 2 * m.ball.w : many_side(m, many_back(float4(short4(s.turn)) / 32767, to / away));
+    p += to * min(m.ball.w * size / away, 0.5);              // its front, so that it is lit there and not in its own shadow
+    ManyDot o;
     o.at = g.clip * float4(p, 1);
     const float per = 0.5 * g.size.y * length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) / o.at.w;
-    o.size = max(side * size * per, 1.0);
-    if (m.what.w & MANY_GRASS) { o.z = normalize(many_spin(turn, float3(0, 1, 0)) + o.z * 0.35); o.x *= 0.3; o.y *= 0.3; }
-    else if (!(m.what.w & MANY_ROUND)) { o.z = many_spin(turn, normalize(m.area.xyz * m.area.xyz * back)); o.x *= 0.6; o.y *= 0.6; }
-    const float3 c = many_color(m, s.who) * m.plain.rgb * (m.what.w & MANY_GRASS ? many_field(m, s.who) : 1);
-    o.color = half3(c); o.glow = half3(min(c * m.plain.w, 500.0));
-    // It is round, so the light on it changes quickly from pixel to pixel: as in `calmer`.
-    const float a = max(m.other.w, 0.045) * max(m.other.w, 0.045);
-    o.look = half2(m.color.w, sqrt(sqrt(saturate(a * a + min(4 / (o.size * o.size), 0.18)))));
-    o.item = many_item(slot, g.many);
+    o.size = o.wide = max(side * size * per, 1.0);
+    o.slot = slot;
     return o;
 }
 static uint many_front(uint k, device const uint *order) { return k < MANY_ORDERED ? k : order[k - MANY_ORDERED]; }
 vertex ManyDot vs_many_dot(uint k [[vertex_id]], MANY_ARGS, constant Globals &g [[buffer(0)]]) { return many_dot(many_front(k, order), false, g, seen, swarms); }
 vertex ManyDot vs_many_disc(uint k [[vertex_id]], MANY_ARGS, constant Globals &g [[buffer(0)]]) { return many_dot(order[k], true, g, seen, swarms); }
 
-static Thing many_thing(ManyDot i, float2 c) {
-    const float3 n = normalize(i.x * c.x + i.y * c.y + i.z * sqrt(max(1 - dot(c, c), 0.02)));
-    return { float4(fold(n), fold(n)), float4(sqrt(saturate(float3(i.color))), i.look.y), min(i.item + 1, 0xfffffu) | uint(saturate(i.look.x) * 63 + 0.5) << 20 | 63u << 26, float4(float3(i.glow), 1) };
+// c: where on it, from -1 to 1 to the right and down.
+static Thing many_thing(ManyDot i, float2 c, constant Globals &g, device const ManySeen *seen, device const ManySwarm *swarms) {
+    const ManySeen s = seen[i.slot];
+    device const ManySwarm &m = swarms[s.who & 255];
+    const float4 turn = float4(short4(s.turn)) / 32767;
+    const float3 eye = normalize(g.eye.xyz - many_middle(s, m) * g.eye.w);
+    float3 z = eye, x = normalize(cross(float3(g.view[0].y, g.view[1].y, g.view[2].y), z)), y = cross(x, z);              // how its middle faces, to the right, down
+    if (m.what.w & MANY_GRASS) { z = normalize(many_spin(turn, float3(0, 1, 0)) + z * 0.35); x *= 0.3; y *= 0.3; }
+    else if (!(m.what.w & MANY_ROUND)) { z = many_spin(turn, normalize(m.area.xyz * m.area.xyz * many_back(turn, eye))); x *= 0.6; y *= 0.6; }
+    const float3 n = normalize(x * c.x + y * c.y + z * sqrt(max(1 - dot(c, c), 0.02)));
+    const float3 color = many_color(m, s.who) * m.plain.rgb * (m.what.w & MANY_GRASS ? many_field(m, s.who) : 1);
+    // It is round, so the light on it changes quickly from pixel to pixel: as in `calmer`.
+    const float a = max(m.other.w, 0.045) * max(m.other.w, 0.045), rough = sqrt(sqrt(saturate(a * a + min(4 / (i.wide * i.wide), 0.18))));
+    return { float4(fold(n), fold(n)), float4(sqrt(saturate(color)), rough), min(many_item(i.slot, g.many) + 1, 0xfffffu) | uint(saturate(m.color.w) * 63 + 0.5) << 20 | 63u << 26,
+        float4(min(color * m.plain.w, 500.0), 1) };
 }
-fragment Thing fs_many_dot(ManyDot i [[stage_in]], float2 at [[point_coord]]) { return many_thing(i, (at * 2 - 1) * min(1.0, 0.45 * i.size)); }
-fragment Thing fs_many_disc(ManyDot i [[stage_in]], float2 at [[point_coord]]) {
+#define MANY_DOT_ARGS ManyDot i [[stage_in]], float2 at [[point_coord]], constant Globals &g [[buffer(0)]], device const ManySeen *seen [[buffer(1)]], device const ManySwarm *swarms [[buffer(2)]]
+fragment Thing fs_many_dot(MANY_DOT_ARGS) { return many_thing(i, (at * 2 - 1) * min(1.0, 0.45 * i.wide), g, seen, swarms); }
+fragment Thing fs_many_disc(MANY_DOT_ARGS) {
     const float2 c = at * 2 - 1;
     if (dot(c, c) > 1) discard_fragment();
-    return many_thing(i, c);
+    return many_thing(i, c, g, seen, swarms);
 }
 struct ManyTag { float4 at [[position]]; float size [[point_size]]; uint tag [[flat]]; };
 vertex ManyTag vs_many_dot_tag(uint k [[vertex_id]], MANY_ARGS, constant Globals &g [[buffer(0)]]) {
@@ -910,65 +908,68 @@ vertex Thin vs_shade_many(MANY_CORNERS, constant Shadow &v [[buffer(0)]]) {
 }
 
 // ---- grass
-struct ManyBlade { float3 at, normal; float h; };
 // `per`: pixels per metre there, so that no blade is thinner than one, which would flicker.
-static ManyBlade many_blade(uint id, ManySeen s, device const ManySwarm &m, device const packed_float3 *places, device const DetailLook *looks, float per) {
+static float3 many_blade(uint id, ManySeen s, device const ManySwarm &m, device const packed_float3 *places, device const DetailLook *looks, float per) {
     const DetailLook l = looks[id];
     const float4 q = float4(short4(s.turn)) / 32767;
     const float size = s.size, h = l.uv.y;
-    const float3 rest = float3(places[id]), side = many_spin(q, detail_way(float2(l.tangent.x & 0xfffe, l.tangent.y) / 32767 - 1)), up = many_spin(q, float3(0, 1, 0));
-    const float high = rest.y * size;
-    ManyBlade o;
-    o.h = h;
-    o.at = float3(s.place) + many_spin(q, rest) * size;
-    const float thin = 2 * abs(l.uv.x) * size * per;
-    if (thin > 0) o.at += side * l.uv.x * size * (clamp(1.15 / thin, 1.0, 4.0) - 1);
-    float2 push = MANY_WIND * (m.foot.w * many_gust(o.at.xz, m.how.x, fract(float(s.who >> 8) * 0.618 + rest.x * 31)) * 1.5 * h * high);
-    if (m.player.w > 0 && abs(o.at.y - m.player.y) < m.last_player.w + 0.3) {
-        const float2 a = o.at.xz - m.player.xz;
+    float3 rest = float3(places[id]);
+    const float high = rest.y * size, own = rest.x * 31, thin = 2 * abs(l.uv.x) * size * per;
+    if (thin > 0 && thin < 1.15) rest += detail_way(float2(l.tangent.x & 0xfffe, l.tangent.y) / 32767 - 1) * (l.uv.x * (min(1.15 / thin, 4.0) - 1));
+    float3 at = float3(s.place) + many_spin(q, rest) * size;
+    float2 push = MANY_WIND * (m.foot.w * many_gust(at.xz, m.how.x, fract(float(s.who >> 8) * 0.618 + own)) * 1.5 * h * high);
+    if (m.player.w > 0 && abs(at.y - m.player.y) < m.last_player.w + 0.3) {
+        const float2 a = at.xz - m.player.xz;
         const float la = length(a), wide = m.player.w + 0.3;
         if (la < wide) push += a / max(la, 0.01) * (1 - la / wide) * high * 1.6 * h;
     }
     const float far = length(push), bent = high * 0.92 * far / sqrt(far * far + high * high + 1e-6);     // a blade bends and does not grow
-    if (far > 1e-5) { o.at.xz += push / far * bent; o.at.y -= high - sqrt(max(high * high - bent * bent, 0.0)); }
-    o.normal = many_spin(q, detail_way(float2(l.normal) / 32767));
-    // Light that falls through and between the blades makes a field look soft, and its blades alike from both sides.
-    o.normal += side * (sign(l.uv.x) * 0.35);
-    o.normal = o.normal * 0.5 + up;
-    return o;
+    if (far > 1e-5) { at.xz += push / far * bent; at.y -= high - sqrt(max(high * high - bent * bent, 0.0)); }
+    return at;
 }
-struct ManyGrass { float4 at [[position]]; float3 normal; half3 color; half open; uint item [[flat]]; };
+// There are millions of corners here too, so each carries next to nothing: the pixel looks up itself which tuft it shows. `way`: the flat side of the blade, as in the
+// model. `across`: from -1 to 1. slot: the highest bit says that the blade is dry.
+struct ManyGrass { float4 at [[position]]; half3 way; half2 h; uint slot [[flat]]; };          // h: how high on the blade, and how far across it
 vertex ManyGrass vs_many_grass(MANY_CORNERS, constant Globals &g [[buffer(0)]]) {
     const uint slot = order[copy];
     const ManySeen s = seen[slot];
     device const ManySwarm &m = swarms[s.who & 255];
     const float per = 0.5 * g.size.y * length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) / max((g.clip * float4(float3(s.place), 1)).w, 0.05);
-    ManyBlade b = many_blade(id, s, m, places, looks, per);
-    ManyGrass o;
-    o.at = g.clip * float4(b.at, 1);
-    o.normal = b.normal;
-    o.color = half3(many_color(m, s.who) * m.plain.rgb * many_field(m, s.who) * mix(0.6, 1.2, b.h));
-    o.open = half(mix(0.3, 1.0, sqrt(b.h)));
-    o.item = many_item(slot, g.many);
-    return o;
+    const DetailLook l = looks[id];
+    return { g.clip * float4(many_blade(id, s, m, places, looks, per), 1), half3(detail_way(float2(l.normal) / 32767)), half2(half(l.uv.y), half(sign(l.uv.x))), slot | uint(l.tangent.x & 1) << 31 };
 }
-fragment Thing fs_many_grass(ManyGrass i [[stage_in]]) {
-    const float2 n = fold(normalize(i.normal));
-    return { float4(n, n), float4(sqrt(saturate(float3(i.color))), 0.75), min(i.item + 1, 0xfffffu) | uint(saturate(i.open) * 63 + 0.5) << 26, float4(0, 0, 0, 1) };
+fragment Thing fs_many_grass(ManyGrass i [[stage_in]], constant Globals &g [[buffer(0)]], device const ManySeen *seen [[buffer(1)]], device const ManySwarm *swarms [[buffer(2)]]) {
+    const uint slot = i.slot & 0x7fffffff;
+    const ManySeen s = seen[slot];
+    device const ManySwarm &m = swarms[s.who & 255];
+    const float4 q = float4(short4(s.turn)) / 32767;
+    const float3 to = g.eye.xyz - world_at(g, seen_from(g, int2(i.at.xy), i.at.z)) * g.eye.w;
+    float3 front = many_spin(q, normalize(float3(i.way) + 1e-4));                              // its flat side towards the eye
+    // Light that falls through and between the blades makes a field look soft, and its blades alike from both sides.
+    const float3 up = many_spin(q, float3(0, 1, 0)), side = normalize(cross(up, front) + 1e-4);
+    if (dot(front, to) < 0) front = -front;
+    const float3 n = front * 0.5 + side * (0.175 * float(i.h.y)) + up;
+    const float h = saturate(float(i.h.x)), open = mix(0.25, 1.0, sqrt(h));
+    float3 c = many_color(m, s.who) * m.plain.rgb * many_field(m, s.who);
+    if (i.slot >> 31) c = (c.r + c.g) * float3(1.1, 0.78, 0.34);     // straw
+    c *= mix(0.14, 1.1, h * (0.35 + 0.65 * h));
+    // With the sun behind them blades glow, most of all at their tips, where nothing stands in the way. They are leaves, as dull as a whole field is.
+    return { float4(fold(normalize(n)), fold(front)), float4(sqrt(saturate(c)), 0.88), min(many_item(slot, g.many) + 1, 0xfffffu) | LEAF << 20 | uint(open * 63 + 0.5) << 26,
+        float4(c * float3(5.2, 4.6, 0.9) * (h * h * h), 1) };
 }
 vertex Thin vs_many_grass_tag(MANY_CORNERS, constant Globals &g [[buffer(0)]]) {
     const ManySeen s = seen[order[copy]];
     device const ManySwarm &m = swarms[s.who & 255];
     const float per = 0.5 * g.size.y * length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) / max((g.clip * float4(float3(s.place), 1)).w, 0.05);
     Thin o;
-    o.at = g.clip * float4(many_blade(id, s, m, places, looks, per).at, 1);
+    o.at = g.clip * float4(many_blade(id, s, m, places, looks, per), 1);
     o.uv = 0; o.normal = 0; o.color = 0; o.tag = many_tag(swarms, s.who);
     return o;
 }
 vertex Thin vs_many_grass_shade(MANY_CORNERS, constant Shadow &v [[buffer(0)]]) {
     const ManySeen s = seen[order[copy]];
     Thin o;
-    o.at = v.clip * float4(many_blade(id, s, swarms[s.who & 255], places, looks, many_per(v, 1)).at, 1);
+    o.at = v.clip * float4(many_blade(id, s, swarms[s.who & 255], places, looks, many_per(v, 1)), 1);
     o.uv = 0; o.normal = 0; o.color = 0; o.tag = 0;
     return o;
 }

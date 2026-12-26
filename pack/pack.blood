@@ -1,0 +1,245 @@
+/// Everything a finished game needs, in one file. Whoever reads a file of the project asks here: when the project's folder is such a file, what is
+/// asked for comes from inside it, and otherwise from the disk as ever.
+///
+///     pack.write("game.bloodpack", parts)
+///     pack.read("/somewhere/game.bloodpack/assets/robot.glb")      the project's folder is "/somewhere/game.bloodpack"
+///
+/// The file begins with `BLDPACK1`, how many parts there are, how long the names are together, how long the whole file is and a sum over all of the
+/// beginning. Then come the parts in the order of their names: where the name is, how long it is, where the part is, how long it is there, how long
+/// it really is, and a sum over what is there. Then the names, and then the parts. All numbers are little-endian. A part that is longer than what is
+/// there is compressed with zstd. pack.h reads the same for the parts of the engine that are not written in Blood.
+namespace pack
+
+/// What such a file is called at the end, which no folder of a person is.
+pub const ENDING: str = ".bloodpack"
+
+const HEAD: u64 = 40
+const ROW: u64 = 40
+const SEED: u64 = 1
+/// No game has more parts, and no name is longer.
+const MOST_PARTS: u64 = 1_000_000
+const MOST_NAMES: u64 = 256_000_000
+/// So much is read at once while looking for damage.
+const PIECE: u64 = 4_194_304
+
+/// One file of the project. `squeeze`: try to make it smaller.
+pub struct Part { pub name: str, pub bytes: Vec<u8>, pub squeeze: bool = true }
+
+/// What is said about a part without reading it.
+@derive(Copy)
+struct Row { name_at: u64, name_len: u64, at: u64, size: u64, full: u64, sum: u64 }
+
+struct Head { rows: [u8], count: u64, names: [u8] }
+
+/// The pack and the name in it, when a path leads into one.
+fn inside(path: str) -> Option<(str, str)> {
+    let .Ok(i) = try std.text.find(path, "${ENDING}/") else { return .None }
+    let end = i + ENDING.len()
+    .Some((path[0..end].clone(), path[end + 1..path.len()].clone()))
+}
+
+/// Whether the project in `root` is a pack.
+pub fn is_pack(root: str) -> bool { root.ends_with(ENDING) }
+
+/// Writes a pack in one go, so that nobody ever finds half of one. Answers how large it is.
+pub fn write(file: str, move parts: Vec<Part>) -> u64 needs { std.sys.Host } fails { std.sys.IoError } {
+    parts.sort_by { (a: Part, b: Part) -> Ordering => a.name.cmp(b.name) }
+    let names: u64 = 0
+    for p in parts { names += p.name.len() }
+    let begin = HEAD + parts.len() * ROW + names
+    let (head, name, body): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    let squeezed: Vec<Vec<u8>> = []
+    let at = begin
+    let count = parts.len()
+    for p in parts {
+        let small: Vec<u8> = if p.squeeze && p.bytes.len() > 64 { std.compress.zstd.compress(p.bytes) } else { [] }
+        // A little smaller is not worth the time it takes to undo.
+        let there = small.len() > 0 && small.len() * 20 < p.bytes.len() * 19
+        let size = if there { small.len() } else { p.bytes.len() }
+        at = (at + 15) / 16 * 16
+        head.push_u32_le(name.len().to_u32())
+        head.push_u32_le(p.name.len().to_u32())
+        for n in [at, size, p.bytes.len(), if there { std.hash.xxh64(small, SEED) } else { std.hash.xxh64(p.bytes, SEED) }] { head.push_u64_le(n) }
+        name.push_bytes(std.bytes.of_str(p.name))
+        at += size
+        squeezed.push(if there { move small } else { [] })
+    }
+    let whole = at
+    body.push_bytes(b"BLDPACK1")
+    body.push_u64_le(count)
+    body.push_u64_le(names)
+    body.push_u64_le(whole)
+    body.push_u64_le(sum_of(body, head, name))
+    body.push_bytes(head)
+    body.push_bytes(name)
+    let new = "${file}.new"
+    let fd = std.sys.Fs.open(new, .Truncate)?
+    let done = try {
+        std.sys.Fs.write_all(fd, body)?
+        let here = body.len()
+        for i in 0..count {
+            let gap = (16 - here % 16) % 16
+            if gap > 0 { let none: Vec<u8> = Vec.filled(gap, 0); std.sys.Fs.write_all(fd, none)?; here += gap }
+            if squeezed[i].len() > 0 { std.sys.Fs.write_all(fd, squeezed[i])?; here += squeezed[i].len() } else { std.sys.Fs.write_all(fd, parts[i].bytes)?; here += parts[i].bytes.len() }
+        }
+        std.sys.Fs.sync(fd, .Ordered)?
+    }
+    std.sys.close_quiet(move fd)
+    done?
+    std.sys.Fs.rename(new, file)?
+    whole
+}
+
+/// The sum over the beginning: the first 32 bytes, the rows and the names.
+fn sum_of(first: [u8], rows: [u8], names: [u8]) -> u64 {
+    let h = std.hash.Xxh64.new(SEED)
+    h.update(first[0..32])
+    h.update(rows)
+    h.update(names)
+    h.finish()
+}
+
+fn bad(file: str) -> std.sys.IoError { std.sys.IoError { kind: .Invalid, path: file.clone() } }
+
+fn take(fd: std.os.Fd, file: str, at: u64, len: u64) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    let b = std.bytes.Bytes.with_capacity(len)
+    while b.len() < len {
+        let n = std.sys.Fs.read_at(fd, at + b.len(), len - b.len(), mut b)?
+        if n == 0 { fail std.sys.IoError { kind: .UnexpectedEof, path: file.clone() } }
+    }
+    b.into_vec()
+}
+
+/// The beginning of a pack, in one piece. Fails when a single byte of it is not what was written, or the file is shorter or longer than it was.
+fn beginning(fd: std.os.Fd, file: str) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    let size = std.sys.Fs.size(fd)?
+    if size < HEAD { fail bad(file) }
+    let first = take(fd, file, 0, HEAD)?
+    let (count, names) = (std.bytes.load_u64_le(first, 8), std.bytes.load_u64_le(first, 16))
+    if !first.view_of()[0..8].eq(b"BLDPACK1") || count > MOST_PARTS || names > MOST_NAMES || std.bytes.load_u64_le(first, 24) != size || size < HEAD + count * ROW + names { fail bad(file) }
+    let rest = take(fd, file, HEAD, count * ROW + names)?
+    if sum_of(first, rest[0..count * ROW], rest[count * ROW..rest.len()]) != std.bytes.load_u64_le(first, 32) { fail bad(file) }
+    rest
+}
+
+fn count_of(rest: [u8], names: u64) -> u64 { (rest.len() - names) / ROW }
+
+fn row(rest: [u8], i: u64) -> Row {
+    let a = i * ROW
+    Row { name_at: std.bytes.load_u32_le(rest, a).to_u64(), name_len: std.bytes.load_u32_le(rest, a + 4).to_u64(), at: std.bytes.load_u64_le(rest, a + 8), size: std.bytes.load_u64_le(rest, a + 16), full: std.bytes.load_u64_le(rest, a + 24), sum: std.bytes.load_u64_le(rest, a + 32) }
+}
+
+/// A pack that is open.
+struct Open { fd: std.os.Fd, file: str, rest: Vec<u8>, count: u64 }
+
+fn open(file: str) -> Open needs { std.sys.Host } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(file, .Read)?
+    match try { let first = take(fd, file, 0, HEAD)?; (beginning(fd, file)?, std.bytes.load_u64_le(first, 8)) } {
+        .Ok((rest, count)) => Open { fd: move fd, file: file.clone(), rest, count }
+        .Err(e) => { std.sys.close_quiet(move fd); fail e }
+    }
+}
+fn Open.end(move o: Open) needs { std.sys.Host } { let Open { fd, .. } = move o; std.sys.close_quiet(move fd) }
+
+fn Open.name(o: Open, r: Row) -> str { let a = o.count * ROW + r.name_at; str.from_utf8(o.rest[a..a + r.name_len].to_vec()) ?? "" }
+
+fn Open.find(o: Open, name: str) -> Option<Row> {
+    let (low, high): (u64, u64) = (0, o.count)
+    while low < high {
+        let mid = (low + high) / 2
+        let r = row(o.rest, mid)
+        if r.name_at + r.name_len > o.rest.len() - o.count * ROW { return .None }
+        match o.name(r).cmp(name) { .Less => low = mid + 1, .Greater => high = mid, .Equal => return .Some(r) }
+    }
+    .None
+}
+
+fn Open.part(o: Open, r: Row) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    let there = take(o.fd, o.file, r.at, r.size)?
+    if std.hash.xxh64(there, SEED) != r.sum { fail bad(o.file) }
+    if r.full == r.size { return there }
+    let out = std.compress.zstd.decompress(there, r.full) catch { _ => fail bad(o.file) }
+    if out.len() != r.full { fail bad(o.file) }
+    out
+}
+
+/// A file of the project, whole.
+pub fn read(path: str) -> Vec<u8> needs { std.sys.Host } fails { std.sys.IoError } {
+    let .Some((file, name)) = inside(path) else { return std.sys.Fs.read(path)? }
+    let o = open(file)?
+    let got: Result<Vec<u8>, std.sys.IoError> = if o.find(name) is .Some(r) { try o.part(r) } else { .Err(std.sys.IoError { kind: .NotFound, path: path.clone() }) }
+    o.end()
+    got?
+}
+
+pub fn read_text(path: str) -> str needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    if inside(path) is .None { return std.sys.Fs.read_text(path)? }
+    std.text.from_utf8(read(path)?)?
+}
+
+/// How large a file is and when it was changed. `None` when it is not there. Nothing in a pack ever changes.
+pub fn stamp(path: str) -> Option<(u64, i64)> needs { std.sys.Host } {
+    let .Some((file, name)) = inside(path) else { return match try std.sys.Fs.stat(path) { .Ok(st) => .Some((st.len, st.modified.ns)), .Err(_) => .None } }
+    let o: Option<Open> = try open(file)
+    let .Some(o) = move o else { return .None }
+    let r = o.find(name)
+    o.end()
+    if r is .Some(x) { .Some((x.full, 0)) } else { .None }
+}
+
+/// The names of the files in one folder of the project, without those in folders below it.
+pub fn names(root: str, folder: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    if !is_pack(root) {
+        for e in std.sys.Fs.list("${root}/${folder}") ?? [] { if !(e.kind is .Dir) { out.push(e.name.clone()) } }
+        return out
+    }
+    for n in all(root) ?? [] { if n.starts_with("${folder}/") && !n[folder.len() + 1..n.len()].contains("/") { out.push(n[folder.len() + 1..n.len()].clone()) } }
+    out
+}
+
+/// The names of all parts.
+pub fn all(file: str) -> Vec<str> needs { std.sys.Host } fails { std.sys.IoError } {
+    let o = open(file)?
+    let out: Vec<str> = []
+    for i in 0..o.count { out.push(o.name(row(o.rest, i))) }
+    o.end()
+    out
+}
+
+/// Looks for damage, a piece at a time, so that a window can go on meanwhile.
+pub struct Check { file: str, size: u64 = 0, rows: Vec<Row> = [], at: u64 = 0, done: u64 = 0, sum: std.hash.Xxh64, pub ok: bool = true, pub over: bool = false }
+
+pub fn check(file: str) -> Check needs { std.sys.Host } {
+    let c = Check { file: file.clone(), sum: std.hash.Xxh64.new(SEED) }
+    match try open(file) {
+        .Ok(o) => { for i in 0..o.count { c.rows.push(row(o.rest, i)) }; o.end() }
+        .Err(_) => { c.ok = false; c.over = true }
+    }
+    c
+}
+
+/// Reads on for about so many bytes. `over` says that it is done, and `ok` that nothing is wrong.
+pub fn Check.go_on(mut c: Check, budget: u64) needs { std.sys.Host } {
+    if c.over { return }
+    let found = try {
+        let fd = std.sys.Fs.open(c.file, .Read)?
+        let left = budget
+        let good = try {
+            while c.at < c.rows.len() && left > 0 {
+                let r = c.rows[c.at]
+                let n = std.num.min(r.size - c.done, PIECE)
+                if n > 0 { c.sum.update(take(fd, c.file, r.at + c.done, n)?) }
+                c.done += n
+                left -= std.num.min(left, n + 4096)
+                if c.done < r.size { continue }
+                if std.mem.replace(mut c.sum, std.hash.Xxh64.new(SEED)).finish() != r.sum { fail bad(c.file) }
+                c.at += 1
+                c.done = 0
+            }
+        }
+        std.sys.close_quiet(move fd)
+        good?
+    }
+    if found is .Err(_) { c.ok = false; c.over = true } else if c.at >= c.rows.len() { c.over = true }
+}

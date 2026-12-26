@@ -158,6 +158,7 @@ static float lamp_reach(thread const Lamp &l, float3 at, thread float3 &to, thre
 // ---------------------------------------------------------------- light probes: what light arrives at the places of a grid
 
 constant int3 PROBES = int3(16, 8, 16);
+constant int GRIDS = 6;                                      // as in gpu.c
 constant int SIDE = 8, FAR_SIDE = 16;                        // pixels of one probe in the light pictures and in the distance picture, with a border of 1
 
 static int2 probe_tile(constant Globals &g, int3 p, int level) {
@@ -185,7 +186,7 @@ template <bool BOTH> static Arriving probes_at(constant Globals &g, thread const
     const float3 off_wall = at + n * gap * 0.22, p = (off_wall - g.level[grid].xyz) / gap;
     const int3 low = clamp(int3(floor(p)), int3(0), PROBES - 2), kept = low + g.turned[grid].xyz;
     const float3 f = saturate(p - float3(low));
-    const float2 near_one = 1 / float2(PROBES.x * PROBES.z * SIDE, PROBES.y * 4 * SIDE), far_one = near_one * (float(SIDE) / FAR_SIDE);
+    const float2 near_one = 1 / float2(PROBES.x * PROBES.z * SIDE, PROBES.y * GRIDS * SIDE), far_one = near_one * (float(SIDE) / FAR_SIDE);
     const float2 in_soft = 1 + (fold(way) * 0.5 + 0.5) * float(SIDE - 2), in_sharp = BOTH ? 1 + (fold(side_way) * 0.5 + 0.5) * float(SIDE - 2) : 0;
     float4 light[8]; float3 other[8], from[8]; float d[8], seen[8];
     LOOP for (int k = 0; k < 8; k++) {
@@ -358,13 +359,37 @@ static Hit first_light(constant Globals &g, World w, thread const Pictures &pict
     }
     if (dot(n, d) > 0) n = -n;
     float3 color = min(unpack_color(t.color) * s.color.rgb, 0.92), at = o + d * f.t;
-    float3 light = color * lamps_shown(g, w, pictures, lamps, at, n, 0.002 + f.t * 1e-4) + unpack_glow(t.glow) + unpack_color(t.color) * s.color.rgb * s.glow;
+    float3 light = color * lamps_shown(g, w, pictures, lamps, at, n, 0.002 + f.t * 1e-4);
+    if (!(s.flags & 4)) light += (unpack_glow(t.glow) + unpack_color(t.color) * s.color.rgb * s.glow) * glow_by(g);     // else it is a Shine, or stands for a lamp
     if (leaf) {                                            // light falls through it as well, and comes out yellower: as leaf_light, through a leaf like most
         const float3 through = color * float3(0.98, 0.86, 0.34);
         light += through * lamps_shown(g, w, pictures, lamps, at, -n, 0.002 + f.t * 1e-4);
         color += through;
     }
-    return { as_type<float>((as_type<uint>(f.t) & ~1u) | leaf), pack_way(n), pack_glow(color), pack_glow(min(light, 60.0)) };
+    return { as_type<float>((as_type<uint>(f.t) & ~1u) | leaf), pack_way(n), pack_glow(color), pack_glow(min(light, 250.0)) };
+}
+
+// A thing that glows lights what is around it: a window, a shop, the head of a street lamp. From far away it is so small that hardly a ray of a probe meets it, and
+// the next probe's ray misses it, which gives spots. So those that matter most are asked one by one. They stand behind the lamps in the same buffer, as many as many.w says.
+struct Shine { float4 at; float4 light; float4 way; float4 half_size; };       // at.w: its area / pi. light.w: which solid. way: where its flat part looks; w: the area of that. half_size.w: the area that all sides see
+constant uint SHINES = 256;                                  // as in gpu.c
+
+// What one of them sends to a place: the way to it, and its light as one number. Nothing when that is less than `least`: by day nobody sees a lit window beside the sky.
+static float4 shine_seen(World w, const device Shine &s, float3 o, float least) {
+    const float3 to = s.at.xyz - o;
+    const float dd = dot(to, to), d = sqrt(dd), size = length(s.half_size.xyz);
+    const float3 way = to / max(d, 1e-4);
+    const float3 light = s.light.rgb * ((max(-dot(way, s.way.xyz), 0.0) * s.way.w + s.half_size.w) / (M_PI_F * (dd + s.at.w)));
+    if (max3(light) < least) return 0;
+    const uint looks = size > d * 0.12 ? 4 : 1;              // a large one may be half hidden
+    float seen = 0;
+    LOOP for (uint k = 0; k < looks; k++) {
+        const float3 side = looks == 1 ? float3(0) : float3(k & 1 ? 0.5 : -0.5, k & 2 ? 0.5 : -0.5, k == 1 || k == 2 ? 0.5 : -0.5), p = to + side * s.half_size.xyz;
+        const float far = length(p);
+        const Found f = follow(w, o, p / max(far, 1e-4), far + size, false, false);
+        seen += f.solid == as_type<uint>(s.light.w) || f.solid == 0xffffffff || f.t >= far * 0.999 - 0.01;
+    }
+    return seen > 0 ? float4(way, as_type<float>(pack_glow(light * (seen / float(looks))))) : 0;
 }
 
 kernel void cs_trace(uint3 id [[thread_position_in_grid]], constant Globals &g [[buffer(0)]], constant int4 *shown [[buffer(1)]], constant Shadow *shadows [[buffer(2)]],
@@ -419,18 +444,22 @@ static void add_ray(thread Sums &s, float c, uint light) {
 // Mostly the rays of cs_trace are enough. In a closed room nearly all light may come from a window and a patch of sun on the floor, though, which a few
 // of them hit and the next probe's do not: the ceiling would get spots. Such a probe sends FINE more. Not one between leaves: light comes there through a
 // thousand gaps on all sides, nothing around it is flat enough to show a spot, and in a wood all of them would ask, for ten times the work. field.w: how many of the first
-// jobs may not, for now, and above that whether half of them has to do.
+// jobs may not, for now, above that whether things move, and a number that is another one in every picture.
+// Four threads for each place of the picture that comes out, as a group is only done when its last ray is: with 64 of them each had eight long ways to go one
+// after another, and all the other probes were waiting for that.
 constant uint FINE = 1024;                                   // as in gpu.c. Their directions follow those of cs_trace in `ways`
-kernel void cs_first(uint3 id [[thread_position_in_threadgroup]], uint one [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], constant Globals &g [[buffer(0)]], constant int4 *shown [[buffer(1)]], constant Shadow *shadows [[buffer(2)]],
+constant uint MANY = 4 * SIDE * SIDE, ROW = 16;              // threads, and how many of them add up what as many others found
+kernel void cs_first(uint one [[thread_index_in_threadgroup]], uint3 group [[threadgroup_position_in_grid]], constant Globals &g [[buffer(0)]], constant int4 *shown [[buffer(1)]], constant Shadow *shadows [[buffer(2)]],
                      const device Solid *solids [[buffer(3)]], const device TreeNode *top [[buffer(4)]], const device TreeNode *nodes [[buffer(5)]], const device TreeTriangle *triangles [[buffer(6)]],
                      const device Lamp *lamps [[buffer(7)]], const device packed_float4 *ways [[buffer(8)]], const device uint *jobs [[buffer(9)]], const device Hit *hits [[buffer(10)]],
                      depth2d_array<float> sun [[texture(0)]], depth2d_array<float> views [[texture(1)]], sampler compare [[sampler(0)]],
                      texture2d<float, access::write> soft [[texture(2)]], texture2d<float, access::write> sharp [[texture(3)]]) {
-    threadgroup float4 part[SIDE * SIDE];
+    threadgroup float4 part[MANY], row[ROW];
     threadgroup uint fine[FINE];
+    threadgroup float4 shone[SHINES];
     uint rays = g.field.z, first = group.x * rays;
     float4 sum = 0;                                          // light, its square, backs, leaves
-    for (uint k = one; k < rays; k += SIDE * SIDE) {
+    for (uint k = one; k < rays; k += MANY) {
         uint l = hits[first + k].light;
         if (l == BACK) { sum.z++; continue; }
         float x = luma(unpack_glow(l));
@@ -439,25 +468,55 @@ kernel void cs_first(uint3 id [[thread_position_in_threadgroup]], uint one [[thr
     part[one] = sum;
     threadgroup_barrier(mem_flags::mem_threadgroup);
     sum = 0;
-    for (int k = 0; k < SIDE * SIDE; k++) sum += part[k];
-    const bool few = g.field.w >> 16;                        // things move: soon this probe is done again, and until then half is enough
+    if (one < ROW) {
+        for (uint k = 0; k < MANY; k += ROW) sum += part[one + k];
+        row[one] = sum;
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    sum = 0;
+    for (uint k = 0; k < ROW; k++) sum += row[k];
+    const bool few = g.field.w >> 16 & 1;                    // things move: soon this probe is done again, and until then half is enough
+    uint lot = jobs[group.x] * 2654435761u ^ uint(g.field.w >> 17) * 40503u;
+    lot = (lot ^ lot >> 15) * 2246822519u;
+    const bool waits = few && (lot ^ lot >> 13) & 3;         // and one of four of them in one picture. The others keep what they have: with fewer rays the light would flicker
     const uint count = few ? FINE / 2 : FINE, start = few ? rays + FINE : rays;
     float good = sum.z * 5 < rays ? 1 : 0;                   // a probe that sees many backs stands inside of something
     bool more = group.x >= (g.field.w & 0xffff) && good > 0 && sum.w * 5 < rays && sum.x * sum.x <= 48 * sum.y;   // as if fewer than 48 rays brought all the light, or none did
+    if (more && waits) return;
     if (more) {
         int3 p; int level;
         float3 o = probe_place(g, jobs[group.x], p, level);
         World w = { solids, top, nodes, triangles };
-        for (uint k = one; k < count; k += SIDE * SIDE) fine[k] = first_light(g, w, Pictures { shown, shadows, sun, views, compare }, lamps, o, float4(ways[start + k]).xyz).light;
+        for (uint k = one; k < count; k += MANY) fine[k] = first_light(g, w, Pictures { shown, shadows, sun, views, compare }, lamps, o, float4(ways[start + k]).xyz).light;
         threadgroup_barrier(mem_flags::mem_threadgroup);
     }
-    float3 n = tile_way(id.xy, SIDE);
+    const uint shines = min(g.many.w, SHINES);
+    if (shines && good > 0) {
+        int3 p; int level;
+        const float3 o = probe_place(g, jobs[group.x], p, level);
+        const float least = 1e-5 + 5e-4 * luma(g.horizon.rgb);
+        for (uint k = one; k < shines; k += MANY) shone[k] = shine_seen(World { solids, top, nodes, triangles }, ((const device Shine *)(lamps + g.field.y))[k], o, least);
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+    }
+    if (one >= SIDE * SIDE) return;
+    const uint2 id = uint2(one % SIDE, one / SIDE);
+    float3 n = tile_way(id, SIDE);
     Sums s = { 0, 0, 0 };
     if (more) for (uint k = 0; k < count; k++) add_ray(s, dot(n, float4(ways[start + k]).xyz), fine[k]);
     else for (uint k = 0; k < rays; k++) add_ray(s, dot(n, float4(ways[k]).xyz), hits[first + k].light);
-    uint2 to = tile_place(jobs[group.x], id.xy, SIDE);
-    soft.write(float4(s.a / max(s.total.x, 1e-4), good), to);
-    sharp.write(float4(s.b / max(s.total.y, 1e-4), good), to);
+    s.a /= max(s.total.x, 1e-4); s.b /= max(s.total.y, 1e-4);
+    if (good > 0) for (uint k = 0; k < shines; k++) {
+        const uint light = as_type<uint>(shone[k].w);
+        float c = dot(n, shone[k].xyz);
+        if (light == 0 || c <= 0) continue;
+        const float3 x = unpack_glow(light) * c;
+        s.a += x;
+        const float c3 = c * c * c, c7 = c3 * c3 * c;
+        s.b += x * (c7 * c7 * c * 8.5);                      // of all rays about one in 34 counts for the narrow one, and one in 4 for the wide one
+    }
+    uint2 to = tile_place(jobs[group.x], id, SIDE);
+    soft.write(float4(s.a, good), to);
+    sharp.write(float4(s.b, good), to);
 }
 
 // That, and what cs_bounce found. The first round of a new scene has nothing of the second kind yet.
@@ -484,7 +543,9 @@ kernel void cs_far(uint3 id [[thread_position_in_threadgroup]], uint3 group [[th
     for (uint k = 0; k < rays; k++) {
         float c = dot(n, float4(ways[k]).xyz);
         if (c <= 0.8) continue;
-        float w = pow(c, 40.0);
+        // One looks through a crown, between its leaves: they hide a place only where nothing else is seen. Or the ground under a tree would have dark patches, where
+        // all the probes around are above the lowest leaves.
+        const float w = pow(c, 40.0) * (as_type<uint>(hits[first + k].t) & 1 ? 0.02 : 1.0);
         sum += exp(-lean * min(abs(hits[first + k].t), most)) * w; total += w;
     }
     far.write(float4(-log(max(sum / max(total, 1e-5), 1e-9)) / lean, 0, 0, 1), tile_place(jobs[group.x], id.xy, FAR_SIDE));

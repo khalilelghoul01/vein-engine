@@ -1,0 +1,234 @@
+/// Terrains with mountains, and those with snow on them. The package `relief` makes their form out of rain and time, here they become something to see and to
+/// touch. Up to ten kilometres wide, with large triangles where the ground is even and small ones where it bends or where a river or a trail runs.
+namespace stage
+
+/// What the name of a ground says: a Terrain, whose snow line is in its own metres, and what lies in it.
+struct Soil { land: core.Terrain, rivers: Vec<Dug> = [], trails: Vec<Way> = [], ponds: Vec<Pond> = [], meets: Vec<Met> = [] }
+
+fn is_high(t: core.Terrain) -> bool { t.peaks > 0.0 || t.snow != 0.0 || t.mountains.len() > 0 }
+
+/// What stands in the name of a high land behind the numbers that every Terrain has.
+fn high_words(t: core.Terrain) -> str {
+    let out = " peaks ${t.peaks} ${t.rain} ${t.woods} ${t.snow}"
+    for m in t.mountains { out = "${out} mountain ${m.x} ${m.z} ${m.height} ${m.wide}" }
+    out
+}
+
+fn ground_named(name: str) -> Option<Soil> {
+    if !is_terrain(name) { return .None }
+    let known = false
+    let out = Soil { land: core.Terrain {} }
+    let (about, n): (str, Vec<f32>) = ("", [])
+    // Each word says what the numbers behind it are.
+    for w in std.text.split("${name} end", " ") {
+        if (try std.num.parse_f32(w)).ok() is .Some(x) { n.push(x); continue }
+        if about == "terrain" {
+            if n.len() < TERRAIN_NUMBERS { return .None }
+            known = true
+            out.land = core.Terrain { ground: if n[12] > 0.5 { .Sand } else { .Grass }, size: n[0], height: n[1], hills: n[2], rough: n[3], level: n[4], seed: n[5], grass: core.Vec3 { x: n[6], y: n[7], z: n[8] }, rock: core.Vec3 { x: n[9], y: n[10], z: n[11] } }
+            out.rivers = dug_of(n, TERRAIN_NUMBERS)
+        }
+        if about == "peaks" && n.len() == 4 { out.land.peaks = n[0]; out.land.rain = n[1]; out.land.woods = n[2]; out.land.snow = n[3] }
+        if about == "mountain" && n.len() == 4 { out.land.mountains.push(core.Mountain { x: n[0], z: n[1], height: n[2], wide: n[3] }) }
+        if about == "river" { for d in dug_of(n, 0) { out.rivers.push(d) } }
+        if about == "trail" && n.len() > 5 {
+            let way = Way { width: n[0], ground: if n[1] < 0.5 { .Earth } else if n[1] < 1.5 { .Gravel } else { .Stones }, points: [] }
+            for k in 1..n.len() / 2 { way.points.push((n[k * 2], n[k * 2 + 1])) }
+            out.trails.push(move way)
+        }
+        if about == "pond" && n.len() == 8 { out.ponds.push(Pond { x: n[0], y: n[1], z: n[2], across_x: n[3], across_z: n[4], along_x: n[5], along_y: n[6], along_z: n[7] }) }
+        if about == "meets" && n.len() == 8 { out.meets.push(Met { x: n[0], y: n[1], z: n[2], ax: n[3], az: n[4], bx: n[5], bz: n[6], up: n[7], name: w.clone() }) }
+        about = w.clone()
+        n.clear()
+    }
+    if known { .Some(out) } else { .None }
+}
+
+/// Its form as rain and time left it, and how much water comes together at each place.
+fn shape_of(t: core.Terrain) -> relief.Made {
+    let size = std.num.clamp(t.size, 10.0, 100000.0)
+    if t.peaks <= 0.0 && t.mountains.len() == 0 {
+        // Hills as every Terrain has them, only on a finer grid.
+        let h = hills_of(t)
+        let coarse = relief.Sheet { across: h.across, cell: h.square, v: h.high.clone() }
+        let across: u64 = 513
+        let land = relief.Sheet { across, cell: size / (across - 1).to_f32(), v: Vec.with_capacity(across * across) }
+        for j in 0..across { for i in 0..across { land.v.push(coarse.smooth(i.to_f32() * land.cell / h.square, j.to_f32() * land.cell / h.square)) } }
+        return relief.Made { land, water: Vec.filled(across * across, 0.0) }
+    }
+    let across: u64 = if size < 1500.0 { 513 } else { 1025 }
+    let places: Vec<relief.Place> = []
+    for m in t.mountains { places.push(relief.Place { x: m.x, z: m.z, height: std.num.clamp(m.height, 1.0, 9000.0), wide: std.num.clamp(m.wide, size * 0.01, size) }) }
+    let l = relief.Land {
+        size, height: std.num.clamp(t.height, 1.0, 9000.0), peaks: std.num.clamp(t.peaks, 0.0, 1.0), rough: t.rough, rain: std.num.clamp(t.rain, 0.0, 1.0)
+        level: std.num.clamp(t.level, 0.0, size * 0.5), hills: t.hills, seed: mixed(t.seed.to_bits() ^ 0x51ab3d27), places
+    }
+    relief.mountains(l, relief.nature_of(l, across), across)
+}
+
+/// How far its triangles may be from the land, as a part of the squares it is made of. Broken rock hides more of that, and has many more of them.
+const NEAR_ENOUGH: f32 = 0.11
+const NEAR_BROKEN: f32 = 0.25
+
+/// Rivers and trails, on the places of its grid. `before`: how it was without them.
+fn lay_ways(mut s: relief.Sheet, g: Soil, before: relief.Sheet) -> Lanes {
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    for d in g.rivers { for j in 0..n { for i in 0..n { let k = j * n + i; s.v[k] = d.bed_at((i.to_f32() - half) * s.cell, (j.to_f32() - half) * s.cell, s.v[k]) } } }
+    let lanes = lanes_of(g.trails, g.ponds, { x: f32, z: f32 =>
+        let y = before.smooth(x / s.cell + half, z / s.cell + half)
+        for d in g.rivers { y = d.bed_at(x, z, y) }
+        y
+    })
+    if lanes.all.len() > 0 { for j in 0..n { for i in 0..n { let k = j * n + i; s.v[k] = lanes.trodden((i.to_f32() - half) * s.cell, (j.to_f32() - half) * s.cell, s.v[k]) } } }
+    lanes
+}
+
+fn high_land(name: str, move g: Soil) -> asset.Body {
+    let t = g.land
+    let made = shape_of(t)
+    let relief.Made { land: s, water } = move made
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    // Rivers and trails are finer than its squares. So what lies between those counts too, and the triangles beside them are small.
+    let before = relief.Sheet { across: n, cell: s.cell, v: if g.rivers.len() + g.trails.len() + g.meets.len() > 0 { s.v.clone() } else { [] } }
+    let lanes = lay_ways(mut s, g, before)
+    // Its own edge is as fine as its squares, for a land beside it.
+    let rim = half * s.cell
+    let lines = [
+        relief.Fine { x0: -rim, z0: -rim, x1: rim, z1: -rim, reach: 0.0, fine: s.cell }, relief.Fine { x0: rim, z0: -rim, x1: rim, z1: rim, reach: 0.0, fine: s.cell }
+        relief.Fine { x0: rim, z0: rim, x1: -rim, z1: rim, reach: 0.0, fine: s.cell }, relief.Fine { x0: -rim, z0: rim, x1: -rim, z1: -rim, reach: 0.0, fine: s.cell }
+    ].to_vec()
+    for d in g.rivers {
+        let l = d.length * 0.5
+        lines.push(relief.Fine { x0: d.x - d.along_x * l, z0: d.z - d.along_z * l, x1: d.x + d.along_x * l, z1: d.z + d.along_z * l, reach: d.width * 0.5 + 3.0, fine: std.num.clamp(d.width * 0.08, 0.7, 4.0) })
+    }
+    for w in lanes.all { lines.push(relief.Fine { x0: w.x0, z0: w.z0, x1: w.x1, z1: w.z1, reach: w.half + 0.4, fine: std.num.clamp(w.half * 0.6, 0.35, 2.0) }) }
+    // Under a land that lies within it, it is lower than it looks.
+    let meets: Vec<Met> = []
+    for m in move g.meets { m.look(); m.edges(mut lines); meets.push(move m) }
+    let below = relief.Sheet { across: n, cell: s.cell, v: [] }
+    if meets.len() > 0 {
+        below.v = s.v.clone()
+        for j in 0..n { for i in 0..n {
+            let (k, x, z) = (j * n + i, (i.to_f32() - half) * s.cell, (j.to_f32() - half) * s.cell)
+            let y = s.v[k]
+            s.v[k] = met_at(meets, x, z, y, false)
+            below.v[k] = met_at(meets, x, z, y, true)
+        } }
+    }
+    let soft = relief.soft_slopes(s)
+    let (low, top): (f32, f32) = (1.0e30, -1.0e30)
+    for h in s.v { low = std.num.min(low, h); top = std.num.max(top, h) }
+    let seed = mixed(t.seed.to_bits() ^ 0x1d0c5b11)
+    let c = relief.cover(s, water, soft, relief.Dress { grass: linear(t.grass), rock: linear(t.rock), woods: std.num.clamp(t.woods, 0.0, 1.0), snow: if t.snow == 0.0 { 1.0e9 } else { t.snow }, rough: t.rough, tall: std.num.max(top - std.num.max(low, 0.0), 1.0), seed })
+
+    let net = relief.net_of(if meets.len() > 0 { below } else { s }, std.num.clamp(s.cell * (NEAR_ENOUGH + (NEAR_BROKEN - NEAR_ENOUGH) * std.num.clamp((t.rough - 0.35) / 0.65, 0.0, 1.0)), 0.03, 1.8), lines)
+    let per = s.cell / net.parts.to_f32()
+    let heights: Vec<f32> = Vec.with_capacity(net.places.len())
+    let m = asset.Model { vertices: Vec.with_capacity(net.places.len() * asset.STRIDE), indices: net.triangles.clone() }
+    let wide = (c.side).to_f32()
+    for (a, b) in net.places {
+        let (x, z) = (a.to_f32() * per - half * s.cell, b.to_f32() * per - half * s.cell)
+        let (u, v) = (a.to_f32() / net.parts.to_f32(), b.to_f32() / net.parts.to_f32())
+        let parts = net.parts.to_u32()
+        let y = if a % parts == 0 && b % parts == 0 { let k = (b / parts).to_u64() * n + (a / parts).to_u64(); if meets.len() > 0 { below.v[k] } else { s.v[k] } } else {
+            let y = before.smooth(u, v)
+            for d in g.rivers { y = d.bed_at(x, z, y) }
+            met_at(meets, x, z, lanes.trodden(x, z, y), true)
+        }
+        heights.push(y)
+        let (dx, dz) = relief.slope_at(soft, n, u, v)
+        let up = math.Vec3.new(-dx, 1.0, -dz).normalize_or_zero()
+        let along = math.Vec3.new(1.0, dx, 0.0).normalize_or_zero()
+        m.vertices.append_copy([x, y, z, up.x, up.y, up.z, (u * 2.0 + 0.5) / wide, (v * 2.0 + 0.5) / wide, along.x, along.y, along.z, -1.0])
+    }
+    let relief.Shown { points, of } = net.shown(if meets.len() > 0 { below } else { s }, heights)
+    let corners: Vec<u32> = Vec.with_capacity(net.triangles.len())
+    for k in net.triangles { corners.push(of[k.to_u64()]) }
+
+    m.parts.push(asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 })
+    m.materials.push(asset.Material { name: "land", roughness: 1.0, color_map: .Some(0), normal_map: .Some(1), orm_map: .Some(2) })
+    let relief.Cover { side, color, relief: bumps, kinds } = move c
+    let w = side.to_u32()
+    m.pictures.push(asset.Picture { w, h: w, rgba: move color })
+    m.pictures.push(asset.Picture { w, h: w, rgba: move bumps })
+    m.pictures.push(asset.Picture { w: w / 2, h: w / 2, rgba: move kinds })
+    lay_gravel(mut m, g.rivers, t.rock)
+    lay_trails(mut m, lanes, t.rock)
+    lay_meetings(mut m, meets)
+    lay_aside(mut m)
+    asset.measure(mut m)
+    asset.Body { name: name.clone(), model: move m, points: move points, corners, thin: [] }
+}
+
+/// Everything but the land itself has a picture that repeats, and is seen from so near that its corners get the normals of their own triangles.
+fn lay_aside(mut m: asset.Model) {
+    if m.parts.len() < 2 { return }
+    let from = m.parts[1].first.to_u64()
+    // `shaders/land.shader` tells a picture that repeats from the one that covers the whole land by where it begins.
+    let aside = (std.f32.abs(m.vertices[0]) / GROUND_PICTURE).ceil() + 8.0
+    let new: Map<u32, u32> = Map.new()
+    let first = m.vertices.len() / asset.STRIDE
+    for k in from..m.indices.len() {
+        let old = m.indices[k]
+        if new.get_view(old) is .Some(n) { m.indices[k] = n.to_owned(); continue }
+        let n = (m.vertices.len() / asset.STRIDE).to_u32()
+        let at = old.to_u64() * asset.STRIDE
+        let (x, y, z) = (m.vertices[at], m.vertices[at + 1], m.vertices[at + 2])
+        m.vertices.append_copy([x, y, z, 0.0, 0.0, 0.0, x / GROUND_PICTURE + aside, z / GROUND_PICTURE + aside, 1.0, 0.0, 0.0, -1.0])
+        new.insert(old, n)
+        m.indices[k] = n
+    }
+    let t = from
+    while t + 2 < m.indices.len() {
+        let (a, b, c) = (corner_of(m, m.indices[t]), corner_of(m, m.indices[t + 1]), corner_of(m, m.indices[t + 2]))
+        let way = b.sub(a).cross(c.sub(a))
+        for k in 0u64..3 { let at = m.indices[t + k].to_u64() * asset.STRIDE; m.vertices[at + 3] = m.vertices[at + 3] + way.x; m.vertices[at + 4] = m.vertices[at + 4] + way.y; m.vertices[at + 5] = m.vertices[at + 5] + way.z }
+        t += 3
+    }
+    for k in first..m.vertices.len() / asset.STRIDE {
+        let at = k * asset.STRIDE
+        let up = math.Vec3.new(m.vertices[at + 3], m.vertices[at + 4], m.vertices[at + 5]).normalize_or_zero()
+        let along = math.Vec3.new(up.y, -up.x, 0.0).normalize_or_zero()
+        for (o, v) in [(3u64, up.x), (4, up.y), (5, up.z), (8, along.x), (9, along.y), (10, along.z)] { m.vertices[at + o] = v }
+    }
+}
+fn corner_of(m: asset.Model, i: u32) -> math.Vec3 { let at = i.to_u64() * asset.STRIDE; math.Vec3.new(m.vertices[at], m.vertices[at + 1], m.vertices[at + 2]) }
+
+// ---- where one stands on it
+
+/// The rows in the points of a ground: `n` places on each side, and how many parts its cut squares have, 0 when there are none.
+@derive(Copy)
+struct Rows { n: u64, parts: u64 }
+
+fn rows_of(points: Vec<f32>) -> Option<Rows> {
+    let count = points.len() / 3
+    for n in [513u64, 1025, 2049] {
+        if count < n * n || points[(n - 1) * 3] != -points[0] || points[(n - 1) * 3 + 2] != points[2] || points[n * 3] != points[0] { continue }
+        if count == n * n { return .Some(Rows { n, parts: 0 }) }
+        let at = n * n * 3
+        let square = points[(n - 1) * 3] * 2.0 / (n - 1).to_f32()
+        return .Some(Rows { n, parts: (square / (points[at + 3] - points[at])).round().to_u64() })
+    }
+    let n = count.to_f32().sqrt().round().to_u64()
+    if n < 2 || n * n != count { .None } else { .Some(Rows { n, parts: 0 }) }
+}
+
+/// The first point of a square that is cut into finer ones.
+fn Rows.cut(r: Rows, points: Vec<f32>, i: u64, j: u64) -> Option<u64> {
+    if r.parts == 0 { return .None }
+    let each = (r.parts + 1) * (r.parts + 1)
+    let half = points[(r.n - 1) * 3]
+    let square = half * 2.0 / (r.n - 1).to_f32()
+    let (low, high) = (0u64, (points.len() / 3 - r.n * r.n) / each)
+    let want = j * r.n + i
+    while low < high {
+        let mid = (low + high) / 2
+        let at = (r.n * r.n + mid * each) * 3
+        let here = ((points[at + 2] + half) / square).round().to_u64() * r.n + ((points[at] + half) / square).round().to_u64()
+        if here == want { return .Some(at / 3) }
+        if here < want { low = mid + 1 } else { high = mid }
+    }
+    .None
+}

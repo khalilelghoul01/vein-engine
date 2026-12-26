@@ -12,7 +12,7 @@ struct WaterLook {
     float4 wind;                                             // the way it blows along x and z, metres per second, how much it draws foam out to streaks
     float4 rect;                                             // of a pool or a river: half its width and length, how it is turned as a cosine and a sine
     float4 pool;                                             // which picture its own waves are in, how strong the layers of waves are, metres of one of its cells, which water this is, from 1
-    float4 rain;                                             // how hard it rains, 1 is a usual rain
+    float4 rain;                                             // how hard it rains, 1 is a usual rain; slopes of the finest ripples that the wind makes, as a square
     uint4 mesh;                                              // columns, rows, what the id picture holds; 1 for a flat camera, 2 when rays were followed and 4 for a pool, 16 for a river that runs
 };
 constant uint FLAT_EYE = 1, FOLLOWED = 2, BASIN = 4, NEARLY = 8, RUNNING = 16, WAKES = 32, WAKES_NEW = 64;
@@ -30,6 +30,10 @@ struct WaterCorner {
 static float least(float3 c) { return min(c.r, min(c.g, c.b)); }
 // How much of the light a metre of the water takes away: of its own colour the least.
 static float3 water_takes(constant WaterLook &w) { return w.color.w * (0.7 + 3.2 * pow(saturate(1 - w.color.rgb / max(max3(w.color.rgb), 1e-3)), 1.35)); }
+// The water as the rules in wet.metal want it, `deep` metres under its surface.
+static InWater water_like(constant WaterLook &w, float deep) { return in_water(w.color.rgb, 1.1 / w.color.w, deep); }
+// Seen through water everything is sent a little off its way again and again: a point becomes a spot, this many metres wide.
+static float water_soft(constant WaterLook &w, float far) { const float x = 0.55 * w.color.w * far; return far * 0.25 * (1 - exp(-x * sqrt(x))); }
 // The light of the sky inside the water. The colour of the water is what one sees of it, so the blue of the sky does not count for all of it once more.
 static float3 water_glow(float3 open) { return mix(float3(luma(open)), open, 0.55); }
 static float2 water_uv(constant WaterLook &w, int layer, float2 p) {
@@ -146,7 +150,7 @@ vertex WaterCorner vs_water(uint id [[vertex_id]], constant Globals &g [[buffer(
 
 // What one pixel of water is like, before any light: its slope along x and z, how much slope is too small to be seen as a square, how much foam; how far away it is;
 // 0 for the picture that says which object is where, and how it has moved since the last picture, with the number of the water in w.
-struct WaterFace { float4 face [[color(0)]]; float far [[color(1)]]; uint what [[color(2)]]; float4 since [[color(3)]]; };
+struct WaterFace { float4 face [[color(0)]]; float far [[color(1)]]; float4 since [[color(2)]]; };
 // Each drop of rain makes a ring that widens and dies. In every square there is one at a time, and four nets of squares lie over each other, each turned another way, so that no
 // pattern shows. xy: slopes, z: how white it is where a drop has just hit, w: slopes too small for this pixel, as a square.
 static uint rain_mixed(uint x) { x = (x ^ (x >> 16)) * 0x7feb352d; x = (x ^ (x >> 15)) * 0x846ca68b; return x ^ (x >> 16); }
@@ -185,6 +189,7 @@ static WaterFace water_face(WaterCorner i, constant Globals &g, constant WaterLo
     float3 d = flat_eye ? -g.eye.xyz : to / far;
     // How much water one pixel covers: along the look much more than across.
     float pixel = flat_eye ? 2 * w.span.w * g.size.w * 0.7 : far * 2 * g.unproject[1][1] * g.size.w * g.share.x;
+    if (w.fan.w < 0 && !flat_eye) pixel += water_soft(w, far);
     float2 way = normalize(d.xz + 1e-6);
     float along = pixel / max(abs(d.y), 0.06);
     float2 gx = float2(-way.y, way.x) * pixel, gy = way * along;
@@ -236,6 +241,12 @@ static WaterFace water_face(WaterCorner i, constant Globals &g, constant WaterLo
             else sum.xy += tilt.sample(s, water_uv(w, 3, world + 0.37 * w.wind.xy * w.waves.w).yx * float2(5.3, -5.3), 3, gradient2d(dx, dy)).xy * much;
         }
     }
+    // The breath of the wind on the water, too fine for any picture: it goes over it in gusts, in long streaks, with smooth water between them.
+    // Near the eye the ripples drawn above are what one sees of it. Farther away it makes the water dull and the path of the sun wide.
+    if (w.rain.y > 0 && w.fan.w >= 0) {
+        const float2 blown = world - w.wind.xy * (w.waves.w * 0.7);
+        lost += w.rain.y * mix(0.12, 1.0, smoothstep(-3.5, 1.0, log2(along))) * (0.15 + 1.7 * smoothstep(0.25, 0.75, cloud_noise(float2(dot(blown, w.wind.xy) * 0.013, (blown.y * w.wind.x - blown.x * w.wind.y) * 0.034), 3)));
+    }
     // Where all waves together fold the surface over, it breaks. Waves too small to be seen count by how likely they do that.
     if (breaks) {
         float beyond = (w.breaks.x - (1 + squeezed.x) * (1 + squeezed.y)) / (w.breaks.y * sqrt(hidden) + 0.035);
@@ -266,7 +277,6 @@ static WaterFace water_face(WaterCorner i, constant Globals &g, constant WaterLo
         o.face.w = max(o.face.w, rings.z * 0.8);
     }
     o.far = min(far, 1e6);
-    o.what = 0;
     o.since = float4(i.since, w.pool.w);
     return o;
 }
@@ -282,6 +292,9 @@ fragment WaterFace fs_water_glass(WaterCorner i [[stage_in]], constant Globals &
     if (length(i.from_eye.xyz / max(i.from_eye.w, 1e-6)) < GLASS) discard_fragment();
     return water_face(i, g, w, lift, tilt, pool, runs, s, still);
 }
+// What is dry goes first, in the same drawing: a copy made before it would have to be read and written once more.
+struct WaterBed { float z [[depth(any)]]; };
+fragment WaterBed fs_water_bed(Full i [[stage_in]], depth2d<float> near [[texture(0)]]) { return { near.read(uint2(i.at.xy)) }; }
 fragment uint fs_water_tag(WaterCorner i [[stage_in]], constant WaterLook &w [[buffer(1)]]) { return w.mesh.z; }
 
 // ---------------------------------------------------------------- the light
@@ -346,20 +359,25 @@ kernel void cs_water_mirror(uint3 id [[thread_position_in_grid]], constant Globa
     // At the water line some of it is seen from above and some from below.
     const bool below = ((looks[0].mesh.w >> 8) & 255) && (!(looks[0].mesh.w & NEARLY) || p.d.y > 0 || dot(p.d, float3(-p.slope.x, 1, -p.slope.y)) > 0);
     const float3 seen_n = water_seen_normal(p, below);
-    // From below only what lies past the rim of the window is mirrored, and what is far away is lost in the haze: nobody would see where those rays end.
-    if (below && (-dot(p.d, seen_n) > 0.80 || exp(-least(water_takes(w)) * away) < 0.04)) { out.write(float4(0), id.xy); return; }
+    // From below only what lies past the rim of the window is mirrored, and only as far as a fiftieth of it still comes through the water to the surface and on to the eye.
+    float most = 1e4;
+    if (below) {
+        const InWater in = water_like(w, 0);
+        most = pow(max(3.9 / least(in.takes) - water_way(in, away), 0.0) * pow(in.clear, 0.4), 1 / 1.4);     // the way back from water_way
+        if (-dot(p.d, seen_n) > 0.80 || most < 0.3) { out.write(float4(0), id.xy); return; }
+    }
     // Steep from above it mirrors a fiftieth of the light: the sky will do.
     const float shows = below ? 1.0 : smoothstep(0.64, 0.54, -dot(p.d, seen_n));
     if (shows <= 0) { out.write(float4(0), id.xy); return; }
     float3 d = reflect(p.d, seen_n);
     d.y = below ? min(d.y, -0.01) : max(d.y, 0.01); d = normalize(d);
     float3 o = p.at + float3(0, (0.01 + away * 0.0006) * (below ? -1 : 1), 0);
-    float4 c = struck(g, World { solids, top, nodes, triangles }, lamps, t, base, soft, far, s, o, d);
+    float4 c = struck(g, World { solids, top, nodes, triangles }, lamps, t, base, soft, far, s, o, d, most);
     // Rays know nothing of water. One that ends below it would have met the next wave, which shows the sky.
     bool drowned = o.y + d.y * c.a < rest + 0.12 * w.waves.x - (w.mesh.w & RUNNING ? 0.4 : 0.0);
     if (below) {                                             // what is mirrored down there is seen through the water on the way
-        const float3 takes = water_takes(w);
-        c.rgb *= exp(-takes * (min(c.a, 1e3) + max(-d.y * c.a, 0.0) * 0.6));
+        const InWater in = water_like(w, 0);
+        c.rgb *= water_left(in, min(c.a, 1e3)) * exp(-in.falls * max(-d.y * c.a, 0.0));
         drowned = false;
     }
     out.write(c.a >= 1e4 || drowned ? float4(0) : float4(c.rgb / (1 + max3(c.rgb)), 1) * shows, id.xy);
@@ -381,6 +399,7 @@ struct WaterMaps {
     texture2d_array<float> lift [[texture(12)]];             // how far the sea is moved, and the small waves on pools
     texture2d_array<float> ripple [[texture(13)]];
     texture2d_array<float> runs [[texture(14)]];             // how rivers run
+    texture2d_array<float> steps [[texture(15)]];            // the light between, see cs_water_steps
     sampler clamp [[sampler(0)]];
     sampler wrap [[sampler(6)]];
     sampler compare [[sampler(7)]];
@@ -388,8 +407,8 @@ struct WaterMaps {
     sampler still [[sampler(11)]];
 };
 // The sun's shadow on water, one look: the waves hide its edge anyway.
-static float water_sun(constant Globals &g, constant Shadow *all, depth2d_array<float> t, sampler s, float3 p) {
-    for (uint c = 0; c < g.counts.z; c++) {
+static float water_sun(constant Globals &g, constant Shadow *all, depth2d_array<float> t, sampler s, float3 p, uint from = 0) {
+    for (uint c = from; c < g.counts.z; c++) {
         constant Shadow &m = all[c];
         float3 q = (m.clip * float4(p + g.sun_dir.xyz * m.info.x * 2, 1)).xyz;
         if (max(abs(q.x), abs(q.y)) > 0.985 || q.z > 0.99) continue;
@@ -428,11 +447,11 @@ static float water_caustic(constant Globals &g, constant WaterLook &w, thread co
 }
 static float3 unsqueezed(float3 c) { return c / max(1 - max3(c), 0.002); }
 
-// Draws over what fs_move left, with the same meaning, as waves are not stiff. Light on water changes faster than the water moves, so its past counts for less.
-fragment float4 fs_water_moves(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Settle &k [[buffer(1)]],
-                               depth2d<float> wet [[texture(0)]], texture2d<float> far [[texture(1)]], texture2d<float> since [[texture(2)]]) {
+// Takes the place of fs_move where there is water, as waves are not stiff. Light on water changes faster than the water moves, so its past counts for less.
+fragment float4 fs_water_moves(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Settle &k [[buffer(1)]], constant Move *moves [[buffer(2)]], device const uint *members [[buffer(3)]],
+                               depth2d<float> near [[texture(0)]], texture2d<uint> what [[texture(1)]], depth2d<float> wet [[texture(2)]], texture2d<float> far [[texture(3)]], texture2d<float> since [[texture(4)]]) {
     uint2 at = uint2(i.at.xy);
-    if (far.read(at).r <= 0) discard_fragment();
+    if (far.read(at).r <= 0) return moved(i, g, k, moves, members, near, what);
     float2 ndc = i.at.xy * g.size.zw * float2(2, -2) + float2(-1, 1);
     float4 q = g.unproject * float4(ndc, wet.read(at), 1);
     float4 l = k.last_clip * float4(world_at(g, q.xyz / q.w) - since.read(at).xyz, 1);
@@ -465,58 +484,157 @@ static float water_stands(constant WaterLook &w, thread const WaterMaps &t, floa
     if (basin) high += t.pool.sample(t.still, water_in(w, p), uint(w.pool.x), level(0)).x;
     return w.place.y + high;
 }
-// How much of the sun gets to a place under water: crests gather it into beams, troughs leave it dark, and all of it slants the way the sun does.
-static float water_beam(constant Globals &g, constant WaterLook &w, constant Shadow *shadows, thread const WaterMaps &t, float3 p, float3 to_sun, float rest) {
-    const float deep = max(rest - p.y, 0.0);
-    const float3 top = p + to_sun * (deep / to_sun.y);
-    const float blur = 0.05 + deep * 0.035;
-    float s = 0;
-    for (int k = 1; k < 4; k++) {
-        const float2 uv = water_uv(w, k, top.xz);
-        const float lod = level_of(blur * 256 / w.size[k]);
-        if (lod > 6.5) continue;                              // there it is even
-        // The slope of a wave against its height says where it is round and gathers light; here its height has to do, against how high such waves are.
-        const float usual = sqrt(w.steep[0][k] * 0.5) * w.size[k] / 40 + 1e-4;
-        const float h = (w.mesh.w & BASIN ? t.ripple.sample(t.smooth, uv, k, level(lod)) : t.lift.sample(t.smooth, uv, k, level(lod))).y;
-        s += h / usual * (k == 3 ? 0.6 : 1.0);
+// Crests gather the light into beams, troughs leave dark lanes between them, and all of them slant the way the sun does: so what a beam is like follows from where its light came in.
+// `from`: that place, `fine`: how many of them there are to a metre. 1 on the whole. They move more slowly than the waves would: what one sees is many waves one after the other.
+static float water_beam(constant WaterLook &w, thread const WaterMaps &t, float2 from, float fine) {
+    const float2 a = from * fine, b = float2(0.8 * a.x - 0.6 * a.y, 0.6 * a.x + 0.8 * a.y);
+    const float now = w.waves.w;
+    float m = (wave(a + now * float2(0.21, 0.13)) + wave(b * 0.87 - now * float2(0.11, 0.24) + 5.3)) * 0.7 - 0.7 + (wave(b * 2.3 + now * float2(-0.32, 0.27) + 9.1) - 0.5) * 0.9;
+    if ((w.mesh.w & (BASIN | RUNNING)) == BASIN) {           // and what somebody does in a pool shows in its light
+        const float2 uv = water_in(w, from);
+        m += clamp((t.pool.sample(t.still, uv, uint(w.pool.x), level(1.0)).x - t.pool.sample(t.still, uv, uint(w.pool.x), level(4.0)).x) * 14, -0.4, 0.4);
     }
-    if ((w.mesh.w & (BASIN | RUNNING)) == BASIN) {
-        // Only how much higher it is than the water around: a swell that lifts the whole pool gathers no light.
-        const float2 uv = water_in(w, top.xz);
-        const float lod = level_of(blur / w.pool.z), made = t.pool.sample(t.still, uv, uint(w.pool.x), level(lod)).x - t.pool.sample(t.still, uv, uint(w.pool.x), level(lod + 3)).x;
-        s = s * w.pool.y * 0.6 + clamp(made * 60, -1.6, 1.6);
-    }
-    const float beam = exp(clamp(s * 0.95, -4.0, 2.2) - 0.45);
-    return beam * water_sun(g, shadows, t.sun, t.compare, p);
+    return min(exp(4.0 * m - 0.55), 5.0);
 }
 
-// The world seen from in the water. `away` is how far the surface is, or 0 where the look does not meet it from below.
-static float3 water_within(constant Globals &g, constant WaterLook &w, constant Shadow *shadows, thread const WaterMaps &t, float2 pixel, float4 dry, float4 face, float away, float ground, float3 straight, float3 d, float3 eye) {
+// The light that the water round a lamp catches: a glow of a metre or two, and with a spot the whole cone, which the water swallows at its end. `shows`: how much each lamp is to be seen
+// so, and `masks`: which lamps reach this part of the picture. What a look gathers from a lamp beside it goes by the angle under which the lamp sees that look, so a few places at even angles are enough, without noise.
+static float3 water_glow(constant Globals &g, InWater in, constant float4 *shows, const device Lamp *lamps, const device uint *masks, float2 pixel, float3 eye, float3 d, float path) {
+    float3 sum = 0;
+    if (g.counts.y == 0) return sum;
+    const uint2 tile = min(uint2(saturate(pixel * g.size.zw) * float2(g.tiles.xy)), g.tiles.xy - 1);
+    const float3 pale = mix(in.color, float3(max3(in.color)), 0.6) / max(max3(in.color), 1e-3);
+    for (uint n = 0; n < 2; n++) {
+        uint mask = masks[(g.tiles.z + tile.y * g.tiles.x + tile.x) * 2 + n];
+        while (mask) {
+            const uint of = g.counts.x + ctz(mask) + n * 32;
+            mask &= mask - 1;
+            const float much = of < 72 ? shows[of >> 2][of & 3] : 1;
+            if (much <= 0) continue;
+            const Lamp l = lamps[of];
+            const float3 from = eye - l.place.xyz;
+            const float mid = -dot(from, d), beside = length(from + d * mid), range = min(l.place.w, l.color.w > 1.5 ? 2.5 * in.clear : 2.5);
+            if (beside >= range) continue;
+            const float half_of = sqrt(range * range - beside * beside);
+            float a = max(mid - half_of, 0.0), b = min(mid + half_of, path);
+            if (l.color.w > 1.5) {                           // only where the look is in the cone
+                const float edge = l.dir.w * l.dir.w, x = dot(d, l.dir.xyz), y = dot(from, l.dir.xyz), p = x * x - edge, q = x * y - edge * dot(d, from), r = y * y - edge * dot(from, from), root = q * q - p * r;
+                if (root <= 0 || abs(p) < 1e-6) continue;
+                const float one = (-q - sqrt(root)) / p, two = (-q + sqrt(root)) / p;
+                if (p < 0) { if (y + x * (one + two) * 0.5 <= 0) continue; a = max(a, min(one, two)); b = min(b, max(one, two)); }
+                else if (x > 0) a = max(a, max(one, two));
+                else b = min(b, min(one, two));
+            }
+            if (a >= b) continue;
+            // A lamp has a size: no look goes nearer to its middle than that.
+            const float near = max(beside, 0.06), begins = atan((a - mid) / near), turns = atan((b - mid) / near) - begins;
+            float3 got = 0;
+            for (int k = 0; k < 4; k++) {
+                const float s = mid + near * tan(begins + turns * (float(k) + 0.5) / 4);
+                const float3 to = from + d * s;
+                const float off = length(to), share = saturate(off / range), c = dot(to, l.dir.xyz) / max(off, 1e-3);
+                float there = 1 - share * share;
+                if (l.color.w > 1.5) there *= smoothstep(l.dir.w, l.extra.x, c);
+                got += exp(-in.takes * water_way(in, s) - in.falls * off) * (there * there * (0.5 + 0.5 * water_sent(0.5, dot(d, -to) / max(off, 1e-3))));
+            }
+            sum += l.color.rgb * got * (much * turns / near / 4);
+        }
+    }
+    return sum * pale * (0.09 * in.sends);
+}
+
+// The beams in the water between the eye and what it sees, and the dark lanes behind things. All looks that lie in one line with the sun meet the same beams. So they are looked up at the
+// same eight distances from the line between the eye and the sun, not at the same distances from the eye: then they run together where the sun stands, and need no noise. The dark lanes
+// do, or one would see the outline of the thing again and again. Far down there is neither.
+// All of it is worked out ahead, in one small picture, as it is the same whatever a look ends at. The beams by their angle around that line, BEAMS of them, in the last rows. Above those the
+// dark lanes, for every 4 by 4 pixels: layers 0 and 1 how bright the eight steps are, 2 and 3 how much of that the beams change.
+constant float WATER_STEP[8] = { 0.7, 1.05, 1.575, 2.3625, 3.54375, 5.315625, 7.9734375, 11.96015625 };
+constant uint BEAM_ROWS = 8;
+struct WaterSteps { float2 from, way; float first, rate; };      // `first` times WATER_STEP: how far along the look each place is
+static WaterSteps water_steps(constant Globals &g, constant WaterLook &w, InWater in, float3 eye, float3 d, float3 to_sun) {
+    const float2 aside = (d - to_sun * (d.y / to_sun.y)).xz;
+    const float across = max(length(aside), 1e-3);
+    return { eye.xz + to_sun.xz * (in.deep / to_sun.y), aside / across, 1 / across, -log(water_straight(water_like(w, 1), to_sun)) };
+}
+// Once around, 0 to 4, evenly enough and without the dear functions. And the way back.
+static float round_of(float2 way) { const float2 p = way / (abs(way.x) + abs(way.y)); return p.y >= 0 ? 1 - p.x : 3 + p.x; }
+static float2 round_way(float at) { const float x = at < 2 ? 1 - at : at - 3, y = 1 - abs(x); return normalize(float2(x, at < 2 ? y : -y)); }
+// How bright the water is from `last` to `next`, looked up at so many places. x: the whole, y: how much of that the beams change.
+static float2 water_step(constant Globals &g, constant WaterLook &w, constant Shadow *shadows, depth2d_array<float> sun, sampler compare, WaterSteps q, float s, float3 eye, float3 d, float rest, float last, float next, float at, int looks) {
+    const float under = max(rest - eye.y - d.y * s, 0.0), straight_on = exp(-q.rate * under);
+    if (straight_on <= 0.02) return float2(1, 0);
+    const uint of = min(1u, max(g.counts.z, 1u) - 1);        // small fish throw no lanes: the finest of the shadow pictures is left out
+    float open = 0;
+    for (int n = 0; n < looks; n++) open += water_sun(g, shadows, sun, compare, eye + d * mix(last, next, fract(at + float(n) / float(looks))), of);
+    const float bright = mix(1.0, open / float(looks), sqrt(straight_on));
+    return float2(bright, bright * straight_on * (1 - smoothstep(0.25, 0.90, under / max(w.span.x, 0.1))));
+}
+kernel void cs_water_steps(uint3 id [[thread_position_in_grid]], constant Globals &g [[buffer(0)]], constant WaterLook *looks [[buffer(1)]], constant Shadow *shadows [[buffer(2)]], WaterMaps t,
+                           array<texture2d_array<float, access::write>, 4> out [[texture(16)]]) {
+    const uint wide = out[0].get_width(), first = out[0].get_height() - BEAM_ROWS;
+    const bool beams = id.y >= first;
+    if (id.x >= wide || (!beams && any(id.xy * 4 >= uint2(g.size.xy)))) return;
+    constant WaterLook &w = looks[((looks[0].mesh.w >> 8) & 255) - 1];
+    const float2 pixel = float2(id.xy) * 4 + 2;
+    const float3 eye = g.eye.xyz, d = water_at(g, w, pixel, 0, 1).d;
+    const float rest = water_rest(w, t, eye.xz);
+    const InWater in = water_like(w, max(rest - eye.y, 0.0));
+    const WaterSteps q = water_steps(g, w, in, eye, d, water_sun_way(g));
+    float4 bright[2], change[2];
+    if (beams) {
+        const float2 way = round_way(float((id.y - first) * wide + id.x) * 4 / float(BEAM_ROWS * wide));
+        for (int k = 0; k < 8; k++) bright[k >> 2][k & 3] = water_beam(w, t, q.from + way * WATER_STEP[k], 1.2 + 4 / WATER_STEP[k]) - 1;
+        change[0] = change[1] = 0;
+    } else {
+        const float turn = fract(52.9829189 * fract(dot(float2(id.xy) + 0.5, float2(0.06711056, 0.00583715))) + g.shift.w);
+        float last = 0;
+        for (int k = 0; k < 8; k++) {                        // past the farthest that one sees there is no more to know
+            const float s = q.first * WATER_STEP[k], next = s * 1.22;
+            const float2 here = last < 3 * in.clear ? water_step(g, w, shadows, t.sun, t.compare, q, s, eye, d, rest, last, next, fract(turn + float(k) * 0.618), 4) : float2(1, 0);
+            bright[k >> 2][k & 3] = here.x; change[k >> 2][k & 3] = here.y;
+            last = next;
+        }
+    }
+    for (uint n = 0; n < 2; n++) { out[n].write(bright[n], id.xy, 0); out[n + 2].write(change[n], id.xy, 0); }
+}
+
+// The world seen from in the water. `away` is how far the surface is, or 0 where the look does not meet it from below. How light goes through water is in wet.metal.
+static float3 water_within(constant Globals &g, constant WaterLook &w, constant Shadow *shadows, constant float4 *shows, const device Lamp *lamps, const device uint *masks, thread const WaterMaps &t, float2 pixel, float4 dry, float4 face, float away, float ground, float3 straight, float3 d, float3 eye) {
     const float3 sun_way = g.sun_dir.xyz, open = t.sky.sample(t.clamp, float2(0.5), level(7)).rgb;
     const bool has_sun = g.sun_dir.w > 0 && sun_way.y > 0;
-    const float3 takes = water_takes(w), glow = water_glow(open), sun = has_sun ? g.sun_color.rgb : 0;
-    const float rest = water_rest(w, t, eye.xz), thinnest = least(takes), deep_eye = max(rest - eye.y, 0.0);
-    // Down here the sun stands higher than above.
-    const float3 to_sun = normalize(float3(sun_way.x / 1.333, sqrt(max(1 - (1 - sun_way.y * sun_way.y) / 1.777, 0.05)), sun_way.z / 1.333));
-    const float round = has_sun ? saturate(dot(d, to_sun)) : 0;
+    const float3 sun = has_sun ? g.sun_color.rgb : 0, to_sun = water_sun_way(g);
+    const float rest = water_rest(w, t, eye.xz);
+    const InWater in = water_like(w, max(rest - eye.y, 0.0));
+    const float path = away > 0 ? away : ground < 1 ? distance(straight, eye) : 1e5;
+    // What is left of a thing after this much water. Where nobody would see it, it is not worked out: down in the deep that is most of the picture.
+    const float3 through = water_left(in, path), left = through * smoothstep(0.0005, 0.002, max3(through));
 
-    float path = ground < 1 ? distance(straight, eye) : 1e5;
     float3 seen = 0;
-    if (away > 0) {
-        path = away;
+    if (max3(left) <= 0) {
+    } else if (away > 0) {
         const float3 at = eye + d * away;
         const float2 slope = face.xy;
         float3 n = normalize(float3(slope.x, -1, slope.y));
         if (dot(d, n) > -0.02) n = normalize(n - d * (dot(d, n) + 0.02));
-        const float one = sqrt(face.z * 0.5), in_cos = saturate(-dot(d, n));
-        // Out through the surface: everything above lies in one round window, and past its rim the water mirrors itself.
-        const float3 out = refract(d, n, 1.333);
+        const float3 whole = n;
+        const float one = sqrt(face.z * 0.5);
+        float in_cos = saturate(-dot(d, n));
+        // Out through the surface: everything above lies in one round window, and past its rim the water mirrors itself. Waves too small to be seen, and the water on the way, make the rim soft.
+        const float rim = 0.6613, soft = 0.5 * one + 0.5 * water_soft(w, away) / away + 1e-4, window = saturate(1.02 / (1 + exp((rim - in_cos) / soft * 1.7)) - 0.01);
         float mirrors = 1;
         float3 above = 0;
-        if (dot(out, out) > 0.5) {
+        if (window > 0) {
+            // Of a surface that leans too far those waves are seen that lean less.
+            const float least_cos = rim + 0.3 * min(soft, 0.3) + 1e-3;
+            if (in_cos < least_cos) {
+                const float wide = acos(in_cos), part = acos(least_cos) / wide;
+                n = normalize((sin((1 - part) * wide) * -d + sin(part * wide) * n) / max(sin(wide), 1e-3));
+                in_cos = least_cos;
+            }
+            const float3 out = refract(d, n, 1.333);
             const float out_cos = saturate(-dot(out, n));
             const float a = (1.333 * in_cos - out_cos) / (1.333 * in_cos + out_cos), b = (in_cos - 1.333 * out_cos) / (in_cos + 1.333 * out_cos);
-            mirrors = saturate((a * a + b * b) * 0.5);
+            mirrors = mix(1.0, saturate((a * a + b * b) * 0.5), window);
             const float3 up = normalize(float3(out.x, max(out.y, 0.02), out.z));
             above = t.sky.sample(t.clamp, up_uv(up), level(clamp(log2(one * 256 + 1e-3), 0.0, 6.0))).rgb;
             // What stands over the water, as far as the picture holds it.
@@ -542,42 +660,53 @@ static float3 water_within(constant Globals &g, constant WaterLook &w, constant 
                 above += sun * min(exp(-dot(off, off) / wide) / (M_PI_F * wide), 900.0) * 0.5 * water_sun(g, shadows, t.sun, t.compare, at);
             }
         }
-        float3 down = 0;                                     // what the surface mirrors from below: the ground, or the deep
-        // Where the picture does not hold what is mirrored, the look goes on through hazy water down to the ground.
-        const float3 r = reflect(d, n), fades = takes * 0.6, along = max(takes - fades * min(r.y, 0.0), takes * 0.3);
-        const float3 goes = exp(-along * w.span.x / max(-r.y, 0.03));
-        const float3 deep_light = w.color.rgb * (glow * 0.24 + sun * saturate(sun_way.y) * float3(0.10, 0.12, 0.15) * 0.55) * takes / along * (1 - goes);
-        float4 m = 0;
-        if (w.mesh.w & FOLLOWED) m = t.mirror.sample(t.clamp, clamp(pixel, 1.0, g.size.xy - 1) / (float2(t.mirror.get_width(), t.mirror.get_height()) * 2), level(clamp(one * 6, 0.0, 2.0)));
-        down = mix(deep_light, m.a > 0.01 ? unsqueezed(m.rgb / m.a) + deep_light * 0.5 : deep_light, saturate(m.a));
+        // What the surface mirrors from below: the ground through the water before it, or only the water.
+        const float3 r = reflect(d, whole);
+        const InWater top = water_like(w, 0);
+        const float3 lights = water_sends(g, top, r, 1);
+        float3 down = lights * water_holds(top, r, 1e4);
+        if (w.mesh.w & FOLLOWED) {
+            const float4 m = t.mirror.sample(t.clamp, clamp(pixel, 1.0, g.size.xy - 1) / (float2(t.mirror.get_width(), t.mirror.get_height()) * 2), level(clamp(one * 6, 0.0, 2.0)));
+            if (m.a > 0.01) down = mix(down, unsqueezed(m.rgb / m.a) + lights * water_holds(top, r, w.span.x / max(-r.y, 0.03)), saturate(m.a));
+        }
         const float white = face.w * w.waves.z;              // foam over the head is a bright cloud
         seen = mix(mix(above, down, mirrors), w.color.rgb * 0.4 + (open * 0.35 + sun * 0.12), saturate(white) * 0.7);
-    } else if (ground < 1) {
+    } else {
         const float deep = max(rest - straight.y, 0.0);
         seen = unsqueezed(dry.rgb);
-        if (deep > 0 && has_sun) {
-            const float share = saturate(luma(sun) * sun_way.y / max(luma(sun) * sun_way.y + luma(open), 1e-3)) * smoothstep(0.0, 0.12, deep) * exp(-deep * thinnest * 0.6);
-            if (share > 0.01) seen *= mix(1.0, water_caustic(g, w, t, straight.xz, deep, path * 2 * g.unproject[1][1] * g.size.w), share);
+        if (deep > 0 && has_sun && max3(left) > 0.03) {
+            const float share = saturate(luma(sun) * sun_way.y / max(luma(sun) * sun_way.y + luma(open), 1e-3)) * smoothstep(0.0, 0.12, deep) * water_straight(water_like(w, deep), to_sun) * smoothstep(0.03, 0.08, max3(left));
+            if (share > 0.01) seen *= mix(1.0, water_caustic(g, w, t, straight.xz, deep, path * 2 * g.unproject[1][1] * g.size.w + water_soft(w, path)), share);
         }
-        seen *= exp(-takes * deep * 0.7);
+        if (g.wet[0].w <= 0) seen *= exp(-in.falls * deep);  // otherwise the light knows, see water_day
     }
-    // The water between: it takes some light away, and sends some of what comes from above on to the eye, less the deeper it is.
-    const float3 falls = takes * 0.6, by = max(takes - falls * d.y, takes * 0.3), left = exp(-takes * path);
-    const float3 through = exp(-falls * deep_eye) * takes * (1 - exp(-by * min(path, 1e4))) / by;
+    // The light between, step by step, see cs_water_steps. The dark lanes in the step that this look ends in are looked up here: so the light stops exactly at the edges of things.
     float beams = 1;
-    if (has_sun) {
-        const float reach = min(path, min(4 / thinnest, 40.0)), turn = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))) + g.shift.w);
-        float sum = 0, all = 0;
-        for (int k = 0; k < 9; k++) {
-            const float x = (float(k) + turn) / 9, s = reach * x * mix(x, 1.0, 0.35), weight = exp(-thinnest * s) * (0.35 + 1.3 * x);
-            const float3 p = eye + d * s;
-            sum += weight * water_beam(g, w, shadows, t, p, to_sun, rest); all += weight;
+    const WaterSteps q = water_steps(g, w, in, eye, d, to_sun);
+    const float far = min(path, 3 * in.clear);
+    if (has_sun && exp(-q.rate * max(in.deep - far * max(d.y, 0.0), 0.0)) > 0.03) {
+        const float fades = 1.6 / in.clear, whole = 1 - exp(-fades * far);
+        const uint wide = t.steps.get_width(), first = t.steps.get_height() - BEAM_ROWS, all = BEAM_ROWS * wide;
+        const float2 uv = clamp(pixel, 2.0, ceil(g.size.xy / 4) * 4 - 2) / (float2(wide, first + BEAM_ROWS) * 4);
+        const float around = round_of(q.way) * float(all) / 4;
+        const uint a = min(uint(around), all - 1), b = (a + 1) % all;
+        const uint2 at_a = uint2(a % wide, first + a / wide), at_b = uint2(b % wide, first + b / wide);
+        float4 bright[2];
+        for (uint n = 0; n < 2; n++) bright[n] = mix(t.steps.read(at_a, n), t.steps.read(at_b, n), fract(around));
+        const float4 beam[2] = { bright[0], bright[1] };
+        for (uint n = 0; n < 2; n++) bright[n] = t.steps.sample(t.clamp, uv, n, level(0)) + t.steps.sample(t.clamp, uv, n + 2, level(0)) * beam[n];
+        const float turn = fract(52.9829189 * fract(dot(pixel, float2(0.06711056, 0.00583715))) + g.shift.w);
+        float sum = 0, before = 0, last = 0;
+        for (int k = 0; k < 8 && before < whole; k++) {
+            const float s = q.first * WATER_STEP[k], next = s * 1.22, after = min(1 - exp(-fades * min(next, far)), whole);
+            float here = bright[k >> 2][k & 3];
+            if (next > far) { const float2 own = water_step(g, w, shadows, t.sun, t.compare, q, min(s, far), eye, d, rest, last, far, fract(turn + float(k) * 0.618), 2); here = own.x + own.y * beam[k >> 2][k & 3]; }
+            sum += (after - before) * here;
+            before = after; last = next;
         }
-        beams = sum / max(all, 1e-4);
+        beams = (sum + whole - before) / max(whole, 1e-4);
     }
-    const float ahead = 0.40 + 3.0 * pow(round, 8.0) + 0.5 * round;     // water sends light mostly on, so the side of the sun is brightest
-    const float3 body = w.color.rgb * (glow * 0.24 + sun * saturate(sun_way.y) * float3(0.10, 0.12, 0.15) * ahead * beams);
-    return seen * left + body * through;
+    return seen * left + water_sends(g, in, d, beams) * water_holds(in, d, path) + water_glow(g, in, shows, lamps, masks, pixel, eye, d, path);
 }
 
 // What the waves have washed over a moment ago is still wet: darker, and at a flat angle it shines. How high they come changes along the shore, and slowly with time.
@@ -630,7 +759,8 @@ static WaterFoam water_foam(constant WaterLook &w, thread const WaterMaps &t, fl
     return o;
 }
 
-fragment float4 fs_water(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant WaterLook *looks [[buffer(1)]], constant Shadow *shadows [[buffer(2)]], WaterMaps t) {
+fragment float4 fs_water(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant WaterLook *looks [[buffer(1)]], constant float4 *shows [[buffer(2)]],
+                         constant Shadow *shadows [[buffer(3)]], const device Lamp *lamps [[buffer(4)]], const device uint *masks [[buffer(5)]], WaterMaps t) {
     uint2 at = uint2(i.at.xy);
     float4 dry = t.scene.read(at);
     float away = t.far.read(at).r;
@@ -642,7 +772,7 @@ fragment float4 fs_water(Full i [[stage_in]], constant Globals &g [[buffer(0)]],
         if (looks[0].mesh.w & NEARLY) { const float3 glass = eye + d * GLASS; over = glass.y - water_stands(own, t, glass.xz); }
         if (over < 0) {
             const float3 straight = world_at(g, seen_from(g, int2(at), ground));
-            float3 light = water_within(g, own, shadows, t, i.at.xy, dry, t.face.read(at), away, ground, straight, d, eye);
+            float3 light = water_within(g, own, shadows, shows, lamps, masks, t, i.at.xy, dry, t.face.read(at), away, ground, straight, d, eye);
             // Where the water touches the glass it climbs a little, and that rim is dark.
             if (looks[0].mesh.w & NEARLY) light *= smoothstep(0.0, 0.006, -over) * 0.75 + 0.25;
             light = min(max(light, 0), 500);
@@ -803,7 +933,11 @@ fragment float4 fs_water(Full i [[stage_in]], constant Globals &g [[buffer(0)]],
         float wide = p.lost + 6e-5, likely = exp(-dot(off, off) / wide) / (M_PI_F * wide);
         float up = max(v.y, 0.0) + dot(p.slope, normalize(p.d.xz + 1e-6)) * length(v.xz), shown = 0.5 * (up + sqrt(up * up + 0.636 * one * one)) + 1e-3;
         float f = 0.02 + 0.98 * pow(1 - saturate(dot(v, h)), 5.0), h2 = h.y * h.y;
-        light += sun * min(M_PI_F * f * likely / (4 * shown * h2 * h2), 400.0);
+        // Near the eye every spark stands alone and is as bright as it likes. Farther away many of them share a pixel, and as bright as they are together they would be one white patch:
+        // there they are held back, the brightest most, so that one still sees the waves in the path of the sun.
+        const float gleam = M_PI_F * f * likely / (4 * shown * h2 * h2), covers = p.far * 2 * g.unproject[1][1] * g.size.w / max(abs(p.d.y), 0.06);
+        const float holds = exp2(mix(3.0, -4.0, smoothstep(-4.6, 0.6, log2(covers))));
+        light += sun * min(gleam / pow(1 + gleam / holds, 0.61), 400.0);
     }
 
     // ---- foam: on crests, and where the water ends

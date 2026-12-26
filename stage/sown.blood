@@ -23,7 +23,7 @@ struct Seedling {
 }
 
 /// Where its forms come from.
-enum Growing { Grass, Plant { p: core.Plant }, Model }
+enum Growing { Grass, Meadow, Plant { p: core.Plant }, Model }
 
 /// Everybody of one Scatter that stands on the same kind of model.
 pub struct Row {
@@ -109,7 +109,14 @@ fn Models.sow(mut m: Models, s: Scene) needs { std.sys.Host } {
 /// Keeps those members that can stand where chance put them. Answers what the first of them stands on.
 fn Sown.settle(mut x: Sown, k: core.Scatter, land: Land, seedlings: Map<str, Seedling>) -> u32 {
     let on: u32 = NONE
-    let names = names_in(k.model)
+    // Each model once, and which of them a member gets.
+    let names: Vec<str> = []
+    let picks: Vec<u64> = []
+    for w in names_in(k.model) {
+        let n = names.find_index { x => x == w } ?? names.len()
+        if n == names.len() { names.push(w.clone()) }
+        picks.push(n)
+    }
     let rows: Vec<Row> = []
     for name in names {
         let old = x.rows.find_index { r => r.model == name }
@@ -124,9 +131,9 @@ fn Sown.settle(mut x: Sown, k: core.Scatter, land: Land, seedlings: Map<str, See
     let stony: Vec<bool> = []
     for name in names {
         let look: (f32, f32, f32, bool, bool) = (0.0, 0.0, 0.0, false, false)
-        if seedlings.get_view(name) is .Some(q) { look = (q.foot, q.root, if q.of is .Model { 0.0 - q.box.min.y } else { 0.0 }, leans(q.of), q.of is .Grass) }
+        if seedlings.get_view(name) is .Some(q) { look = (q.foot, q.root, if q.of is .Model { 0.0 - q.box.min.y } else { 0.0 }, leans(q.of), q.of is .Grass || q.of is .Meadow) }
         looks.push(look)
-        stony.push(if seedlings.get_view(name) is .Some(q) { match q.of { .Plant(p) => p.kind == .Rock, .Grass | .Model => false } } else { false })
+        stony.push(if seedlings.get_view(name) is .Some(q) { match q.of { .Plant(p) => p.kind == .Rock || p.kind == .MossRock, _ => false } } else { false })
     }
     let seed = seed_of(k.seed)
     let steep = if k.steep >= 89.0 { 1.0e9 } else { std.f32.tan(std.num.clamp(k.steep, 0.0, 89.0) * TURN) }
@@ -150,7 +157,7 @@ fn Sown.settle(mut x: Sown, k: core.Scatter, land: Land, seedlings: Map<str, See
             if g.y < k.low + edge || (topped && g.y > k.high - edge) { continue }
         }
         if !land.free(px, pz, g, clear) { continue }
-        let n = (draw_of(own, 15).to_u64() * names.len()) >> 24
+        let n = picks[(draw_of(own, 15).to_u64() * picks.len()) >> 24]
         if land.drowned(px, pz, g.y, stony[n]) { continue }
         let (foot, root, up, lean, grass) = looks[n]
         // A field of grass does not end in a line either: towards the outside there are fewer tufts, and lower ones.
@@ -190,7 +197,7 @@ fn share_of(own: u32, k: u32) -> f32 { draw_of(own, k).to_f32() / 16777216.0 }
 
 /// Low things follow the ground, trees grow straight up.
 fn leans(g: Growing) -> bool {
-    match g { .Grass => true, .Model => false, .Plant(p) => p.kind == .Fern || p.kind == .Flower || p.kind == .Rock || p.kind == .Litter || p.kind == .Moss || p.kind == .Log }
+    match g { .Grass | .Meadow => true, .Model => false, .Plant(p) => p.kind == .Fern || p.kind == .Flower || p.kind == .Poppy || p.kind == .Rock || p.kind == .MossRock || p.kind == .Litter || p.kind == .Moss || p.kind == .Log || p.kind == .Herb || p.kind == .Brush || p.kind == .Sticks }
 }
 
 /// The plant that a name such as `oak 1` means.
@@ -201,7 +208,8 @@ fn plant_named(name: str) -> Option<core.Plant> {
     .Some(core.Plant { kind, seed: (std.num.parse_u32(words[1]) ?? 1).to_f32() })
 }
 
-/// The models of a mixture. Of plants there are several of each kind, with numbers behind the word.
+/// The models of a mixture. Of plants there are several of each kind, with numbers behind the word. A word is there as often as the others, so that
+/// each gets its share.
 fn names_in(words: str) -> Vec<str> {
     let list: Vec<str> = []
     for w in std.text.split(words, " ") { if w.len() > 0 { list.push(w.clone()) } }
@@ -237,6 +245,7 @@ fn Models.bring(mut m: Models, name: str) needs { std.sys.Host } {
 
 fn Models.seedling(mut m: Models, name: str) -> Seedling needs { std.sys.Host } {
     if name == "grass" { return seedling_of(asset.grass(), .Grass, .None, .None) }
+    if name == "meadow" { return seedling_of(asset.meadow(), .Meadow, .None, .None) }
     if asset.shape(name) is .Some(model) { return seedling_of(model, .Model, .None, .None) }
     let stamp = stamp_of(m.root, name)
     try { seedling_of(asset.load(m.root, name)?, .Model, stamp, .None) } catch {
@@ -318,7 +327,7 @@ fn Models.send_sown(mut m: Models, mut r: render.Renderer) needs { render.Native
     for i in 0..q.len() {
         let id = if q[i].waiting is .Some(model) {
             let id = r.put(model)?
-            match q[i].of { .Grass => r.crowd(id, model, asset.grass_forms(), room)?, _ => r.crowd_model(id, model, room)? }
+            match q[i].of { .Grass => r.crowd(id, model, asset.grass_forms(), room)?, .Meadow => r.crowd(id, model, asset.meadow_forms(), room)?, _ => r.crowd_model(id, model, room)? }
             id
         } else { continue }
         q[i].id = id
@@ -340,7 +349,7 @@ fn Models.show_sown(m: Models, s: Scene, id: str, k: core.Scatter, at: math.Vec3
     for row in x.rows {
         if row.members.len() == 0 || row.planted.n == 0 { continue }
         let .Some(q) = m.seedlings.get_view(row.model) else { continue }
-        let c = if q.problem is .Some { PINK } else { match q.of { .Plant(p) => grow.tint(p.kind, color), .Grass => times(color, s.greener(x.soil)), .Model => color } }
+        let c = if q.problem is .Some { PINK } else { match q.of { .Plant(p) => grow.tint(p.kind, color), .Grass | .Meadow => times(color, s.greener(x.soil)), .Model => color } }
         f.many.push(render.Many {
             model: q.id, planted: row.planted, place: at, scale: std.num.max(k.scale, 0.0), differs: k.differs, color: c, other: c
             wind: k.wind, player: who, tall, seed: seed_of(k.seed), time: seconds, tag

@@ -72,7 +72,7 @@ static float rough_at(constant Globals &g, texture2d<float> ways, texture2d<floa
 // both sides of its leaves alike. `through`: the colour of sunlight that comes out on the other side. `deep`: 0 outside, 1 in the middle of the crown.
 static Thing leaf(uint item, float3 n, float3 crown, float3 color, float3 through, float rough, float deep) {
     return { float4(fold(normalize(n + crown)), fold(n)), float4(sqrt(saturate(color)), rough),
-        min(item + 1, 0xfffffu) | LEAF << 20 | uint(saturate(1 - 0.75 * deep) * 63 + 0.5) << 26, float4(through * (1 - 0.5 * deep), 1) };
+        min(item + 1, 0xfffffu) | IN_CROWN << 20 | uint(saturate(1 - 0.75 * deep) * 63 + 0.5) << 26, float4(through * (1 - 0.5 * deep), 1) };
 }
 static float3 leaf_light(float3 color) { return color * float3(1.3, 1.15, 0.45); }    // green takes out what is not yellow
 
@@ -110,7 +110,7 @@ static Thing thing(Surface i, bool front, bool cut, bool plain, constant Globals
     } else if (i.params.w > 1 && metal < 32 && max3(own) <= 0) {
         metal = CLOTH;
         own = base * (i.params.w - 1);
-    } else if (metal >= CLOTH) metal = 63;
+    } else if (metal >= IN_CROWN) metal = 63;
     return { float4(fold(fine), fold(n)), float4(sqrt(saturate(base)), rough),
         min(i.item + 1, 0xfffffu) | metal << 20 | open << 26, float4(min(own, 500.0), 1) };
 }
@@ -198,9 +198,24 @@ static float soft5(depth2d_array<float> t, uint layer, sampler s, float2 uv, flo
     return sum / 144;
 }
 
-// How much of the sun a place sees. First a few looks around find out whether something stands in the way and how far off it is; only where some say
-// yes and some no, at the edge, it is measured closer: with a narrow filter where the thing is near, over the width that the sun gives where it is far.
-// `size`: half the width of the sun at a distance of one. `edge_width`: half the width of the edge here in metres, or 0. `texel`: of the picture that was used.
+// A place in one of the sun's pictures. False where that picture does not reach, or not `far` metres around it.
+struct Sunned { float3 q, dx, dy; float texel, deep, edge; uint layer; };
+static bool sun_picture(constant Shadow &m, float3 p, float3 n, float3 to, float3 x, float3 y, float2 lean, float slope, float far, thread Sunned &v) {
+    v.texel = m.info.x; v.deep = m.info.z; v.layer = uint(m.info.y);
+    v.q = (m.clip * float4(p + n * v.texel * (0.5 + 1.1 * slope) + to * v.texel * 0.7, 1)).xyz;
+    v.edge = 1 - max(abs(v.q.x), abs(v.q.y));
+    if (v.edge < 0.012 + far / (1024 * v.texel) || v.q.z > 0.99) return false;
+    v.dx = (m.clip * float4(x + to * lean.x, 0)).xyz; v.dy = (m.clip * float4(y + to * lean.y, 0)).xyz;
+    return true;
+}
+
+// How far away the things that stand in the sun's way may be for their soft edge: as far as they throw one that is seen as such.
+constant float SUN_FAR = 130;
+
+// How much of the sun a place sees. The sun is a disc, so what covers a part of it makes a half shade, the wider the farther away it is. First a few looks find out what
+// stands in the way and how far off: some close by, and some as far to the side as the edge of a high house still counts, in a coarser picture. Only where some say yes and
+// some no, it is measured: with a narrow filter where the thing is near, over the width that the sun gives where it is far.
+// `size`: half the width of the sun at a distance of one. `edge_width`: half the width of the edge here in metres, or 0. `fine`: a texel of the picture that was used.
 template <uint LOOKS, uint TAPS, bool MORE> static float sun_seen(constant Globals &g, constant Shadow *all, depth2d_array<float> t, sampler s, float3 p, float3 n, float size, float turn,
                       thread float &edge_width, thread float &fine) {
     float3 to = g.sun_dir.xyz, x, y;
@@ -210,47 +225,55 @@ template <uint LOOKS, uint TAPS, bool MORE> static float sun_seen(constant Globa
     across(to, x, y);
     // How the surface runs away from the light, for the points around p.
     float2 lean = clamp(-float2(dot(n, x), dot(n, y)) / max(nl, 0.08), -8.0, 8.0);
-    float slope = sqrt(saturate(1 - nl * nl)), light = 1, left = 1, pixel = 1.0 / t.get_width();
+    const float slope = sqrt(saturate(1 - nl * nl)), pixel = 1.0 / t.get_width(), wide_most = min(size * SUN_FAR, 4.0), lean_room = 0.25 + 0.7 * min(length(lean), 3.0);
+    const float2 close_turned = disc_turned(LOOKS, turn), far_turned = disc_turned(LOOKS - 1, fract(turn * 7 + 0.37));
+    float light = 1, left = 1;
     for (uint c = 0; c < g.counts.z; c++) {
-        constant Shadow &m = all[c];
-        float texel = m.info.x, deep = m.info.z;
-        float3 q = (m.clip * float4(p + n * texel * (0.5 + 1.1 * slope) + to * texel * 0.7, 1)).xyz;
-        float edge = 1 - max(abs(q.x), abs(q.y));
-        if (edge < 0.012 || q.z > 0.99) continue;
-        float here = saturate((edge - 0.012) / 0.12);
-        fine = max(fine, texel);
-        uint layer = uint(m.info.y);
-        float3 dx = float3((m.clip * float4(x + to * lean.x, 0)).xyz), dy = float3((m.clip * float4(y + to * lean.y, 0)).xyz);
-        float most = clamp(size * 25, 1.5 * texel, 32 * texel), sum = 0, hits = 0, room = (0.25 + 0.7 * min(length(lean), 3.0)) * texel / deep;
-        const float2 turned = disc_turned(LOOKS, turn);
-        LOOP for (uint k = 0; k < LOOKS; k++) {              // denser in the middle, so that thin things are not missed
-            float2 o = on_disc(k, turned);
-            o *= length(o) * most;
-            float3 a = q + dx * o.x + dy * o.y;
-            float4 z = t.gather(EXACT, float2(a.x, -a.y) * 0.5 + 0.5, layer), hit = float4(z < a.z - room);
-            sum += dot(hit, a.z - z); hits += dot(hit, float4(1));
+        Sunned v;
+        if (!sun_picture(all[c], p, n, to, x, y, lean, slope, 0, v)) continue;
+        const float here = saturate((v.edge - 0.012) / 0.12);
+        fine = max(fine, v.texel);
+        // Something counts when it is far enough away to cover a part of the sun from where it was found: so what stands close does not get a wide edge.
+        const float beside = max(2.5 * v.texel, wide_most * 0.14);
+        float sum = 0, hits = 0, dark = 0, room = lean_room * v.texel / v.deep;
+        LOOP for (uint k = 0; k < LOOKS; k++) {              // close by, denser in the middle, so that thin things are not missed
+            float2 o = on_disc(k, close_turned);
+            o *= length(o) * beside;
+            const float3 a = v.q + v.dx * o.x + v.dy * o.y;
+            const float4 z = t.gather(EXACT, clamp(float2(a.x, -a.y) * 0.5 + 0.5, pixel, 1 - pixel), v.layer), h = (a.z - z) * v.deep, hit = float4(z < a.z - room), good = hit * float4(h * size > length(o) - 2.5 * v.texel);
+            sum += dot(good, h); hits += dot(good, float4(1)); dark += dot(hit, float4(1));
         }
-        float open = hits < 4 * LOOKS;
+        // And farther to the side, out of the first picture that is coarse enough.
+        Sunned w = v, u;
+        for (uint e = c + 1; e < g.counts.z && w.texel * 14 < wide_most; e++) { if (!sun_picture(all[e], p, n, to, x, y, lean, slope, wide_most, u)) break; w = u; }
+        room = lean_room * w.texel / w.deep;
+        LOOP for (uint k = 0; k < LOOKS - 1; k++) {
+            float2 o = on_disc(k, far_turned);
+            const float r = mix(beside, wide_most, length(o) * length(o));
+            o *= r / length(o);
+            const float3 a = w.q + w.dx * o.x + w.dy * o.y;
+            const float4 z = t.gather(EXACT, clamp(float2(a.x, -a.y) * 0.5 + 0.5, pixel, 1 - pixel), w.layer), h = (a.z - z) * w.deep, hit = float4(z < a.z - room), good = hit * float4(h * size > r - w.texel);
+            sum += dot(good, h); hits += dot(good, float4(1)); dark += dot(hit, float4(1));
+        }
+        float open = dark < 4 * (2 * LOOKS - 1);
         if (hits > 0 && open > 0) {
-            float wide = min(sum / hits * deep * size, most);
-            if (wide < 2 * texel) {
-                float3 right = float3(m.clip[0].x, m.clip[1].x, m.clip[2].x), top = float3(m.clip[0].y, m.clip[1].y, m.clip[2].y);
+            const float wide = min(sum / hits * size, wide_most);
+            if (wide < 2.5 * v.texel) {
+                float3 right = float3(all[c].clip[0].x, all[c].clip[1].x, all[c].clip[2].x), top = float3(all[c].clip[0].y, all[c].clip[1].y, all[c].clip[2].y);
                 float r2 = 1 / dot(right, right);            // how far the picture reaches, squared
-                float2 tilt = clamp(float2(dot(n, right), -dot(n, top)) * r2 / max(nl, 0.08), -8 * sqrt(r2), 8 * sqrt(r2)) * 2 / deep;
-                open = soft5(t, layer, s, float2(q.x, -q.y) * 0.5 + 0.5, q.z, tilt);
-                edge_width = max(edge_width, texel);
+                float2 tilt = clamp(float2(dot(n, right), -dot(n, top)) * r2 / max(nl, 0.08), -8 * sqrt(r2), 8 * sqrt(r2)) * 2 / v.deep;
+                open = soft5(t, v.layer, s, float2(v.q.x, -v.q.y) * 0.5 + 0.5, v.q.z, tilt);
+                edge_width = max(edge_width, v.texel);
             } else {
-                const uint taps = MORE ? min(TAPS + uint(wide / texel * 0.5), TAPS * 2) : TAPS;
+                w = v;                                       // the picture whose texels suit the width
+                for (uint e = c + 1; e < g.counts.z && w.texel * 12 < wide; e++) { if (!sun_picture(all[e], p, n, to, x, y, lean, slope, wide, u)) break; w = u; }
+                const uint taps = MORE ? TAPS * 3 / 2 : TAPS;
                 const float2 spun = disc_turned(taps, turn) * wide;
                 open = 0;
-                if (MORE) for (uint k = 0; k < taps; k++) {
-                    float2 o = on_disc(k, spun);
-                    float3 a = q + dx * o.x + dy * o.y;
-                    open += t.sample_compare(s, clamp(float2(a.x, -a.y) * 0.5 + 0.5, 1.5 * pixel, 1 - 1.5 * pixel), layer, a.z, level(0));
-                } else LOOP for (uint k = 0; k < TAPS; k++) {
-                    float2 o = on_disc(k, spun);
-                    float3 a = q + dx * o.x + dy * o.y;
-                    open += t.sample_compare(s, clamp(float2(a.x, -a.y) * 0.5 + 0.5, 1.5 * pixel, 1 - 1.5 * pixel), layer, a.z, level(0));
+                LOOP for (uint k = 0; k < taps; k++) {
+                    const float2 o = on_disc(k, spun);
+                    const float3 a = w.q + w.dx * o.x + w.dy * o.y;
+                    open += t.sample_compare(s, clamp(float2(a.x, -a.y) * 0.5 + 0.5, 1.5 * pixel, 1 - 1.5 * pixel), w.layer, a.z, level(0));
                 }
                 open /= taps;
                 edge_width = max(edge_width, wide);
@@ -276,6 +299,37 @@ static float cloth_sun(constant Globals &g, constant Shadow *all, depth2d_array<
     return others * mix(0.3, 1.0, min(folds / others, 1.0));
 }
 
+// The same for a leaf of a tree and a blade in a field. The others around it do not take the light away, they dim it, the more of them the less is left: so a crown
+// gets darker towards its inside, and grass towards the ground, without a line where that begins. `behind`: metres of leaves that the light has come through.
+// Most of it is gone soon, but what goes from leaf to leaf gets far in.
+static float4 through_crown(float4 behind) { return (1 - 0.22 * saturate(behind * 20)) * (0.5 * exp(behind * -1.2) + 0.38 * exp(behind * -0.24) + 0.12 * exp(behind * -0.06)); }
+static float4 through_field(float4 behind) { return 0.7 * exp(behind * -5) + 0.3 * exp(behind * -1.1); }
+constant float FIELD_FAR = 2.5;                              // what stands farther off than this throws its shadow on a field as everywhere
+template <uint LOOKS, bool FIELD> static float leaves_sun(constant Globals &g, constant Shadow *all, depth2d_array<float> t, float3 p, float turn) {
+    float3 to = g.sun_dir.xyz, x, y;
+    across(to, x, y);
+    const float pixel = 1.0 / t.get_width();
+    const float2 turned = disc_turned(LOOKS, turn);
+    float light = 1, left = 1;
+    for (uint c = 0; c < g.counts.z; c++) {
+        Sunned v;
+        if (!sun_picture(all[c], p, to, to, x, y, float2(0), 0, 0, v)) continue;
+        const float here = saturate((v.edge - 0.012) / 0.12), wide = (FIELD ? 0.03 : 0.10) + 1.5 * v.texel;
+        float sum = 0;
+        LOOP for (uint k = 0; k < LOOKS; k++) {
+            const float2 o = on_disc(k, turned) * wide;
+            const float3 a = v.q + v.dx * o.x + v.dy * o.y;
+            const float4 behind = max((a.z - t.gather(EXACT, clamp(float2(a.x, -a.y) * 0.5 + 0.5, pixel, 1 - pixel), v.layer)) * v.deep - 0.5 * v.texel, 0.0);
+            // What counts in a field is how deep under its tips a place lies: at a low sun the way of the light is long, and yet the tips glow.
+            sum += dot(FIELD ? select(through_field(behind * min(1.3 * to.y, 1.0)), float4(1), behind > FIELD_FAR + 2 * v.texel) : through_crown(behind), float4(0.25));
+        }
+        light -= left * here * (1 - sum / LOOKS);
+        left *= 1 - here;
+        if (left < 0.01) break;
+    }
+    return light;
+}
+
 // The shadow of the sun. y: how wide the soft edge is here, in sixteenths of 16 pixels. The quick way looks at every second pixel, like the black fields of a
 // chessboard and in the next picture the white ones, packed together to half the width.
 static bool sun_given(constant Globals &g, int2 p) { return g.share.y == 0 || ((p.x + p.y + int(g.share.y)) & 1) == 0; }
@@ -285,16 +339,21 @@ template <bool QUICK> static float2 sun_on(int2 p, constant Globals &g, constant
     float z = t.read(uint2(p));
     if (z >= 1) return float2(1, 0);
     float3 seen = seen_from(g, p, z), n = unfold(ways.read(uint2(p)).zw);
-    // Of a leaf that the sun shines on from behind, the other side counts.
     const uint kind = what.read(uint2(p)).r >> 20 & 63;
     const float px = 2 * g.unproject[1][1] * g.size.w * (g.eye.w > 0 ? max(-seen.z, 1e-3) : 1);
-    if (kind == CLOTH) { float wide = 0, light = cloth_sun(g, shadows, sun, s, world_at(g, seen), n, lamps[0].extra.w, pattern(g, p), wide); return float2(light, saturate(wide / px / 16)); }
-    bool behind = dot(n, g.sun_dir.xyz) < 0 && kind == LEAF;
-    if (behind) n = -n;
     float3 at = world_at(g, seen);
+    const float size = lamps[0].extra.w + water_day(g, at).wide;       // deep in water its light comes from all around, and edges fade away
+    if (kind == CLOTH) { float wide = 0, light = cloth_sun(g, shadows, sun, s, at, n, size, pattern(g, p), wide); return float2(light, saturate(wide / px / 16)); }
+    if (kind == IN_CROWN) return float2(leaves_sun<QUICK ? 4 : 6, false>(g, shadows, sun, at, pattern(g, p)), 0);
+    if (kind == LEAF) {
+        const float3 to = g.sun_dir.xyz;
+        float wide = 0, fine, others = sun_seen<QUICK ? 5 : 8, QUICK ? 8 : 12, !QUICK>(g, shadows, sun, s, at + to * FIELD_FAR, to, size, pattern(g, p), wide, fine);
+        if (others > 0) others *= leaves_sun<QUICK ? 4 : 6, true>(g, shadows, sun, at, pattern(g, p));
+        return float2(others, saturate(wide / px / 16));
+    }
     // A pixel off the surface, which nobody sees: heavy things are coarser the smaller they are in the picture, and in the shadow picture they may be coarser again.
-    float turn = pattern(g, p), wide, texel, light = sun_seen<QUICK ? 5 : 8, QUICK ? 8 : 12, !QUICK>(g, shadows, sun, s, at + n * px, n, lamps[0].extra.w, turn, wide, texel);
-    if (light > 0 && !behind) {
+    float turn = pattern(g, p), wide, texel, light = sun_seen<QUICK ? 5 : 8, QUICK ? 8 : 12, !QUICK>(g, shadows, sun, s, at + n * px, n, size, turn, wide, texel);
+    if (light > 0) {
         float free = touch<QUICK ? 6 : 10>(g, t, 1, int2(0), at, n, g.sun_dir.xyz, clamp(12 * texel, 0.06, 0.4), turn);
         if (free < 1) { light *= free; wide = max(wide, 3 * px); }
     }
@@ -313,11 +372,13 @@ fragment float2 fs_sun_quick(Full i [[stage_in]], constant Globals &g [[buffer(0
 static float sun_at(constant Globals &g, depth2d<float> near, texture2d<float> sunny, int2 p, float3 seen, float3 flat_n) {
     if (g.counts.z == 0) return 1;
     const float2 own = sunny.read(uint2(p)).xy;
-    const float wide = own.y * 16;
+    const int2 last = int2(g.size.xy) - 1;
+    float wide = own.y * 16;
+    // Inside a wide edge some pixels find nothing in the way, or nothing else. Those beside them know better.
+    if (wide < 2.5) for (int k = 0; k < 4; k++) wide = max(wide, sunny.read(uint2(clamp(p + int2(k < 2 ? k * 2 - 1 : 0, k < 2 ? 0 : k * 2 - 5), int2(0), last))).y * 16);
     if (wide < 2.5) return own.x;
     const float3 n = (g.view * float4(flat_n, 0)).xyz;
     const float slack = 0.004 * abs(seen.z) + 0.004, narrow = 2 / (wide * wide);
-    const int2 last = int2(g.size.xy) - 1;
     float total = 0, sum = 0;
     for (int y = -2; y < 2; y++) for (int x = -2; x < 2; x++) {
         const int2 q = clamp(p + int2(x, y), int2(0), last);
@@ -457,10 +518,10 @@ constant float SMOOTH = 0.2;                                 // smoother than th
 struct NoSky { float3 seen(constant Globals &, float3) const thread { return 0; } };
 struct SkySeen { texture2d<float> map; float3 seen(constant Globals &g, float3 d) const thread { return sky_seen(g, map, d, 0.01, false); } };
 
-// What a reflection shows. It is lit like the scene itself; where that place is in the picture, its colour is taken from there. w: how far away, or -1.
+// What a reflection shows. It is lit like the scene itself; where that place is in the picture, its colour is taken from there. w: how far away, or -1. `most`: as far as it matters.
 template <typename P, typename S> static float4 struck(constant Globals &g, World w, thread const P &pictures, thread const S &sky, const device Lamp *lamps, depth2d<float> t, texture2d<float> base,
-                     texture2d<float> soft, texture2d<float> far, sampler s, float3 o, float3 d) {
-    Found f = follow(w, o, d, 1e4, false, true);
+                     texture2d<float> soft, texture2d<float> far, sampler s, float3 o, float3 d, float most = 1e4) {
+    Found f = follow(w, o, d, most, false, true);
     if (f.solid == 0xffffffff) return float4(min(sky.seen(g, d), 60.0), 1e4);
     const device Solid &h = w.solids[f.solid];
     const device TreeTriangle &q = w.triangles[f.triangle];
@@ -478,12 +539,12 @@ template <typename P, typename S> static float4 struck(constant Globals &g, Worl
     }
     ProbeMaps m = { soft, soft, far, s };
     Arriving more = probe_light(g, m, place, hn, hn, hn, false);
-    float3 light = color * (lamps_shown(g, w, pictures, lamps, place, hn, 0.003 + f.t * 2e-4) + more.soft.rgb * more.soft.a) + unpack_glow(q.glow) + own * h.glow;
+    float3 light = color * (lamps_shown(g, w, pictures, lamps, place, hn, 0.003 + f.t * 2e-4) + more.soft.rgb * more.soft.a) + (unpack_glow(q.glow) + own * h.glow) * glow_by(g);
     light = mix(light, haze_color(g, d), fogged(g, f.t));
     return float4(min(light, 60.0), f.t);
 }
-static float4 struck(constant Globals &g, World w, const device Lamp *lamps, depth2d<float> t, texture2d<float> base, texture2d<float> soft, texture2d<float> far, sampler s, float3 o, float3 d) {
-    return struck(g, w, NoPictures {}, NoSky {}, lamps, t, base, soft, far, s, o, d);
+static float4 struck(constant Globals &g, World w, const device Lamp *lamps, depth2d<float> t, texture2d<float> base, texture2d<float> soft, texture2d<float> far, sampler s, float3 o, float3 d, float most = 1e4) {
+    return struck(g, w, NoPictures {}, NoSky {}, lamps, t, base, soft, far, s, o, d, most);
 }
 static float4 reflected(constant Globals &g, World w, thread const Pictures &pictures, texture2d<float> sky, const device Lamp *lamps, depth2d<float> t, texture2d<float> ways, texture2d<float> base,
                         texture2d<float> soft, texture2d<float> far, sampler s, int2 p, float z) {
@@ -506,7 +567,7 @@ kernel void cs_tiles(uint3 id [[thread_position_in_grid]], uint3 tile [[threadgr
     const float2 uv = (float2(id.xy) * 2 + 1) / float2(base.get_width(), base.get_height());
     const float4 rough = base.gather(EXACT, uv, int2(0), component::w);                 // 0 where nothing is
     const uint4 kind = what.gather(EXACT, uv, int2(0), component::x) >> 20 & 63;
-    const bool4 leaf = kind == LEAF || kind == CLOTH, seen = rough > 0 && !leaf;
+    const bool4 leaf = kind == LEAF || kind == CLOTH || kind == IN_CROWN, seen = rough > 0 && !leaf;
     const uint own = (any(seen && rough <= SMOOTH) ? 1 : 0) | (any(seen && rough <= DULL) ? 2 : 0);     // what is smooth can be made rougher by its relief
     if (own) atomic_fetch_or_explicit(&kinds, own, memory_order_relaxed);
     threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -516,7 +577,7 @@ kernel void cs_tiles(uint3 id [[thread_position_in_grid]], uint3 tile [[threadgr
     if (all & 1) atomic_store_explicit(out + 8 + atomic_fetch_add_explicit(out, 4, memory_order_relaxed) / 4, at, memory_order_relaxed);
     if (all & 2) atomic_store_explicit(out + 8 + many + atomic_fetch_add_explicit(out + 4, 1, memory_order_relaxed), at, memory_order_relaxed);
 }
-static bool is_leaf(texture2d<uint> what, int2 p) { const uint k = what.read(uint2(p)).r >> 20 & 63; return k == LEAF || k == CLOTH; }
+static bool is_leaf(texture2d<uint> what, int2 p) { const uint k = what.read(uint2(p)).r >> 20 & 63; return k == LEAF || k == CLOTH || k == IN_CROWN; }
 static int2 tile_at(const device uint *tiles, uint k) { return int2(tiles[8 + k] & 0xffff, tiles[8 + k] >> 16); }
 static uint tiles_behind(constant Globals &g) { return (uint(g.size.x) + TILE - 1) / TILE * ((uint(g.size.y) + TILE - 1) / TILE); }
 

@@ -95,9 +95,10 @@ fn Looks.bends(l: Looks, shader: str) -> bool {
 }
 
 /// Takes in what the things of scene `doc` need. Reads files that are new here.
-fn Looks.read(mut l: Looks, s: Scene) needs { std.sys.Host } {
+fn Looks.read(mut l: Looks, s: Scene, effects: EffectFiles) needs { std.sys.Host } {
     l.turn += 1
     l.want_all(s.doc, s.things)
+    for (shader, settings, who) in effects.shaders() { l.want(s.doc, shader, settings, who) }
     for k in s.kits { l.want_all(s.doc, k.things) }
     // What this scene needed before and does not any more.
     let turn = l.turn
@@ -108,6 +109,7 @@ fn Coat.forget(mut c: Coat, doc: str) { if c.docs.find_index({ d => d == doc }) 
 
 fn Looks.want_all(mut l: Looks, doc: str, things: Vec<Thing>) needs { std.sys.Host } {
     for t in things {
+        if t.parts.particles is .Some(k) { if k.shader.len() > 0 { l.want(doc, k.shader, k.settings, t.name) } }
         let .Some(m) = t.parts.mesh else { continue }
         if m.material.len() > 0 {
             if !l.cover_at.contains(m.material) {
@@ -157,9 +159,9 @@ fn read_paint(root: str, name: str) -> Paint needs { std.sys.Host } {
     let p = Paint { name: name.clone(), stamp: stamp_of(root, name), at: Map.new() }
     try {
         if !shade.is_name(name) { fail core.Refused.one(name, "is not a shader file", "They are in the folder shaders and end with .shader, such as shaders/lava.shader") }
-        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => match shade.ready(name) {
+        let text = pack.read_text("${root}/${name}") catch { _ => match shade.ready(name) {
             .Some(t) => t
-            .None => { let all = files_in(root, "shaders", ".shader"); all.append_move(shade.ready_names()); fail core.Refused.one(name, "there is no such file", core.suggest(name, all)) }
+            .None => { if doc.not_here(root, name) is .Some(p) { fail core.Refused { problems: [p] } }; let all = files_in(root, "shaders", ".shader"); all.append_move(shade.ready_names()); fail core.Refused.one(name, "there is no such file", core.suggest(name, all)) }
         } }
         p.shader = .Some(shade.read(name, text)?)
     } catch { core.Refused { problems } => { p.problems = problems } }
@@ -170,7 +172,7 @@ fn read_cover(root: str, name: str) -> Cover needs { std.sys.Host } {
     let c = Cover { name: name.clone(), stamp: stamp_of(root, name), of: shade.Material {} }
     try {
         if !shade.is_material(name) { fail core.Refused.one(name, "is not a material file", "They are in the folder materials and end with .material.json, such as materials/gold.material.json") }
-        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such file", core.suggest(name, files_in(root, "materials", ".material.json"))) }
+        let text = pack.read_text("${root}/${name}") catch { _ => { if doc.not_here(root, name) is .Some(p) { fail core.Refused { problems: [p] } }; fail core.Refused.one(name, "there is no such file", core.suggest(name, files_in(root, "materials", ".material.json"))) } }
         c.of = shade.read_material(name, text)?
         c.color = linear(c.of.color)
     } catch { core.Refused { problems } => { c.problems = problems } }
@@ -203,8 +205,12 @@ pub fn surface_problems(root: str) -> (Vec<core.Problem>, u64) needs { std.sys.H
 /// The files of a folder of the project, such as `shaders/lava.shader`.
 pub fn files_in(root: str, folder: str, ending: str) -> Vec<str> needs { std.sys.Host } {
     let out: Vec<str> = []
-    for e in std.sys.Fs.list("${root}/${folder}") catch { _ => return out } { if e.name.ends_with(ending) { out.push("${folder}/${e.name}") } }
-    out.sort()
+    for dir in doc.folders(root, folder) {
+        let mine: Vec<str> = []
+        for n in pack.names(root, dir) { if n.ends_with(ending) { mine.push("${dir}/${n}") } }
+        mine.sort()
+        out.append_move(mine)
+    }
     out
 }
 
@@ -313,7 +319,7 @@ fn Looks.problems(l: Looks) -> Vec<core.Problem> {
         let .Some(s) = p.shader else { continue }
         for c in p.coats {
             if c.docs.len() == 0 { continue }
-            let at = if c.who.starts_with("materials/") { c.who.clone() } else { "${c.who}: Mesh.settings" }
+            let at = if shade.is_material(c.who) { c.who.clone() } else { "${c.who}: Mesh.settings" }
             for q in s.check(std.json.Value.parse(c.settings) ?? .Null, at) { out.push(q.clone()) }
         }
     }

@@ -7,12 +7,12 @@ namespace render
 
 /// What it is, which says how it moves its wings, fins or legs, and how it behaves with others.
 @derive(Copy, Eq, Show)
-pub enum FlockKind { Thing, Starling, Fish, Bat, Butterfly, Bee, Goose }
+pub enum FlockKind { Thing, Starling, Fish, Bat, Butterfly, Bee, Goose, Crane }
 
 /// The kinds by the names that a Swarm uses for its model.
-pub fn flock_names() -> Vec<str> { ["starling", "fish", "bat", "butterfly", "bee", "goose"] }
+pub fn flock_names() -> Vec<str> { ["starling", "fish", "bat", "butterfly", "bee", "goose", "crane"] }
 pub fn flock_kind(name: str) -> Option<FlockKind> {
-    match name { "starling" => .Some(.Starling), "fish" => .Some(.Fish), "bat" => .Some(.Bat), "butterfly" => .Some(.Butterfly), "bee" => .Some(.Bee), "goose" => .Some(.Goose), _ => .None }
+    match name { "starling" => .Some(.Starling), "fish" => .Some(.Fish), "bat" => .Some(.Bat), "butterfly" => .Some(.Butterfly), "bee" => .Some(.Bee), "goose" => .Some(.Goose), "crane" => .Some(.Crane), _ => .None }
 }
 
 /// For `Many.flock`. The numbers are 1 as usual for the kind, 2 is twice as strong, 0 is not at all.
@@ -133,6 +133,9 @@ priv fn FlockKind.numbers(k: FlockKind) -> FlockNumbers {
             slowest: 0.2, fastest: 1.8, bond: 0.05, moves: 2.0, beat: 43.0, far: 0.75, glides: 0.0 }
         .Goose => FlockNumbers { space: 2.0, turn: 0.12, roll: 2.0, flat: 3.0, level: 0.6, own: 0.05, passes: 0.25, lasts: 1.2, rests: 4.0, swerves: 0.25, starts: 0.0,
             slowest: 0.75, fastest: 1.3, lines: true, moves: 0.0, beat: 3.4, far: 0.5, glides: 0.12 }
+        // A loose line, with slow beats and long glides, each in its own time.
+        .Crane => FlockNumbers { space: 2.6, turn: 0.1, roll: 1.8, flat: 3.0, level: 0.6, own: 0.11, passes: 0.3, lasts: 1.5, rests: 4.0, swerves: 0.25, starts: 0.0,
+            slowest: 0.75, fastest: 1.25, lines: true, moves: 0.0, beat: 1.55, far: 0.6, glides: 0.42 }
     }
 }
 
@@ -194,7 +197,8 @@ fn Plan.flock(mut p: Plan, x: Many, c: Crowd) {
 // ---- what they look like: birds one metre from wing to wing, fish one metre from nose to tail, looking along -z
 
 /// Puts the pieces of a creature together, a form after another.
-priv struct Maker { out: asset.Forms = asset.Forms {}, first: u32 = 0 }
+/// `top` and `end` are where the next body or sheet begins and ends in the picture, from the beak to the tail or from the shoulder to the tip.
+priv struct Maker { out: asset.Forms = asset.Forms {}, first: u32 = 0, top: f32 = 0.0, end: f32 = 1.0 }
 
 priv fn Maker.point(mut m: Maker, p: math.Vec3, n: math.Vec3, u: f32, v: f32) -> u32 {
     let side = if n.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y.cross(n).normalize_or_zero() }
@@ -222,7 +226,7 @@ priv fn Maker.body(mut m: Maker, rings: Vec<[f32; 4]>, sides: u32) {
             let (x, y) = (turn.sin(), turn.cos())
             let slope = -((b[2] - a[2]) * x * x + (b[3] - a[3]) * y * y) / long
             let n = math.Vec3.new(x / q[2].max(1.0e-3), y / q[3].max(1.0e-3), 0.0).normalize_or_zero().add(math.Vec3.Z.scale(slope)).normalize_or_zero()
-            let _ = m.point(math.Vec3.new(q[2] * x, q[1] + q[3] * y, q[0]), n, 0.01 + 0.48 * (1.0 - y) * 0.5, (q[0] - rings[0][0]) / (rings[last][0] - rings[0][0]))
+            let _ = m.point(math.Vec3.new(q[2] * x, q[1] + q[3] * y, q[0]), n, 0.01 + 0.48 * (1.0 - y) * 0.5, m.top + (m.end - m.top) * (q[0] - rings[0][0]) / (rings[last][0] - rings[0][0]))
         }
     }
     for r in 0..last.to_u32() {
@@ -241,7 +245,7 @@ priv fn Maker.sheet(mut m: Maker, steps: Vec<(math.Vec3, math.Vec3, f32)>, up: m
     let n = steps.len()
     for k in 0..n {
         let (front, back, high) = steps[k]
-        let v = k.to_f32() / (n - 1).to_f32()
+        let v = m.top + (m.end - m.top) * k.to_f32() / (n - 1).to_f32()
         let along = steps[if k + 1 < n { k + 1 } else { k }].0.sub(steps[if k > 0 { k - 1 } else { 0u64 }].0)
         let across = back.sub(front)
         let bent = across.cross(along).normalize_or_zero()
@@ -433,9 +437,59 @@ priv fn goose() -> asset.Forms {
     m.out
 }
 
+/// A thin neck stretched forward, long legs behind, and broad wings that end in five fingers.
+priv fn crane() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.37, 0.004, 0.0015, 0.0015], [-0.335, 0.008, 0.004, 0.0045], [-0.306, 0.012, 0.0075, 0.009], [-0.288, 0.0145, 0.0125, 0.0155], [-0.268, 0.0135, 0.012, 0.014], [-0.245, 0.009, 0.0082, 0.0095], [-0.19, 0.0, 0.0075, 0.0085], [-0.14, -0.005, 0.0095, 0.0115],
+        [-0.105, -0.005, 0.018, 0.022], [-0.07, -0.003, 0.031, 0.034], [-0.015, -0.003, 0.041, 0.041], [0.045, 0.0, 0.037, 0.035], [0.1, 0.005, 0.023, 0.02], [0.145, 0.009, 0.006, 0.005]]
+    let legs: Vec<[f32; 4]> = [[0.08, -0.022, 0.012, 0.009], [0.15, -0.017, 0.0065, 0.0042], [0.255, -0.013, 0.0048, 0.0028], [0.268, -0.013, 0.007, 0.0045], [0.282, -0.013, 0.0048, 0.0028], [0.385, -0.01, 0.0042, 0.0024], [0.4, -0.01, 0.0085, 0.003], [0.442, -0.012, 0.002, 0.0015]]
+    let steps: Vec<[f32; 3]> = [[0.026, -0.066, 0.062], [0.07, -0.08, 0.07], [0.12, -0.092, 0.066], [0.17, -0.1, 0.06], [0.215, -0.104, 0.052], [0.262, -0.1, 0.046], [0.305, -0.09, 0.04], [0.345, -0.076, 0.03]]
+    // A finger: where it leaves the hand and where it ends, both across and along.
+    let fingers: [[f32; 4]; 5] = [[0.318, -0.072, 0.488, -0.05], [0.322, -0.055, 0.5, -0.008], [0.318, -0.03, 0.488, 0.034], [0.306, -0.006, 0.458, 0.066], [0.288, 0.016, 0.418, 0.086]]
+    for (sides, every, wings, middle, error) in [(12u32, 1u64, 1u64, true, 0.0f32), (6, 2, 2, true, 0.008), (4, 4, 4, false, 0.022), (3, 7, 7, false, 0.05)] {
+        m.top = 0.0
+        m.end = 0.9
+        m.body(fewer(rings, every, 10), sides)
+        m.top = 0.92
+        m.end = 1.0
+        m.body(fewer(legs, every, 3), if sides > 6 { 6 } else { 3 })
+        for side in [-1.0f32, 1.0] {
+            m.top = 0.0
+            m.end = 0.7
+            m.sheet(wing(side, shorter(steps, wings), 0.045), math.Vec3.Y, middle)
+            m.top = 0.72
+            m.end = 1.0
+            if every > 3 {
+                // From far away all fingers are one.
+                m.sheet([(math.Vec3.new(0.335 * side, 0.012, -0.08), math.Vec3.new(0.31 * side, 0.004, 0.034), 0.0f32), (math.Vec3.new(0.49 * side, 0.012, -0.036), math.Vec3.new(0.44 * side, 0.004, 0.07), 0.0f32)].to_vec(), math.Vec3.Y, false)
+            } else {
+                for q in fingers {
+                    let shape: Vec<(math.Vec3, math.Vec3, f32)> = []
+                    for (t, wide) in if every == 1 { [(0.0f32, 0.0135f32), (0.35, 0.015), (0.7, 0.0125), (0.9, 0.008), (1.0, 0.002)].to_vec() } else { [(0.0f32, 0.0145f32), (0.6, 0.0135), (1.0, 0.003)].to_vec() } {
+                        // Bent up towards the tip, and a little backwards.
+                        let (x, z, y) = (q[0] + (q[2] - q[0]) * t, q[1] + (q[3] - q[1]) * t * (0.7 + 0.3 * t), 0.009 + 0.018 * t * t)
+                        shape.push((math.Vec3.new(x * side, y, z - wide), math.Vec3.new(x * side, y - 0.003, z + wide), 0.0))
+                    }
+                    m.sheet(shape, math.Vec3.Y, false)
+                }
+            }
+        }
+        m.top = 0.0
+        m.end = 0.6
+        let fan: Vec<(math.Vec3, math.Vec3, f32)> = []
+        for k in if middle { [-1.0f32, 0.0, 1.0] } else { [-1.0f32, 1.0, 1.0] } { fan.push((math.Vec3.new(k * 0.017, 0.01, 0.075), math.Vec3.new(k * 0.036, 0.006, 0.19 - k * k * 0.014), 0.0)) }
+        m.sheet(fan, math.Vec3.Y, false)
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.045, 0.16, 0.026]
+    m.out.color = [0.72, 0.72, 0.7]
+    m.out
+}
+
 /// All forms of a creature, for `Renderer.crowd`. A `.Thing` has none of its own.
 pub fn FlockKind.forms(k: FlockKind) -> asset.Forms {
-    match k { .Thing => asset.Forms {}, .Starling => starling(), .Fish => fish(), .Bat => bat(), .Butterfly => butterfly(), .Bee => bee(), .Goose => goose() }
+    match k { .Thing => asset.Forms {}, .Starling => starling(), .Fish => fish(), .Bat => bat(), .Butterfly => butterfly(), .Bee => bee(), .Goose => goose(), .Crane => crane() }
 }
 
 /// The creature itself, for `Renderer.put`.
@@ -478,7 +532,7 @@ priv fn FlockKind.painted(k: FlockKind) -> asset.Picture {
 /// Linear colours.
 priv fn FlockKind.paint(k: FlockKind, body: bool, u: f32, v: f32) -> [f32; 3] {
     match k {
-        .Fish => scales(body, u, v), .Bat => skin(body, u, v), .Butterfly => dust(body, u, v), .Bee => fur(body, u, v), .Goose => plumes(body, u, v)
+        .Fish => scales(body, u, v), .Bat => skin(body, u, v), .Butterfly => dust(body, u, v), .Bee => fur(body, u, v), .Goose => plumes(body, u, v), .Crane => snow(body, u, v)
         _ => feathers(body, u, v)
     }
 }
@@ -519,6 +573,19 @@ priv fn plumes(body: bool, u: f32, v: f32) -> [f32; 3] {
     if v > 0.84 { return if v > 0.95 && u < 0.5 { [0.03, 0.026, 0.024] } else { [0.78, 0.76, 0.72] } }
     let belly = std.f32.clamp((u - 0.42) / 0.25, 0.0, 1.0)
     [(0.14 + 0.36 * belly) * bar, (0.105 + 0.33 * belly) * bar, (0.075 + 0.28 * belly) * bar]
+}
+
+/// White, with a red brow, a dark beak and legs, and black fingers. Lines between the feathers are a little darker.
+priv fn snow(body: bool, u: f32, v: f32) -> [f32; 3] {
+    if !body {
+        if v > 0.7 { return if u < 0.1 || u > 0.9 { [0.05, 0.05, 0.052] } else { [0.022, 0.022, 0.024] } }
+        let line = if u > 0.45 && ((v * 26.0).fract() - 0.5).abs() > 0.42 { 0.74f32 } else { 1.0 }
+        return [0.9 * line, 0.89 * line, 0.86 * line]
+    }
+    if v > 0.91 { return [0.045, 0.03, 0.028] }
+    if v < 0.112 { return [0.2, 0.17, 0.1] }
+    if v < 0.165 && u < 0.36 { return if u > 0.3 { [0.02, 0.018, 0.018] } else { [0.62, 0.035, 0.02] } }
+    [0.9, 0.89, 0.87]
 }
 
 /// A dark blue back, silver sides with a row of spots, a white belly, and an eye.

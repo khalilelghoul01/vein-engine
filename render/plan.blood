@@ -30,8 +30,11 @@ priv struct Held {
     half: math.Vec3
     /// Only for heavy models. The mesh is then a coarse stand-in with the see-through parts.
     fine: Option<Fine>
-    /// For usual models with many triangles, from fine to coarse.
+    /// For usual models with many triangles, from fine to coarse. `ticket`: under this number they come, see `Renderer.take_forms`, and `parts` is how many
+    /// parts the model has.
     forms: Vec<Form>
+    ticket: u32 = 0
+    parts: u64 = 0
     /// Only when swarms use it.
     crowd: Option<Crowd> = .None
     /// It wears a picture: its triangles belong to another model, see dress.blood.
@@ -512,7 +515,7 @@ fn Plan.make(mut p: Plan, f: Frame, models: Vec<Option<Held>>, planted: Vec<Opti
     let l = Lens.of(f)
     p.sort(f, models)
     // Some of them are models and make swarms.
-    p.dusts(f)
+    p.dusts(f, models)
     p.swarms(f, models, planted)
     p.look(f, models, l, h)
     p.handles(f, models)
@@ -525,6 +528,15 @@ fn Plan.make(mut p: Plan, f: Frame, models: Vec<Option<Held>>, planted: Vec<Opti
     p.cast_flats(f)
     p.ranges.push((p.views.len() / 6).to_u32())
     p.write_globals(f, l, w, h, lights)
+}
+
+/// How many lux 1.0 stands for. When nobody says it, the sky does: an overcast day has a brightness of 0.3, dusk 0.06, a night with a moon 0.02.
+priv fn Frame.lux(f: Frame) -> f32 {
+    if f.unit.is_finite() && f.unit > 0.0 { return f.unit }
+    let a = f.around
+    let light = (0.21 * (a.top[0] + a.horizon[0]) + 0.72 * (a.top[1] + a.horizon[1]) + 0.07 * (a.top[2] + a.horizon[2])) * 0.5 * a.strength.max(0.0)
+    let x = std.num.clamp((light - 0.06) / 0.19, 0.0, 1.0)
+    30.0 * std.f32.pow(1000.0, x * x * (3.0 - 2.0 * x))
 }
 
 priv fn Plan.write_globals(mut p: Plan, f: Frame, l: Lens, w: u32, h: u32, lights: Lights) {
@@ -540,10 +552,10 @@ priv fn Plan.write_globals(mut p: Plan, f: Frame, l: Lens, w: u32, h: u32, light
         w.to_f32(), h.to_f32(), 1.0 / w.to_f32(), 1.0 / h.to_f32(),
         a.top[0] * s, a.top[1] * s, a.top[2] * s, if a.picture.n > 0 { s } else { std.num.clamp(a.clouds, 0.0, 1.0) },
         a.horizon[0] * s, a.horizon[1] * s, a.horizon[2] * s, a.fog.max(0.0),
-        a.ground[0] * s, a.ground[1] * s, a.ground[2] * s, 1.0,
+        a.ground[0] * s, a.ground[1] * s, a.ground[2] * s, f.lux(),
         star.way.x, star.way.y, star.way.z, if lights.suns > 0 || a.star is .Some(_) { 1.0 } else { 0.0 },
         star.color[0], star.color[1], star.color[2], if a.turn.is_finite() { a.turn } else { 0.0 },
         std.f32.from_bits(lights.suns), std.f32.from_bits(lights.others), std.f32.from_bits(lights.cascades), std.f32.from_bits(a.picture.n),
-        std.f32.from_bits(ACROSS), std.f32.from_bits(DOWN), std.f32.from_bits(BINS), 0.0,
+        std.f32.from_bits(ACROSS), std.f32.from_bits(DOWN), std.f32.from_bits(BINS), if f.glow.is_finite() && f.glow > 0.0 { f.glow } else { 1.0 },
     ])
 }

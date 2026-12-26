@@ -126,6 +126,32 @@ fn ball(times: u32) -> Ball {
 /// Forms of a rock, each with a quarter of the triangles of the one before.
 const ROCKS: u32 = 5
 
+/// How each point lies to the light: the way of all triangles around it.
+fn looks_of(at: Vec<math.Vec3>, list: Vec<u32>) -> Vec<math.Vec3> {
+    let look: Vec<math.Vec3> = Vec.filled(at.len(), math.Vec3.ZERO)
+    if at.len() == 0 { return look }
+    for i in 0..list.len() / 3 {
+        let (a, b, c) = (list[i * 3].to_u64(), list[i * 3 + 1].to_u64(), list[i * 3 + 2].to_u64())
+        let q = at[b].sub(at[a]).cross(at[c].sub(at[a]))
+        look[a] = look[a].add(q)
+        look[b] = look[b].add(q)
+        look[c] = look[c].add(q)
+    }
+    look
+}
+
+/// How thick the moss is at every point, in metres. It grows where rain stays, so above, and less than nothing is bare stone.
+fn Stone.coat(s: Stone, at: Vec<math.Vec3>, look: Vec<math.Vec3>) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(at.len())
+    let most = s.size.min(1.1) * 0.075
+    for k in 0..at.len() {
+        let q = at[k].sub(s.middle).scale(1.0 / s.size)
+        let wet = step(0.22, 0.86, unit(look[k], math.Vec3.Y).y + (s.noise.solid(q.scale(3.4).add(math.Vec3.ONE.scale(9.0))) - 0.5) * 1.1)
+        out.push(most * (wet * (0.70 + 0.75 * s.noise.solid(q.scale(9.0))) - 0.22))
+    }
+    out
+}
+
 fn rock(p: core.Plant) -> Cloth {
     let s = stone_of(p)
     let fine = ball(ROCKS - 1)
@@ -133,17 +159,12 @@ fn rock(p: core.Plant) -> Cloth {
     let at: Vec<math.Vec3> = Vec.with_capacity(n)
     for d in fine.at { at.push(s.at(d)) }
     // How the finest form lies to the light. The coarser ones keep that, so nobody sees them take over.
-    let look: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
     let all = fine.levels[(ROCKS - 1).to_u64()].clone()
-    let i: u64 = 0
-    while i < all.len() {
-        let (a, b, c) = (all[i].to_u64(), all[i + 1].to_u64(), all[i + 2].to_u64())
-        let q = at[b].sub(at[a]).cross(at[c].sub(at[a]))
-        look[a] = look[a].add(q)
-        look[b] = look[b].add(q)
-        look[c] = look[c].add(q)
-        i += 3
-    }
+    let look = looks_of(at, all)
+    let coat = if p.kind == .MossRock { s.coat(at, look) } else { [] }
+    let top: Vec<math.Vec3> = []
+    for k in 0..coat.len() { top.push(at[k].add(unit(look[k], math.Vec3.Y).scale(coat[k]))) }
+    let soft = looks_of(top, all)
     let out = Cloth {}
     let tile = (0.9 * std.f32.sqrt(s.size)).max(0.3)
     // A point is there once for every face that it borders on.
@@ -168,6 +189,21 @@ fn rock(p: core.Plant) -> Cloth {
                 out.wood.push(have)
             }
             i += 3
+        }
+        // The moss is a skin of its own that comes out of the stone where it is thicker than nothing, so its edge is as irregular as it is.
+        if coat.len() > 0 {
+            let of: Vec<u32> = Vec.filled(n, NONE)
+            for i in 0..list.len() / 3 {
+                let t = [list[i * 3].to_u64(), list[i * 3 + 1].to_u64(), list[i * 3 + 2].to_u64()]
+                if coat[t[0]] <= 0.0 && coat[t[1]] <= 0.0 && coat[t[2]] <= 0.0 { continue }
+                for k in t {
+                    if of[k] == NONE {
+                        of[k] = out.next()
+                        out.corner(top[k], unit(soft[k], math.Vec3.Y), top[k].x / 0.30, top[k].z / 0.30, math.Vec3.X, 0.0, 0.0)
+                    }
+                    out.leaf.push(of[k])
+                }
+            }
         }
         // How far the points that this form leaves out are from its triangles.
         let flat: Vec<math.Vec3> = at.clone()

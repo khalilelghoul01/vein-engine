@@ -48,10 +48,21 @@ pub fn import(root: str, file: str, name: str, replace: bool) -> Imported needs 
     describe(model, got, bytes.len())
 }
 
-/// The model files in `assets/`, by name. Linked folders are left out.
-pub fn list(root: str) -> Vec<Listed> needs { std.sys.Host } fails { core.Refused } {
+/// The model files in `assets/` and in the plugins, by name. Linked folders are left out.
+pub fn list(root: str) -> Vec<Listed> needs { std.sys.Host } fails { core.Refused } { files_in_assets(root, false)? }
+
+/// The sound files, in the same way.
+pub fn sounds(root: str) -> Vec<Listed> needs { std.sys.Host } fails { core.Refused } { files_in_assets(root, true)? }
+
+/// Whether it is a file that a Sound can play.
+pub fn is_sound(path: str) -> bool {
+    let p = std.text.lower(path)
+    p.ends_with(".wav") || p.ends_with(".mp3") || p.ends_with(".m4a") || p.ends_with(".aif") || p.ends_with(".aiff")
+}
+
+priv fn files_in_assets(root: str, sounds: bool) -> Vec<Listed> needs { std.sys.Host } fails { core.Refused } {
     let out: Vec<Listed> = []
-    let dirs: Vec<str> = ["assets"]
+    let dirs = doc.folders(root, "assets")
     while dirs.try_pop() is .Some(dir) {
         let entries = try { std.sys.Fs.list("${root}/${dir}")? } catch {
             std.sys.IoError { kind, .. } => { if kind is .NotFound { continue }; fail wrong(dir, "cannot be read: ${kind.message()}") }
@@ -60,7 +71,7 @@ pub fn list(root: str) -> Vec<Listed> needs { std.sys.Host } fails { core.Refuse
             let path = "${dir}/${e.name}"
             if e.name.starts_with(".") { continue }
             if e.kind is .Dir { dirs.push(path); continue }
-            if !is_model(path) { continue }
+            if !(if sounds { is_sound(path) } else { is_model(path) }) { continue }
             let .Ok(st) = try std.sys.Fs.stat("${root}/${path}") else { continue }
             if st.kind is .File { out.push(Listed { model: path, bytes: st.len, changed: st.modified.ns / 1_000_000 }) }
         }
@@ -73,12 +84,13 @@ priv fn is_model(path: str) -> bool { let p = std.text.lower(path); p.ends_with(
 
 /// The file behind a `Mesh.model`. It has to be in the project, also after following links.
 priv fn find_model(root: str, model: str) -> str needs { std.sys.Host } fails { core.Refused } {
-    if !model.starts_with("assets/") || !is_model(model) || std.text.split(model, "/").contains("..") {
+    if !core.in_folder(model, "assets/") || !is_model(model) || std.text.split(model, "/").contains("..") {
         fail core.Refused.one(model, "is not a model of this project", "Use cube, sphere, plane, cylinder, person, or a .glb or .gltf file in assets/")
     }
     let base = std.sys.Fs.resolve(root) catch { std.sys.IoError { kind, .. } => fail wrong(root, "cannot be read: ${kind.message()}") }
     let real = std.sys.Fs.resolve("${root}/${model}") catch {
         std.sys.IoError { kind, .. } => {
+            if doc.not_here(root, model) is .Some(p) { fail core.Refused { problems: [p] } }
             if kind is .NotFound { fail core.Refused.one(model, "is not there", "Bring the file in with: engine import FILE") }
             fail wrong(model, "cannot be read: ${kind.message()}")
         }

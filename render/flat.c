@@ -35,6 +35,8 @@ static const char FLAT_SHADERS[] = {
     ,
 #embed "sky.metal"
     ,
+#embed "wet.metal"
+    ,
 #embed "trace.metal"
     ,
 #embed "soft.metal"
@@ -259,11 +261,11 @@ static bool flat_send(Frame *f, bool past) {
     memcpy(at, t->is, a);
     if (b) memcpy(at + a, t->was, b);
     SDL_UnmapGPUTransferBuffer(g->device, t->send);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(f->c);
+    SDL_GPUCopyPass *p = render_sends(f->c);
     if (!p) return fail("flat pictures");
     SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, 0 }, &(SDL_GPUBufferRegion){ t->list, 0, a }, true);
     if (b) SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, a }, &(SDL_GPUBufferRegion){ t->before, 0, b }, true);
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     return true;
 }
 
@@ -375,7 +377,7 @@ static bool flat_moves(Frame *f, const Settle *k, uint32_t iw, uint32_t ih) {
     SDL_BindGPUGraphicsPipeline(r, t->move);
     SDL_BindGPUVertexStorageBuffers(r, 0, (SDL_GPUBuffer *[2]){ t->list, t->before }, 2);
     SDL_BindGPUFragmentStorageBuffers(r, 0, &t->list, 1);
-    SDL_BindGPUFragmentSamplers(r, PICTURES, &(SDL_GPUTextureSamplerBinding){ g->o->t.near[g->o->t.now], g->clamp }, 1);
+    SDL_BindGPUFragmentSamplers(r, PICTURES, &(SDL_GPUTextureSamplerBinding){ in_front(g), g->clamp }, 1);
     flat_draws(g, r, 0, t->seen);
     SDL_EndGPURenderPass(r);
     return true;

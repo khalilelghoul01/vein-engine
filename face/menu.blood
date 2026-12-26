@@ -1,0 +1,242 @@
+/// The menu of a finished game while it stands still: going on, what the player can set, and leaving. It belongs to the program that plays and not to
+/// one game, so it is the same in all of them. Only words, as large as there is room: the one that is meant is bright, the others wait.
+///
+///     menu.page("Wolf Wood", rows)              another page. The first row that can be used is meant
+///     for t in menu.pass(dt, hands) { .. }      what the hands did, by the number of the row
+///     menu.rows[3] = ..                         the row shows what came of it
+///     menu.list(w, h)                           what is to be drawn
+namespace face
+
+pub enum Row {
+    /// Is pressed.
+    Go { word: str }
+    /// One of a few, which all stand there.
+    One { word: str, of: Vec<str>, at: u64 }
+    /// From 0 to 1, and how that is said.
+    Much { word: str, at: f32, shown: str }
+    /// A key of the keyboard, and what is printed on it.
+    Key { word: str, key: str }
+    /// Only to be read.
+    Tell { word: str, text: str }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Turned { Press { row: u64 }, Choose { row: u64, at: u64 }, Move { row: u64, to: f32 } }
+
+pub struct Menu {
+    pub title: str = ""
+    pub rows: Vec<Row> = []
+    /// This row waits for the key that is pressed next. Whoever runs the menu finds out which.
+    pub waits: Option<u64> = .None
+    /// The picture behind it is to be seen, because the row is about that.
+    pub clear: bool = false
+    /// How much of it is.
+    light: f32 = 0.0
+    meant: u64 = 0
+    /// How dark it is behind the words. It stays from one page to the next.
+    dark: f32 = 0.0
+    /// Seconds since the page came, and how bright each row is.
+    age: f32 = 0.0
+    lit: Vec<f32> = []
+    before: Hands = Hands {}
+    again: f32 = 0.0
+    /// The line that the mouse pulls.
+    pulls: Option<u64> = .None
+    /// What was where in the last picture: the row, which of its values, and the area. `LINE` is a line to pull at, `WHOLE` the row itself.
+    spots: Vec<(u64, u64, Area)> = []
+}
+
+const LINE: u64 = 1000
+const WHOLE: u64 = 1001
+
+pub fn Menu.page(mut m: Menu, title: str, move rows: Vec<Row>, meant: u64) {
+    let b = m.before
+    let dark = m.dark
+    m = Menu { title: title.clone(), rows, meant, before: b, dark }
+    m.lit = Vec.filled(m.rows.len(), 0.0)
+    if meant < m.rows.len() { m.lit[meant] = 1.0 }
+    // What is down now was meant for the page before.
+    m.before.ok = true
+    m.before.space = true
+    m.before.press = true
+}
+
+/// The game goes on.
+pub fn Menu.close(mut m: Menu) { m = Menu {} }
+
+/// Which row is meant now.
+pub fn Menu.at(m: Menu) -> u64 { m.meant }
+
+/// Whether something that can be pressed or pulled lies there.
+pub fn Menu.at_row(m: Menu, x: f32, y: f32) -> bool { m.spots.any { s => s.2.holds(x, y) && m.useful(s.0) } }
+
+fn Menu.useful(m: Menu, row: u64) -> bool { match m.rows[row] { .Tell { .. } => false, _ => true } }
+
+fn Menu.go(mut m: Menu, way: i64) {
+    let n = m.rows.len()
+    for _i in 0..n {
+        m.meant = if way > 0 { (m.meant + 1) % n } else { (m.meant + n - 1) % n }
+        if m.useful(m.meant) { return }
+    }
+}
+
+pub fn Menu.pass(mut m: Menu, dt: f32, h: Hands) -> Vec<Turned> {
+    let out: Vec<Turned> = []
+    m.age += dt
+    m.dark = std.num.min(m.dark + dt / 0.12, 1.0)
+    m.light += ((if m.clear { 1.0 } else { 0.0 }) - m.light) * std.num.min(dt * 9.0, 1.0)
+    for i in 0..m.lit.len() { let to: f32 = if i == m.meant { 1.0 } else { 0.0 }; m.lit[i] += (to - m.lit[i]) * std.num.min(dt * 16.0, 1.0) }
+    let was = std.mem.replace(mut m.before, h)
+    if m.rows.len() == 0 || m.waits is .Some { return out }
+    if h.mouse && (h.x != was.x || h.y != was.y) && m.pulls is .None { for (row, _, a) in m.spots { if a.holds(h.x, h.y) && m.useful(row) { m.meant = row } } }
+    if h.mouse && h.press && !was.press {
+        for (row, which, a) in m.spots {
+            if !a.holds(h.x, h.y) || !m.useful(row) { continue }
+            m.meant = row
+            if which == LINE { m.pulls = .Some(row) } else if which != WHOLE { out.push(.Choose { row, at: which }); break } else if m.is_press(row) { out.push(.Press { row }); break }
+        }
+    }
+    if !h.press { m.pulls = .None }
+    if m.pulls is .Some(row) { for (r, which, a) in m.spots { if r == row && which == LINE && a.w > 0.0 { out.push(.Move { row, to: std.num.clamp((h.x - a.x) / a.w, 0.0, 1.0) }) } } }
+
+    // A key that is held goes on by itself after a moment.
+    let any = h.up || h.down || h.left || h.right
+    if !any { m.again = 0.0 }
+    let first = any && !(was.up || was.down || was.left || was.right)
+    m.again -= dt
+    if any && (first || m.again <= 0.0) {
+        m.again = if first { 0.38 } else { 0.09 }
+        if h.up { m.go(-1) } else if h.down { m.go(1) } else {
+            let way: f32 = if h.right { 1.0 } else { -1.0 }
+            match m.rows[m.meant] {
+                .Much { at, .. } => out.push(.Move { row: m.meant, to: std.num.clamp(std.f32.round(at * 20.0 + way) / 20.0, 0.0, 1.0) })
+                .One { of, at, .. } => if first { let to = at.to_i64() + way.to_i64(); if to >= 0 && to < of.len().to_i64() { out.push(.Choose { row: m.meant, at: to.to_u64() }) } }
+                _ => ()
+            }
+        }
+    }
+    if (h.ok && !was.ok) || (h.space && !was.space) {
+        match m.rows[m.meant] {
+            .One { of, at, .. } => out.push(.Choose { row: m.meant, at: (at + 1) % of.len() })
+            _ => if m.is_press(m.meant) { out.push(.Press { row: m.meant }) }
+        }
+    }
+    out
+}
+
+fn Menu.is_press(m: Menu, row: u64) -> bool { match m.rows[row] { .Go { .. } | .Key { .. } => true, _ => false } }
+
+/// `keys`: what helps, in a row at the bottom, as in the game.
+pub fn Menu.list(mut m: Menu, w: f32, h: f32) -> List needs { Native } {
+    let l = List.new(w, h)
+    m.spots = []
+    if m.rows.len() == 0 { return l }
+    let u = unit(w, h)
+    l.dim((0.8 - 0.62 * m.light) * m.dark, 0.9)
+    let come = arrive(m.age, 0.0, 0.28)
+    let only_words = m.rows.all { r => match r { .Go { .. } => true, _ => false } }
+    let wide = std.num.min(w - SAFE * u * 2.0, 104.0 * u)
+    let x = ((w - wide) * 0.5).round()
+    // The title is as large as it may be, and the rows share what is left.
+    let n = m.rows.len().to_f32()
+    let large = (if only_words { 8.2 } else { 6.2 }) * u
+    let title = lay_words(m.title, large, BOLD, 0.0, 0.0)
+    if title.w > wide { title = lay_words(m.title, large * wide / title.w * 0.99, BOLD, 0.0, 0.0) }
+    let under = 5.6 * u
+    let row = std.num.clamp((h - SAFE * u * 3.4 - title.h - under) / n, 3.0 * u, if only_words { 9.4 * u } else { 6.6 * u })
+    let cap = std.num.min(if only_words { 4.0 * u } else { 2.15 * u }, row * 0.44)
+    let tall = title.h + under + row * n
+    let y = std.num.max(((h - tall) * 0.46).round(), SAFE * u)
+    l.put(title, x, y + (1.0 - come) * 1.6 * u, Ink { alpha: come, shade: 0.0 })
+    l.read(m.title)
+    y += title.h + under
+    let shade = 0.55 * m.light
+    for i in 0..m.rows.len() {
+        let t = m.lit[i]
+        let mid = (y + row * 0.5).round()
+        // Over a bright picture what is not meant needs more light too.
+        let faint = 0.52 + 0.26 * m.light
+        let alpha = come * (faint + (1.0 - faint) * t)
+        let part = Area { x: x - 2.0 * u, y, w: wide + 4.0 * u, h: row }
+        m.spots.push((i, WHOLE, part))
+        let word = match m.rows[i] { .Go { word } | .One { word, .. } | .Much { word, .. } | .Key { word, .. } | .Tell { word, .. } => word.clone() }
+        let line = lay_words(word, cap, SEMIBOLD, 0.0, 0.0)
+        l.put(line, x, (mid - line.h * 0.5).round(), Ink { alpha, shade })
+        let right = x + wide
+        let small = cap * 0.92
+        match m.rows[i] {
+            .Go { .. } => l.read("[${word}]")
+            .Tell { text, .. } => {
+                let v = lay_words(text, small, MEDIUM, 0.0, 0.0)
+                l.put(v, (right - v.w).round(), (mid - v.h * 0.5).round(), Ink { alpha: come * 0.8, shade })
+                l.read("${word}: ${text}")
+            }
+            .One { of, at, .. } => {
+                let lines: Vec<Line> = []
+                let long: f32 = 0.0
+                for o in of { let v = lay_words(o, small, SEMIBOLD, 0.0, 0.0); long += v.w; lines.push(v) }
+                let gap = 3.2 * u
+                long += gap * (of.len() - 1).to_f32()
+                // Where not all fit, only the one that counts stands there.
+                let some = long > wide - line.w - 3.0 * u
+                let at_x = if some { right - lines[at].w } else { right - long }
+                for k in 0..of.len() {
+                    if some && k != at { continue }
+                    let on = k == at
+                    l.put(lines[k], at_x.round(), (mid - lines[k].h * 0.5).round(), Ink { color: if on { blend(PALE, GOLD, 0.55 * t) } else { PALE }, alpha: come * (if on { 0.72 + 0.28 * t + 0.16 * m.light * (1.0 - t) } else { 0.3 + 0.1 * t + 0.28 * m.light }), shade })
+                    m.spots.push((i, if some { (at + 1) % of.len() } else { k }, Area { x: at_x - gap * 0.5, y, w: lines[k].w + gap, h: row }))
+                    at_x += lines[k].w + gap
+                }
+                l.read("${word}: ${of[at]}")
+            }
+            .Much { at, shown, .. } => {
+                let v = lay_words(shown, small, SEMIBOLD | FIGURES, 0.0, 0.0)
+                l.put(v, (right - v.w).round(), (mid - v.h * 0.5).round(), Ink { alpha, shade })
+                let long = std.num.min(36.0 * u, wide - line.w - 13.0 * u)
+                let a = Area { x: (right - 8.0 * u - long).round(), y: (mid - 0.45 * u).round(), w: long.round(), h: std.num.max((0.9 * u).round(), 3.0) }
+                l.box(a, PALE, come * (0.16 + 0.06 * t), a.h * 0.5, 0.0)
+                // Both of one colour that hides what is under it, or the line would show in the knob.
+                let color = blend(blend(NIGHT, PALE, 0.72), blend(PALE, GOLD, 0.55), t)
+                l.box(Area { x: a.x, y: a.y, w: std.num.max(a.w * at, a.h), h: a.h }, color, come, a.h * 0.5, 0.0)
+                let r = (0.95 + 0.35 * t) * u
+                let k = a.x + a.h * 0.5 + (a.w - a.h) * at
+                l.box(Area { x: k - r, y: a.y + a.h * 0.5 - r, w: r * 2.0, h: r * 2.0 }, color, come, r, 0.0)
+                m.spots.push((i, LINE, Area { x: a.x, y, w: a.w, h: row }))
+                l.read("${word}: ${shown}")
+            }
+            .Key { key, .. } => {
+                let asks = m.waits == Option.Some(i)
+                if asks {
+                    let v = lay_words("Press a key", small, SEMIBOLD, 0.0, 0.0)
+                    l.put(v, (right - v.w).round(), (mid - v.h * 0.5).round(), Ink { color: GOLD, alpha: come * (0.86 + 0.14 * std.f32.sin(m.age * 5.0)), shade })
+                    l.read("${word}: press a key")
+                } else {
+                    let from = l.pieces.len()
+                    let long = l.key(key, 0.0, mid, u, come * (0.7 + 0.3 * t))
+                    l.shift(from, (right - long).round())
+                    l.read("${word}: ${key}")
+                }
+            }
+        }
+        y += row
+    }
+    l
+}
+
+/// Moves what came after piece `from` to the right.
+fn List.shift(mut l: List, from: u64, by: f32) { for i in from..l.pieces.len() { l.pieces[i].x += by; l.pieces[i].about_x += by } }
+
+test "keys and mouse in the menu of a finished game" {
+    let m = Menu {}
+    m.page("Rest", [.Go { word: "Go on" }, .Tell { word: "Gamepad", text: "None" }, .Much { word: "Music", at: 0.5, shown: "50" }, .One { word: "Quality", of: ["Quick", "Best"], at: 1 }], 0)
+    // Enter was down when the page came.
+    assert m.pass(0.1, Hands { ok: true }).len() == 0 && m.pass(0.1, Hands {}).len() == 0
+    assert m.pass(0.1, Hands { ok: true }) == [Turned.Press { row: 0 }]
+    let _ = m.pass(0.1, Hands {})
+    // Nobody stops at what can only be read.
+    assert m.pass(0.1, Hands { down: true }).len() == 0 && m.at() == 2
+    let _ = m.pass(0.1, Hands {})
+    assert m.pass(0.1, Hands { right: true }) == [Turned.Move { row: 2, to: 0.55 }]
+    m.spots = [(3, 0, Area { x: 0.0, y: 0.0, w: 10.0, h: 10.0 })]
+    assert m.pass(0.1, Hands { mouse: true, x: 5.0, y: 5.0, press: true }) == [Turned.Choose { row: 3, at: 0 }] && m.at() == 3
+}

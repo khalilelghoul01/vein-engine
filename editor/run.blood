@@ -46,6 +46,8 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
     let sounds: Option<Listening> = .None
     let mind = code.open(e.copy, root)
     defer mind.stop()
+    let making: Option<std.sys.IoChild> = .None
+    defer { match move making { .Some(c) => std.sys.IoChild.abort(move c), .None => () } }
     // Trees grow beside the picture, on some of the cores.
     e.forms.beside = true
     let plants = stage.Beside.new(4)
@@ -55,15 +57,24 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
     let w = ui.Scene.new<Msg>(e.win_w, e.win_h)
     let ev = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
     let text = ui.OutlineText {}
+    // When the window was put together last.
+    let put: u64 = 0
     loop {
         e.now = std.perf.now_ns()
+        // While a game runs, the window is put together once for each picture. To show the same one again costs the graphics card a millisecond that the next one
+        // needs.
+        if e.run is .Some(_) && e.texture != 0 && e.now < put + 50_000_000 && !r.room() {
+            if !sh.poll_inputs_with(1, mut ev, mut w, mut e, text, draw, on) { e.close_down(mut mind, mut talk, mut r); return 0 }
+            continue
+        }
+        put = e.now
         e.pointer_x = w.eph.pointer_x
         e.pointer_y = w.eph.pointer_y
         e.fit(w.slab.v.vp(), sh.pixel_size())
         e.listen(mut ears)
         e.send(mut talk)
         let changed = std.mem.take(mut e.news)
-        if changed.len() > 0 { e.stock(); e.repaint_prefabs(changed) }
+        if changed.len() > 0 { e.look_at_plugins(); e.stock(); e.repaint_prefabs(changed) }
         let painted = e.take_picture(mut sh, mut r)
         e.go_over(mut mind)
         if changed.len() > 0 || e.scenery.doc != e.scene {
@@ -79,6 +90,7 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
             e.wall = std.sys.Clock.wall().ns / 1_000_000
             if e.forms.refresh() { e.load(mut r); e.stale = true }
             if front.refresh() { e.stale = true }
+            e.look_at_plugins()
             e.look_at_files()
             e.ask_forms()
         }
@@ -95,6 +107,7 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
         e.in_field(w.field_route(w.focused()) is .Some(_))
         let away = e.pad.away
         e.mind_code(mut mind, mut r, changed.len() > 0)
+        e.mind_apps(mut making)
         e.play_on(mut mind)
         e.mind_saves(mut mind)
         // Back in front: the person may have changed the keyboard meanwhile.
@@ -118,7 +131,7 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
         let _ = sh.set_cursor(e.pointer(w.hovered()))
         e.keep_sizes()
         e.keep_own(false)
-        if script.play(mut e, mut sh) { e.leave_game(); e.mind_saves(mut mind); e.send_last(mut talk); e.unveil(); e.keep_own(true); e.keep_cover(mut r); return 0 }
+        if script.play(mut e, mut sh) { e.close_down(mut mind, mut talk, mut r); return 0 }
         let moved = e.pointer_x != w.eph.pointer_x || e.pointer_y != w.eph.pointer_y
         if painted || moved || changed.len() > 0 || e.lively() || e.list_moves() || e.typing is .Some(_) { calm = e.now }
         if moved || changed.len() > 0 || e.list_moves() || e.typing is .Some(_) || e.eye.target.distance(looked.target) + (e.eye.distance - looked.distance).abs() + (e.eye.yaw - looked.yaw).abs() + (e.eye.pitch - looked.pitch).abs() > 0.0 { hand = e.now }
@@ -131,8 +144,18 @@ pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.
         }
         // Input always wakes at once. The longer rest is only how soon a change made by somebody else shows after a quiet while.
         let wait: u64 = if e.on_way is .Some(_) { 2 } else if e.is_asking() || e.console.asks.len() > 0 { 0 } else if painted || e.lively() || e.list_moves() || script.running(e.now) { 1 } else if plants.open() > 0 || e.aside is .Some(_) { 4 } else if e.mind.busy { 8 } else if e.now > calm + 3_000_000_000 { 100 } else { 40 }
-        if !sh.poll_inputs_with(wait, mut ev, mut w, mut e, text, draw, on) { e.leave_game(); e.mind_saves(mut mind); e.send_last(mut talk); e.unveil(); e.keep_own(true); e.keep_cover(mut r); return 0 }
+        if !sh.poll_inputs_with(wait, mut ev, mut w, mut e, text, draw, on) { e.close_down(mut mind, mut talk, mut r); return 0 }
     }
+}
+
+/// Before the window closes: what is still to be kept and sent.
+fn Editor.close_down(mut e: Editor, mut mind: code.Runner, mut talk: client.Connection, mut r: render.Renderer) needs { std.sys.Host, ui.desktop.Host, render.Native, keep.Native } {
+    e.leave_game()
+    e.mind_saves(mut mind)
+    e.send_last(mut talk)
+    e.unveil()
+    e.keep_own(true)
+    e.keep_cover(mut r)
 }
 
 fn Editor.bring_in(mut e: Editor, asked: Vec<str>) needs { std.sys.Host, ui.desktop.Host } {

@@ -1,0 +1,129 @@
+/// Which way water runs over a land, how much of it comes together, and how that cuts the land down.
+namespace relief
+
+/// Heights in rows along z, `across` in each, `cell` metres apart, around the middle.
+pub struct Sheet { pub across: u64, pub cell: f32, pub v: Vec<f32> }
+
+const NONE: u32 = 0xffffffff
+/// So many heights are told apart when the water looks for its way.
+const SHELVES: u64 = 65536
+
+/// Where the water of each cell runs to, and an order in which each comes after the one it runs to. `gets`: how many cells send theirs through it.
+struct Runs {
+    order: Vec<u32>
+    to: Vec<u32>
+    gets: Vec<f32>
+    // Between two looks they keep their room.
+    level: Vec<f32>
+    state: Vec<u8>
+    next: Vec<u32>
+    shelf: Vec<u32>
+}
+
+fn Runs.new(cells: u64) -> Runs {
+    Runs { order: Vec.with_capacity(cells), to: Vec.filled(cells, NONE), gets: Vec.filled(cells, 1.0), level: Vec.filled(cells, 0.0), state: Vec.filled(cells, 0u8), next: Vec.filled(cells, NONE), shelf: Vec.filled(SHELVES, NONE) }
+}
+
+/// Floods the land from its outlets, the lowest first. So the water finds a way out of every hollow, and nobody has to sort a million heights.
+/// Each cell runs to its steepest neighbour that was flooded before. How steep counts a little differently for each, or valleys would follow the grid.
+@overflow(wrap)
+fn Runs.find(mut r: Runs, s: Sheet, ends: Vec<bool>, seed: u32) {
+    let n = s.across
+    let all = n * n
+    let (low, top): (f32, f32) = (1.0e30, -1.0e30)
+    for h in s.v { low = std.num.min(low, h); top = std.num.max(top, h) }
+    let per = (SHELVES - 2).to_f32() / std.num.max(top - low, 0.001)
+    let tiny = s.cell * 0.0004
+    r.order.clear()
+    for i in 0..SHELVES { r.shelf[i] = NONE }
+    for i in 0..all {
+        r.state[i] = 0
+        r.gets[i] = 1.0
+        r.to[i] = NONE
+        if ends[i] {
+            r.state[i] = 1
+            r.level[i] = s.v[i]
+            let k = ((s.v[i] - low) * per).to_u64()
+            r.next[i] = r.shelf[k]
+            r.shelf[k] = i.to_u32()
+        }
+    }
+    let (w, m) = (n.to_i64(), (n - 1).to_i64())
+    let ways: [i64; 8] = [-1, 1, 0 - w, w, 0 - w - 1, 1 - w, w - 1, w + 1]
+    let at: u64 = 0
+    while at < SHELVES {
+        let i = r.shelf[at]
+        if i == NONE { at += 1; continue }
+        let c = i.to_u64()
+        r.shelf[at] = r.next[c]
+        r.state[c] = 2
+        r.order.push(i)
+        let (x, z) = ((c % n).to_i64(), (c / n).to_i64())
+        let rim = x == 0 || z == 0 || x == m || z == m
+        let here = r.level[c]
+        let chance = mixed(i ^ seed)
+        let (best, to): (f32, u32) = (0.0, NONE)
+        for d in 0u64..8 {
+            if rim {
+                if x == 0 && (d == 0 || d == 4 || d == 6) || x == m && (d == 1 || d == 5 || d == 7) || z == 0 && (d == 2 || d == 4 || d == 5) || z == m && (d == 3 || d == 6 || d == 7) { continue }
+            }
+            let k = (c.to_i64() + ways[d]).to_u64()
+            if r.state[k] == 2 {
+                let fall = (here - r.level[k]) * (if d < 4 { 1.0 } else { 0.70710677 }) * (0.72 + 0.04 * ((chance >> (d * 4).to_u32()) & 15).to_f32())
+                if fall > best { best = fall; to = k.to_u32() }
+            } else if r.state[k] == 0 {
+                r.state[k] = 1
+                let y = std.num.max(s.v[k], here + tiny)
+                r.level[k] = y
+                let q = std.num.min(std.num.max(((y - low) * per).to_u64(), at), SHELVES - 1)
+                r.next[k] = r.shelf[q]
+                r.shelf[q] = k.to_u32()
+            }
+        }
+        if !ends[c] { r.to[c] = to }
+    }
+    let i = all
+    while i > 0 {
+        i -= 1
+        let c = r.order[i].to_u64()
+        let to = r.to[c]
+        if to != NONE { r.gets[to.to_u64()] = r.gets[to.to_u64()] + r.gets[c] }
+    }
+}
+
+/// What one round of rain does.
+@derive(Copy)
+struct Shower {
+    /// How long it rains. In that time the land rises by as many metres where `lift` is 1.
+    time: f32
+    /// How fast water cuts.
+    bite: f32
+    /// Rivers begin where the water of so many square metres comes together. Above that there are only slopes.
+    from: f32
+    /// Metres up for a metre along that hold. What is steeper slides down.
+    holds: f32
+}
+
+/// Cuts the rivers in, from their ends upwards, so that any time may pass in one round.
+/// `lift`: how much the ground rises. `hard`: 1 as usual, more is cut slower and stands steeper.
+@overflow(wrap)
+fn Sheet.cut(mut s: Sheet, r: Runs, ends: Vec<bool>, lift: Vec<f32>, hard: Vec<f32>, w: Shower) {
+    let n = s.across.to_u32()
+    let area = s.cell * s.cell
+    let tiny = s.cell * 0.0004
+    for i in r.order {
+        let c = i.to_u64()
+        let to = r.to[c]
+        if to == NONE { continue }
+        let below = s.v[to.to_u64()]
+        let away = if to > i { to - i } else { i - to }
+        let far = if away == 1 || away == n { s.cell } else { s.cell * 1.4142135 }
+        let h = s.v[c] + lift[c] * w.time
+        let water = r.gets[c] * area
+        if water > w.from {
+            let f = w.bite * w.time * std.f32.sqrt(water) * step(w.from, w.from * 3.0, water) / (far * hard[c])
+            h = (h + f * below) / (1.0 + f)
+        }
+        s.v[c] = std.num.max(std.num.min(h, below + w.holds * hard[c] * far), below + tiny)
+    }
+}

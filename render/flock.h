@@ -49,3 +49,6 @@ void flock_forget(Flocks *f);
 Flocks *render_flock_of(uint64_t handle);
 Flocks *render_flock_had(uint64_t handle);                  /* NULL when nothing flew yet: asking must not translate the shaders of flocks for a game without any */
 uint32_t render_refuse(const char *what);
+/* What the processor sends for a picture goes together and ahead of it, see gpu.c. */
+SDL_GPUCopyPass *render_sends(SDL_GPUCommandBuffer *c);
+void render_sent(SDL_GPUCopyPass *p);

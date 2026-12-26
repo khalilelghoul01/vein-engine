@@ -7,6 +7,7 @@
 #include <stdatomic.h>
 #include <string.h>
 #include "letters.h"
+#include "../pack/pack.h"
 
 static const char shaders[] = {
 #embed "draw.metal"
@@ -42,6 +43,7 @@ typedef struct { uint32_t image, from, n; } Run;
     uint32_t cells_n;
     bool full;
     FaceSheet *sheets[SHEETS];
+    FaceSheet *through;
     int shown, shown_before;
     uint64_t number;
     NSMutableData *last, *ones;
@@ -274,7 +276,16 @@ static void read_picture(FacePainter *f, FacePicture *p) {
     id<MTLDevice> device = f->device;
     dispatch_group_async(f->reading, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         @autoreleasepool {
-            CGImageSourceRef s = CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:p->path], NULL);
+            // A finished game has its pictures in one file with everything else.
+            int from; uint64_t at, size;
+            NSData *part = nil;
+            const int packed = pack_part(p->path.fileSystemRepresentation, &from, &at, &size);
+            if (packed > 0) {
+                void *b = size && size < 1u << 30 ? malloc(size) : NULL;
+                if (b && pread(from, b, size, (off_t)at) == (ssize_t)size) part = [NSData dataWithBytesNoCopy:b length:size freeWhenDone:YES]; else free(b);
+                close(from);
+            }
+            CGImageSourceRef s = part ? CGImageSourceCreateWithData((__bridge CFDataRef)part, NULL) : packed ? NULL : CGImageSourceCreateWithURL((__bridge CFURLRef)[NSURL fileURLWithPath:p->path], NULL);
             NSDictionary *how = @{ (id)kCGImageSourceCreateThumbnailFromImageAlways: @YES, (id)kCGImageSourceThumbnailMaxPixelSize: @4096, (id)kCGImageSourceCreateThumbnailWithTransform: @YES };
             CGImageRef i = s ? CGImageSourceCreateThumbnailAtIndex(s, 0, (__bridge CFDictionaryRef)how) : NULL;
             if (s) CFRelease(s);
@@ -503,6 +514,16 @@ static bool finished(FaceSheet *s) { return !s->work || s->work.status >= MTLCom
 // Forgets the last picture: nothing is on the screen now.
 void face_rest(uint64_t h) { FacePainter *f = painter(h); f->last.length = 0; f->number++; for (int i = 0; i < SHEETS; i++) f->sheets[i]->number = 0; }
 
+// Everything that a picture of the interface depends on. The same again, and there is nothing to draw.
+static NSMutableData *wanted(FacePainter *f, uint32_t w, uint32_t hh, const float *p, uint64_t pn, const uint32_t *ids, uint64_t idn, const float *chart, uint64_t cn, const uint32_t *which, uint64_t wn) {
+    uint32_t about[5] = { w, hh, atomic_load(&f->arrived), (uint32_t)wn, 0 };
+    for (FacePicture *q in f->pictures) about[4] = about[4] * 31 + q->stamp;
+    NSMutableData *want = [NSMutableData dataWithCapacity:sizeof about + pn * 4 + idn * 4 + cn * 4 + wn * 4];
+    [want appendBytes:about length:sizeof about];
+    [want appendBytes:p length:pn * 4]; [want appendBytes:ids length:idn * 4]; [want appendBytes:chart length:cn * 4]; [want appendBytes:which length:wn * 4];
+    return want;
+}
+
 // Draws a picture that is see-through where nothing is, and hands out the newest one that is done. Nothing is drawn when nothing changed.
 // `out`: the id<MTLTexture>, or 0 when there is none yet, whether it is the one that was asked for, and microseconds on the card.
 uint32_t face_draw(uint64_t h, uint32_t w, uint32_t hh, const float *p, uint64_t pn, const uint32_t *ids, uint64_t idn, const float *chart, uint64_t cn, const uint32_t *which, uint64_t wn, uint32_t wait, uint64_t *out, uint64_t outn) {
@@ -510,13 +531,7 @@ uint32_t face_draw(uint64_t h, uint32_t w, uint32_t hh, const float *p, uint64_t
     if (!fine(f, pn, idn, cn, wn) || outn < 3 || !w || !hh || w > 16384 || hh > 16384) return fail(@"wrong numbers");
     @autoreleasepool {
         if (wait) dispatch_group_wait(f->reading, DISPATCH_TIME_FOREVER);
-        uint32_t arrived = atomic_load(&f->arrived);
-        uint32_t about[5] = { w, hh, arrived, (uint32_t)wn, 0 };
-        for (FacePicture *q in f->pictures) about[4] = about[4] * 31 + q->stamp;
-        size_t size = sizeof about + pn * 4 + idn * 4 + cn * 4 + wn * 4;
-        NSMutableData *want = [NSMutableData dataWithCapacity:size];
-        [want appendBytes:about length:sizeof about];
-        [want appendBytes:p length:pn * 4]; [want appendBytes:ids length:idn * 4]; [want appendBytes:chart length:cn * 4]; [want appendBytes:which length:wn * 4];
+        NSMutableData *want = wanted(f, w, hh, p, pn, ids, idn, chart, cn, which, wn);
         bool same = [want isEqualToData:f->last];
         if (!same) {
             int free_one = -1;
@@ -543,6 +558,33 @@ uint32_t face_draw(uint64_t h, uint32_t w, uint32_t hh, const float *p, uint64_t
         out[2] = (uint64_t)f->took;
         return 1;
     }
+}
+
+// The same for a window of its own, see render/window.c, whose memory is `target`: it is begun here and done after `face_through_done`, so that the picture under it can be got
+// ready meanwhile. 0 is a mistake, 1 nothing new, 2 there is something to paint: ask again with memory, 3 it is on its way.
+uint32_t face_through(uint64_t h, uint32_t w, uint32_t hh, const float *p, uint64_t pn, const uint32_t *ids, uint64_t idn, const float *chart, uint64_t cn, const uint32_t *which, uint64_t wn, uint64_t target) {
+    FacePainter *f = painter(h);
+    if (!fine(f, pn, idn, cn, wn) || !w || !hh || w > 8192 || hh > 8192) return fail(@"wrong numbers");
+    @autoreleasepool {
+        NSMutableData *want = wanted(f, w, hh, p, pn, ids, idn, chart, cn, which, wn);
+        if ([want isEqualToData:f->last]) return 1;
+        if (!target) return 2;
+        if (!f->through) f->through = [FaceSheet new];
+        FaceSheet *s = f->through;
+        [s->work waitUntilCompleted];
+        if (s->texture.width != w || s->texture.height != hh) s->texture = sheet(f->device, MTLPixelFormatBGRA8Unorm_sRGB, w, hh, MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead, MTLStorageModePrivate, 1, false);
+        if (!s->texture) return fail(@"there is no memory left for the interface");
+        s->work = paint(f, s, s->texture, w, hh, false, p, ids, idn, chart, which, wn, (__bridge id<MTLTexture>)(void *)(uintptr_t)target);
+        f->last = want;
+        return 3;
+    }
+}
+uint32_t face_through_done(uint64_t h) {
+    FacePainter *f = painter(h);
+    if (!f->through) return 1;
+    [f->through->work waitUntilCompleted];
+    f->took = (float)((f->through->work.GPUEndTime - f->through->work.GPUStartTime) * 1e6);
+    return f->through->work.status == MTLCommandBufferStatusCompleted || fail(f->through->work.error.localizedDescription ?: @"the graphics card refused");
 }
 
 // Draws over a picture in memory: blue, green, red, alpha, top row first.

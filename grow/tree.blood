@@ -25,6 +25,33 @@ fn maple(p: core.Plant, skin: asset.Picture) -> Cloth {
     broad(p, skin, Broad { salt: MAPLE_SALT, bole: MAPLE_BOLE, low: (0.19, 0.26), top: 0.93, wide: (0.33, 0.40), clouds: 92, cloud: (0.07, 0.11), lift: 0.10, stray: 0.10, thick: (0.021, 0.026), hang: 0.10, stubs: 4, dress, deep: 0.014 })
 }
 
+/// A maple that is cut every few years: no boughs where people walk and buses pass, and a crown as round as a ball or an egg. Its leaves are nearly as
+/// large as those of a tall one, so there are fewer.
+fn street_tree(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let p = tied(p)
+    let much = height_of(p) / 8.0
+    let dress = Dress { ends: 9, every: 0.125 * much, shoot: 0.40 * much, off: 0.85, fall: 0.15, lift: 0.20, twigs: 3, twig: 0.19 * much, twig_off: 0.8, leaves: 8, leaf: 0.150 * much, low: 1.30, top: 0.7, crowd: 0.6, pairs: true,
+        flat: 0.9, droop: 0.28, area: 0.26, dark: 0.93 }
+    broad(p, skin, Broad { salt: STREET_SALT, bole: STREET_BOLE, low: (0.40, 0.43), top: 0.93, wide: (0.23, 0.27), clouds: 64, cloud: (0.055, 0.08), lift: 0.12, stray: 0.05, thick: (0.0135, 0.0165), hang: 0.04, stubs: 2, dress, deep: 0.010 })
+}
+
+/// A small maple from a Japanese garden in its red autumn: low and wide, with a trunk that leans and forks early, and leaves in flat layers with air
+/// between them, so that light comes in from the side.
+fn acer(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let p = old(p)
+    let much = height_of(p) / 5.0
+    let dress = Dress { ends: 9, every: 0.058 * much, shoot: 0.20 * much, off: 1.05, fall: 0.04, lift: 0.0, twigs: 3, twig: 0.12 * much, twig_off: 0.95, leaves: 7, leaf: 0.105 * much, low: 1.30, top: 0.7, crowd: 0.6, pairs: true,
+        flat: 1.3, droop: 0.22, area: 0.26, dark: 0.95 }
+    broad(p, skin, Broad { salt: ACER_SALT, bole: ACER_BOLE, low: (0.38, 0.45), top: 0.95, wide: (0.56, 0.68), clouds: 74, cloud: (0.10, 0.15), lift: 0.02, stray: 0.12, thick: (0.023, 0.028), hang: 0.05, stubs: 6, dress, deep: 0.012,
+        layers: 4, flat: 0.10, fill: 24 })
+}
+
+/// A tree that the wind bent all its life.
+fn old(p: core.Plant) -> core.Plant { core.Plant { crooked: 0.62 + 0.38 * std.f32.clamp(p.crooked, 0.0, 1.0), ..p } }
+
+/// A tree that stood at a pole while it was young: its trunk is nearly straight.
+fn tied(p: core.Plant) -> core.Plant { core.Plant { crooked: p.crooked * 0.2, ..p } }
+
 /// What makes a broad tree its kind. Pairs of numbers are the least and the most, as shares of its height.
 struct Broad {
     salt: u32
@@ -44,6 +71,11 @@ struct Broad {
     dress: Dress
     /// How much the bark stands out.
     deep: f32
+    /// When not 0, the clouds lie in so many layers, and `flat` is how high each cloud is against its width.
+    layers: u32 = 0
+    flat: f32 = 1.0
+    /// How many ends of boughs there are besides those in the clouds.
+    fill: u32 = 70
 }
 
 /// The trunk of a broad tree from below the ground up to where the first boughs leave it.
@@ -83,6 +115,10 @@ const OAK_SALT: u32 = 1
 const OAK_BOLE: (f32, f32) = (0.2, 0.3)
 const MAPLE_SALT: u32 = 14
 const MAPLE_BOLE: (f32, f32) = (0.2, 0.28)
+const STREET_SALT: u32 = 16
+const STREET_BOLE: (f32, f32) = (0.34, 0.37)
+const ACER_SALT: u32 = 19
+const ACER_BOLE: (f32, f32) = (0.13, 0.20)
 const DEAD_SALT: u32 = 5
 
 fn broad(p: core.Plant, skin: asset.Picture, q: Broad) -> Cloth {
@@ -101,13 +137,14 @@ fn broad(p: core.Plant, skin: asset.Picture, q: Broad) -> Cloth {
     let start = c.one() * 6.28
     for i in 0..q.clouds {
         let t = (i.to_f32() + c.one()) / q.clouds.to_f32()
-        let r = wide * dome(t) * c.between(0.5, 0.97)
+        let r = wide * (if q.layers > 0 { umbrella(t) } else { dome(t) }) * c.between(if q.layers > 0 { 0.2 } else { 0.5 }, 0.97)
         let (s, k) = std.f32.sin_cos(start + i.to_f32() * GOLDEN + c.about() * 0.5)
+        if q.layers > 0 { t = std.f32.clamp((std.f32.floor(t * q.layers.to_f32()) + 0.5 + c.about() * 0.20) / q.layers.to_f32() + 0.07 * (s * c.one() - 0.3), 0.0, 1.0) }
         let middle = math.Vec3.new(at.x + k * r, low + (h * q.top - low) * t, at.z + s * r)
         let size = h * c.between(q.cloud.0, q.cloud.1)
-        for _ in 0u32..9 { places.push(middle.add(c.way().scale(size * std.f32.sqrt(c.one()))).add(math.Vec3.Y.scale(size * 0.2))) }
+        for _ in 0u32..9 { { let way = c.way(); places.push(middle.add(math.Vec3.new(way.x, way.y * q.flat, way.z).scale(size * std.f32.sqrt(c.one()))).add(math.Vec3.Y.scale(size * 0.2 * q.flat))) } }
     }
-    for _ in 0u32..70 {
+    for _ in 0..q.fill {
         let t = c.one()
         let r = wide * dome(t) * std.f32.sqrt(c.one()) * 0.8
         let (s, k) = std.f32.sin_cos(c.one() * std.f32.TAU)
@@ -280,6 +317,9 @@ fn bush(p: core.Plant, skin: asset.Picture) -> Cloth {
     }
     out
 }
+
+/// The same for one with flat layers: widest in the middle, and the top is no point.
+fn umbrella(t: f32) -> f32 { 1.0 - 1.25 * (t - 0.42) * (t - 0.42) }
 
 /// How far a round crown reaches at a height from 0, its lowest boughs, to 1, the top.
 fn dome(t: f32) -> f32 {

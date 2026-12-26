@@ -40,3 +40,57 @@ test "a window shows the same as a picture in memory, in every size" {
         p.close()
     }
 }
+
+/// A list as a picture of its own.
+priv fn alone(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32) -> Vec<u8> needs { Native } {
+    let out = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+    if (try p.onto(l, models, w, h, mut out)) is .Err(_) { return [] }
+    out
+}
+
+test "the land under a map of paper is drawn once, and is there in every picture after it" {
+    provide { Native, std.sys.Host } {
+        let s = scene([("map", r#"{"Minimap":{"look":"paper","reach":20,"size":60}}"#), ("ground", r#"{"Transform":{"scale":[60,1,60],"rotation":[14,0,0]},"Mesh":{}}"#), ("house", r#"{"Transform":{"scale":[6,9,6]},"Mesh":{}}"#)])
+        let models = stage.Models.new("")
+        models.read(s)
+        let (w, h) = (640u32, 400u32)
+        let f = Face.new(s)
+        f.step(s, Moment {})
+        let p = Painter.open("")?
+        let one = f.list(s, view(640.0, 400.0), s.places([]), [])
+        let _ = alone(mut p, one, models, w, h)
+        assert p.which.len() == 2 && p.land.len() > 0
+        f.step(s, Moment { feet: math.Vec3.new(5.0, 0.0, 3.0) })
+        let two = f.list(s, view(640.0, 400.0), s.places([]), [])
+        let kept = alone(mut p, two, models, w, h)
+        assert p.which.len() == 0
+        // Another painter has to draw it, and shows the same.
+        let q = Painter.open("")?
+        assert kept.len() > 0 && kept == alone(mut q, two, models, w, h)
+        // Without the house it is another picture, so the land is really to be seen.
+        let gone = Vec.filled(s.things.len(), false)
+        gone[of(s, "house").to_u64()] = true
+        let g = Face.new(s)
+        g.step(s, Moment { feet: math.Vec3.new(5.0, 0.0, 3.0) })
+        assert kept != alone(mut q, g.list(s, view(640.0, 400.0), s.places([]), gone), models, w, h)
+        q.close()
+        // A window that is asked too quickly leaves pictures out, but never the land.
+        let r = Painter.open("")?
+        for i in 0..40u64 {
+            f.step(s, Moment { feet: math.Vec3.new(i.to_f32() * 3.0, 0.0, 0.0) })
+            let _ = r.layer(f.list(s, view(640.0, 400.0), s.places([]), []), models, w, h, false)?
+        }
+        f.step(s, Moment { feet: math.Vec3.new(5.0, 0.0, 3.0) })
+        let last = f.list(s, view(640.0, 400.0), s.places([]), [])
+        let tries: u64 = 0
+        while tries < 2000 && (r.ask is .Some || !r.layer(last, models, w, h, false)?.settled) { tries += 1; let _ = r.layer(last, models, w, h, false)?; std.sys.Clock.sleep(std.time.millis(1)) }
+        assert r.land.len() > 0
+        let shown = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 0)
+        assert Native.seen(r.gpu, mut shown) != 0
+        let t = Painter.open("")?
+        assert shown == alone(mut t, last, models, w, h)
+        t.close()
+        r.close()
+        p.close()
+    }
+}

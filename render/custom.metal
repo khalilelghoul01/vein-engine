@@ -304,7 +304,7 @@ fragment float4 fs_own_through(OwnCorner i [[stage_in]], bool front [[front_faci
     // The haze in front of it belongs to what is behind too, and that has its own already.
     light = max(light - haze_color(g, -v) * fogged(g, distance(g.eye.xyz, i.world)) * (1 - covers), 0);
     const float4 before = air_front(g, air, shadows, t.sun, t.air, t.air_sunny, i.at.xy * g.size.zw, deep, air_turn(g, int2(i.at.xy)));
-    light = light * before.a + before.rgb * covers;
+    light = light * before.a * water_tints(g, distance(g.eye.xyz, i.world)) + before.rgb * covers;
 #ifdef OWN_BEHIND
     float2 at = i.at.xy;
     float beside = 0;                                        // how much of it is not in the picture
@@ -410,7 +410,7 @@ static Thing own_thing(OwnCorner i, bool front, bool cut, constant Globals &g, c
 #endif
     const bool leaf = max3(l.through) > 0;
     uint metal = uint(saturate(l.metallic) * 63 + 0.5);
-    metal = leaf ? LEAF : metal >= CLOTH ? 63 : metal;
+    metal = leaf ? LEAF : metal >= IN_CROWN ? 63 : metal;
     if (l.drawn) return { float4(fold(l.normal), fold(n)), float4(sqrt(l.color), l.roughness), min(i.item + 1, 0xfffffu) | DRAWN << 20 | uint(clamp(l.ink, 0.0, 7.8) * 8 + 0.5) << 26, float4(max(l.shade, 0), 1) };
     return { float4(fold(l.normal), fold(n)), float4(sqrt(l.color), l.roughness), min(i.item + 1, 0xfffffu) | metal << 20 | uint(saturate(l.open) * 63 + 0.5) << 26, float4(leaf ? l.through : l.glow, 1) };
 }

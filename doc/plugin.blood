@@ -1,0 +1,111 @@
+/// What a project says about its plugins. A plugin is a folder `plugins/NAME` that is laid out like a project of its own: scenes, prefabs,
+/// materials, shaders, assets and code. Its things are named by their whole path, as in `plugins/dialogue/prefabs/trader`.
+///
+/// Each plugin is a setting of its own, `project@plugins/NAME`, so that what is done with one of them can be undone without the others.
+namespace doc
+
+pub const PLUGINS: str = "plugins/"
+/// In front of the name of every setting for a plugin.
+priv const MARK: str = "project@plugins/"
+priv const LONGEST: u64 = 40
+
+/// What stands in the setting of a plugin.
+pub struct Plugged {
+    pub name: str
+    /// Tells this copy of the folder from an older one of the same plugin.
+    pub id: str
+    pub on: bool
+}
+
+pub fn plugin_key(name: str) -> str { "${MARK}${name}" }
+
+/// The name of the plugin that a path belongs to, and nothing for what is the project's own.
+pub fn plugin_of(path: str) -> str { core.plugin_of(path) }
+
+/// A small letter first, then small letters, digits and `_`, because the code of a plugin belongs to a namespace of this name.
+pub fn is_plugin_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > LONGEST || !(s.byte(0) >= 'a' && s.byte(0) <= 'z') { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '_') { return false }
+    }
+    // Names that the code of a game uses for something else.
+    let taken: Vec<str> = ["std", "game", "code", "core", "test", "plugins"]
+    !taken.contains(s)
+}
+
+/// What became of a plugin, from its setting before and after.
+pub fn switched(name: str, before: Option<str>, after: Option<str>) -> str {
+    let .Some(b) = after else { return "taken out" }
+    let .Some(a) = before else { return "added" }
+    let (was, now) = (plugged(name, a), plugged(name, b))
+    if was.id != now.id { "replaced by another version" } else if now.on { "switched on" } else { "switched off" }
+}
+
+pub fn Plugged.setting(p: Plugged) -> str { "{\"id\":${core.quoted(p.id)},\"on\":${p.on}}" }
+
+fn plugged(name: str, setting: str) -> Plugged {
+    let v = std.json.Value.parse(setting) ?? .Null
+    Plugged {
+        name: name.clone()
+        id: if v.get_view("id") is .Some(i) { i.as_str() ?? "" } else { "" }
+        on: if v.get_view("on") is .Some(o) { o.as_bool() ?? false } else { false }
+    }
+}
+
+pub fn Tree.plugin(t: Tree, name: str) -> Option<Plugged> {
+    if t.get(plugin_key(name)) is .Some(v) { .Some(plugged(name, v)) } else { .None }
+}
+
+/// All plugins of the project, by name.
+pub fn Tree.plugins(t: Tree) -> Vec<Plugged> { t.under(MARK).map { kv => plugged(kv.0[MARK.len()..kv.0.len()].clone(), kv.1) } }
+
+/// The plugin that something belongs to when it cannot be used now, because that plugin is switched off or was taken out.
+pub fn Tree.off(t: Tree, path: str) -> Option<str> {
+    let name = plugin_of(path)
+    if name.len() == 0 { return .None }
+    if t.plugin(name) is .Some(p) { if p.on { return .None } }
+    .Some(name)
+}
+
+/// The plugins in the text of `project.json`, for those who look at the files without the host.
+pub fn plugins_in(text: str) -> Vec<Plugged> {
+    let v = std.json.Value.parse(text) ?? .Null
+    let .Some(all) = v.get_view("plugins") else { return [] }
+    let out: Vec<Plugged> = []
+    for (name, one) in core.members(all) ?? [] { if is_plugin_name(name) { out.push(plugged(name, std.json.Value.encode(one))) } }
+    out
+}
+
+fn plugins_at(root: str) -> Vec<Plugged> needs { std.sys.Fs } {
+    plugins_in(std.sys.Fs.read_text("${root}/project.json") catch { _ => "" })
+}
+
+/// Where files of one kind lie: `assets`, and `plugins/NAME/assets` for every plugin that is switched on.
+pub fn folders(root: str, folder: str) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = [folder.clone()]
+    for p in plugins_at(root) { if p.on { out.push("${PLUGINS}${p.name}/${folder}") } }
+    out
+}
+
+/// Why a file is not there, when the plugin it belongs to is the reason.
+pub fn not_here(root: str, path: str) -> Option<core.Problem> needs { std.sys.Fs } {
+    let name = plugin_of(path)
+    if name.len() == 0 { return .None }
+    let all = plugins_at(root)
+    match (all.find_index { p => p.name == name }) {
+        .Some(i) => if all[i].on { .None } else { .Some(core.Problem { at: path.clone(), reason: "comes from the plugin ${name}, which is switched off", fix: "engine plugin on ${name}" }) }
+        .None => .Some(core.Problem { at: path.clone(), reason: "comes from the plugin ${name}, which is not in this project", fix: "Add it: engine plugin add FOLDER" })
+    }
+}
+
+fn read_plugins(v: std.json.Value, mut out: Vec<(str, str)>) fails { core.Refused } {
+    let .Some(all) = core.members(v) else { fail core.Refused.one("project.json: plugins", "should be an object", "Such as {\"dialogue\": {\"id\": \"..\", \"on\": true}}") }
+    for (name, one) in all {
+        let at = "project.json: plugins.${name}"
+        if !is_plugin_name(name) { fail core.Refused.one(at, "is not a usable name for a plugin", "Small letters, digits and `_`, a letter first") }
+        let good = if one.get_view("id") is .Some(i) { is_name(i.as_str() ?? "") } else { false }
+        if !good || one.get_view("on") is .None { fail core.Refused.one(at, "should say `id` and `on`", "Take it out and add the plugin again: engine plugin add FOLDER") }
+        out.push((plugin_key(name), plugged(name, std.json.Value.encode(one)).setting()))
+    }
+}

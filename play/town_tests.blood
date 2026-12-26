@@ -1,0 +1,96 @@
+/// A town that goes wrong does so in silence: a saved game that is another one afterwards, a car that drives through the player, a crowd in a wall.
+namespace play
+
+priv fn city(more: Vec<(str, str)>, busy: f32) -> Game needs { std.sys.Host } {
+    let all: Vec<(str, str)> = [("city", "{\"Transform\":{},\"City\":{\"reach\":160,\"streets\":70,\"busy\":${busy},\"seed\":3}}"), ("me", "{\"Transform\":{\"position\":[6,0.2,7]},\"Player\":{},\"Health\":{\"points\":3}}")]
+    for x in more { all.push(x.clone()) }
+    let s = scene(all)
+    Game.start(s, models_of(s))
+}
+
+test "a town that was saved goes on exactly as if it had never stopped" {
+    provide { std.sys.Host } {
+        let g = city([], 1.0)
+        go(mut g, 3.0, Input { forward: 1.0 })
+        g.alarm(g.walker.feet, 30.0)
+        go(mut g, 0.7, Input { forward: 1.0, turn: 1.0 })
+        let q: view Quarter = g.quarters[0]
+        assert q.people.all.len() > 60 && q.cars.all.len() > 12 && (q.people.all.any { a => a.mood == .Flees })
+        let text = std.json.encode(g.kept())
+        let n = city([], 1.0)
+        let lost = n.take_back(std.json.decode<Saved>(text)?, models_of(n.copy))?
+        assert lost.len() == 0 && std.json.encode(n.kept()) == text
+        go(mut g, 4.0, Input { forward: 1.0 })
+        go(mut n, 4.0, Input { forward: 1.0 })
+        assert g.walker.feet == n.walker.feet
+        assert g.quarters[0].people.all == n.quarters[0].people.all
+        assert g.quarters[0].cars.all == n.quarters[0].cars.all
+    }
+}
+
+test "a car stops for whoever stands in its way and sounds its horn, and whoever is hit by a shot does not get up" {
+    let g = provide { std.sys.Host } { city([], 1.0) }
+    go(mut g, 2.0, Input {})
+    // Twenty metres ahead of one that comes.
+    let found = false
+    for a in g.quarters[0].cars.all.clone() {
+        let l: view town.Lane = g.quarters[0].plan.lanes[a.lane.to_u64()]
+        if found || l.over || a.v < 3.0 || l.long - a.s < 24.0 { continue }
+        g.walker.feet = l.at(a.s + 18.0)
+        found = true
+    }
+    assert found
+    let horns = 0u64
+    for _n in 0..steps_of(7.0) { g.step(Input {}); for x in g.fresh { if x.what == "honked" { horns += 1 } } }
+    assert g.health == 3.0 && horns > 0
+    let q: view Quarter = g.quarters[0]
+    assert q.cars.all.any { a => a.v < 0.1 && math.Vec3.new(a.x, 0.0, a.z).distance(g.walker.feet) < 6.5 }
+    // From above the head of somebody down to the feet.
+    let o = g.quarters[0].people.all[0]
+    let x = Bullet { of: 0, gun: 0, who: 0, speed: math.Vec3.ZERO, full: math.Vec3.ONE, left: 1.0, harm: 1.0, falls: 0.0 }
+    g.guns.push(Gun { of: 0 })
+    assert g.shot_somebody(math.Vec3.new(o.x - 2.0, o.y + 1.2, o.z), math.Vec3.X, 4.0, x)
+    go(mut g, 5.0, Input {})
+    assert g.quarters[0].people.all.any { a => a.key == o.key && a.mood == .Lies }
+}
+
+test "a Crowd on open ground walks around what stands there and on what it is" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", r#"{"Transform":{"position":[0,1,0],"scale":[80,1,80]},"Mesh":{"model":"cube"}}"#), ("me", r#"{"Transform":{"position":[0,1.5,30]},"Player":{}}"#)
+        ("block", r#"{"Transform":{"position":[0,3,0],"scale":[16,4,16]},"Mesh":{"model":"cube"}}"#), ("fair", r#"{"Transform":{"position":[0,1.5,0]},"Crowd":{"count":60,"around":30}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 20.0, Input {})
+    let q: view Quarter = g.quarters[0]
+    assert q.people.all.len() > 40
+    let gone: f32 = 0.0
+    for a in q.people.all {
+        assert a.x.abs() > 7.9 || a.z.abs() > 7.9
+        assert (a.y + q.at.y - 1.5).abs() < 0.1
+        gone += a.hops.to_f32()
+    }
+    assert gone > 60.0
+}
+
+test "a car at the kerb can be taken, is a Vehicle from then on, and is not at the kerb again in a saved game" {
+    provide { std.sys.Host } {
+        let g = city([], 0.6)
+        go(mut g, 0.5, Input {})
+        let (post, _) = g.quarters[0].parked[0]
+        let p = g.quarters[0].plan.posts[post.to_u64()]
+        let side = math.Vec3.new(std.f32.cos(p.turn), 0.0, -std.f32.sin(p.turn))
+        g.walker.feet = p.place.add(side.scale(1.9)).add(math.Vec3.Y.scale(0.2))
+        go(mut g, 0.2, Input {})
+        assert g.offer() is .Some(o) && o.does == .Ride
+        go(mut g, 0.1, Input { use: true })
+        assert g.seat is .Some && g.quarters[0].parked[0].0 != post && g.quarters[0].towed == [post].to_vec()
+        go(mut g, 1.5, Input { forward: 1.0 })
+        let text = std.json.encode(g.kept())
+        let n = city([], 0.6)
+        let _ = n.take_back(std.json.decode<Saved>(text)?, models_of(n.copy))?
+        assert n.seat is .Some && !(n.quarters[0].parked.any { x => x.0 == post })
+        assert n.copy.towed.len() == 1
+        assert std.json.encode(n.kept()) == text
+        // The traffic does not drive through it.
+        go(mut g, 1.0, Input { jump: true })
+        let me = g.now[g.wagons[g.wagons.len() - 1].of]
+        for a in g.quarters[0].cars.all { assert math.Vec3.new(a.x, 0.0, a.z).distance(stage.origin(me)) > 1.6 }
+    }
+}

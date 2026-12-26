@@ -23,10 +23,13 @@ pub struct Built {
     /// Components of the engine that the code names. Only these are told to the program.
     used: Vec<str> = []
     calls: Vec<Call> = []
+    /// The components that come from plugins, with the plugin of each.
+    origins: Vec<(str, str)> = []
 }
 
 /// A build that goes on while everything else does. When nothing changed since the last one there is nothing to do.
 pub struct Build {
+    root: str
     /// The compiler at work, or nothing.
     work: Vec<Work>
     /// The workshop is taken by another window or an agent.
@@ -44,16 +47,27 @@ pub struct Build {
 
 struct Work { child: std.sys.IoChild, lock: std.os.Fd }
 
-/// Whether the project has code of its own.
+/// Whether the project has code: its own, or that of a plugin that is switched on.
 pub fn has_code(root: str) -> bool needs { std.sys.Host } { files_of(root).len() > 0 }
 
-/// Every file of the code, by its path in the project, in order.
+/// Every file of the code, by its path in the project: the game's own, then those of its plugins.
 fn files_of(root: str) -> Vec<str> needs { std.sys.Host } {
+    let out = own_files(root)
+    for name in plugins_on(root) { out.append_move(files_of_plugin(root, name)) }
+    out
+}
+
+fn own_files(root: str) -> Vec<str> needs { std.sys.Host } {
     let out: Vec<str> = []
     walk(root, "src", ".blood", 0, mut out)
-    out.retain { p => !p.ends_with("/package.blood") && !p.ends_with("/workspace.blood") }
-    out.sort()
+    code_only(mut out)
     out
+}
+
+/// Packages and workspaces are the engine's business: they say what code may reach.
+fn code_only(mut files: Vec<str>) {
+    files.retain { p => let low = std.text.lower(p); !low.ends_with("/package.blood") && !low.ends_with("/workspace.blood") }
+    files.sort()
 }
 fn walk(root: str, dir: str, ending: str, depth: u64, mut out: Vec<str>) needs { std.sys.Host } {
     if depth > 8 { return }
@@ -83,6 +97,8 @@ pub fn stamp(root: str) -> u64 needs { std.sys.Host } {
         let line: str = "${f} ${s.len} ${s.modified} ${s.inode}"
         sum = std.hash.fnv1a_from(sum, line)
     }
+    // Somebody may agree to the code of a plugin in another window.
+    if (try std.sys.Fs.stat("${own_folder()}/agreed")) is .Ok(s) { let line: str = "${s.len} ${s.modified}"; sum = std.hash.fnv1a_from(sum, line) }
     sum
 }
 
@@ -105,9 +121,17 @@ fn own_folder() -> str needs { std.sys.Host } {
     "${std.sys.Env.var("HOME") ?? "/tmp"}/.vein-engine"
 }
 
+/// The code that belongs to the game now: its own, and that of plugins which somebody agreed to.
 fn read_sources(root: str) -> Vec<Source> needs { std.sys.Host } fails { core.Refused } {
+    let out = read_own(root)?
+    let (more, _) = plugin_sources(root)
+    out.append_move(move more)
+    out
+}
+
+fn read_own(root: str) -> Vec<Source> needs { std.sys.Host } fails { core.Refused } {
     let out: Vec<Source> = []
-    for path in files_of(root) {
+    for path in own_files(root) {
         let text = std.sys.Fs.read_text("${root}/${path}") catch {
             std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be read: ${kind.message()}", "")
             std.Malformed { .. } => fail core.Refused.one(path, "is not a text file", "")
@@ -128,11 +152,11 @@ pub fn build(root: str) -> Build needs { std.sys.Host } fails { core.Refused } {
     let files = files_for(sources, seen)
     // A copy of `carried.blood` from before a change in `game/` makes programs that nobody understands.
     if !(files.any { f => std.text.contains(f.1, "pub const LINES: u32 = ${game.LINES}\n") }) { fail core.Refused.one("src", "this engine carries an old copy of its package for game code", "Nothing is wrong with your code. Whoever builds the engine writes the copy again: VEIN_WRITE=1 blood test code") }
-    let known = Built { tests: seen.tests, prefabs: seen.prefabs, any: seen.any_prefab, used: seen.used, calls: seen.calls }
+    let known = Built { tests: seen.tests, prefabs: seen.prefabs, any: seen.any_prefab, used: seen.used, calls: seen.calls, origins: seen.origins }
     // Outside of the project, so that a project that came from somebody else cannot bring a finished program along.
     let home = "${shop}/made/${std.hash.fnv1a(root)}"
     let mark = mark_of(files)
-    let b = Build { work: [], files, home, mark, sources, began, known }
+    let b = Build { root: root.clone(), work: [], files, home, mark, sources, began, known }
     if (try std.sys.Fs.exists("${b.home}/game")) is .Ok(true) && read_quiet("${b.home}/of") == b.mark { return b }
     b.blood = match try compiler() { .Ok(c) => c, .Err(e) => { b.stop(); fail e } }
     b.waits = true
@@ -195,13 +219,17 @@ fn mark_of(files: Vec<(str, str)>) -> str {
 
 /// The package `game`, the code, and the program around it.
 fn files_for(sources: Vec<Source>, seen: Scan) -> Vec<(str, str)> {
+    let plugins = plugins_among(sources)
+    let members = std.text.join(plugins.map { n => ", \"${doc.PLUGINS}${n}\"" }, "")
+    let deps = std.text.join(plugins.map { n => ", Dep { name: \"${n}\" }" }, "")
     let files: Vec<(str, str)> = [
-        ("workspace.blood", "Workspace { members: [\"game\", \"code\"], toolchain: \"${VERSION}\" }\n"),
-        ("code/package.blood", "Package { name: \"code\", entry: \"code.engine_run.main\", deps: [Dep { name: \"game\" }] }\n"),
+        ("workspace.blood", "Workspace { members: [\"game\", \"code\"${members}], toolchain: \"${VERSION}\" }\n"),
+        ("code/package.blood", "Package { name: \"code\", entry: \"code.engine_run.main\", deps: [Dep { name: \"game\" }${deps}] }\n"),
         ("code/engine_run/main.blood", main_text(seen)),
     ]
     for (name, text) in carried_files() { files.push(("game/${name}", text.clone())) }
-    for s in sources { files.push(("code/${s.path[4..s.path.len()]}", with_marks(s, seen.calls))) }
+    files.append_move(plugin_packages(plugins))
+    for s in sources { files.push((shop_place(s.path), with_marks(s, seen.calls))) }
     files
 }
 
@@ -244,7 +272,7 @@ pub fn Build.done(mut b: Build) -> bool needs { std.sys.Host } {
 /// The end of a build. Waits, if it is not done.
 pub fn Build.end(move b: Build) -> Built needs { std.sys.Host } {
     while b.waits { if b.done() { break }; if b.waits { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) } }
-    let Build { work, home, mark, sources, began, known, failed, .. } = move b
+    let Build { work, home, mark, sources, began, known, failed, root, .. } = move b
     let program = "${home}/game"
     if work.len() == 0 {
         for w in move work { put_away(move w) }
@@ -262,7 +290,7 @@ pub fn Build.end(move b: Build) -> Built needs { std.sys.Host } {
         .Ok(a) => a
         .Err(e) => { known.problems = [core.Problem { at: "src", reason: "could not be built: ${e.kind.message()}", fix: "Try again" }]; return known }
     }
-    known.problems = read_answer(answer.stdout, answer.status is .Code(0), sources, known.calls)
+    known.problems = with_reasons(root, read_answer(answer.stdout, answer.status is .Code(0), sources, known.calls))
     if known.problems.len() > 0 { return known }
     let kept = try {
         std.sys.Fs.rename("${home}/game.new", program)?
@@ -294,17 +322,20 @@ pub struct Checked {
 /// Builds the code and, once somebody agreed to run it, writes down its components for the inspector and for agents.
 pub fn check(root: str) -> Checked needs { std.sys.Host } {
     let sources = try { read_sources(root)? } catch { core.Refused { problems } => return Checked { ok: false, problems } }
+    let waits = waits_note(waiting(root))
+    if sources.len() == 0 && waits.len() > 0 { return Checked { ok: true, problems: [], note: waits } }
+    if sources.len() == 0 { forget_components(root) }
     let names = scan(sources).components.map { c => c.title.clone() }
     let built = try { build(root)?.end() } catch { core.Refused { problems } => return Checked { ok: false, problems, components: names } }
-    let out = Checked { ok: built.problems.len() == 0, problems: built.problems.clone(), components: names, tests: built.tests, seconds: built.seconds }
+    let out = Checked { ok: built.problems.len() == 0, problems: built.problems.clone(), components: names, tests: built.tests, seconds: built.seconds, note: waits }
     if !out.ok { return out }
-    if !agreed(root) {
+    if !may_run(root) {
         out.note = "Nobody has agreed yet to run the code of this project, so its components are not in schema.json. Whoever sits at this Mac can: engine code agree"
         return out
     }
     try {
         let s = seated(built)?
-        let wrong = try write_schema(root, s.about)
+        let wrong = try write_schema(root, s.about, built.origins)
         s.end()
         if wrong is .Err(e) { out.ok = false; out.problems = e.problems.clone() }
     } catch { core.Refused { problems } => { out.ok = false; out.problems = problems } }

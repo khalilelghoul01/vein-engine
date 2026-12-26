@@ -2,6 +2,7 @@
    The game's thread never waits: every voice belongs to it while it is FREE, and to the mixer from then on until it is FREE again.
    What takes time, reading files and working out sounds, happens in a queue of its own. The mixer itself never asks for memory. */
 #include "made.h"
+#include "../pack/pack.h"
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
 #include <math.h>
@@ -21,7 +22,7 @@ typedef struct { const Kind *kind; char *path; float *data; uint32_t frames, for
 /* A long file, read piece by piece into a ring. */
 typedef struct Flow {
     const Sound *of;
-    ExtAudioFileRef file;
+    struct Opened *file;
     uint32_t channels;
     float *ring;
     _Atomic uint64_t in, out;
@@ -69,34 +70,66 @@ typedef struct {
 
 /* Files. */
 
-static ExtAudioFileRef open_file(const char *path, uint32_t *channels, float *seconds) {
-    CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
-    if (!url) return NULL;
-    ExtAudioFileRef f = NULL;
-    OSStatus bad = ExtAudioFileOpenURL(url, &f);
-    CFRelease(url);
-    if (bad || !f) return NULL;
+/* A sound inside the one file of a finished game. */
+typedef struct Opened { ExtAudioFileRef file; AudioFileID bytes; int from; uint64_t at, size; } Opened;
+
+static OSStatus read_part(void *o, SInt64 at, UInt32 want, void *to, UInt32 *got) {
+    const Opened *p = o;
+    *got = 0;
+    if (at < 0 || (uint64_t)at >= p->size) return kAudioFileEndOfFileError;
+    if (want > p->size - (uint64_t)at) want = (UInt32)(p->size - (uint64_t)at);
+    const ssize_t n = pread(p->from, to, want, (off_t)(p->at + (uint64_t)at));
+    if (n < 0) return kAudioFileUnspecifiedError;
+    *got = (UInt32)n;
+    return noErr;
+}
+static SInt64 size_of_part(void *o) { return (SInt64)((const Opened *)o)->size; }
+
+static void close_file(Opened *o) {
+    if (!o) return;
+    if (o->file) ExtAudioFileDispose(o->file);
+    if (o->bytes) AudioFileClose(o->bytes);
+    if (o->from >= 0) close(o->from);
+    free(o);
+}
+
+static Opened *open_file(const char *path, uint32_t *channels, float *seconds) {
+    Opened *o = calloc(1, sizeof *o);
+    if (!o) return NULL;
+    o->from = -1;
+    const int packed = pack_part(path, &o->from, &o->at, &o->size);
+    OSStatus bad = packed < 0;
+    if (packed > 0) {
+        bad = AudioFileOpenWithCallbacks(o, read_part, NULL, size_of_part, NULL, 0, &o->bytes);
+        if (!bad) bad = ExtAudioFileWrapAudioFileID(o->bytes, false, &o->file);
+    } else if (!packed) {
+        CFURLRef url = CFURLCreateFromFileSystemRepresentation(NULL, (const UInt8 *)path, (CFIndex)strlen(path), false);
+        bad = !url || ExtAudioFileOpenURL(url, &o->file);
+        if (url) CFRelease(url);
+    }
+    ExtAudioFileRef f = o->file;
+    if (bad || !f) { close_file(o); return NULL; }
     AudioStreamBasicDescription in = {0};
     SInt64 frames = 0;
     UInt32 size = sizeof in, long_ = sizeof frames;
     bad = ExtAudioFileGetProperty(f, kExtAudioFileProperty_FileDataFormat, &size, &in);
     if (!bad) bad = ExtAudioFileGetProperty(f, kExtAudioFileProperty_FileLengthFrames, &long_, &frames);
-    if (bad || in.mSampleRate <= 0 || !in.mChannelsPerFrame || in.mChannelsPerFrame > 32) { ExtAudioFileDispose(f); return NULL; }
+    if (bad || in.mSampleRate <= 0 || !in.mChannelsPerFrame || in.mChannelsPerFrame > 32) { close_file(o); return NULL; }
     *channels = in.mChannelsPerFrame;
     *seconds = (float)((double)frames / in.mSampleRate);
     UInt32 bytes = 4 * in.mChannelsPerFrame;
     AudioStreamBasicDescription out = { HZ, kAudioFormatLinearPCM, kAudioFormatFlagsNativeFloatPacked, bytes, 1, bytes, in.mChannelsPerFrame, 32, 0 };
-    if (ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof out, &out)) { ExtAudioFileDispose(f); return NULL; }
-    return f;
+    if (ExtAudioFileSetProperty(f, kExtAudioFileProperty_ClientDataFormat, sizeof out, &out)) { close_file(o); return NULL; }
+    return o;
 }
 
 /* Up to `n` frames as left and right. Of more channels the first two count, and the middle one goes to both. 0 at the end. */
-static uint32_t read_file(ExtAudioFileRef f, uint32_t channels, float *out, uint32_t n) {
+static uint32_t read_file(Opened *f, uint32_t channels, float *out, uint32_t n) {
     float piece[4096];
     if (n > 4096 / channels) n = 4096 / channels;
     AudioBufferList list = { 1, { { channels, n * channels * 4, piece } } };
     UInt32 got = n;
-    if (ExtAudioFileRead(f, &got, &list)) return 0;
+    if (ExtAudioFileRead(f->file, &got, &list)) return 0;
     for (uint32_t i = 0; i < got; i++) {
         const float *x = piece + i * channels;
         float l = x[0], r = channels > 1 ? x[1] : x[0], m = channels > 2 ? 0.707f * x[2] : 0;
@@ -109,10 +142,10 @@ static uint32_t read_file(ExtAudioFileRef f, uint32_t channels, float *out, uint
 static void read_whole(Sound *s) {
     uint32_t channels = 0, room = 0, n = 0;
     float seconds = 0, *data = NULL;
-    ExtAudioFileRef f = open_file(s->path, &channels, &seconds);
+    Opened *f = open_file(s->path, &channels, &seconds);
     if (!f) { atomic_store(&s->state, MISSING); return; }
     s->seconds = seconds;
-    if (seconds > SHORT) { ExtAudioFileDispose(f); atomic_store(&s->state, LONG); return; }
+    if (seconds > SHORT) { close_file(f); atomic_store(&s->state, LONG); return; }
     for (;;) {
         if (room < n + 4096) {
             room = room ? room * 2 : (uint32_t)((seconds + 0.1f) * HZ) + 4096;
@@ -124,7 +157,7 @@ static void read_whole(Sound *s) {
         if (!got) break;
         n += got;
     }
-    ExtAudioFileDispose(f);
+    close_file(f);
     s->data = data; s->frames = n; s->seconds = (float)n / HZ;
     atomic_store(&s->state, n ? READY : MISSING);
 }
@@ -155,7 +188,7 @@ static void fill(Flow *f) {
         if (!f->file) { atomic_store(&f->over, 1); return; }
         if (f->from > 0 && f->from < seconds) {
             AudioStreamBasicDescription in; UInt32 size = sizeof in;
-            if (!ExtAudioFileGetProperty(f->file, kExtAudioFileProperty_FileDataFormat, &size, &in)) ExtAudioFileSeek(f->file, (SInt64)(f->from * in.mSampleRate));
+            if (!ExtAudioFileGetProperty(f->file->file, kExtAudioFileProperty_FileDataFormat, &size, &in)) ExtAudioFileSeek(f->file->file, (SInt64)(f->from * in.mSampleRate));
         }
     }
     uint64_t in = atomic_load(&f->in);
@@ -163,10 +196,10 @@ static void fill(Flow *f) {
     while (!atomic_load(&f->over) && in - atomic_load(&f->out) + 4096 <= HOLDS) {
         uint32_t at = in % HOLDS, n = HOLDS - at < 4096 ? HOLDS - at : 4096, got = read_file(f->file, f->channels, f->ring + 2 * at, n);
         if (got) { in += got; atomic_store(&f->in, in); empty = 0; continue; }
-        if (!f->repeat || empty++ || ExtAudioFileSeek(f->file, 0)) atomic_store(&f->over, 1);
+        if (!f->repeat || empty++ || ExtAudioFileSeek(f->file->file, 0)) atomic_store(&f->over, 1);
     }
 }
-static void drop_flow(Flow *f) { if (f->file) ExtAudioFileDispose(f->file); free(f->ring); free(f); }
+static void drop_flow(Flow *f) { close_file(f->file); free(f->ring); free(f); }
 static void tend_flows(Mixer *m) {
     for (Flow **p = &m->flows; *p;) {
         Flow *f = *p;
@@ -401,9 +434,9 @@ uint32_t sound_find(uint64_t mixer, const uint8_t *text, uint64_t length) {
     else if (k) atomic_store(&s->state, READY);
     else {
         uint32_t channels;
-        ExtAudioFileRef f = open_file(s->path, &channels, &s->seconds);
+        Opened *f = open_file(s->path, &channels, &s->seconds);
         atomic_store(&s->state, f ? READY : MISSING);
-        if (f) ExtAudioFileDispose(f);
+        close_file(f);
     }
     return (uint32_t)n + 1;
 }

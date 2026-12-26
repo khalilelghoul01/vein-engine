@@ -1,0 +1,60 @@
+/// What this program plays: the pack that lies beside it in an app, or else a project in a folder, for trying it out.
+namespace alone
+
+struct About {
+    /// The folder of the project, or the pack.
+    root: str
+    name: str
+    /// The scene it begins with. Empty is the main scene.
+    scene: str = ""
+    /// The finished program of the game's own code. Empty when there is none, or when the project is a folder.
+    code: str = ""
+    /// Where the player's own things lie: settings and saved games. Never in the game itself, so that a new version of it finds them.
+    home: str
+}
+
+fn about(args: Vec<str>) -> Option<About> needs { std.sys.Host } {
+    let me = (try std.sys.Process.self_path()).ok() ?? ""
+    let inside = std.path.parent(std.path.parent((try std.sys.Fs.resolve(me)).ok() ?? me) ?? "/") ?? "/"
+    let packed = "${inside}/Resources/game${pack.ENDING}"
+    // An app whose game is gone says so in its window, as with one that is damaged.
+    if (try std.sys.Fs.exists(packed)) is .Ok(true) || (args.len() == 0 && inside.ends_with(".app/Contents")) {
+        // The name is known before anything in the pack was looked at, for the first picture: the app is called like the game.
+        let name = std.path.file_name(me) ?? "Game"
+        return .Some(About { root: packed, name: name.clone(), code: "${inside}/Helpers/code", home: home_of(name) })
+    }
+    if args.len() == 0 { return .None }
+    let name = name_of(args[0])
+    .Some(About { root: args[0].clone(), name: name.clone(), home: home_of(name) })
+}
+
+/// Checks run with a folder of their own.
+fn home_of(name: str) -> str needs { std.sys.Host } {
+    if std.sys.Env.var("VEIN_RUN") is .Some(d) { if d.len() > 0 { return "${d}/games/${name}" } }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/Library/Application Support/${name}"
+}
+
+/// What a project in a folder is called.
+fn name_of(root: str) -> str needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text("${root}/project.json")? } catch { _ => "" }
+    for (key, value) in doc.read_project(text) ?? [] { if key == doc.setting_key("name") { return core.unquoted(value) ?? "A game" } }
+    "A game"
+}
+
+/// The scene that whoever made the app chose.
+fn About.first_scene(mut a: About) needs { std.sys.Host } fails { core.Refused } {
+    if a.code.len() == 0 { return }
+    let text = pack.read_text("${a.root}/about.json") catch { _ => fail broken() }
+    let v = std.json.Value.parse(text) ?? .Null
+    a.scene = if v.get_view("scene") is .Some(s) { s.as_str() ?? "" } else { "" }
+}
+
+/// Starts what the game has of its own code.
+fn About.minds(a: About, m: mirror.Mirror) -> code.Runner needs { std.sys.Host } fails { core.Refused } {
+    if a.code.len() == 0 { return code.open(m, a.root) }
+    if pack.stamp("${a.root}/code.json") is .None { return code.open(m, "") }
+    code.open_finished(m, a.code, pack.read_text("${a.root}/code.json") catch { _ => fail broken() }) catch { core.Refused { .. } => fail broken() }
+}
+
+/// Nobody can mend it here, so nothing is said about bytes.
+fn broken() -> core.Refused { core.Refused.one("", "A part of this game is damaged, so it cannot start", "Get the game again from where you got it") }

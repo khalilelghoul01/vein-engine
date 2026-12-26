@@ -119,7 +119,8 @@ static bool ready(Gpu *g, int use) {
 /* What a picture of what is loaded needs, before its commands begin. */
 static bool ready_to_draw(Gpu *g) {
     struct Ready *r = g->ready;
-    if (!ready(g, FOR_PICTURE) || (g->many && !ready(g, FOR_SWARMS)) || (many_folks(g->many) && !ready(g, FOR_FOLKS)) || (g->detail && !ready(g, FOR_DETAIL))) return false;
+    if (!ready(g, FOR_PICTURE) || (g->many && !ready(g, FOR_SWARMS)) || (many_folks(g->many) && !ready(g, FOR_FOLKS)) || (g->detail && !ready(g, FOR_DETAIL))
+        || ((g->film.length > 0 || g->film.shutter > 0 || rich(g)) && !ready(g, FOR_LENS))) return false;
     if (!r->tabled && !(r->tabled = tables_draw(g))) return false;
     return true;
 }
@@ -147,6 +148,7 @@ static bool ready_begin(Gpu *g) {
     FOR(FOR_WATER, take_down(r, &(Making){ .open = water_ready }));
     FOR(FOR_DUST, take_down(r, &(Making){ .open = dust_ready }));
     FOR(FOR_FOLKS, folk_pipelines(g));
+    FOR(FOR_LENS, film_more(g));
 #undef FOR
     r->taking_down = -1;
     /* Without a single thread whoever waits makes them. */

@@ -65,6 +65,7 @@ static SDL_GPUTexture *air_cells(Gpu *g, SDL_GPUTextureFormat f, uint32_t x, uin
 uint32_t render_air_set(uint64_t handle, const float *fogs, size_t n, const float *shows, size_t shows_n, const float *wakes, size_t wakes_n, const float *dust, size_t dust_n, float reach) {
     Gpu *g = (Gpu *)(uintptr_t)handle;
     problem[0] = 0;
+    for (uint32_t k = 0; k < AIR_SHOWS; k++) g->shows[k] = k < shows_n ? shows[k] : 1;    /* water asks for them too, without any fog */
     if (!g->air) {
         if (!n) return 1;
         SDL_ClearError();
@@ -73,7 +74,7 @@ uint32_t render_air_set(uint64_t handle, const float *fogs, size_t n, const floa
         bool ok = true;
         MAKE(a->sun, .vs = "vs_full", .fs = "fs_air_sun", .fs_uniforms = 2, .fs_buffers = 1, .fs_textures = 3, .no_depth = true, .color = PAIR16);
         MAKE(a->smooth, .vs = "vs_full", .fs = "fs_air_smooth", .fs_uniforms = 1, .fs_textures = 1, .no_depth = true, .color = PAIR16);
-        MAKE(a->over, .vs = "vs_full", .fs = "fs_air", .fs_uniforms = 2, .fs_textures = 4, .no_depth = true, .color = HDR);
+        MAKE(a->over, .vs = "vs_full", .fs = "fs_air", .fs_uniforms = 2, .fs_textures = 5, .no_depth = true, .color = HDR);
         MAKE(a->dusty, .vs = "vs_air_dust", .fs = "fs_air_dust", .vs_uniforms = 2, .vs_buffers = 3, .vs_textures = 3, .no_depth = true, .points = true, .color = HDR);
         ok = ok && (a->noise = computer(g, "cs_air_noise", 0, 0, 0, 1, 8, 8, 0)) && (a->fill = computer(g, "cs_air", 3, 6, 0, 3, 8, 8, 2))
             && (a->patches = air_cells(g, PLAIN, AIR_NOISE, AIR_NOISE, AIR_NOISE));
@@ -187,8 +188,8 @@ static void air_over(Frame *f, SDL_GPURenderPass *r) {
     if (!v || !v->looks) return;
     SDL_PushGPUFragmentUniformData(f->c, 1, &v->all, sizeof v->all);
     SDL_BindGPUGraphicsPipeline(r, g->air->over);
-    SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[4]){ { v->front, g->clamp }, { v->sum, g->clamp }, { v->sunny, g->clamp },
-        { ((const uint32_t *)f->globals)[78] ? v->rays_smooth : g->white, g->clamp } }, 4);
+    SDL_BindGPUFragmentSamplers(r, 0, (SDL_GPUTextureSamplerBinding[5]){ { v->front, g->clamp }, { v->sum, g->clamp }, { v->sunny, g->clamp },
+        { ((const uint32_t *)f->globals)[78] ? v->rays_smooth : g->white, g->clamp }, { f->sky ? f->sky : g->brdf, g->clamp } }, 5);
     SDL_DrawGPUPrimitives(r, 3, 1, 0, 0);
     if (!g->air->specks) return;
     const Store *s = g->o->stores;

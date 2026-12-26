@@ -31,7 +31,7 @@ static bool bent_room(Gpu *g, Mesh *m, uint32_t count, uint32_t corners) {
         if (m->vertices) SDL_ReleaseGPUBuffer(g->device, m->vertices);
         if (b->before) SDL_ReleaseGPUBuffer(g->device, b->before);
         b->now = SDL_malloc((size_t)room * 48); b->was = SDL_malloc((size_t)room * 12);
-        m->vertices = buffer(g, room * 48, SDL_GPU_BUFFERUSAGE_VERTEX); b->before = buffer(g, room * 12, SDL_GPU_BUFFERUSAGE_VERTEX);
+        m->vertices = buffer(g, room * 48, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ); b->before = buffer(g, room * 12, SDL_GPU_BUFFERUSAGE_VERTEX);
         b->room = b->now && b->was && m->vertices && b->before ? room : 0;
         if (!b->room) return false;
     }
@@ -40,7 +40,7 @@ static bool bent_room(Gpu *g, Mesh *m, uint32_t count, uint32_t corners) {
         SDL_free(b->corners);
         if (m->indices) SDL_ReleaseGPUBuffer(g->device, m->indices);
         b->corners = SDL_malloc((size_t)room * 4);
-        m->indices = buffer(g, room * 4, SDL_GPU_BUFFERUSAGE_INDEX);
+        m->indices = buffer(g, room * 4, SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ);
         b->corners_room = b->corners && m->indices ? room : 0;
         if (!b->corners_room) return false;
     }
@@ -118,7 +118,7 @@ static bool bent_send(Frame *f) {
     SDL_GPUCopyPass *p = NULL;
     for (int turn = 0; turn < 2; turn++) {                   /* all into the shared memory, and then all from there */
         uint32_t off = 0;
-        if (turn) { SDL_UnmapGPUTransferBuffer(g->device, g->bending); p = SDL_BeginGPUCopyPass(f->c); }
+        if (turn) { SDL_UnmapGPUTransferBuffer(g->device, g->bending); p = render_sends(f->c); }
         for (uint32_t k = 1; k <= g->meshes.count; k++) {
             const Mesh *m = mesh_at(g, k);
             if (!m || !m->bent || m->bent->skin || !m->index_count) continue;
@@ -135,7 +135,7 @@ static bool bent_send(Frame *f) {
             if (window) bent_shown(m);
         }
     }
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     return true;
 }
 
@@ -181,7 +181,7 @@ static bool bent_moves(Frame *f, const Settle *k, uint32_t iw, uint32_t ih) {
             if (!r) return fail("pass");
             view(r, 0, 0, iw, ih);
             SDL_BindGPUGraphicsPipeline(r, g->bent);
-            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ t->near[t->now], g->clamp }, 1);
+            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ in_front(g), g->clamp }, 1);
         }
         if (m->vertices != bound) SDL_BindGPUVertexBuffers(r, 0, (SDL_GPUBufferBinding[2]){ { m->vertices, 0 }, { m->bent->skin ? g->bodies_were : m->bent->before, 0 } }, 2);
         if (m->indices != corners) SDL_BindGPUIndexBuffer(r, &(SDL_GPUBufferBinding){ m->indices, 0 }, SDL_GPU_INDEXELEMENTSIZE_32BIT);

@@ -56,7 +56,20 @@ test "a blast shows itself unless it is told not to, a wall smokes where it is h
         assert one.len() == 1 && one[0].size == 2.0 && stage.origin(one[0].world).x < 0.0
         let n = News { what: "broke", word: "stone", of: (g.copy.find("floor") ?? 0).to_u32(), place: math.Vec3.new(3.0, 1.0, 2.0), strength: 12.0 }
         let Option.Some(e) = g.effect_of(g.copy, n) else { assert false; return }
-        assert e.kind == .Puff && stage.origin(e.world) == n.place && e.size < 1.6 && g.effect_of(g.copy, News { word: "glass", ..n }) is .None
+        assert e.kind == .Puff && stage.origin(e.world) == n.place && e.size < 1.6 && g.effect_of(g.copy, News { word: "glass", ..n.clone() }) is .None
+        // A shot that meets stone flashes, and sparks fly off iron.
+        g.copy.things[n.of.to_u64()].parts.mesh = .Some(core.Mesh { model: "cube", metallic: 1.0 })
+        let Option.Some(iron) = g.effect_of(g.copy, News { what: "hit", ..n.clone() }) else { assert false; return }
+        let Option.Some(air) = g.effect_of(g.copy, News { what: "hit", of: NOBODY, ..n.clone() }) else { assert false; return }
+        assert iron.kind == .Sparks && air.kind == .Burst
+        // Who is hurt shows it, but the player does not stand in a cloud of their own.
+        g.life[n.of.to_u64()] = 5.0
+        let me = (g.copy.find("me") ?? 0).to_u32()
+        assert g.effect_of(g.copy, News { what: "hurt", ..n.clone() }) is .Some && g.effect_of(g.copy, News { what: "hurt", of: me, ..n.clone() }) is .None
+        // One that comes with the engine needs no file.
+        g.ask([.Burst { of: n.of, kind: "effects/heal.effect.json" }])
+        go(mut g, 0.1, Input {})
+        assert !g.news.any { q => q.what == "said" && std.text.contains(q.text, "heal") }
         g.ask([.Burst { of: n.of, kind: "effects/none.effect.json" }])
         go(mut g, 0.1, Input {})
         assert g.news.any { q => q.what == "said" && q.level == Level.Error && std.text.contains(q.text, "effects/none") }

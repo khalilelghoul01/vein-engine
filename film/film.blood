@@ -1,0 +1,181 @@
+/// Pictures one after the other as a film. Each goes to the disk at once as a JPEG, so only one is in memory however long the film gets, and a list of
+/// where they lie comes last. That is a .mov file which every player knows, but a large one. macOS has a converter that makes a small .mp4 of it.
+namespace film
+
+/// Pictures a second. A game makes 60 steps a second, so each picture falls on one of them.
+pub const RATES: [u32; 6] = [10, 12, 15, 20, 30, 60]
+pub const LONGEST: f32 = 60.0
+const CONVERTER: str = "/usr/bin/avconvert"
+/// Never larger than the pictures themselves. Those that are named after a size mix up the colours.
+const PRESET: str = "PresetHighestQuality"
+/// Of a hundred. The converter loses a little too, so the first loss has to be one that nobody sees.
+const QUALITY: u32 = 95
+/// What must stay free for everybody else on this computer, in bytes.
+const SPARE: u64 = 300_000_000
+
+pub struct Film {
+    path: str
+    /// Where the pictures are written to: `path` itself when it is a .mov.
+    raw: str
+    w: u32
+    h: u32
+    rate: u32
+    /// How many bytes each picture has. They lie side by side.
+    sizes: Vec<u32> = []
+    end: u64 = 0
+    converter: str = CONVERTER
+}
+
+pub struct Made {
+    pub file: str
+    pub pictures: u64
+    pub seconds: f32
+    pub bytes: u64
+    /// Why it is not the file that was wanted.
+    pub note: str = ""
+}
+
+fn refuse(path: str, reason: str, fix: str) -> core.Refused { core.Refused.one(path, reason, fix) }
+
+fn disk(path: str, e: std.sys.IoError) -> core.Refused { refuse(path, "cannot be written: ${e.kind.message()}", "Choose another file, or make room on the disk") }
+
+/// Begins a film that is `seconds` long at most. The folder is made if it is not there, and an older film of this name goes when the new one is finished.
+pub fn begin(path: str, w: u32, h: u32, rate: u32, seconds: f32) -> Film needs { std.sys.Host } fails { core.Refused } {
+    if !path.ends_with(".mp4") && !path.ends_with(".mov") { fail refuse("film", "`${path}` is not the name of a film", "Give a file that ends in .mp4, such as walk.mp4, or in .mov for a large one of whole pictures") }
+    if !RATES.to_vec().contains(rate) { fail refuse("frames", "a film cannot have ${rate} pictures a second", "Take 30, or 10, 12, 15, 20 or 60") }
+    if w % 2 == 1 || h % 2 == 1 { fail refuse("size", "a film needs an even width and height, not ${w}x${h}", "Take for example 1280x720") }
+    if seconds > LONGEST { fail refuse("film", "this could take ${seconds.round().to_u64()} seconds, and a film has at most ${LONGEST.to_u64()}", "Use fewer steps or a smaller `within`, or make two films") }
+    let folder = std.path.parent(path) ?? ""
+    if folder.len() > 0 { std.sys.Fs.make_dir_all(folder) catch { e => fail disk(folder, e) } }
+    // A picture full of leaves has 0.6 bytes for each pixel, and most have much less.
+    let most = (seconds * rate.to_f32()).to_u64() * w.to_u64() * h.to_u64() * 7 / 10
+    if room(folder) is .Some(free) {
+        if free < most + SPARE { fail refuse(path, "there is not enough room for this film: it may take ${megabytes(most)} MB while it is made, and ${megabytes(free)} MB are free", "Make room on the disk, or take a smaller size, fewer pictures or a shorter time") }
+    }
+    let raw = if path.ends_with(".mov") { path.clone() } else { "${path[0..path.len() - 4]}.pictures.mov" }
+    let f = Film { path: path.clone(), raw, w, h, rate }
+    let head: Vec<u8> = []
+    head.append_move(atom("ftyp", [text("qt  "), be32(0x20050300), text("qt  ")]))
+    // Its length comes at the end.
+    head.append_move(be32(1))
+    head.append_move(text("mdat"))
+    head.append_move(be64(16))
+    f.end = head.len()
+    f.put(head, .Truncate)?
+    f
+}
+
+/// The next picture: red, green, blue, alpha.
+pub fn Film.add(mut f: Film, picture: image.Image) needs { std.sys.Host } fails { core.Refused } {
+    let bytes = image.jpeg_encode(picture, QUALITY) catch { _ => fail refuse(f.path, "a picture of it could not be packed", "Take another size") }
+    f.add_packed(bytes)?
+}
+
+/// The next picture as a JPEG that is there already, of the same size.
+fn Film.add_packed(mut f: Film, bytes: [u8]) needs { std.sys.Host } fails { core.Refused } {
+    if f.sizes.len() % 60 == 59 { if room(std.path.parent(f.path) ?? "") is .Some(free) { if free < SPARE / 2 { fail refuse(f.path, "the disk is nearly full, so the film ends here", "Make room on the disk") } } }
+    f.put(bytes, .Append)?
+    f.sizes.push(bytes.len().to_u32())
+    f.end += bytes.len()
+}
+
+/// How long it is so far.
+pub fn Film.seconds(f: Film) -> f32 { f.sizes.len().to_f32() / f.rate.to_f32() }
+
+/// Finishes the file, and makes the small one of it.
+pub fn Film.done(mut f: Film) -> Made needs { std.sys.Host } fails { core.Refused } {
+    let made = Made { file: f.raw.clone(), pictures: f.sizes.len(), seconds: f.seconds(), bytes: 0 }
+    if f.sizes.len() == 0 { f.forget(); fail refuse(f.path, "there is nothing to see in this film", "Let the game go on for a while, with `seconds`") }
+    let list = f.list()
+    f.put(list, .Append)?
+    try {
+        let fd = std.sys.Fs.open(f.raw, .WriteOnly)?
+        let done = try std.sys.Fs.write_at(fd, HEAD + 8, be64(f.end - HEAD))
+        std.sys.Fs.close(move fd)?
+        let _ = done?
+    } catch { e => fail disk(f.raw, e) }
+    made.bytes = f.end + list.len()
+    if f.raw == f.path { return made }
+    match f.convert() {
+        .Some(why) => { made.note = why }
+        .None => {
+            made.file = f.path.clone()
+            made.bytes = (std.sys.Fs.stat(f.path) catch { e => fail disk(f.path, e) }).len
+            f.forget()
+        }
+    }
+    made
+}
+
+/// Takes away what is not finished.
+pub fn Film.forget(f: Film) needs { std.sys.Host } { let _ = try std.sys.Fs.remove(f.raw) }
+
+/// The .mp4 of the .mov, or why there is none.
+fn Film.convert(f: Film) -> Option<str> needs { std.sys.Host } {
+    if (try std.sys.Fs.exists(f.converter)) is .Ok(true) {} else { return .Some("This Mac has no ${f.converter}, which makes an .mp4, so the film stays a .mov") }
+    // Beside it first, so that a film of this name is whole at every moment.
+    let part = "${f.path[0..f.path.len() - 4]}.part.mp4"
+    let cmd = std.sys.command(f.converter)
+    cmd.args = ["--preset", PRESET, "--source", f.raw.clone(), "--output", part.clone(), "--replace"]
+    cmd.timeout_ns = 900_000_000_000
+    let why = match try std.sys.Process.run_status(cmd) {
+        .Ok(o) if o.status is .Code(0) => {
+            label(part)
+            match try std.sys.Fs.rename(part, f.path) { .Ok(_) => return .None, .Err(e) => e.kind.message() }
+        }
+        .Ok(o) => last_line("${o.stdout}\n${o.stderr}")
+        .Err(e) => e.kind.message()
+    }
+    let _ = try std.sys.Fs.remove(part)
+    .Some("macOS could not make an .mp4 of it (${why}), so the film stays a .mov")
+}
+
+/// Writes into the .mp4 that its colours are those of a computer's screen, see `Film.list`. It stands near the beginning.
+fn label(path: str) needs { std.sys.Host } {
+    let _ = try {
+        let fd = std.sys.Fs.open(path, .ReadWrite)?
+        let head = std.bytes.Bytes.new()
+        let done = try {
+            let n = std.sys.Fs.read_at(fd, 0, 65536, mut head)?
+            let i = std.bytes.find(head, 0, n, b"colrnclx")
+            if i + 12 <= n { let _ = std.sys.Fs.write_at(fd, i + 10, be16(SCREEN))? }
+        }
+        std.sys.Fs.close(move fd)?
+        done?
+    }
+}
+
+fn last_line(text: str) -> str {
+    let out = "it did not say why"
+    for l in std.text.split(text, "\n") { if std.text.trim(l).len() > 0 { out = std.text.trim(l).clone() } }
+    out
+}
+
+fn Film.put(f: Film, bytes: [u8], how: std.sys.OpenHow) needs { std.sys.Host } fails { core.Refused } {
+    try {
+        let fd = std.sys.Fs.open(f.raw, how)?
+        let done = try std.sys.Fs.write_all(fd, bytes)
+        std.sys.Fs.close(move fd)?
+        done?
+    } catch { e => fail disk(f.raw, e) }
+}
+
+fn megabytes(n: u64) -> u64 { (n + 999_999) / 1_000_000 }
+
+/// The bytes that are free where `folder` lies. None when the system does not say.
+fn room(folder: str) -> Option<u64> needs { std.sys.Host } {
+    let cmd = std.sys.command("/bin/df")
+    cmd.args = ["-Pk", if folder.len() > 0 { folder.clone() } else { "." }]
+    cmd.timeout_ns = 5_000_000_000
+    let o = match try std.sys.Process.run_status(cmd) { .Ok(o) => o, .Err(_) => return .None }
+    let lines = std.text.split(o.stdout, "\n")
+    if lines.len() < 2 { return .None }
+    // Name, all, used, free, share, place. A name may have spaces, so it is found by the share.
+    let last: Option<u64> = .None
+    for w in std.text.split(lines[1], " ") {
+        if w.len() == 0 { continue }
+        if w.ends_with("%") { return if last is .Some(k) { .Some(k * 1024) } else { .None } }
+        last = (try std.num.parse_u64(w)).ok()
+    }
+    .None
+}

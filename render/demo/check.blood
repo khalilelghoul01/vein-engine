@@ -66,7 +66,7 @@ fn check() needs { render.Native, std.sys.Stdio, std.sys.Clock } fails { render.
         if got.texture == 0 || got.w == 0 || got.h == 0 { empty = true }
         if n % 20 == 7 { r.draw(build("night", kit, 1.5), 500, 300, mut out)? }
     }
-    if empty { bad += 1 }
+    if empty { bad += 1; std.sys.Stdio.write_out("live: a panel had nothing to show\n")? }
     r.draw(room, 600, 400, mut out)?
     off = 0
     for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
@@ -74,12 +74,52 @@ fn check() needs { render.Native, std.sys.Stdio, std.sys.Clock } fails { render.
     let turns: u32 = 0
     let got = r.live(room, 600, 400)?
     while !got.settled && turns < 400 { got = r.live(room, 600, 400)?; turns += 1; std.time.sleep(std.time.millis(4)) }
-    if !got.settled { bad += 1 }
+    if !got.settled { bad += 1; std.sys.Stdio.write_out("live: never settled\n")? }
     let (lw, lh) = r.live_picture(mut out)?
     let worst: u32 = 0
     for k in 0..out.len() { worst = std.num.max(worst, std.num.max(out[k], first[k]).to_u32() - std.num.min(out[k], first[k]).to_u32()) }
-    if lw != 600 || lh != 400 || worst > 90 { bad += 1 }
+    if lw != 600 || lh != 400 || worst > 90 { bad += 1; std.sys.Stdio.write_out("live: ${lw} x ${lh}, not like draw\n")? }
     std.sys.Stdio.write_out("live: settled after ${turns} pictures, at most ${worst} of 255 from draw; ${off} numbers of draw differ\n")?
+
+    // Models that are replaced while it runs, as when somebody digs in a land of blocks. The number of an old one is used again for the next, and nothing of the
+    // old one may stay behind: no shadow, no light, not in the window and not in `draw`. A renderer that never saw the others knows how it has to look.
+    let shapes = ["cube", "sphere", "cylinder"]
+    let stands = [render.ModelId {}]
+    for n in 0u32..14 {
+        let id = r.put(shape(shapes[(n % 3).to_u64()]))?
+        if n > 0 { r.drop(stands[0]) }
+        stands[0] = id
+        let _ = r.live(pieces(kit, id, n), 600, 400)?
+        if n % 4 == 3 { r.draw(pieces(kit, id, n), 600, 400, mut out)? }
+    }
+    let last = pieces(kit, stands[0], 13)
+    r.draw(last, 600, 400, mut out)?
+    let clean = render.Renderer.open()?
+    let own_kit = Kit.load(mut clean)?
+    let alone = build("room", own_kit, 1.5)
+    let same = clean.put(shape(shapes[1]))?
+    for k in last.items.len() - 2..last.items.len() { let i = last.items[k]; i.model = same; alone.items.push(i) }
+    clean.draw(alone, 600, 400, mut first)?
+    let again: Vec<u8> = []
+    r.draw(build("day", kit, 1.5), 640, 300, mut again)?
+    r.draw(last, 600, 400, mut again)?
+    let (own_off, own_most) = differ(again, out)
+    clean.draw(build("day", own_kit, 1.5), 640, 300, mut again)?
+    clean.draw(alone, 600, 400, mut again)?
+    let (its_off, its_most) = differ(again, first)
+    clean.close()
+    let (far, most) = differ(out, first)
+    off = far
+    std.sys.Stdio.write_out("replaced: ${far} by ${most}; the same renderer again ${own_off} by ${own_most}, the clean one ${its_off} by ${its_most}\n")?
+    turns = 0
+    got = r.live(last, 600, 400)?
+    while !got.settled && turns < 400 { got = r.live(last, 600, 400)?; turns += 1; std.time.sleep(std.time.millis(4)) }
+    let _ = r.live_picture(mut out)?
+    let stale: u64 = 0
+    for k in 0..out.len() { if std.num.max(out[k], first[k]) - std.num.min(out[k], first[k]) > 24 { stale += 1 } }
+    // The two keep their triangles in another order. A ray that meets the edge between two of them may take the other one: a few numbers by one step.
+    if off > 40 || most > 2 || !got.settled || stale > 700 { bad += 1 }
+    std.sys.Stdio.write_out("replaced 13 times: ${off} numbers of draw differ, live settled after ${turns} pictures with ${stale} numbers of 960000 far from draw\n")?
 
     // Not seen, but it throws a shadow: gone from the id picture, and still not the picture without it.
     let hidden = build("room", kit, 1.5)
@@ -148,4 +188,20 @@ fn check() needs { render.Native, std.sys.Stdio, std.sys.Clock } fails { render.
 
     for _ in 0..5 { let again = render.Renderer.open()?; again.close() }
     std.sys.Stdio.write_out("opened again 5 times\nwrong in all: ${bad}\n")?
+}
+
+/// The room with a new thing in the light, and in every second picture another one of it.
+fn pieces(kit: Kit, id: render.ModelId, n: u32) -> render.Frame {
+    let f = build("room", kit, 1.5)
+    f.items.push(render.Item { model: id, world: math.Mat4.from_translation(math.Vec3.new(0.2, 0.9, 1.9)).mul(math.Mat4.from_scale(math.Vec3.new(0.9, 1.8, 0.5))), color: rgb(214.0, 92.0, 48.0), tag: 90 })
+    if n % 2 == 1 { f.items.push(render.Item { model: id, world: math.Mat4.from_translation(math.Vec3.new(-1.9, 0.4, 1.2)), color: rgb(60.0, 120.0, 90.0), tag: 91 }) }
+    f
+}
+
+/// How many numbers of two pictures differ, and by how much at most.
+fn differ(a: [u8], b: [u8]) -> (u64, u32) needs { std.sys.Stdio } {
+    let n: u64 = 0
+    let most: u32 = 0
+    for k in 0..a.len() { if a[k] != b[k] { n += 1; if n < 5 { std.sys.Stdio.eprintln("  differs at ${k / 4 % 600}, ${k / 4 / 600}") }; most = std.num.max(most, (std.num.max(a[k], b[k]) - std.num.min(a[k], b[k])).to_u32()) } }
+    (n, most)
 }

@@ -33,6 +33,7 @@ These come with the engine, so they work without a file in the project:
 | `wet_ground` | puddles, a dark wet edge, and rings while it rains |
 | `rock` | layers, cracks and moss on any form, without seams |
 | `portal` | a round whirl of light for a plane |
+| `land` | the ground of a Terrain with mountains: crowns, layers of rock, grass and snow, each where it belongs. Such a Terrain has it by itself |
 
 A file of the same name in the project is used instead of the engine's.
 
@@ -74,6 +75,8 @@ What you can change in `s`:
 What glows also lights what is around it, with its light on the whole: lava makes the wall behind it orange. That follows its settings, but not the time: a light that flickers does not make the room flicker. Give it a Light of its own when it should throw a clear shadow.
 
 What you know from `p`: `at` (the place on the thing, in metres, it moves with the thing), `world` (the place in the scene), `normal`, `uv`, `eye` (the way to the eye), `facing` (1 where one looks straight at it, 0 at its edge), `far` (metres to the eye), `time` (seconds), `chance` (0 to 1, another one for each thing), `pixel` (how many metres one pixel covers), `back` (the side turned away), and in a see-through file `behind` (metres to the next thing behind it).
+
+`Particles` wear a shader too, one square for each of them: `p.uv` is the place on it, `p.age` goes from 0 when it is born to 1 when it is gone, and `p.chance` is another number for each. `shape` does nothing there. docs/EFFECTS.md has an example.
 
 Words that help:
 

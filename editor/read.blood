@@ -75,11 +75,15 @@ pub fn Editor.reread_sections(mut e: Editor) {
             let props: Option<view std.json.Value> = if schema is .Some(s) { s.schema.get_view("properties") } else { .None }
             let own = e.copy.tree.own_fields(e.scene, id, kind)
             let fields: Vec<Field> = []
+            let from_file = kind == "Particles" && (core.unquoted(e.value(id, kind, "effect")) ?? "").len() > 0
             for (name, value) in core.members(e.copy.tree.full(e.copy.types, e.scene, id, kind)) ?? [] {
                 // A field that does nothing yet is only shown to somebody who has set it.
                 if core.is_coming("${kind}.${name}") && own.find_index({ f => f.0 == name }) is .None { continue }
                 // What a shader can be set to stands there like every other field, see surfaces.blood.
                 if kind == "Mesh" && name == "settings" { e.setting_rows(id, value, mut fields); continue }
+                if kind == "Particles" && name == "settings" { e.rows_for(core.unquoted(e.value(id, kind, "shader")) ?? "", value, mut fields); continue }
+                // An effect file says everything but when it begins.
+                if from_file && name != "effect" && name != "signal" { continue }
                 let about: Option<view std.json.Value> = if props is .Some(p) { p.get_view(name) } else { .None }
                 let note = if about is .Some(a) { text_in(a, "description") } else { "" }
                 fields.push(Field {
@@ -89,7 +93,8 @@ pub fn Editor.reread_sections(mut e: Editor) {
             }
             if kind == "Mesh" { e.show_shared(id, mut fields) }
             let about_kind = if schema is .Some(s) { without_ticks(text_in(s.schema, "description")) } else { "" }
-            out.push(Section { note: about_kind, from_prefab: e.copy.tree.inherits(e.scene, id, kind), shut: e.shut_sections.contains(kind), kind: kind.clone(), fields })
+            let origin = if schema is .Some(s) { e.origin_of(s.from) } else { "" }
+            out.push(Section { origin, note: about_kind, from_prefab: e.copy.tree.inherits(e.scene, id, kind), shut: e.shut_sections.contains(kind), kind: kind.clone(), fields })
         }
     }
     e.sections = move out
@@ -108,7 +113,7 @@ fn numbers(v: std.json.Value) -> Vec<f64> {
 }
 
 fn control(kind: str, name: str, note: str, schema: Option<view std.json.Value>, value: std.json.Value) -> Control {
-    if kind == "Mesh" && (name == "shader" || name == "material") { return .File { folder: if name == "shader" { "shaders/" } else { "materials/" } } }
+    if (kind == "Mesh" || kind == "Particles") && (name == "shader" || name == "material") { return .File { folder: if name == "shader" { "shaders/" } else { "materials/" } } }
     if kind == "Particles" && name == "effect" { return .File { folder: "effects/" } }
     if schema is .Some(s) {
         if s.get_view("enum") is .Some(choices) {

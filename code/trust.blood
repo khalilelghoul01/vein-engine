@@ -13,8 +13,10 @@ fn agreements() -> Vec<str> needs { std.sys.Host } {
 
 /// The person agreed, or the code was begun here. One at a time: whoever reads the list while somebody else adds to it would write it back
 /// without that line, and then the person is asked again.
-pub fn agree(root: str) needs { std.sys.Host } fails { core.Refused } {
-    if agreed(root) { return }
+pub fn agree(root: str) needs { std.sys.Host } fails { core.Refused } { remember(root)? }
+
+fn remember(line: str) needs { std.sys.Host } fails { core.Refused } {
+    if agreements().contains(line) { return }
     let path = "${own_folder()}/agreed"
     try {
         std.sys.Fs.make_dir_all(own_folder())?
@@ -22,14 +24,17 @@ pub fn agree(root: str) needs { std.sys.Host } fails { core.Refused } {
         let done = try {
             std.sys.Fs.lock(lock, .Exclusive)?
             let all = agreements()
-            if !all.contains(root) { all.push(root.clone()); std.sys.write_text(path, "${std.text.join(all, "\n")}\n")? }
+            if !all.contains(line) { all.push(line.clone()); std.sys.write_text(path, "${std.text.join(all, "\n")}\n")? }
         }
         std.sys.close_quiet(move lock)
         if done is .Err(e) { fail e.clone() }
     } catch { std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be written: ${kind.message()}", "") }
 }
 
+/// Whether nothing here waits for an agreement to the game's own code. That of plugins is asked for one by one.
+fn may_run(root: str) -> bool needs { std.sys.Host } { agreed(root) || own_files(root).len() == 0 }
+
 /// Refused when nobody agreed to run the code of this project.
 fn must_be_agreed(root: str) needs { std.sys.Host } fails { core.Refused } {
-    if !agreed(root) { fail core.Refused.one("src", "this project brings code, and nobody on this Mac has agreed to run it yet", "Whoever sits at this Mac decides that, not an agent. Look through src, then: engine code agree") }
+    if !may_run(root) { fail core.Refused.one("src", "this project brings code, and nobody on this Mac has agreed to run it yet", "Whoever sits at this Mac decides that, not an agent. Look through src, then: engine code agree") }
 }

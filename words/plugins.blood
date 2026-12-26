@@ -1,0 +1,57 @@
+/// `plugin ..` as people type it, and what comes back.
+namespace words
+
+const PLUGIN_USAGE: str = "engine plugin [list | add FOLDER | on NAME | off NAME | remove NAME | agree NAME | run NAME COMMAND [WHAT=VALUE ..]]"
+
+/// `plugin list` asks, everything else is one command like any other.
+fn plugin_request(rest: Vec<str>, label: str, dry_run: bool) -> (str, str, Vec<str>) fails { Misuse } {
+    let what = if rest.len() > 0 { rest[0].clone() } else { "list" }
+    if what == "list" { need(rest, 0, 1, PLUGIN_USAGE)?; return ("plugins", "{}", []) }
+    let known: Vec<str> = ["list", "add", "on", "off", "remove", "agree", "run"]
+    if !known.contains(what) { fail Misuse { text: "There is no `engine plugin ${what}`. ${core.suggest(what, known)}" } }
+    // Whoever sits at the Mac does this, in the terminal or in the window. It is no change of the project.
+    if what == "agree" { fail Misuse { text: "Type this in a terminal, or press Allow in the panel Plugins of the window: engine plugin agree ${if rest.len() > 1 { rest[1] } else { "NAME" }}" } }
+    if rest.len() < 2 { fail Misuse { text: if what == "add" { "Which one? engine plugin add FOLDER, where the folder has a plugin.json" } else { "Which one? engine plugin ${what} NAME. engine plugin list shows them" } } }
+    let one = if what == "run" {
+        if rest.len() < 3 { fail Misuse { text: "Which command? engine plugin run ${rest[1]} COMMAND. engine plugin list shows what it brings" } }
+        let given: Vec<(str, std.json.Value)> = []
+        for (key, text) in pairs(rest.view_of()[3..rest.len()], "engine plugin run dialogue trader name=Smith")? { given.push((key.clone(), value_of(text))) }
+        core.object([("do", core.text("plugin.run")), ("plugin", core.text(rest[1])), ("command", core.text(rest[2])), ("with", core.object(given))])
+    } else if what == "add" {
+        let more = command_of("plugin.add", rest.view_of()[2..rest.len()])?
+        put(more, ["from"], 0, core.text(rest[1]))?
+    } else {
+        need(rest, 2, 2, PLUGIN_USAGE)?
+        core.object([("do", core.text("plugin.${what}")), ("plugin", core.text(rest[1]))])
+    }
+    ("apply", std.json.encode(command.ApplyArgs { commands: std.json.Value.encode(core.list([one])), label: label.clone(), dry_run }), ["plugin.${what}"])
+}
+
+pub fn plugins_of(result: str) -> Vec<plug.Plugin> { std.json.decode<Vec<plug.Plugin>>(result) ?? [] }
+
+pub fn Page.plugins(mut p: Page, all: Vec<plug.Plugin>) {
+    if all.len() == 0 { p.line("This project has no plugins. Bring one in with: engine plugin add FOLDER"); return }
+    for one in all { p.plugin(one) }
+}
+
+/// Who it is from, what it brings, and whether it is on.
+pub fn Page.plugin(mut p: Page, one: plug.Plugin) {
+    let state = if one.loose { p.paint("33", "in the folder plugins, not switched on") } else if one.on { p.paint("32", "on") } else { p.paint("33", "switched off") }
+    p.gap()
+    p.line("${p.bold(one.name)} ${one.version}  ${state}")
+    if one.about.len() > 0 { p.line("  ${one.about} ${p.dim("From ${one.author}.")}") }
+    let own = "${doc_folder(one.name)}/"
+    let rows: Vec<Vec<str>> = []
+    for (what, list) in [
+        ("Components", one.components.clone()), ("Prefabs", one.prefabs.clone()), ("Scenes", one.scenes.clone()), ("Models", one.models.clone()), ("Materials", one.materials.clone()), ("Effects", one.effects.clone())
+        ("Shaders", one.shaders.clone()), ("Sounds", one.sounds.clone()), ("Pictures", one.pictures.clone())
+    ] { if list.len() > 0 { rows.push(["  ${what}", cut(std.text.join(list.map { l => if l.starts_with(own) { l[own.len()..l.len()].clone() } else { l.clone() } }, ", "), 140)]) } }
+    for d in one.commands {
+        rows.push(["  engine plugin run ${one.name} ${d.name}${if d.takes.len() > 0 { " ${std.text.join(d.takes.map { t => "${t.name}=.." }, " ")}" } else { "" }}", d.about.clone()])
+    }
+    p.table(rows, [])
+    if one.prefabs.len() + one.models.len() + one.shaders.len() + one.effects.len() + one.sounds.len() + one.materials.len() + one.pictures.len() > 0 { p.line(p.dim("  Its files are named from the project, as in ${own}prefabs/NAME")) }
+    if one.problems.len() > 0 { p.problems(one.problems, []) }
+}
+
+fn doc_folder(name: str) -> str { "plugins/${name}" }

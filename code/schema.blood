@@ -3,10 +3,10 @@ namespace code
 
 /// Writes the file when the components are not the ones in it. What the code no longer has and a scene still uses stays, marked, because the
 /// host refuses a scene with a field that nobody knows.
-fn write_schema(root: str, about: str) needs { std.sys.Host } fails { core.Refused } {
+fn write_schema(root: str, about: str, origins: Vec<(str, str)>) needs { std.sys.Host } fails { core.Refused } {
     let path = "${root}/schema.json"
     let old = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
-    let new = schema_text(old, about, words_of_scenes(root))?
+    let new = schema_text(old, about, words_of_scenes(root), origins)?
     if new == old || (new.len() == 0 && old.len() == 0) { return }
     try {
         std.sys.write_text("${path}.new", new)?
@@ -14,16 +14,20 @@ fn write_schema(root: str, about: str) needs { std.sys.Host } fails { core.Refus
     } catch { std.sys.IoError { kind, .. } => fail core.Refused.one("schema.json", "cannot be written: ${kind.message()}", "") }
 }
 
+/// There is no code any more, such as after the only plugin was taken out. Its components go, except those that a scene still uses.
+pub fn forget_components(root: str) needs { std.sys.Host } { if std.sys.Fs.exists("${root}/schema.json") ?? false { let _ = try write_schema(root, "{}", []) } }
+
 /// All scenes and prefabs as one text, to look for names in.
 fn words_of_scenes(root: str) -> str needs { std.sys.Host } {
     let files: Vec<str> = []
-    for dir in ["scenes", "prefabs"] { walk(root, dir, ".json", 0, mut files) }
+    // Those of plugins too, also while one is switched off.
+    for dir in ["scenes", "prefabs", "plugins"] { walk(root, dir, ".json", 0, mut files) }
     let out = ""
     for f in files { out.push(read_quiet("${root}/${f}")) }
     out
 }
 
-fn schema_text(old: str, about: str, scenes: str) -> str fails { core.Refused } {
+fn schema_text(old: str, about: str, scenes: str, origins: Vec<(str, str)>) -> str fails { core.Refused } {
     let now = core.members(core.parse(about, "schema.json")?) ?? []
     let before: Vec<(str, std.json.Value)> = []
     if old.len() > 0 {
@@ -35,7 +39,10 @@ fn schema_text(old: str, about: str, scenes: str) -> str fails { core.Refused } 
         let v = shown_only(v)
         let kept: Vec<(str, std.json.Value)> = []
         for (n, b) in before { if n == name { lost_fields(b, v, scenes, mut kept) } }
-        all.push("${core.quoted(name)}:${with_fields(v, kept)}")
+        let whole = with_fields(v, kept)
+        // Everybody can see which plugin brings it, also after that one was switched off.
+        if origins.find_index({ o => o.0 == name }) is .Some(i) { whole = "{\"from\":${core.quoted(origins[i].1)},${whole[1..whole.len()]}" }
+        all.push("${core.quoted(name)}:${whole}")
     }
     for (name, v) in before {
         if now.any({ x => x.0 == name }) || !std.text.contains(scenes, "\"${name}\"") { continue }

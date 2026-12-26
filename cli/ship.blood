@@ -1,0 +1,56 @@
+/// `engine ship`: a finished game as an app of its own.
+namespace terminal
+
+const HELP_SHIP: str = """
+    engine ship [name="Wolf Wood"] [icon=FILE.png] [scene=scenes/clearing]
+
+    Makes an app out of the project: build/NAME.app. It starts without the engine and shows only the game. Only what the scenes lead to
+    goes into it, from the first one on: other scenes, prefabs, models, pictures, sounds and code.
+
+      engine ship                            with the project's name, its main scene, and a picture of that scene as its icon
+      engine ship name="Wolf Wood" icon=art/icon.png
+      engine ship scene=scenes/level-2       another scene to begin with
+
+    Code of the project goes along only if you have allowed it in the editor.
+    """
+
+const SHIP_OPTIONS: [str; 3] = ["name", "icon", "scene"]
+
+fn ship_game(line: Line, rest: Vec<str>) -> u8 needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { words.Misuse, Quiet } {
+    let order = ship.Order {}
+    for (key, value) in words.pairs(rest.view_of(), "engine ship name=\"Wolf Wood\" icon=art/icon.png")? {
+        match key {
+            "name" => order.name = value.clone()
+            "icon" => order.icon = value.clone()
+            "scene" => order.scene = value.clone()
+            _ => fail words.Misuse { text: "`ship` has no option called `${key}`. ${core.suggest(key, SHIP_OPTIONS.to_vec())}" }
+        }
+    }
+    let root = find(line)?
+    try {
+        let c = client.Connection.new(root, author(line), "human")
+        defer c.close()
+        let m = mirror.Mirror.new()
+        m.refresh(mut c)?
+        let s = ship.make(m, root, order)?
+        if line.json { print("${std.json.encode(s)}\n")?; return 0 }
+        let page = words.Page { color: wants_color(1) }
+        page.line("${page.bold(s.name)} is ready: ${s.app}")
+        page.line("${megabytes(s.megabytes)} in all, ${megabytes(s.game_megabytes)} of it the game: ${count(s.scenes, "scene")}, ${count(s.prefabs, "prefab")}, ${count(s.files, "file")}")
+        page.line("It runs on ${s.runs_on}")
+        if s.left_out.len() > 0 {
+            page.head("Not in it, because nothing in the game leads there")
+            for i in 0..std.num.min(s.left_out.len(), 20) { page.line("  ${s.left_out[i]}") }
+            if s.left_out.len() > 20 { page.line(page.dim("  and ${s.left_out.len() - 20} more, all of them with --json")) }
+        }
+        if s.problems.len() > 0 { page.head("The game names this and does not have it"); page.problems(s.problems, []) }
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}
+
+fn megabytes(n: f32) -> str { if n < 0.1 { "less than 0.1 MB" } else { "${n} MB" } }
+fn count(n: u64, what: str) -> str { if n == 1 { "1 ${what}" } else { "${n} ${what}s" } }

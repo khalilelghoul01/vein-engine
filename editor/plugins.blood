@@ -1,0 +1,238 @@
+/// The plugins of the project in the window: who made them, what they bring, and a switch for each.
+namespace editor
+
+pub struct Plugs {
+    pub all: Vec<Plugged> = []
+    /// The one that is looked at.
+    pub at: str = ""
+}
+
+/// A plugin, and what its files were like when it was read.
+pub struct Plugged { pub of: plug.Plugin, stamp: u64 }
+
+pub enum PlugAct {
+    Choose { name: str }, Turn { name: str, on: bool }, Add, Remove { name: str }
+    /// Runs a command that a plugin brings. `ask` shows everything that can be filled in, otherwise only what has to be.
+    Run { name: str, command: str, ask: bool }
+}
+
+fn Editor.on_plugs(mut e: Editor, move act: PlugAct) {
+    match move act {
+        .Choose { name } => e.plugs.at = name
+        .Turn { name, on } => {
+            e.plugs.at = name.clone()
+            e.apply("[{\"do\":\"plugin.${if on { "on" } else { "off" }}\",\"plugin\":${core.quoted(name)}}]", "")
+            e.say(if on { "${capital(name)} is switched on" } else { "${capital(name)} is switched off. What was made with it stays" }, false)
+        }
+        .Remove { name } => e.apply("[{\"do\":\"plugin.remove\",\"plugin\":${core.quoted(name)}}]", "")
+        .Add => e.asks.push(.Plugin { from: "" })
+        .Run { name, command, ask } => {
+            let .Some(i) = e.plugs.all.find_index { p => p.of.name == name } else { return }
+            let .Some(n) = e.plugs.all[i].of.commands.find_index { c => c.name == command } else { return }
+            let d = e.plugs.all[i].of.commands[n].clone()
+            let title = if d.about.len() > 0 { d.about.clone() } else { d.name.clone() }
+            e.palette = Palette {}
+            let picked = e.said_picked()
+            let spot = e.free_spot()
+            let given: Vec<(str, std.json.Value)> = []
+            let fields: Vec<FormField> = []
+            for t in d.takes {
+                let usual = if t.object && t.usual.len() == 0 && picked.len() > 0 { core.quoted(picked) } else if t.name == "position" { on_the_spot(t.usual, spot) } else { t.usual.clone() }
+                if usual.len() > 0 { given.push((t.name.clone(), std.json.Value.parse(usual) ?? .Null)) }
+                let text = core.unquoted(usual)
+                fields.push(FormField { name: t.name.clone(), note: t.about.clone(), needed: t.usual.len() == 0, json: text is .None && usual.len() > 0, text: text ?? usual.clone() })
+            }
+            // What it makes is what the person goes on with.
+            if !(ask && fields.len() > 0) && given.len() == fields.len() { e.pick_made = true; e.apply("[${run_line(name, command, core.object(given))}]", title); return }
+            e.menu = .None
+            e.palette = Palette { open: true, form: .Some(Form { command: "${name}.${command}", about: "From the plugin ${name}", fields, deed: title }) }
+        }
+    }
+}
+
+/// The last one that is selected, by its name when there is no other of that name.
+fn Editor.said_picked(e: Editor) -> str {
+    if e.picked.len() == 0 { return "" }
+    let id = e.last_picked()
+    let name = e.copy.tree.name(e.scene, id)
+    let many: u64 = 0
+    for other in e.copy.tree.ids(e.scene) { if e.copy.tree.name(e.scene, other) == name { many += 1 } }
+    if many == 1 { name } else { e.full(id) }
+}
+
+/// A place in the middle of the view for what usually comes to the origin. Its height stays.
+fn on_the_spot(usual: str, spot: math.Vec3) -> str {
+    let list = std.json.Value.parse(usual) ?? .Null
+    if list.len() != 3 { return usual.clone() }
+    let high = if list.at_view(1) is .Some(y) { y.as_f64() ?? 0.0 } else { 0.0 }
+    vector([mm(spot.x), high, mm(spot.z)])
+}
+
+fn run_line(plugin: str, command: str, with: std.json.Value) -> str { "{\"do\":\"plugin.run\",\"plugin\":${core.quoted(plugin)},\"command\":${core.quoted(command)},\"with\":${std.json.Value.encode(with)}}" }
+
+/// Adds the plugin in this folder, or asks for the folder.
+fn Editor.bring_plugin(mut e: Editor, asked: str) needs { ui.desktop.Host } {
+    let from = asked.clone()
+    if from.len() == 0 {
+        let options = ui.desktop.OpenFileOptions { title: .Some("Add a plugin, a folder or a zip file"), prompt: .Some("Add"), allowed_extensions: ["zip"], can_choose_directories: true }
+        let got = try { ui.desktop.open_files(options)? ?? [] } catch { _ => { e.say("The file window cannot be opened", true); return } }
+        if got.len() == 0 { return }
+        from = got[0].clone()
+    }
+    e.dock = .Plugins
+    e.sizes.folded = false
+    e.plugs.at = ""
+    e.apply("[{\"do\":\"plugin.add\",\"from\":${core.quoted(from)}}]", "")
+}
+
+/// Reads the plugins again whose files changed.
+fn Editor.look_at_plugins(mut e: Editor) needs { std.sys.Host } {
+    let known = e.copy.tree.plugins()
+    if known.len() == 0 && e.plugs.all.len() == 0 { return }
+    let old = std.mem.take(mut e.plugs.all)
+    let now: Vec<Plugged> = []
+    for p in known {
+        let root = "${e.root}/${doc.PLUGINS}${p.name}${if p.on { "" } else { ".off" }}"
+        let stamp = plug.stamp(root)
+        let one = if old.find_index({ o => o.of.name == p.name && o.stamp == stamp && stamp != 0 }) is .Some(i) { old[i].of.clone() } else { plug.read(root) }
+        // One that was just added is what the person wants to see.
+        if !(old.any { o => o.of.name == p.name }) { e.plugs.at = p.name.clone() }
+        one.name = p.name.clone()
+        one.on = p.on
+        now.push(Plugged { of: one, stamp })
+    }
+    if !(now.any { n => n.of.name == e.plugs.at }) { e.plugs.at = if now.len() > 0 { now[0].of.name.clone() } else { "" } }
+    e.plugs.all = now
+}
+
+/// Where something comes from, in words. Empty for what is the project's own.
+fn Editor.origin_of(e: Editor, plugin: str) -> str {
+    if plugin.len() == 0 { return "" }
+    match e.copy.tree.plugin(plugin) {
+        .Some(p) => if p.on { "From the plugin ${plugin}" } else { "From the plugin ${plugin}, switched off" }
+        .None => "From the plugin ${plugin}, which is not in this project"
+    }
+}
+
+/// The plugin that the person is asked about now.
+fn Editor.asked_for(e: Editor) -> Option<code.Waiting> {
+    if e.mind.waits.find_index({ w => !e.mind.not_now.contains(w.mark) }) is .Some(i) { .Some(e.mind.waits[i].clone()) } else { .None }
+}
+
+/// Who made a plugin, and what it brings.
+fn Editor.said_of(e: Editor, name: str) -> (str, str) {
+    if e.plugs.all.find_index({ p => p.of.name == name }) is .Some(i) { (e.plugs.all[i].of.author.clone(), e.plugs.all[i].of.brings()) } else { ("", "") }
+}
+
+fn plugins(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    if e.plugs.all.len() == 0 { teach(k, mut v, "No plugins yet", "A plugin brings things that were made elsewhere: code, prefabs, shaders, sounds. Add one with its folder"); return }
+    v.row("plugins", ui.Box { w: .Fill, h: .Fill, gap: 18.0, pad: ui.Insets { left: 14.0, top: 2.0, right: 14.0, bottom: 2.0 } }) { mut v =>
+        v.scroll("list", ui.Box { w: .Fixed(std.f32.min(230.0, e.view_w * 0.4)), h: .Fill, gap: 2.0 }) { mut v => for p in e.plugs.all { plugin_line(e, k, mut v, p.of) } }
+        v.scroll("one", ui.Box { w: .Fill, h: .Fill, gap: 6.0 }) { mut v => for p in e.plugs.all { if p.of.name == e.plugs.at { plugin_page(e, k, mut v, p.of) } } }
+    }
+}
+
+fn plugin_line(e: Editor, k: Ink, mut v: ui.View<Msg>, p: plug.Plugin) {
+    let on = p.name == e.plugs.at
+    let waits = e.mind.waits.any { w => w.name == p.name }
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(k.raised), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(p.name, ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 9.0, style: st }) { mut v =>
+        v.on_click(.Plugs { act: .Choose { name: p.name.clone() } })
+        mark(mut v, "i", "puzzlepiece.extension", 13.0, if p.on { k.mine } else { k.faint })
+        v.col("t", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let a = words(mut v, 12.5, ui.FACE_MEDIUM, if p.on { k.text } else { k.soft })
+            let b = words(mut v, 11.0, ui.FACE_REGULAR, if waits || p.problems.len() > 0 { k.bad } else { k.faint })
+            v.text_box("a", capital(p.name), .Fill, .Fixed(16.0), a)
+            v.text_box("b", if p.problems.len() > 0 { "Something is wrong" } else if waits { "Its code waits for you" } else if p.on { p.version } else { "Switched off" }, .Fill, .Fixed(14.0), b)
+        }
+        switch(k, mut v, p.on, .Plugs { act: .Turn { name: p.name.clone(), on: !p.on } })
+    }
+}
+
+/// Who made it, what is in it, and what is wrong with it.
+fn plugin_page(e: Editor, k: Ink, mut v: ui.View<Msg>, p: plug.Plugin) {
+    v.row("head", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, gap: 8.0 }) { mut v =>
+        let a = words(mut v, 14.0, ui.FACE_SEMIBOLD, k.text)
+        let b = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+        v.text("a", capital(p.name), a)
+        v.text("b", "${p.version}${if p.author.len() > 0 { " from ${p.author}" } else { "" }}", b)
+        v.space()
+        if e.mind.waits.any({ w => w.name == p.name }) { bar_button(k, mut v, "allow", "Allow its code", true, .Trust { name: p.name.clone() }) }
+        tap(k, mut v, "out", "trash", "Take it out of the project. Undo brings it back", false, .Plugs { act: .Remove { name: p.name.clone() } })
+    }
+    let soft = words(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+    if p.about.len() > 0 { v.text("about", p.about, soft) }
+    for i in 0..p.problems.len() {
+        let bad = words(mut v, 12.0, ui.FACE_MEDIUM, k.bad)
+        v.text("bad${i}", "${p.problems[i].at}: ${p.problems[i].reason}${if p.problems[i].fix.len() > 0 { ". ${p.problems[i].fix}" } else { "" }}", bad)
+    }
+    if p.on { for n in 0..p.panels.len() { plugin_panel(e, k, mut v, p, n) } }
+    let own = "${doc.PLUGINS}${p.name}/"
+    let rows: Vec<(str, Vec<str>)> = [
+        ("Components", p.components.clone()), ("Prefabs", p.prefabs.clone()), ("Scenes", p.scenes.clone()), ("Models", p.models.clone()), ("Materials", p.materials.clone()), ("Effects", p.effects.clone())
+        ("Shaders", p.shaders.clone()), ("Sounds", p.sounds.clone()), ("Pictures", p.pictures.clone()), ("Commands", p.commands.map { c => c.name.clone() }), ("Code", p.code.clone())
+    ]
+    for (what, list) in rows {
+        if list.len() == 0 { continue }
+        v.row(what, ui.Box { w: .Fill, h: .Hug, gap: 10.0 }) { mut v =>
+            let a = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+            let b = words(mut v, 12.0, ui.FACE_REGULAR, k.text)
+            v.text_box("a", what, .Fixed(86.0), .Fixed(17.0), a)
+            v.text_box("b", std.text.join(list.map { l => brought(l, own) }, ", "), .Fill, .Hug, b)
+        }
+    }
+}
+
+/// A panel that the plugin describes in its `plugin.json`: words, buttons with its commands, and lists of what is in the open scene.
+fn plugin_panel(e: Editor, k: Ink, mut v: ui.View<Msg>, p: plug.Plugin, n: u64) {
+    let panel = p.panels[n]
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(k.raised), pad: ui.Insets.xy(12.0, 10.0) })
+    v.col("panel${n}", ui.Box { w: .Fill, h: .Hug, gap: 6.0, style: st }) { mut v =>
+        let a = words(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+        let soft = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+        v.text("title", panel.title, a)
+        for i in 0..panel.rows.len() {
+            let r = panel.rows[i]
+            if r.text.len() > 0 { v.text("t${i}", r.text, soft) }
+            else if r.button.len() > 0 { panel_button(k, mut v, "b${i}", r.button, .Plugs { act: .Run { name: p.name.clone(), command: r.command.clone(), ask: false } }) }
+            else { panel_list(e, k, mut v, "l${i}", r) }
+        }
+    }
+}
+
+fn panel_button(k: Ink, mut v: ui.View<Msg>, key: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(k.mine), hover_bg: .Some(rgb(0xFFAC5E)), pad: ui.Insets.xy(12.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        let t = words(mut v, 12.0, ui.FACE_SEMIBOLD, k.on_mine)
+        v.text("t", label, t)
+    }
+}
+
+/// Everything in the scene with a component, and one of its values. A click selects it.
+fn panel_list(e: Editor, k: Ink, mut v: ui.View<Msg>, key: str, r: plug.Row) {
+    let shown = e.items.filter { i => e.copy.tree.has(e.scene, i.id, r.list) }
+    let faint = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+    if shown.len() == 0 { v.text(key, "Nothing in this scene has ${spaced(r.list)}", faint); return }
+    v.col(key, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        for i in shown {
+            let picked = e.picked.contains(i.id)
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(if picked { k.mine_back } else { ui.Color.clear() }), hover_bg: .Some(k.mine_back), pad: ui.Insets.xy(6.0, 0.0) })
+            v.row(i.id, ui.Box { w: .Fill, h: .Fixed(24.0), align: .Center, gap: 10.0, style: st }) { mut v =>
+                v.on_click(.Pick { id: i.id.clone(), more: false })
+                let a = words(mut v, 12.0, ui.FACE_MEDIUM, k.text)
+                let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+                v.text_box("a", i.name, .Fixed(130.0), .Fixed(16.0), a)
+                if r.shows.len() > 0 { v.text_box("b", field_said(e, i.id, r.list, r.shows), .Fill, .Fixed(16.0), b) }
+            }
+        }
+    }
+}
+
+fn field_said(e: Editor, id: str, kind: str, field: str) -> str {
+    let all = e.copy.tree.full(e.copy.types, e.scene, id, kind)
+    if all.get_view(field) is .Some(x) { x.as_str() ?? std.json.Value.encode(x) } else { "" }
+}
+
+fn brought(what: str, own: str) -> str { if what.starts_with(own) { stem(what[own.len()..what.len()].clone()) } else { spaced(what) } }

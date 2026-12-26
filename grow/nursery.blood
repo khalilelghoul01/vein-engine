@@ -27,8 +27,8 @@ pub linear struct Nursery {
     growing: Vec<core.PlantKind> = []
     /// The pictures of the kinds that grew before.
     skins: Map<str, Skins>
-    /// People and animals: those that nobody has begun yet, and those that are being made.
-    bodies: Vec<str> = []
+    /// People and animals, each with the folder of its project: those that nobody has begun yet, and those that are being made.
+    bodies: Vec<(str, str)> = []
     making: Vec<std.sys.Thread<Option<asset.Body>>> = []
     /// When something grew last.
     last: u64 = 0
@@ -46,14 +46,14 @@ pub fn Nursery.want(mut n: Nursery, move p: core.Plant) {
 /// How many kinds are growing or wait for it. At 0 `ready` and `made` have given everything.
 pub fn Nursery.open(n: Nursery) -> u64 { n.waiting.len() + n.busy.len() + n.bodies.len() + n.making.len() }
 
-/// Asks for one of the built-in people and animals. As with `want`, once for each.
-pub fn Nursery.want_body(mut n: Nursery, name: str) { n.bodies.push(name.clone()) }
+/// Asks for one of the built-in people and animals. As with `want`, once for each. The project in `root` keeps it, see `asset.kept_body`.
+pub fn Nursery.want_body(mut n: Nursery, root: str, name: str) { n.bodies.push((root.clone(), name.clone())) }
 
 /// So many bodies at once, beside the plants.
 const BODIES: u64 = 2
 
 /// Bodies that are finished, and lets the next ones begin. Look once per picture, it does not wait.
-pub fn Nursery.made(mut n: Nursery) -> Vec<asset.Body> needs { std.sys.Threads } {
+pub fn Nursery.made(mut n: Nursery) -> Vec<asset.Body> needs { std.sys.Threads, std.sys.Fs, std.sys.Process } {
     let out: Vec<asset.Body> = []
     let i: u64 = 0
     while i < n.making.len() {
@@ -62,10 +62,10 @@ pub fn Nursery.made(mut n: Nursery) -> Vec<asset.Body> needs { std.sys.Threads }
         match std.sys.Thread.join(move t) { .Some(b) => out.push(move b), .None => () }
     }
     while n.bodies.len() > 0 && n.making.len() < BODIES {
-        let name = try { n.bodies.remove(0)? } catch { std.NotFound => break }
-        match std.sys.Thread.spawn(name, std.sys.Thread.Options { name: .Some("bodies") }, { move name => asset.body(name) }) {
+        let who = try { n.bodies.remove(0)? } catch { std.NotFound => break }
+        match std.sys.Thread.spawn(who, std.sys.Thread.Options { name: .Some("bodies") }, { move who => asset.kept_body(who.0, who.1) }) {
             .Ok(t) => n.making.push(move t)
-            .Err(e) => { match asset.body(e.arg) { .Some(b) => out.push(move b), .None => () } }
+            .Err(e) => { match asset.body(e.arg.1) { .Some(b) => out.push(move b), .None => () } }
         }
     }
     out

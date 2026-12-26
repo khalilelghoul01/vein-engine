@@ -1,0 +1,51 @@
+/// Saved games: what the game asks for, and saving when it is left.
+namespace alone
+
+/// Noted down by whoever cannot reach the disk, and done once per picture.
+enum Wish { Load { slot: str } }
+
+/// Once per picture, after the game went on. `b` adds what the game's own code knows.
+fn App.mind_saves(mut a: App, mut b: code.Runner) needs { std.sys.Host, keep.Native } {
+    let k = move a.keeper.take() ?? play.Keeper.within(a.home, a.name)
+    let itself = a.game.saves_itself()
+    if a.kept_round != a.round {
+        a.kept_round = a.round
+        if itself && !k.locked(a.game) {
+            match try k.look(a.game) { .Err(x) => complain(x), .Ok(_) => () }
+            if a.game.save_rules().resumes && k.cards.len() > 0 { a.wishes.push(.Load { slot: "" }) }
+        }
+    }
+    // It asks once, before the game goes on.
+    if itself && k.locked(a.game) { a.face.ask_password(k.is_new()) }
+    if std.mem.replace(mut a.game.loads, .None) is .Some(slot) { a.wishes.push(.Load { slot }) }
+    let own = ""
+    if k.wants(a.game) { own = b.state(mut a.game); a.game.map = a.face.trodden() }
+    k.pass(mut a.game, own)
+    if std.mem.replace(mut a.word, .None) is .Some(word) {
+        if (try k.unlock(word)) is .Ok { a.face.let_in(); if a.game.save_rules().resumes && k.cards.len() > 0 { a.wishes.push(.Load { slot: "" }) } } else { a.face.wrong_password() }
+    }
+    for w in move std.mem.take(mut a.wishes) { match move w { .Load { slot } => a.go_back(mut k, mut b, slot) } }
+    a.face.kept = itself && k.cards.len() > 0
+    for (level, text) in std.mem.take(mut k.said) { if level != play.Level.Note { std.sys.Stdio.eprintln(text) } }
+    b.shelf(k.cards)
+    a.keeper = .Some(k)
+}
+
+/// Goes on from a saved game, which may be in another scene.
+fn App.go_back(mut a: App, mut k: play.Keeper, mut b: code.Runner, slot: str) needs { std.sys.Host, keep.Native } {
+    match try k.load(mut a.game, slot, a.copy, b.wants(), mut a.forms) { .Err(x) => { complain(x); return }, .Ok(_) => () }
+    a.begin()
+    a.face.recall(a.game.map)
+    a.kept_round = a.round
+    if std.mem.replace(mut k.code, .None) is .Some(text) { b.restore(mut a.game, text) }
+}
+
+/// When the game is left: whoever wants it saved gets it saved.
+fn App.leave(mut a: App, mut b: code.Runner) needs { std.sys.Host, keep.Native } {
+    if !a.game.saves_itself() || !a.game.save_rules().leaving || a.game.state != play.State.Playing { return }
+    let k = move a.keeper.take() ?? play.Keeper.within(a.home, a.name)
+    a.game.map = a.face.trodden()
+    let own = b.state(mut a.game)
+    k.at_once(mut a.game, "auto", own)
+    for (level, text) in std.mem.take(mut k.said) { if level != play.Level.Note { std.sys.Stdio.eprintln(text) } }
+}

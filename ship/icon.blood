@@ -1,0 +1,112 @@
+/// The icon of a game: a picture in the shape that macOS gives all of them, in every size it asks for, in one file.
+namespace ship
+
+/// The side of the picture on a square of 1024, and how round its corners are.
+const FIELD: f32 = 824.0
+const ROUND: f32 = 5.0
+
+/// The `.icns` file.
+fn icon_of(root: str, m: mirror.Mirror, scene: str, given: str) -> Vec<u8> needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { core.Refused } {
+    let png = if given.len() == 0 { first_look(root, m, scene)? } else {
+        std.sys.Fs.read(if given.starts_with("/") { given.clone() } else { "${root}/${given}" }) catch { _ => fail core.Refused.one(given, "there is no such picture", "Name one from the folder of the project, as in assets/icon.png") }
+    }
+    let picture = image.decode(png, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) catch { _ => fail core.Refused.one(given, "is not a picture that can be read", "Save it as PNG, JPEG or WebP") }
+    let whole = cut(picture) catch { _ => fail core.Refused.one(given, "cannot be made an icon", "Try a square picture of 1024 by 1024 pixels") }
+    let body: Vec<u8> = []
+    // The names that macOS gives the sizes. Some are the same picture, once for a small screen and once for a fine one.
+    for (kind, side) in [("ic04", 16u32), ("ic05", 32)] {
+        let one = image.resize(whole, side, side) catch { _ => fail core.Refused.one(given, "cannot be made an icon", "") }
+        body.push_bytes(std.bytes.of_str(kind))
+        let packed = plain(one)
+        push_length(mut body, packed.len() + 8)
+        body.push_bytes(packed)
+    }
+    for (kind, side) in [("ic11", 32u32), ("ic12", 64), ("ic07", 128), ("ic13", 256), ("ic08", 256), ("ic14", 512), ("ic09", 512), ("ic10", 1024)] {
+        let one = small(whole, side) catch { _ => fail core.Refused.one(given, "cannot be made an icon", "") }
+        body.push_bytes(std.bytes.of_str(kind))
+        push_length(mut body, one.len() + 8)
+        body.push_bytes(one)
+    }
+    let out: Vec<u8> = []
+    out.push_bytes(b"icns")
+    push_length(mut out, body.len() + 8)
+    out.push_bytes(body)
+    out
+}
+
+/// What somebody sees who begins to play, without the interface.
+fn first_look(root: str, m: mirror.Mirror, scene: str) -> Vec<u8> needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { core.Refused } {
+    let steps: Vec<play.Step> = [play.Step { seconds: .Some(0.5), picture: true }]
+    let run = play.begin(m, root, play.PlayArgs { scene: scene.clone(), size: "1024x1024", steps }, [], false)?
+    run.bare = true
+    while run.next(m) {}
+    let (out, pictures) = run.done()
+    pictures.get_cloned(0) ?? fail core.Refused.one("icon", if out.no_picture.len() > 0 { out.no_picture.clone() } else { "there is no picture of the first scene" }, "Give one with `icon`")
+}
+
+/// The two smallest sizes are not PNG: opacity, red, green and blue one after the other, in runs that say how long they are.
+fn plain(p: image.Image) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"ARGB")
+    for c in [3u64, 0, 1, 2] {
+        let row: Vec<u8> = []
+        for i in 0..p.pixels.len() / 4 { row.push(p.pixels[i * 4 + c]) }
+        let at: u64 = 0
+        while at < row.len() {
+            let n = std.num.min(row.len() - at, 128)
+            out.push((n - 1).to_u8())
+            out.push_bytes(row[at..at + n])
+            at += n
+        }
+    }
+    out
+}
+
+/// This file counts with the large end first.
+fn push_length(mut out: Vec<u8>, n: u64) { for k in [24u64, 16, 8, 0] { out.push(((n >> k) & 255).to_u8()) } }
+
+fn small(whole: image.Image, side: u32) -> Vec<u8> fails { image.Error } {
+    if side == whole.w { return image.png_encode(whole)? }
+    // The corners hold no light, or a dark edge would creep into the smaller sizes.
+    image.png_encode(image.resize(whole, side, side)?)?
+}
+
+/// The middle of a picture, as a square with round corners and a soft shadow under it, 1024 to a side.
+fn cut(p: image.Image) -> image.Image fails { image.Error } {
+    let side = std.num.min(p.w, p.h)
+    let (left, top) = ((p.w - side) / 2, (p.h - side) / 2)
+    let square = image.Image { w: side, h: side, pixels: Vec.with_capacity(side.to_u64() * side.to_u64() * 4) }
+    for y in 0..side.to_u64() {
+        let a = ((top.to_u64() + y) * p.w.to_u64() + left.to_u64()) * 4
+        square.pixels.push_bytes(p.pixels[a..a + side.to_u64() * 4])
+    }
+    let face = image.resize(square, FIELD.to_u32(), FIELD.to_u32())?
+    let out = image.Image { w: 1024, h: 1024, pixels: Vec.filled(1024 * 1024 * 4, 0) }
+    let edge = (1024.0 - FIELD) * 0.5
+    for y in 0..1024u64 {
+        for x in 0..1024u64 {
+            let (u, v) = (x.to_f32() + 0.5 - 512.0, y.to_f32() + 0.5 - 512.0)
+            let inside = std.num.clamp(0.5 - beyond(u, v), 0.0, 1.0)
+            let shade = 0.28 * soft(1.0 - (beyond(u, v - 12.0) + 6.0) / 28.0)
+            let at = (y * 1024 + x) * 4
+            if inside > 0.0 {
+                let (i, j) = (std.num.clamp(x.to_f32() - edge, 0.0, FIELD - 1.0).to_u64(), std.num.clamp(y.to_f32() - edge, 0.0, FIELD - 1.0).to_u64())
+                let from = (j * face.w.to_u64() + i) * 4
+                for c in 0..3u64 { out.pixels[at + c] = face.pixels[from + c] }
+            }
+            out.pixels[at + 3] = ((inside + (1.0 - inside) * shade) * 255.0 + 0.5).to_u8()
+        }
+    }
+    out
+}
+
+/// How far a point is outside of the shape, about in pixels, or inside of it with a minus.
+fn beyond(x: f32, y: f32) -> f32 {
+    let (a, b) = (x.abs() / (FIELD * 0.5), y.abs() / (FIELD * 0.5))
+    let r = std.f32.pow(std.f32.pow(a, ROUND) + std.f32.pow(b, ROUND), 1.0 / ROUND)
+    if r <= 0.0 { return 0.0 - FIELD * 0.5 }
+    // Along the line from the middle, and at a right angle to the edge.
+    (r - 1.0) * std.f32.sqrt(x * x + y * y) / r
+}
+
+fn soft(t: f32) -> f32 { let k = std.num.clamp(t, 0.0, 1.0); k * k * (3.0 - 2.0 * k) }

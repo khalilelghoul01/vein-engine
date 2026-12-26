@@ -101,6 +101,7 @@ pub fn on(mut e: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Time { act } => e.on_time(move act)
         .Debug { act } => e.on_debug(move act)
         .Mind { act } => e.on_mind(move act)
+        .Plugs { act } => { e.on_plugs(move act); if e.palette.form is .Some(_) { cmds.focus(e.first_form_field()) } }
         .DragEdge { edge, x, y } => e.drag_edge(edge, x, y)
         .DropEdge => e.edge = .None
         .RestoreEdge { edge } => { e.edge = .None; e.restore_edge(edge) }
@@ -140,6 +141,8 @@ pub fn on(mut e: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
         .Import => e.asks.push(.Import { files: [] })
         .Undo => e.go_back(false)
         .Redo => e.go_back(true)
+        .MakeApp => e.make_app()
+        .ShowApp => { e.palette.open = false; e.apps.shows = true }
         .MakeMaterial => { e.menu = .None; e.make_material() }
         .TakeBack { revisions } => e.asks.push(.TakeBack { revisions })
         .Look { how } => { e.menu = .None; e.look(how) }
@@ -167,7 +170,7 @@ pub fn on(mut e: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg>
                 cmds.send(next)
             }
         }
-        .FormType { at, text } => if e.palette.form is .Some(f) { if at < f.fields.len() { let g = Form { command: f.command.clone(), about: f.about.clone(), fields: f.fields.clone() }; g.fields[at].text = text; e.palette.form = .Some(g) } }
+        .FormType { at, text } => if e.palette.form is .Some(f) { if at < f.fields.len() { let g = f.clone(); g.fields[at].text = text; e.palette.form = .Some(g) } }
         .FormSend => e.send_form()
         .Nothing => ()
     }
@@ -399,7 +402,7 @@ fn Editor.create(mut e: Editor, what: str, dropped: Option<math.Vec3>) {
     let at = dropped ?? (if is_wide(what) { e.spot() } else { e.free_spot() })
     e.pick_made = true
     // Nobody wants to end up in the middle of a crown.
-    e.show_made = ["hills", "forest", "meadow"].to_vec().any { w => w == what }
+    e.show_made = ["hills", "valley", "forest", "meadow"].to_vec().any { w => w == what }
     let list: Vec<str> = []
     let name = e.free_name(r.name)
     r.put(name, mm(at.x), mm(at.y), mm(at.z)).write(e.scene, "", mut list)
@@ -414,9 +417,9 @@ fn Editor.place(mut e: Editor, what: str, dropped: Option<math.Vec3>) {
     let first = e.first_scene()
     let at = dropped ?? e.free_spot()
     let place = "\"Transform\":{\"position\":${vector([mm(at.x), mm(at.y), mm(at.z)])}}"
-    let from = if doc.is_prefab(what) { "\"prefab\":${core.quoted(what)},\"components\":{${place}}" } else { "\"components\":{${place},\"Mesh\":{\"model\":${core.quoted(what)}}}" }
+    let from = if stage.is_effect(what) { "\"components\":{${place},\"Particles\":{\"effect\":${core.quoted(what)}}}" } else if doc.is_prefab(what) { "\"prefab\":${core.quoted(what)},\"components\":{${place}}" } else { (if asset.is_sound(what) { "\"components\":{${place},\"Sound\":{\"sound\":${core.quoted(what)},\"when\":\"near\"}}" } else { "\"components\":{${place},\"Mesh\":{\"model\":${core.quoted(what)}}}" }) }
     e.pick_made = true
-    e.apply("[${first}{\"do\":\"entity.create\",\"scene\":${core.quoted(e.scene)},\"name\":${core.quoted(e.free_name(stem(model_name(what))))},${from}}]", "")
+    e.apply("[${first}{\"do\":\"entity.create\",\"scene\":${core.quoted(e.scene)},\"name\":${core.quoted(e.free_name(good_name(what)))},${from}}]", "")
 }
 
 /// Whole millimetres.

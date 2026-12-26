@@ -30,7 +30,7 @@ Vein Engine makes 3D and 2D games on a Mac. You build a scene, press Play, and w
 What makes it different: **an AI agent can do everything that you can do, and you can do everything that an agent can do.** Both work in the same project at the same time. You see each change as it happens, with the name of who made it, and can take back any single one.
 
 - **For people:** a window with a list of objects, a view, an inspector and a Play button, as you know it from Unity.
-- **For agents:** ten tools over [MCP](https://modelcontextprotocol.io). An agent builds a scene, looks at it, plays the game, reads what happened and corrects itself. No window needed.
+- **For agents:** twelve tools over [MCP](https://modelcontextprotocol.io). An agent builds a scene, looks at it, plays the game, reads what happened and corrects itself. No window needed.
 - **For both:** one history, one set of files in plain text, one set of commands.
 
 > [!NOTE]
@@ -115,7 +115,7 @@ An empty folder is fine. The agent creates the project. Then ask for something:
 
 > Make a small island with a wooden bridge, two guards who walk along it, and a chest behind them. Play it, and make sure that it can be won.
 
-### The ten tools
+### The twelve tools
 
 | Tool | What an agent does with it |
 |---|---|
@@ -129,6 +129,8 @@ An empty folder is fine. The agent creates the project. Then ask for something:
 | `history` | Lists, compares and takes back changes, its own or one it names |
 | `asset_import` | Brings in a 3D model and says how large it is and what is wrong with it |
 | `code` | Checks, builds and tests the game code, and returns faults with file and line |
+| `plugin` | Adds, switches and uses plugins, and says what each one brings. Only a person can allow its code |
+| `ship` | Makes a finished app of the game, and says how large it is and what was left out |
 
 ### What an agent sees
 
@@ -178,6 +180,7 @@ engine do scene.create scene=yard
 engine do entity.create name=Lamp components.Light.intensity=3
 engine look          # a picture, and a list of what is on it
 engine undo
+engine ship          # the finished game as an app of its own
 engine help
 ```
 
@@ -200,9 +203,14 @@ You build a game by putting components on objects. Most games need no code.
 | **Game parts** | Player, coins, doors, lifts, portals, ladders, switches, checkpoints, health, shooting, saving, small and large map, key prompts, screens in the world, cut scenes with a time line |
 | **Code** | Components of your own in Blood. Save the file while the game plays, and it is in the game about a second later |
 | **Sound** | Sound in space, and steps, splashes and hits by themselves |
+| **Plugins** | A folder with components, prefabs, shaders, sounds and commands that somebody else made. Added by you or by an agent, switched off without losing what was made with it. Its code runs only after a person has allowed it |
 | **Finding faults** | A console with raycasts, slow motion, single steps, and a view of what bodies really look like |
 
-How to write code: [docs/CODE.md](docs/CODE.md). Shaders and materials: [docs/SHADERS.md](docs/SHADERS.md). Particles: [docs/EFFECTS.md](docs/EFFECTS.md). The window: [docs/EDITOR.md](docs/EDITOR.md).
+How to write code: [docs/CODE.md](docs/CODE.md). Shaders and materials: [docs/SHADERS.md](docs/SHADERS.md). Particles: [docs/EFFECTS.md](docs/EFFECTS.md). Plugins: [docs/PLUGINS.md](docs/PLUGINS.md). The window: [docs/EDITOR.md](docs/EDITOR.md).
+
+### Make an app of the game
+
+The parcel in the bar, "Make an app" under Cmd K, `engine ship` in the terminal, or the tool `ship`. A few seconds later `build/NAME.app` lies in the project: only the game, without the engine, for Macs with an Apple chip and macOS 26 or newer. Whoever plays it finds full screen, quality, brightness, loudness, mouse, gamepad and keys under Escape. What nothing in the game leads to is left out, and named. macOS warns people the first time they open it: [docs/APPS.md](docs/APPS.md) says what they see and how to go on.
 
 ### Samples
 
@@ -215,9 +223,11 @@ How to write code: [docs/CODE.md](docs/CODE.md). Shaders and materials: [docs/SH
 | `forest` | All the plants |
 | `bay` | Water, floating, swimming |
 | `starlings`, `shoal` | 100,000 birds at a tower, 321,500 over a lake, and fish with a shark |
+| `reef` | A small game under water: five jars to find in and around a sunken ship, a whale that swims over you, and an edge where it gets dark. Its models are written in Python, their wood, weed and moving skin are shader files |
 | `paper-hills` | A 2D game from the side |
 | `living-room` | A room to try the editor on |
 | `falling-stars` | A whole game in 20 lines of code: catch twenty stars within a minute |
+| `market` | Three plugins, a scene for each: a dialogue with choices, an inventory, glowing crystals |
 
 ## How fast it is
 
@@ -258,15 +268,16 @@ About 97,000 lines are Blood, including tests. A layer of about 15,000 lines of 
 
 - Only macOS on Apple silicon for now. Windows and Linux will come later. Nothing for phones or browsers.
 - You build it yourself. There is no download yet.
-- No multiplayer. No plugins yet.
-- Worlds of blocks, towns, very large worlds and finished games as apps of their own are being built and not in here yet.
+- No multiplayer.
+- Worlds of blocks, towns and very large worlds are being built and not in here yet.
+- Games as apps of their own need macOS 26 and an Apple chip, and are not signed with an Apple account.
 - Water scenes miss the speed goal.
 - Models with bones from other programs were never tried.
 - Files and commands may still change between versions.
 
 ## Roadmap
 
-In short: more speed, plugins, working together in the window, worlds of blocks, a town with traffic, games as apps of their own, baked 16-bit surfaces and HDR surroundings, a path tracer with real light. The whole list with what is done: [ROADMAP.md](ROADMAP.md).
+In short: more speed, working together in the window, worlds of blocks, a town with traffic, baked 16-bit surfaces and HDR surroundings, a path tracer with real light. The whole list with what is done: [ROADMAP.md](ROADMAP.md).
 
 ## Contribute
 

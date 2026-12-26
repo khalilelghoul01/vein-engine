@@ -1,0 +1,211 @@
+/// Plugins in the project: added, on, off, taken out. All of it is ordinary change, with a history and undo. The folders themselves are
+/// the host's business: it reads them before a request runs, and puts them where the project says after it.
+namespace command
+
+/// A command that a plugin brings: the engine's own commands with gaps like `${name}`, and what stands in each gap when nobody says. Without
+/// that, `.Null`, somebody has to say it.
+pub struct Deed { pub name: str, pub takes: Vec<(str, std.json.Value)> = [], pub does: Vec<std.json.Value> = [] }
+
+/// What the host found in the folder of a plugin.
+pub struct Bundle {
+    pub name: str
+    /// As the command names it. Empty for a plugin that is in the project already.
+    pub from: str = ""
+    pub id: str = ""
+    pub version: str = ""
+    /// The components in its code.
+    pub components: Vec<str> = []
+    pub deeds: Vec<Deed> = []
+    /// Everything in its scenes and prefabs, as keys and values.
+    pub keys: Vec<(str, str)> = []
+}
+
+/// What a change did to a plugin, when that is all it did. Its folder brings many values, and they say less than this.
+fn about_plugin(edits: Vec<Edit>) -> str {
+    let mark = doc.plugin_key("")
+    let .Some(i) = edits.find_index { e => e.key.starts_with(mark) } else { return "" }
+    let name = edits[i].key[mark.len()..edits[i].key.len()].clone()
+    for n in 0..edits.len() { if n != i && doc.plugin_of(doc.Key.parse(edits[n].key).doc) != name { return "" } }
+    "Plugin ${name} ${doc.switched(name, edits[i].before, edits[i].after)}"
+}
+
+fn Project.bundle(p: Project, name: str) -> Option<view Bundle> {
+    for i in 0..p.bundles.len() { if p.bundles[i].from.len() == 0 && p.bundles[i].name == name { return .Some(p.bundles[i]) } }
+    .None
+}
+
+fn Project.plugin_add(mut p: Project, mut plan: Plan, from: str, replace: bool) fails { core.Refused } {
+    let .Some(i) = p.bundles.find_index { b => b.from.len() > 0 && b.from == from } else { fail refuse(from, "was not looked at, so it cannot be added", "Plugins are added through the project's host") }
+    let b = p.bundles[i].clone()
+    if p.tree.plugin(b.name) is .Some(_) && !replace {
+        let now = if p.bundle(b.name) is .Some(old) { ", version ${old.version}" } else { "" }
+        fail refuse(b.name, "is in this project already${now}. The folder has version ${b.version}", "To take the new one in its place, add it with replace=true. Undo brings the old one back")
+    }
+    p.take_plugin(mut plan, b)?
+}
+
+/// Takes in what a plugin brings, in place of what an older copy of it brought.
+fn Project.take_plugin(mut p: Project, mut plan: Plan, b: Bundle) fails { core.Refused } {
+    let problems = p.clashes(b.name, b.components)
+    if problems.len() > 0 { fail core.Refused { problems } }
+    let new: std.Set<str> = std.Set.new()
+    for kv in b.keys { new.insert(kv.0.clone()) }
+    for d in p.tree.own_docs("${doc.PLUGINS}${b.name}/") {
+        for kv in p.tree.under("${d}#") { if !new.contains(kv.0) { p.put(mut plan, kv.0, .None)? } }
+        if !new.contains(d) { p.put(mut plan, d, .None)? }
+    }
+    for kv in b.keys { p.put(mut plan, kv.0, .Some(kv.1.clone()))? }
+    p.put(mut plan, doc.plugin_key(b.name), .Some((doc.Plugged { name: b.name.clone(), id: b.id.clone(), on: true }).setting()))?
+}
+
+fn Project.plugin_switch(mut p: Project, mut plan: Plan, name: str, on: bool) fails { core.Refused } {
+    let known = p.tree.plugin(name)
+    if known is .None && on {
+        // Somebody put the folder there by hand.
+        if p.bundle(name) is .Some(b) { let b = b.to_owned(); p.take_plugin(mut plan, b)?; return }
+    }
+    let .Some(now) = known else { fail p.no_plugin(name) }
+    if on {
+        let brought: Vec<str> = if p.bundle(name) is .Some(b) { b.components.clone() } else { [] }
+        let problems = p.clashes(name, brought)
+        if problems.len() > 0 { fail core.Refused { problems } }
+    }
+    p.put(mut plan, doc.plugin_key(name), .Some((doc.Plugged { on, ..now }).setting()))?
+}
+
+fn Project.plugin_remove(mut p: Project, mut plan: Plan, name: str) fails { core.Refused } {
+    if p.tree.plugin(name) is .None { fail p.no_plugin(name) }
+    let docs = p.tree.own_docs("${doc.PLUGINS}${name}/")
+    for (at, prefab) in p.copies() {
+        // Copies inside the plugin itself go with it.
+        let k = doc.Key.parse(at)
+        if docs.contains(prefab) && !docs.contains(k.doc) { fail refuse(name, "cannot be taken out while ${p.say(doc.entity_key(k.doc, k.id))} is a copy of its ${prefab[doc.PLUGINS.len() + name.len() + 1..prefab.len()]}", "Delete or detach the copies first, or switch the plugin off: then they stay and do nothing") }
+    }
+    if p.tree.get("project@main_scene") is .Some(m) { if docs.contains(core.unquoted(m) ?? "") { p.put(mut plan, "project@main_scene", .None)? } }
+    for d in docs { p.drop_doc(mut plan, d)? }
+    p.put(mut plan, doc.plugin_key(name), .None)?
+}
+
+fn Project.plugin_run(mut p: Project, mut plan: Plan, plugin: str, command: str, with: str) fails { core.Refused } {
+    if p.tree.plugin(plugin) is .None { fail p.no_plugin(plugin) }
+    p.must_be_on(command, plugin)?
+    let known: Vec<Deed> = if p.bundle(plugin) is .Some(b) { b.deeds.clone() } else { [] }
+    let .Some(i) = known.find_index { d => d.name == command } else { fail refuse(command, if known.len() == 0 { "the plugin ${plugin} brings no commands" } else { "is no command of the plugin ${plugin}" }, core.suggest(command, known.map { d => d.name.clone() })) }
+    let .Some(given) = core.members(core.parse(with, "with")?) else { fail refuse("with", "should be an object", "Such as {\"name\": \"Smith\"}") }
+    let gaps = known[i].takes.clone()
+    let names = gaps.map { g => g.0.clone() }
+    for (name, v) in given {
+        let .Some(n) = names.find_index { x => x == name } else { fail refuse("with.${name}", "is nothing that ${command} asks for", core.suggest(name, names)) }
+        gaps[n].1 = v.clone()
+    }
+    for g in gaps { if g.1.is_null() { fail refuse("with.${g.0}", "is missing", "Say it, as in with.${g.0}=..") } }
+    for step in known[i].does {
+        let one = filled(step, gaps)
+        if name_of_command(one).starts_with("plugin.") { fail refuse(command, "a plugin cannot run ${name_of_command(one)}", "") }
+        p.run(mut plan, read(one)?)?
+    }
+}
+
+fn name_of_command(v: std.json.Value) -> str { if v.get_view("do") is .Some(d) { d.as_str() ?? "" } else { "" } }
+
+/// The same with every gap filled in. A text that is nothing but a gap becomes the value itself, so a number stays a number.
+fn filled(v: std.json.Value, gaps: Vec<(str, std.json.Value)>) -> std.json.Value {
+    if v.as_str() is .Some(text) {
+        let out = text.clone()
+        for (name, value) in gaps {
+            let gap = "$${${name}}"
+            if text == gap { return value.clone() }
+            if std.text.contains(out, gap) { out = std.text.replace(out, gap, value.as_str() ?? std.json.Value.encode(value)) }
+        }
+        return core.text(out)
+    }
+    if v.is_array() { let all: Vec<std.json.Value> = []; for i in 0..v.len() { if v.at_view(i) is .Some(one) { all.push(filled(one, gaps)) } }; return core.list(move all) }
+    if core.members(v) is .Some(fields) { return core.object(fields.map { f => (f.0.clone(), filled(f.1, gaps)) }) }
+    v.clone()
+}
+
+fn Project.no_plugin(p: Project, name: str) -> core.Refused {
+    let known = p.tree.plugins().map { x => x.name.clone() }
+    refuse(name, if known.len() == 0 { "is not in this project, which has no plugins" } else { "is no plugin of this project" }, if known.len() == 0 { "Bring one in: engine plugin add FOLDER" } else { core.suggest(name, known) })
+}
+
+/// Components of this name that somebody else brings already. Nobody wins silently: which one a scene means would depend on the order.
+fn Project.clashes(p: Project, name: str, brought: Vec<str>) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    for c in brought {
+        let other = ""
+        for b in p.bundles {
+            if b.from.len() > 0 || b.name == name || !b.components.contains(c) { continue }
+            if p.tree.plugin(b.name) is .Some(x) { if x.on { other = b.name.clone() } }
+        }
+        if other.len() > 0 {
+            out.push(core.Problem { at: c.clone(), reason: "the plugins ${name} and ${other} both bring a component of this name", fix: "Switch one of them off, such as: engine plugin off ${other}. Or rename it in the code of one of them" })
+            continue
+        }
+        let .Some(t) = p.types.find(c) else { continue }
+        if !t.game { out.push(core.Problem { at: c.clone(), reason: "the plugin ${name} brings a component of this name, and the engine has one", fix: "Rename it in the plugin's code" }) }
+        else if t.from.len() == 0 { out.push(core.Problem { at: c.clone(), reason: "the plugin ${name} brings a component of this name, and so does this game's own code in src", fix: "Rename one of the two" }) }
+    }
+    out
+}
+
+/// Refused when this belongs to a plugin that is not on.
+fn Project.must_be_on(p: Project, what: str, plugin: str) fails { core.Refused } {
+    if p.tree.off("${doc.PLUGINS}${plugin}/") is .None { return }
+    if p.tree.plugin(plugin) is .Some(_) { fail refuse(what, "comes from the plugin ${plugin}, which is switched off", "Switch it on first: engine plugin on ${plugin}") }
+    fail refuse(what, "comes from the plugin ${plugin}, which is not in this project any more", "Add it again first: engine plugin add FOLDER")
+}
+
+/// The plugin that brings a component nobody knows yet, because its code has not been built.
+fn Project.unbuilt(p: Project, component: str) -> Option<str> {
+    for b in p.bundles {
+        if b.from.len() > 0 || !b.components.contains(component) { continue }
+        if p.tree.plugin(b.name) is .Some(x) { if x.on { return .Some(b.name.clone()) } }
+    }
+    .None
+}
+
+fn build_first(plugin: str) -> str { "Look at what it brings with `engine plugin list`. Whoever sits at this Mac can then let its code run: engine plugin agree ${plugin}" }
+
+/// Plugins that something here needs and that are not on, one line for each, and those that bring the same name.
+fn Project.plugin_problems(p: Project, mut out: Vec<core.Problem>) {
+    let users: std.BTreeMap<str, Vec<str>> = std.BTreeMap.new()
+    let from: Vec<(str, str)> = []
+    for t in p.types.list { if t.from.len() > 0 && p.tree.off("${doc.PLUGINS}${t.from}/") is .Some(_) { from.push((t.name.clone(), t.from.clone())) } }
+    p.tree.slots.for_each { key, slot =>
+        if slot.value is .Some(v) {
+            let k = doc.Key.parse(key)
+            if k.id.len() > 0 {
+                let name = if k.field.len() == 0 && k.component.len() > 0 { if from.find_index({ f => f.0 == k.component }) is .Some(i) { from[i].1.clone() } else { "" } }
+                    else if (k.field.len() > 0 || k.attr == "prefab") && std.text.contains(v, doc.PLUGINS) { p.names_off(v) } else { "" }
+                if name.len() > 0 && doc.plugin_of(k.doc) != name {
+                    let who = p.tree.name(k.doc, k.id)
+                    let all = users.get_cloned(name) ?? []
+                    if !all.contains(who) { all.push(who); users.insert(name, all) }
+                }
+            }
+        }
+    }
+    users.for_each { name, all =>
+        let some = std.text.join(all.slice(0, std.num.min(all.len(), 3)), ", ")
+        let more = if all.len() > 3 { " and ${all.len() - 3} more" } else { "" }
+        let there = p.tree.plugin(name) is .Some(_)
+        out.push(core.Problem {
+            at: "plugin ${name}"
+            reason: "is ${if there { "switched off" } else { "not in this project any more" }}. What was made with it stays as it is and does nothing: ${some}${more}"
+            fix: if there { "engine plugin on ${name}" } else { "Add it again: engine plugin add FOLDER" }
+        })
+    }
+    for i in 0..p.bundles.len() {
+        let b = p.bundles[i]
+        if b.from.len() > 0 { continue }
+        if p.tree.plugin(b.name) is .Some(x) { if !x.on { continue } } else { continue }
+        for q in p.clashes(b.name, b.components) { if !(out.any { o => o.at == q.at && std.text.contains(o.reason, b.name) }) { out.push(q.clone()) } }
+    }
+}
+
+/// The plugin that is not on and whose file or prefab stands in this value.
+fn Project.names_off(p: Project, value: str) -> str {
+    for part in std.text.split(value, "\"") { if p.tree.off(part) is .Some(name) { return name } }
+    ""
+}

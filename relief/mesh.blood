@@ -1,0 +1,241 @@
+/// The triangles of a land: large ones where it is even, small ones where it bends, and smaller ones still beside a trail or a brook. Each is half of a
+/// square, and is cut in half as long as the ground under its longest side is farther from it than allowed. Two that share a side are always cut
+/// together, so there are no gaps.
+namespace relief
+
+/// A line that needs finer ground: within `reach` metres of it no side of a triangle on a square's edge is longer than `fine` metres.
+@derive(Copy)
+pub struct Fine { pub x0: f32, pub z0: f32, pub x1: f32, pub z1: f32, pub reach: f32, pub fine: f32 }
+
+/// How far a place is from its line.
+fn Fine.far(f: Fine, x: f32, z: f32) -> f32 {
+    let (dx, dz, px, pz) = (f.x1 - f.x0, f.z1 - f.z0, x - f.x0, z - f.z0)
+    let t = std.num.clamp((px * dx + pz * dz) / std.num.max(dx * dx + dz * dz, 1.0e-6), 0.0, 1.0)
+    let (qx, qz) = (px - dx * t, pz - dz * t)
+    std.f32.sqrt(qx * qx + qz * qz)
+}
+
+pub struct Net {
+    /// Places along one side of the land, and into how many parts the squares beside a `Fine` are cut.
+    pub across: u64
+    pub parts: u64
+    /// The corners of the triangles: x and z, counted in such parts from the land's own corner.
+    pub places: Vec<(u32, u32)> = []
+    pub triangles: Vec<u32> = []
+}
+
+const NO: u32 = 0xffffffff
+/// How far a triangle is seen as near to a line, for the length of its longest side. Less than 1.21, and one could be cut whose larger one is not.
+const NEAR: f32 = 1.25
+
+/// None of its triangles is farther than `most` metres from the land.
+pub fn net_of(s: Sheet, most: f32, lines: Vec<Fine>) -> Net {
+    let n = s.across
+    let (cell, half) = (s.cell, (n - 1).to_f32() * 0.5)
+    let least = cell
+    for l in lines { least = std.num.min(least, l.fine) }
+    let parts: u64 = 1
+    while parts < 32 && cell / parts.to_f32() > least { parts *= 2 }
+    // Which squares have something fine in them, and which corners have to be there for that.
+    let keep: Vec<bool> = Vec.filled(n * n, false)
+    let near: Vec<u32> = Vec.filled((n - 1) * (n - 1), NO)
+    let links: Vec<(u32, u32)> = []
+    for k in 0..lines.len() {
+        let l = lines[k]
+        let wide = l.reach + cell * 2.6
+        let (i0, i1) = (place_in((std.num.min(l.x0, l.x1) - wide) / cell + half, n), place_in((std.num.max(l.x0, l.x1) + wide) / cell + half, n))
+        let (j0, j1) = (place_in((std.num.min(l.z0, l.z1) - wide) / cell + half, n), place_in((std.num.max(l.z0, l.z1) + wide) / cell + half, n))
+        for j in j0..j1 + 1 { for i in i0..i1 + 1 {
+            let (x, z) = ((i.to_f32() - half) * cell, (j.to_f32() - half) * cell)
+            if l.far(x, z) < wide { keep[j * n + i] = true }
+            if i + 1 < n && j + 1 < n && l.far(x + cell * 0.5, z + cell * 0.5) < wide {
+                let q = j * (n - 1) + i
+                links.push((k.to_u32(), near[q]))
+                near[q] = (links.len() - 1).to_u32()
+            }
+        } }
+    }
+    let off = bends(s, keep)
+    let out = Net { across: n, parts }
+    let c = Cutter { n: n.to_i64(), parts: parts.to_i64(), cell, half, most, whole: Vec.filled(n * n, NO) }
+    let m = ((n - 1) * parts).to_i64()
+    c.cut(mut out, off, lines, near, links, 0, 0, m, m, m, 0)
+    c.cut(mut out, off, lines, near, links, m, m, 0, 0, 0, m)
+    out
+}
+
+fn place_in(u: f32, n: u64) -> u64 { std.num.clamp(u, 0.0, (n - 1).to_f32()).to_u64() }
+
+/// How far each place is from the middle between the two that a triangle without it would have, and never less than what lies under it.
+fn bends(s: Sheet, keep: Vec<bool>) -> Vec<f32> {
+    let n = s.across
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    for k in 0..out.len() { if keep[k] { out[k] = 1.0e9 } }
+    let step: u64 = 1
+    while step < n - 1 {
+        // First the middles of the sides of all squares that are two steps wide, then the middles of these squares.
+        let j: u64 = 0
+        while j < n {
+            let odd = j / step % 2 == 1
+            let i: u64 = if odd { 0 } else { step }
+            while i < n {
+                let k = j * n + i
+                let (a, b) = if odd { (k - step * n, k + step * n) } else { (k - step, k + step) }
+                let e = std.num.max(out[k], std.f32.abs((s.v[a] + s.v[b]) * 0.5 - s.v[k]))
+                if step > 1 {
+                    let h = step / 2
+                    if i > 0 && j > 0 { e = std.num.max(e, out[k - h * n - h]) }
+                    if i + 1 < n && j > 0 { e = std.num.max(e, out[k - h * n + h]) }
+                    if i > 0 && j + 1 < n { e = std.num.max(e, out[k + h * n - h]) }
+                    if i + 1 < n && j + 1 < n { e = std.num.max(e, out[k + h * n + h]) }
+                }
+                out[k] = e
+                i += step * 2
+            }
+            j += step
+        }
+        j = step
+        while j < n {
+            let i = step
+            while i < n {
+                let k = j * n + i
+                let (d, u) = (step * n, step)
+                let (a, b) = if (i / step / 2 + j / step / 2) % 2 == 0 { (k - d - u, k + d + u) } else { (k - d + u, k + d - u) }
+                let e = std.num.max(out[k], std.f32.abs((s.v[a] + s.v[b]) * 0.5 - s.v[k]))
+                out[k] = std.num.max(e, std.num.max(std.num.max(out[k - d], out[k + d]), std.num.max(out[k - u], out[k + u])))
+                i += step * 2
+            }
+            j += step * 2
+        }
+        step *= 2
+    }
+    out
+}
+
+struct Cutter { n: i64, parts: i64, cell: f32, half: f32, most: f32, whole: Vec<u32>, between: Map<u64, u32> = Map.new() }
+
+/// `a` and `b` are the ends of its longest side, `c` is the corner across from it. All in parts of a square.
+fn Cutter.cut(mut w: Cutter, mut to: Net, off: Vec<f32>, lines: Vec<Fine>, near: Vec<u32>, links: Vec<(u32, u32)>, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64) {
+    if apart(ax - cx, ay - cy) > 1 {
+        let (mx, my) = ((ax + bx) / 2, (ay + by) / 2)
+        let splits = if mx % w.parts == 0 && my % w.parts == 0 { off[(my / w.parts * w.n + mx / w.parts).to_u64()] > w.most } else {
+            // All of it lies in one square.
+            let q = ((ay + by + cy) / 3 / w.parts * (w.n - 1) + (ax + bx + cx) / 3 / w.parts).to_u64()
+            let per = w.cell / w.parts.to_f32()
+            let (dx, dy) = ((ax - bx).to_f32() * per, (ay - by).to_f32() * per)
+            w.wanted(lines, near[q], links, mx.to_f32() * per - w.half * w.cell, my.to_f32() * per - w.half * w.cell, std.f32.sqrt(dx * dx + dy * dy))
+        }
+        if splits {
+            w.cut(mut to, off, lines, near, links, cx, cy, ax, ay, mx, my)
+            w.cut(mut to, off, lines, near, links, bx, by, cx, cy, mx, my)
+            return
+        }
+    }
+    for (x, y) in [(ax, ay), (bx, by), (cx, cy)] { let k = w.corner(mut to, x, y); to.triangles.push(k) }
+}
+
+/// Whether a triangle with a longest side of `long` metres, whose middle lies there, is too large for a line near it.
+fn Cutter.wanted(w: Cutter, lines: Vec<Fine>, first: u32, links: Vec<(u32, u32)>, x: f32, z: f32, long: f32) -> bool {
+    let k = first
+    while k != NO {
+        let (i, next) = links[k.to_u64()]
+        let l = lines[i.to_u64()]
+        if long * 0.70710678 > l.fine && l.far(x, z) < l.reach + long * NEAR { return true }
+        k = next
+    }
+    false
+}
+
+fn Cutter.corner(mut w: Cutter, mut to: Net, x: i64, y: i64) -> u32 {
+    let new = to.places.len().to_u32()
+    if x % w.parts == 0 && y % w.parts == 0 {
+        let k = (y / w.parts * w.n + x / w.parts).to_u64()
+        if w.whole[k] != NO { return w.whole[k] }
+        w.whole[k] = new
+    } else {
+        let k = y.to_u64() * 4294967296 + x.to_u64()
+        if w.between.get_view(k) is .Some(n) { return n.to_owned() }
+        w.between.insert(k, new)
+    }
+    to.places.push((x.to_u32(), y.to_u32()))
+    new
+}
+
+@inline
+fn apart(x: i64, y: i64) -> i64 { (if x < 0 { 0 - x } else { x }) + (if y < 0 { 0 - y } else { y }) }
+
+/// The land as its triangles show it, so that who walks on one stands on the other.
+pub struct Shown {
+    /// x, y and z of every place in rows, and behind them the same of the cut squares, `parts + 1` rows of `parts + 1` places for each, in the order of
+    /// the squares.
+    pub points: Vec<f32>
+    /// Which of them each of the net's `places` is.
+    pub of: Vec<u32>
+}
+
+/// `heights`: one for each of the net's `places`.
+pub fn Net.shown(n: Net, s: Sheet, heights: Vec<f32>) -> Shown {
+    let (across, parts) = (n.across, n.parts)
+    let (half, side) = ((across - 1).to_f32() * 0.5, parts + 1)
+    let high = s.v.clone()
+    let cut: Vec<u32> = Vec.filled((across - 1) * (across - 1), 0)
+    let small: Vec<u64> = []
+    for t in 0..n.triangles.len() / 3 {
+        let (a, b, c) = (n.triangles[t * 3].to_u64(), n.triangles[t * 3 + 1].to_u64(), n.triangles[t * 3 + 2].to_u64())
+        let ((ax, ay), (bx, by), (cx, cy)) = (n.places[a], n.places[b], n.places[c])
+        let p = parts.to_u32()
+        if ax % p == 0 && ay % p == 0 && bx % p == 0 && by % p == 0 && cx % p == 0 && cy % p == 0 {
+            level_out(mut high, across.to_i64(), (ax / p).to_i64(), (ay / p).to_i64(), (bx / p).to_i64(), (by / p).to_i64(), (cx / p).to_i64(), (cy / p).to_i64(), heights[a], heights[b], heights[c])
+        } else {
+            small.push(t)
+            cut[((ay + by + cy) / 3 / p).to_u64() * (across - 1) + ((ax + bx + cx) / 3 / p).to_u64()] = 1
+        }
+    }
+    let out: Vec<f32> = Vec.with_capacity(across * across * 3)
+    for j in 0..across { for i in 0..across { out.append_copy([(i.to_f32() - half) * s.cell, high[j * across + i], (j.to_f32() - half) * s.cell]) } }
+    let of: Vec<u32> = Vec.with_capacity(n.places.len())
+    if small.len() == 0 {
+        for (x, y) in n.places { of.push((y.to_u64() / parts * across + x.to_u64() / parts).to_u32()) }
+        return Shown { points: out, of }
+    }
+    let blocks: u32 = 0
+    for k in 0..cut.len() { if cut[k] > 0 { cut[k] = blocks; blocks += 1 } else { cut[k] = NO } }
+    let fine: Vec<f32> = Vec.filled(blocks.to_u64() * side * side, 0.0)
+    let part: Vec<f32> = Vec.filled(side * side, 0.0)
+    for t in small {
+        let (a, b, c) = (n.triangles[t * 3].to_u64(), n.triangles[t * 3 + 1].to_u64(), n.triangles[t * 3 + 2].to_u64())
+        let ((ax, ay), (bx, by), (cx, cy)) = (n.places[a], n.places[b], n.places[c])
+        let p = parts.to_u32()
+        let (i, j) = ((ax + bx + cx) / 3 / p, (ay + by + cy) / 3 / p)
+        let from = cut[j.to_u64() * (across - 1) + i.to_u64()].to_u64() * side * side
+        for k in 0..part.len() { part[k] = fine[from + k] }
+        level_out(mut part, side.to_i64(), (ax - i * p).to_i64(), (ay - j * p).to_i64(), (bx - i * p).to_i64(), (by - j * p).to_i64(), (cx - i * p).to_i64(), (cy - j * p).to_i64(), heights[a], heights[b], heights[c])
+        for k in 0..part.len() { fine[from + k] = part[k] }
+    }
+    for j in 0..across - 1 { for i in 0..across - 1 {
+        let block = cut[j * (across - 1) + i]
+        if block == NO { continue }
+        for v in 0..side { for u in 0..side {
+            out.append_copy([(i.to_f32() - half + u.to_f32() / parts.to_f32()) * s.cell, fine[(block.to_u64() * side + v) * side + u], (j.to_f32() - half + v.to_f32() / parts.to_f32()) * s.cell])
+        } }
+    } }
+    for (x, y) in n.places {
+        let (x, y) = (x.to_u64(), y.to_u64())
+        if x % parts == 0 && y % parts == 0 { of.push((y / parts * across + x / parts).to_u32()); continue }
+        let (i, j) = (std.num.min(x / parts, across - 2), std.num.min(y / parts, across - 2))
+        let block = cut[j * (across - 1) + i].to_u64()
+        of.push((across * across + (block * side + y - j * parts) * side + x - i * parts).to_u32())
+    }
+    Shown { points: out, of }
+}
+
+/// What lies within a triangle comes onto it. `p`, `q` and `r` are how high its corners are.
+fn level_out(mut v: Vec<f32>, n: i64, ax: i64, ay: i64, bx: i64, by: i64, cx: i64, cy: i64, p: f32, q: f32, r: f32) {
+    v[(ay * n + ax).to_u64()] = p
+    v[(by * n + bx).to_u64()] = q
+    v[(cy * n + cx).to_u64()] = r
+    if apart(ax - cx, ay - cy) <= 1 { return }
+    let (mx, my, m) = ((ax + bx) / 2, (ay + by) / 2, (p + q) * 0.5)
+    level_out(mut v, n, cx, cy, ax, ay, mx, my, r, p, m)
+    level_out(mut v, n, bx, by, cx, cy, mx, my, q, r, m)
+}

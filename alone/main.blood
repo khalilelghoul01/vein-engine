@@ -1,0 +1,150 @@
+/// The program that plays a finished game: a window with the game in it, and nothing of the engine's tools.
+namespace alone
+
+/// In an app it plays the game that lies beside it. Otherwise `alone FOLDER` plays the project in that folder.
+pub fn main() -> u8 needs { std.sys.Host } {
+    let .Some(a) = about(std.os.args()) else { std.sys.Stdio.eprintln("Give the folder of a project"); return 2 }
+    provide { render.Native, face.Native, keep.Native, pad.Native, sound.Native, std.sys.Threads.Live } { play_it(a) }
+}
+
+fn play_it(about: About) -> u8 needs { std.sys.Host, std.sys.Threads, render.Native, face.Native, keep.Native, pad.Native, sound.Native } {
+    let script = Script.read()
+    try { run(about, mut script)?; 0 } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln(reason); 2 }
+        face.Error { reason } => { std.sys.Stdio.eprintln(reason); 2 }
+        core.Refused { problems } => { complain(core.Refused { problems }); 1 }
+    }
+}
+
+/// Until the window is closed.
+fn run(about: About, mut script: Script) needs { std.sys.Host, std.sys.Threads, render.Native, face.Native, keep.Native, pad.Native, sound.Native } fails { render.Error, face.Error, core.Refused } {
+    if !script.on { render.in_front() }
+    let r = render.Renderer.open()?
+    defer r.close()
+    let title = about.name.clone()
+    let root = about.root.clone()
+    let set = Settings.read(about.home)
+    let (wide, high): (f32, f32) = if set.w > 0.0 { (set.w, set.h) } else { (1440.0, 900.0) }
+    r.window(title, wide, high, if script.unshown { .Unshown } else if script.on { .Hidden } else if set.full { .Full } else { .Window }, if script.on { 2.0 } else { 1.0 })?
+    let front = face.Painter.open(root)?
+    defer front.close()
+    let begun = std.perf.now_ns()
+    rest_on_name(title, "", 0.0, 1.0, mut r, mut front)?
+    // Every byte of the game is looked at before it plays, so that a damaged one says so instead of falling over in the middle.
+    if pack.is_pack(root) {
+        let all = pack.check(root)
+        while !all.over {
+            all.go_on(32_000_000)
+            r.wait()
+            if script.glance(r.glance()).quit { return }
+            rest_on_name(title, "", (std.perf.now_ns() - begun).to_f32() / 1.0e9, 1.0, mut r, mut front)?
+        }
+        if !all.ok { say_why(title, broken(), begun, script, mut r, mut front)?; fail broken() }
+    }
+    pad.open()
+    pad.watch_gamepads()
+    defer pad.mode(false, false)
+
+    let copy = mirror.from_folder(root)?
+    let first = about.clone()
+    first.first_scene()?
+    let scene = if first.scene.len() > 0 { first.scene.clone() } else { copy.main_scene() ?? fail core.Refused.one("", "there is no scene in this project yet", "") }
+    let mind = match try about.minds(copy) { .Ok(b) => b, .Err(e) => { say_why(title, e, begun, script, mut r, mut front)?; fail e } }
+    defer mind.stop()
+    // The code is there before the first scene, so that what it makes is there too.
+    while mind.busy() { if mind.look() { break }; std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+    if mind.problems.len() > 0 { fail core.Refused { problems: mind.problems.clone() } }
+    let a = App.new(about, move copy, scene, mind.wants())?
+    let plants = stage.Beside.new(4)
+    defer { stage.Beside.close(move plants) }
+    let ears: Option<Listening> = .None
+    defer { match move ears { .Some(l) => l.player.close(), .None => () } }
+    a.learn_keys()
+    a.apply(mut r)
+    if !a.game.visitor { a.face.hint(a.key_hints(), 6.0) }
+
+    loop {
+        r.wait()
+        a.now = std.perf.now_ns()
+        let away = a.hands.now.away
+        a.look = script.glance(r.glance())
+        a.hands.look(mut script)
+        if away && !a.hands.now.away { a.learn_keys() }
+        if a.look.turn { r.full_screen(!a.look.full) }
+        if a.look.quit || a.quits { if !script.on { a.mind_window(r) }; a.leave(mut mind); return }
+
+        // The steps of a script go through doors by themselves, and save by themselves.
+        if script.run is .None { a.go_over(mut mind) }
+        if a.forms.compiled(r) { a.stale = true }
+        if a.forms.tend(mut plants) { a.stale = true }
+        if a.stale { a.stale = false; a.shows = a.game.scene().doc.clone(); a.forms.prepare(a.game.scene(), mut r)? }
+        // The first start makes the shaders, which takes some seconds, and plants grow before anybody sees them. The name stands there meanwhile, and
+        // the game has not begun.
+        let growing = a.growing()
+        if !r.ready() || (growing && a.age == 0.0) {
+            a.last = a.now
+            rest_on_name(title, "", (a.now - begun).to_f32() / 1.0e9, 1.0, mut r, mut front)?
+            std.sys.Clock.sleep(std.time.Duration { ns: 8_000_000 })
+            continue
+        }
+        if std.mem.replace(mut a.news, false) { mind.again() }
+        if a.look.escape { let deeds: Vec<face.Deed> = []; a.escape(mut deeds); a.heed(move deeds) }
+        if a.look.down { a.press_down() }
+        if a.look.up { a.lift = true }
+        // Behind a door the picture stays covered until the plants of the next scene are there.
+        if script.run is .None && !growing { a.play_on(mut mind, mut script) } else { a.last = a.now }
+        if a.paused { a.in_menu(a.passed, a.for_buttons(0, false), if script.on { script.caught.take() } else { pad.caught() }, mut r) }
+        if script.run is .None { a.mind_saves(mut mind) }
+        a.sound_out(mut ears, script.on)
+        a.age += 1.0 / 60.0
+        r.look_as(face.calm_ground(), times(a.set.bright, 1.7), 1.0)
+        a.draw(mut r, mut front)?
+        r.point(a.hand)
+        if script.next(mut a, mut mind, mut r) { a.leave(mut mind); return }
+    }
+}
+
+/// The game's name on a dark ground.
+fn rest_on_name(name: str, more: str, t: f32, alpha: f32, mut r: render.Renderer, mut front: face.Painter) needs { render.Native, face.Native } fails { render.Error } {
+    let g = r.glance()
+    r.look_as(face.calm_ground(), 1.0, 0.0)
+    if front.through(face.calm(name, more, g.w.to_f32(), g.h.to_f32(), t, alpha), stage.Models.new(""), g.w, g.h, mut r)? { front.through_done(mut r)? }
+    let _ = r.show_again(false)?
+}
+
+/// The game cannot start. Says so under its name until the window is closed. A script has nobody who reads it, and gets a picture's time.
+fn say_why(name: str, why: core.Refused, begun: u64, script: Script, mut r: render.Renderer, mut front: face.Painter) needs { std.sys.Host, render.Native, face.Native } fails { render.Error, face.Error } {
+    let words = if why.problems.len() > 0 { "${why.problems[0].reason}. ${why.problems[0].fix}." } else { "" }
+    for n in 0..std.u64.MAX {
+        r.wait()
+        let g = r.glance()
+        if g.quit || g.escape || (script.on && n > 60) { break }
+        rest_on_name(name, words, (std.perf.now_ns() - begun).to_f32() / 1.0e9, 1.0, mut r, mut front)?
+        std.sys.Clock.sleep(std.time.Duration { ns: 8_000_000 })
+    }
+    if script.on && script.steps.len() > 0 { if script.steps[0].starts_with("shot ") { shoot(r, script.steps[0][5..script.steps[0].len()].clone()) catch { _ => () } } }
+}
+
+/// What the running game sounds like.
+struct Listening { player: sound.Player, round: u64, held: bool = false, idle: f32 = 0.0 }
+
+/// After every step. A script's window makes no sound: nobody asked for it.
+fn App.sound_out(mut a: App, mut l: Option<Listening>, silent: bool) needs { sound.Native } {
+    let mine: Option<Listening> = move l.take()
+    if move mine is .Some(old) { if old.round == a.round { l = .Some(move old) } else { old.player.close() } }
+    let ears = if move l.take() is .Some(on) { on } else {
+        let p = sound.Player.open(a.root, if silent { .Nowhere } else { .Speaker })
+        p.start(a.game.scene())
+        Listening { player: p, round: a.round }
+    }
+    ears.player.music = a.set.music
+    ears.player.noises = a.set.sounds
+    for t in std.mem.take(mut a.told) { a.game.hear(t, mut ears.player) }
+    // Whoever sets how loud it is hears it, in a world that stands still.
+    let sets = a.paused && a.page == .Settings
+    if sets { ears.idle += a.passed * play.RATE.to_f32() } else { ears.idle = 0.0 }
+    while ears.idle >= 1.0 { ears.idle -= 1.0; a.game.hear(play.Told { news: [], touches: [], came: [], went: [], anew: false, ..a.game.told() }, mut ears.player) }
+    let quiet = (a.paused && !sets) || (a.hands.now.away && !silent)
+    if ears.held != quiet { ears.held = quiet; ears.player.pause(quiet) }
+    l = .Some(move ears)
+}

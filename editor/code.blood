@@ -9,7 +9,11 @@ pub struct Mind {
     pub asks: bool = false
     /// "Not now", said the person. The question does not come again in this window.
     later: bool = false
+    /// Plugins whose code waits for the person, and the marks of those that were answered with "Not now".
+    pub waits: Vec<code.Waiting> = []
+    not_now: Vec<str> = []
     allowed: bool = false
+    trusts: str = ""
     /// The game waits for it, since when.
     held: u64 = 0
     pub busy: bool = false
@@ -28,19 +32,25 @@ pub struct Mind {
     opens: Vec<str> = []
 }
 
-pub enum MindAct { Allow, Later, Files, Open { path: str } }
+/// `Trust` is an answer to one plugin, for the code that was there when the question was asked.
+pub enum MindAct { Allow, Later, Files, Open { path: str }, Trust { name: str } }
 
 /// How long a picture may wait for the code. After that the game goes a little slower, and the window does not stand still.
 const SHORT_NS: u64 = 3_000_000
 
-fn is_code(what: str) -> bool { std.text.starts_with(what, "src/") && std.text.ends_with(what, ".blood") }
+fn is_code(what: str) -> bool { core.in_folder(what, "src/") && std.text.ends_with(what, ".blood") }
 fn name_of_file(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
 
 fn Editor.on_mind(mut e: Editor, move act: MindAct) {
     match move act {
         .Allow => e.mind.allowed = true
-        .Later => e.mind.later = true
-        .Files => { e.dock = .Files; e.sizes.folded = false; e.bare = false }
+        .Later => if e.mind.asks { e.mind.later = true } else if e.asked_for() is .Some(w) { e.mind.not_now.push(w.mark.clone()) }
+        .Trust { name } => e.mind.trusts = name
+        .Files => {
+            if !e.mind.asks { if e.asked_for() is .Some(w) { e.plugs.at = w.name.clone(); e.dock = .Plugins } } else { e.dock = .Files }
+            e.sizes.folded = false
+            e.bare = false
+        }
         .Open { path } => e.mind.opens.push(path)
     }
 }
@@ -50,7 +60,14 @@ fn Editor.mind_code(mut e: Editor, mut b: code.Runner, mut r: render.Renderer, c
     if changed && b.files.len() > 0 { b.read(e.copy) }
     if e.mind.allowed {
         e.mind.allowed = false
-        match try code.agree(e.root) { .Ok(_) => (), .Err(p) => e.say(p.problems[0].reason, true) }
+        if e.mind.asks { match try code.agree(e.root) { .Ok(_) => (), .Err(p) => e.say(p.problems[0].reason, true) } }
+        else if e.mind.waits.len() > 0 { e.mind.trusts = e.mind.waits[0].name.clone() }
+    }
+    if e.mind.trusts.len() > 0 {
+        let name = std.mem.take(mut e.mind.trusts)
+        if e.mind.waits.find_index({ w => w.name == name }) is .Some(i) {
+            match try code.agree_plugin(e.root, name, e.mind.waits[i].mark) { .Ok(_) => e.say("The code of ${name} runs on this Mac now", false), .Err(p) => e.say("${name} ${p.problems[0].reason}. ${p.problems[0].fix}", true) }
+        }
     }
     // The next step may already be one of another game.
     if e.left.len() > 0 && e.mind.left is .None { e.mind.left = .Some(b.state(mut e.left[0])) }
@@ -60,6 +77,7 @@ fn Editor.mind_code(mut e: Editor, mut b: code.Runner, mut r: render.Renderer, c
     let wrong: Vec<core.Problem> = if b.asks { [] } else { b.problems.clone() }
     if wrong != e.mind.problems { e.mind.problems = wrong }
     e.mind.asks = b.asks
+    if b.waits != e.mind.waits { e.mind.waits = b.waits.clone() }
     e.mind.busy = b.busy()
     e.mind.plays = b.plays()
     e.mind.took = b.took_us
@@ -188,17 +206,28 @@ fn drawn_words(e: Editor, k: Ink, mut v: ui.View<Msg>) {
 fn code_bar(e: Editor, k: Ink, mut v: ui.View<Msg>) {
     let m = e.mind
     let asks = m.asks && !m.later
+    let theirs = if m.asks { Option<code.Waiting>.None } else { e.asked_for() }
     let waits = m.held > 0 && e.now > m.held + 400_000_000
     let wrong = m.problems.len() > 0 && e.run is .Some(_)
-    if !asks && !waits && !wrong { return }
+    if !asks && theirs is .None && !waits && !wrong { return }
     let st = v.style(ui.Style { radius: 11.0, bg: .Some(rgb(0x101112).with_alpha(0.86)), pad: ui.Insets { left: 14.0, top: 7.0, right: 8.0, bottom: 7.0 }, fade_enter: true })
-    v.col("code", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 14.0, top: if e.run is .None && e.view_w < 900.0 { 62.0 } else { 14.0 }, right: 14.0, bottom: 0.0 } }) { mut v =>
-        v.row("bar", ui.Box { w: .Hug, h: .Hug, max_w: e.view_w - 28.0, align: .Center, gap: 10.0, style: st }) { mut v =>
+    // Below the tools, unless there is room between them, and beside the axes.
+    let low = e.run is .None && e.view_w < 1340.0
+    let right: f32 = if low { 98.0 } else { 14.0 }
+    v.col("code", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 14.0, top: if low { 62.0 } else { 14.0 }, right, bottom: 0.0 } }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, h: .Hug, max_w: e.view_w - 14.0 - right, align: .Center, gap: 10.0, style: st }) { mut v =>
             if asks {
                 mark(mut v, "i", "curlybraces", 13.0, k.mine)
                 two_lines(e, k, mut v, "This project brings code of its own", "It runs on this Mac only if you allow it")
                 bar_button(k, mut v, "see", "Show files", false, .Files)
                 bar_button(k, mut v, "yes", "Allow", true, .Allow)
+                bar_button(k, mut v, "no", "Not now", false, .Later)
+            } else if theirs is .Some(w) {
+                let (who, what) = e.said_of(w.name)
+                mark(mut v, "i", "puzzlepiece.extension", 13.0, k.mine)
+                two_lines(e, k, mut v, "The plugin ${w.name}${if who.len() > 0 { " from ${who}" } else { "" }} brings code", "It runs on this Mac only if you allow it${if what.len() > 0 { ". It has ${what}" } else { "" }}")
+                bar_button(k, mut v, "see", "Look at it", false, .Files)
+                bar_button(k, mut v, "yes", "Allow", true, .Trust { name: w.name.clone() })
                 bar_button(k, mut v, "no", "Not now", false, .Later)
             } else if wrong {
                 let p = m.problems[0].clone()
@@ -216,7 +245,7 @@ fn code_bar(e: Editor, k: Ink, mut v: ui.View<Msg>) {
 
 fn two_lines(e: Editor, k: Ink, mut v: ui.View<Msg>, first: str, second: str) {
     let most = std.f32.max(v.measure_text(first, size(12.5, ui.FACE_MEDIUM)), v.measure_text(second, size(11.5, ui.FACE_REGULAR))).ceil() + 2.0
-    v.col("t", ui.Box { w: .Fixed(std.f32.min(most, std.f32.max(120.0, e.view_w - 330.0))), h: .Hug, gap: 1.0 }) { mut v =>
+    v.col("t", ui.Box { w: .Fixed(std.f32.min(most, std.f32.max(120.0, e.view_w - 414.0))), h: .Hug, gap: 1.0 }) { mut v =>
         let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
         let b = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
         v.text_box("a", first, .Fill, .Fixed(16.0), a)

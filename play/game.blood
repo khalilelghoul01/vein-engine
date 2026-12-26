@@ -72,6 +72,8 @@ pub struct News {
     pub of: u32 = NOBODY
     /// Where, in the world.
     pub place: math.Vec3 = math.Vec3.ZERO
+    /// Which way a shot flies. 0 for the rest.
+    pub way: math.Vec3 = math.Vec3.ZERO
     /// How hard, in metres per second, for what bumps, lands, steps or jumps. Points for what hurts. 1 for the rest.
     pub strength: f32 = 1.0
 }
@@ -273,6 +275,10 @@ pub struct Game {
     cuts: Vec<Cut> = []  // Not saved: cut again
     free_cuts: Vec<u32> = []
     bombs: Vec<Bomb> = []  // Saved
+    /// Cities and Crowds, see town.blood.
+    quarters: Vec<Quarter> = []  // Saved
+    /// The player takes a car of the town in this step.
+    grabs: bool = false  // Not saved: over with the step
     /// How much the picture shakes. No step looks at it, so it is not saved.
     jolt: f32 = 0.0
     blows: Vec<Blow> = []  // Not saved
@@ -420,6 +426,11 @@ fn Game.whisper(mut g: Game, what: str, of: u64, place: math.Vec3, strength: f32
     if g.fresh.len() < MOST_FRESH { g.fresh.push(News { at: g.seconds(), what: what.clone(), of: of.to_u32(), place, strength }) }
 }
 
+/// The same with a direction.
+fn Game.whisper_way(mut g: Game, what: str, of: u64, place: math.Vec3, way: math.Vec3, strength: f32) {
+    if g.fresh.len() < MOST_FRESH { g.fresh.push(News { at: g.seconds(), what: what.clone(), of: of.to_u32(), place, way, strength }) }
+}
+
 /// Sends a signal. Everything that waits for this word hears it in the next step.
 pub fn Game.send(mut g: Game, word: str) { if word.len() > 0 && !g.sent.contains(word) { g.sent.push(word.clone()) } }
 
@@ -487,6 +498,7 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
     }
     for n in 0..g.hunters.len() { g.hunt(s, n) }
     if g.brains.len() > 0 || g.life_of_all.begun { g.live(s) }
+    if g.quarters.len() > 0 { g.live_in_town(s) }
     if g.airs.len() > 0 { g.blow(s) }
     g.wade(s)
     if g.seat is .Some { g.drive_on(s, who, input) } else { g.walk(s, who, input) }
@@ -507,8 +519,11 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
     if g.shots.len() > 0 { g.fly(s) }
     if g.guns.len() > 0 { g.shoot(mut s, input) }
     if g.clocks.len() > 0 { g.run_clocks(s) }
+    if g.quarters.len() > 0 { g.hear_shots() }
+    if g.grabs { g.take_ready(mut s) }
     // Whoever gets into a car in the first person sees it from behind at once.
     let who = g.who(s)
+    g.lean(s, who)
     g.watch(who)
     g.hide(s, who.view)
     g.leave_trails(s)
@@ -837,7 +852,13 @@ fn Game.walk(mut g: Game, s: stage.Scene, who: core.Player, i: Input) {
 fn boom_of(v: core.PlayerView) -> f32 { match v { .First => 0.0, .Behind => BEHIND, .Above => ABOVE / 0.81915, .Side => ASIDE } }
 
 /// The point the camera looks from in first person, and looks at otherwise.
-fn Game.head(g: Game, k: Sight) -> math.Vec3 { k.feet.add(k.aside).add(math.Vec3.Y.scale(g.walker.height * 0.93 + k.lag)) }
+fn Game.head(g: Game, k: Sight) -> math.Vec3 {
+    let out = k.feet.add(k.aside).add(math.Vec3.Y.scale(g.walker.height * 0.93 + k.lag))
+    // Everything that is looked at and shot at goes by the middle of the picture, so it begins here as well.
+    if k.over == 0.0 { out } else { out.add(right_of(k.yaw).scale(k.over)) }
+}
+
+fn right_of(yaw: f32) -> math.Vec3 { let w = way_of(yaw, 0.0); math.Vec3.new(-w.z, 0.0, w.x) }
 
 fn tilt_of_view(v: core.PlayerView, k: Sight) -> f32 {
     match v { .Above => std.num.max(ABOVE_TILT - k.rise, STEEPEST), .Side => 0.0, .Behind => std.num.max(k.pitch - k.rise, std.num.min(k.pitch, STEEPEST)), .First => k.pitch }
@@ -851,16 +872,44 @@ const STEEPEST: f32 = -84.0
 fn Game.free_boom(g: Game, v: core.PlayerView, k: Sight) -> f32 {
     let most = g.boom_most(v)
     if v is .First | .Side { return most }
-    let back = way_of(k.yaw, tilt_of_view(v, k)).neg()
+    std.num.min(std.num.max(g.room_to(g.head(k), way_of(k.yaw, tilt_of_view(v, k)).neg(), most), 0.3), most)
+}
+
+fn Game.room_to(g: Game, from: math.Vec3, way: math.Vec3, most: f32) -> f32 {
     let passed: Vec<u32> = [PLAYER]
     while passed.len() < 12 {
-        let .Some(hit) = g.world.sweep_ball(g.head(k), back, most, 0.18, passed) else { return most }
+        let .Some(hit) = g.world.sweep_ball(from, way, most, 0.18, passed) else { return most }
         if g.whom(hit.tag) is .Some(i) {
             if g.role[i] is .Falls { .. } | .Hunts { .. } || !g.bulky[i] { passed.push(hit.tag); continue }
         }
-        return std.num.clamp(hit.far, 0.3, most)
+        return std.num.min(hit.far, most)
     }
     most
+}
+
+/// Metres the camera goes over the shoulder of somebody with a weapon, who would hide what is aimed at.
+const SHOULDER: f32 = 0.45
+
+/// Over the right shoulder while armed and seen from behind, over the left one when a wall is there, and back again when the weapon is away.
+fn Game.lean(mut g: Game, s: stage.Scene, who: core.Player) {
+    let goal: f32 = 0.0
+    let armed = who.view == .Behind && g.seat is .None && g.film is .None && g.state == .Playing && g.armed_in(s)
+    if !armed && g.look.over == 0.0 { return }
+    if armed {
+        let from = g.head(Sight { over: 0.0, ..g.look })
+        let right = right_of(g.look.yaw)
+        let free = g.room_to(from, right, SHOULDER)
+        goal = free
+        if free < SHOULDER - 0.01 {
+            // It stays on the left until there is all the room on the right again.
+            let left = g.room_to(from, right.neg(), SHOULDER)
+            if left > free + 0.05 || (g.look.over < 0.0 && left > SHOULDER * 0.6) { goal = -left }
+        }
+    }
+    let d = goal - g.look.over
+    // Out of a wall it is quick.
+    g.look.over += d * (if goal.abs() < g.look.over.abs() && armed { 0.35 } else { 0.1 })
+    if goal == 0.0 && g.look.over.abs() < 0.002 { g.look.over = 0.0 }
 }
 
 /// Keeps the camera free to see. When something is behind the player it goes up and looks over the head, rather than into it, and it comes
@@ -929,6 +978,15 @@ fn Game.own_camera(g: Game, s: stage.Scene) -> Option<core.Camera> {
     for i in p..s.end(p) { if s.things[i].parts.camera is .Some(own) { if own.active { return .Some(own.clone()) } } }
     .None
 }
+/// The lens in front of it, or on the player itself. Who only visits a scene without a player looks through the lens of its camera.
+fn Game.own_glass(g: Game, s: stage.Scene) -> Option<core.Lens> {
+    let .Some(p) = g.played else {
+        for t in s.things { if t.parts.camera is .Some(c) { if c.active && c.onto.len() == 0 { return t.parts.lens.clone() } } }
+        return .None
+    }
+    for i in p..s.end(p) { if s.things[i].parts.lens is .Some(l) { return .Some(l.clone()) } }
+    .None
+}
 /// Degrees it sees from top to bottom.
 fn Game.lens(g: Game, s: stage.Scene) -> f32 { if g.own_camera(s) is .Some(own) { own.fov } else if g.who(s).view == .First { 70.0 } else { 60.0 } }
 
@@ -937,14 +995,19 @@ pub fn Game.view(g: Game, between: f32, w: f32, h: f32) -> stage.View {
     let s: view stage.Scene = g.copy
     let (a, b) = (g.earlier, g.look)
     let t = std.num.clamp(between, 0.0, 1.0)
-    let k = Sight { feet: a.feet.lerp(b.feet, t), aside: a.aside.lerp(b.aside, t), lag: a.lag + (b.lag - a.lag) * t, yaw: a.yaw + rest_of(b.yaw - a.yaw) * t, pitch: a.pitch + (b.pitch - a.pitch) * t, boom: a.boom + (b.boom - a.boom) * t, rise: a.rise + (b.rise - a.rise) * t }
+    let k = Sight { feet: a.feet.lerp(b.feet, t), aside: a.aside.lerp(b.aside, t), lag: a.lag + (b.lag - a.lag) * t, yaw: a.yaw + rest_of(b.yaw - a.yaw) * t, pitch: a.pitch + (b.pitch - a.pitch) * t, boom: a.boom + (b.boom - a.boom) * t, rise: a.rise + (b.rise - a.rise) * t, over: a.over + (b.over - a.over) * t }
     let v = g.who(s).view
     let c = core.Camera { fov: std.num.clamp(g.lens(s) + a.wide + (b.wide - a.wide) * t, 1.0, 170.0), near: 0.05 }
     if g.own_camera(s) is .Some(own) { c.far = own.far; c.flat = own.flat; c.edges = own.edges; c.detail = own.detail; c.layers = own.layers.clone() }
+    // Whoever only visits a scene without a Player walks with eyes of their own, but the picture is made as its camera says.
+    if g.played is .None { for t in s.things { if t.parts.camera is .Some(own) { if own.active && own.onto.len() == 0 { c.edges = own.edges; c.detail = own.detail; break } } } }
+    let glass = g.own_glass(s)
     let tilt = tilt_of_view(v, k)
     let eye = g.head(k).sub(way_of(k.yaw, tilt).scale(k.boom))
-    let lens = g.film_lens(t, g.jolted(Lens { place: eye, turn: stage.spin(core.Vec3 { x: tilt, y: k.yaw }), kind: c }, t))
-    let out = stage.camera_view(math.Mat4.from_rotation_translation(lens.turn, lens.place), lens.kind, w, h)
+    let lens = g.film_lens(t, g.jolted(Lens { place: eye, turn: stage.spin(core.Vec3 { x: tilt, y: k.yaw }), kind: c, glass }, t))
+    let places = if lens.glass is .Some { g.places(t) } else { [] }
+    let (by, turned) = stage.hand(lens.glass, g.seconds() + t / RATE.to_f32())
+    let out = stage.camera_through(math.Mat4.from_rotation_translation(lens.turn.mul(turned), lens.place.add(lens.turn.mul_vec3(by))), lens.kind, lens.glass, w, h, s.focus_of(lens.glass, places))
     out.seconds = (g.steps.to_f64() - 1.0 + t.to_f64()) / RATE.to_f64()
     out
 }

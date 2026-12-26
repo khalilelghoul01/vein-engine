@@ -29,12 +29,16 @@ impl core.Shape for Target {
 pub struct PlayArgs {
     /// Such as scenes/level-1. The main scene if left out.
     pub scene: str = ""
-    /// What the player does, one after the other. Without steps, two seconds pass and one picture is taken.
+    /// What the player does, one after the other. Without steps, two seconds pass and one picture is taken, or five seconds for a film.
     pub steps: Vec<Step> = []
     /// Names or ids of entities whose place at the end you want to know.
     pub watch: Vec<str> = []
-    /// Width and height of the pictures in pixels.
-    pub size: str = "640x360"
+    /// Width and height of the pictures in pixels: 640x360 if left out, and 1280x720 for a film.
+    pub size: str = ""
+    /// Makes a film of everything the player sees, from the first step to the last, at most 60 seconds: a file that ends in .mp4, such as films/walk.mp4.
+    pub film: str = ""
+    /// Pictures in each second of the film: 10, 12, 15, 20, 30 or 60.
+    pub frames: u32 = 30
 }
 
 /// One step. What is in it happens in this order: load, save, press, look_at, turn, go_to, wait_for, click, moving and keys for `seconds`, picture, expect.
@@ -245,6 +249,8 @@ pub struct Played {
     /// The pictures of the answer, in order.
     @std.Json(omit_empty: true) pub pictures: Vec<Shot> = []
     @std.Json(omit_empty: true) pub no_picture: str = ""
+    @std.Json(omit_empty: true) pub film: Option<Filmed> = .None
+    @std.Json(omit_empty: true) pub no_film: str = ""
     @std.Json(omit_empty: true) pub problems: Vec<core.Problem> = []
 }
 
@@ -280,10 +286,13 @@ pub struct Run {
     out: Played
     pictures: Vec<Vec<u8>> = []
     drawer: Option<render.Renderer> = .None
+    roll: Option<Roll> = .None
     /// There are no graphics to ask what the player touches of a Swarm.
     numb: bool = false
     /// What stands on the screen, and who draws it.
-    face: face.Face
+    pub face: face.Face
+    /// Its pictures show the scene alone, without what stands on the screen: for the icon of a finished game.
+    pub bare: bool = false
     painter: Option<face.Painter> = .None
     root: str
     /// The prefabs that code makes.
@@ -324,7 +333,7 @@ pub struct Run {
 /// Plays a scene from its start. The answer has what happened and the pictures as PNG. Has to run on the main thread when
 /// pictures are wanted. Without game code: `code` goes through the same with `begin`, `next` and `done`.
 pub fn run(m: mirror.Mirror, root: str, a: PlayArgs) -> (Played, Vec<Vec<u8>>) needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } fails { core.Refused } {
-    let r = begin(m, root, a, [])?
+    let r = begin(m, root, a, [], false)?
     while r.next(m) {}
     r.done()
 }
@@ -344,33 +353,36 @@ pub fn real_reason(r: core.Refused, scene: str, overview: str) -> core.Refused {
 }
 
 /// Reads the scene and looks through what is asked for. Then `while run.next(m) { .. }`, and `done`. `want` are the prefabs that code may make.
-pub fn begin(m: mirror.Mirror, root: str, a: PlayArgs, want: Vec<str>) -> Run needs { std.sys.Host, sound.Native } fails { core.Refused } {
+pub fn begin(m: mirror.Mirror, root: str, a: PlayArgs, want: Vec<str>, coded: bool) -> Run needs { std.sys.Host, sound.Native } fails { core.Refused } {
     let name = if a.scene.len() > 0 { a.scene.clone() } else {
         m.main_scene() ?? fail core.Refused.one("", "there is no scene in this project yet", "Create one with `scene.create`")
     }
     is_there(m, name)?
-    let (w, h) = size_of(a.size)?
+    let filmed = a.film.len() > 0
+    let (w, h) = size_of(if a.size.len() > 0 { a.size.clone() } else if filmed { "1280x720" } else { "640x360" })?
     let s = stage.Scene.of(m, name)
     if want.len() > 0 { s.want(m, want) }
     let steps = a.steps.clone()
-    if steps.len() == 0 { steps.push(Step { seconds: .Some(2.0), picture: true }) }
-    check(s, m, steps, a.watch)?
+    if steps.len() == 0 { steps.push(if filmed { Step { seconds: .Some(5.0) } } else { Step { seconds: .Some(2.0), picture: true } }) }
+    let longest = check(s, m, steps, a.watch)?
+    let roll: Option<Roll> = if filmed { .Some(open_roll(a, w, h, longest)?) } else { .None }
     let models = stage.Models.new(root)
     models.read(s)
     let g = Game.start(s, models)
     let wrong = models.problems()
-    for p in problems(s, m, false) { wrong.push(p.clone()) }
+    for p in problems(s, m, coded) { wrong.push(p.clone()) }
     let ears = sound.Player.open(root, .Nowhere)
     ears.start(s)
     for p in ears.problems(s) { wrong.push(p.clone()) }
     let out = Played { scene: name, state: "", points: 0.0, of_points: g.most, seconds: 0.0, player: Standing { at: [], looks: [], on_ground: false }, problems: wrong }
     if g.visitor { out.note = "There is no Player in this scene, so a visitor walks through it. Give an entity a Player component to play it" }
     let f = face.Face.new(g.scene())
-    Run { game: move g, models, w, h, watch: a.watch.clone(), out, ears: [move ears], todo: steps, face: move f, root: root.clone(), want: want.clone() }
+    Run { game: move g, models, w, h, watch: a.watch.clone(), out, ears: [move ears], todo: steps, face: move f, root: root.clone(), want: want.clone(), coded, roll: move roll }
 }
 
 /// Goes on by one step of 1/60 second. `false` when everything that was asked for is done.
 pub fn Run.next(mut r: Run, m: mirror.Mirror) -> bool needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } {
+    r.roll_on()
     while r.at < r.todo.len() {
         let k = r.todo[r.at].clone()
         if (k.save.len() > 0 || k.load.len() > 0) && r.stored != Option.Some(r.at) {
@@ -571,7 +583,8 @@ pub fn Run.mind_saves(mut r: Run, m: mirror.Mirror, code: str) needs { std.sys.H
 fn Run.fresh(mut r: Run) { r.began = false; r.took = 0; r.left = 0 }
 
 /// What came of it, and the pictures as PNG.
-pub fn Run.done(mut r: Run) -> (Played, Vec<Vec<u8>>) needs { render.Native, face.Native, sound.Native } {
+pub fn Run.done(mut r: Run) -> (Played, Vec<Vec<u8>>) needs { std.sys.Host, render.Native, face.Native, sound.Native } {
+    r.roll_up()
     if move r.drawer.take() is .Some(d) { d.close() }
     if move r.painter.take() is .Some(p) { p.close() }
     r.out.screen = r.screen().words.clone()
@@ -616,9 +629,9 @@ fn size_of(text: str) -> (u32, u32) fails { core.Refused } {
     if parts.len() == 2 {
         let w = std.num.parse_u32(parts[0]) ?? 0
         let h = std.num.parse_u32(parts[1]) ?? 0
-        if w >= 16 && h >= 16 && w <= 1920 && h <= 1920 { return (w, h) }
+        if w >= 16 && h >= 16 && w <= 4096 && h <= 4096 { return (w, h) }
     }
-    fail core.Refused.one("size", "`${text}` is not a size", "Write width and height in pixels, between 16 and 1920, as in 640x360")
+    fail core.Refused.one("size", "`${text}` is not a size", "Write width and height in pixels, between 16 and 4096, as in 640x360")
 }
 
 /// Every entity with this id or name.
@@ -640,7 +653,7 @@ fn ask(s: stage.Scene, m: mirror.Mirror, at: str, text: str, mut out: Vec<core.P
 }
 
 /// Says what is wrong before anything runs.
-fn check(s: stage.Scene, m: mirror.Mirror, steps: Vec<Step>, watch: Vec<str>) fails { core.Refused } {
+fn check(s: stage.Scene, m: mirror.Mirror, steps: Vec<Step>, watch: Vec<str>) -> f32 fails { core.Refused } {
     let wrong: Vec<core.Problem> = []
     let total: f32 = 0.0
     for i in 0..steps.len() {
@@ -670,6 +683,7 @@ fn check(s: stage.Scene, m: mirror.Mirror, steps: Vec<Step>, watch: Vec<str>) fa
     for n in watch { ask(s, m, "watch", n, mut wrong) }
     if total > LONGEST { wrong.push(core.Problem { at: "steps", reason: "this could take ${number(total)} seconds of play, and one call plays at most ${number(LONGEST)}", fix: "Use fewer steps, or a smaller `within`" }) }
     if wrong.len() > 0 { fail core.Refused { problems: wrong } }
+    total
 }
 
 /// A number for people: two digits after the point at most, and none that say nothing.
@@ -947,10 +961,20 @@ fn Run.open_painter(mut r: Run) needs { face.Native } fails { render.Error } {
 }
 
 fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    let shown = r.framed(mut d, .None)?
+    let bytes: Vec<u8> = []
+    d.draw(shown.frame, r.w, r.h, mut bytes)?
+    let l = r.screen()
+    r.lay_over(l, mut bytes)?
+    image.png_encode(r.picture_of(move bytes)) catch { _ => fail render.Error { reason: "the picture could not be written as PNG" } }
+}
+
+/// Everything that is in the next picture. `now` as for `Game.paint`.
+fn Run.framed(mut r: Run, mut d: render.Renderer, now: Option<f64>) -> stage.Shown needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
     r.models.settle(r.game.copy, mut d)?
     for p in r.models.problems() { if !r.out.problems.contains(p) { r.out.problems.push(p.clone()) } }
     let v = r.game.view(1.0, r.w.to_f32(), r.h.to_f32())
-    let _ = r.game.paint(mut r.models, v, 1.0, .None, mut d, r.face.screens(r.game.copy))?
+    let _ = r.game.paint(mut r.models, v, 1.0, now, mut d, r.face.screens(r.game.copy))?
     if r.face.has_boards() {
         r.face.lay_boards(r.game.copy, v, r.game.places(1.0), r.game.gone(), r.models)
         r.open_painter()?
@@ -960,7 +984,7 @@ fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.
             let _ = done?
         }
         // Mirrors and other cameras see them too.
-        let _ = r.game.paint(mut r.models, v, 1.0, .None, mut d, r.face.screens(r.game.copy))?
+        let _ = r.game.paint(mut r.models, v, 1.0, now, mut d, r.face.screens(r.game.copy))?
     }
     let shown = stage.build_at(r.game.copy, r.models, v, r.game.places(1.0), r.game.gone(), stage.Marks { hover: r.game.meant(), called: .Some(r.game.swarms_called()), noises: r.game.noises() })
     shown.frame.stirs = r.game.stirs()
@@ -968,10 +992,12 @@ fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.
     for b in r.game.beams() { shown.beam(b.way, b.thick, b.color) }
     shown.frame.wakes = r.game.wakes()
     r.game.dust(r.models, 1.0, mut shown.frame)
-    let bytes: Vec<u8> = []
-    d.draw(shown.frame, r.w, r.h, mut bytes)?
-    let l = r.screen()
-    if l.pieces.len() > 0 {
+    shown
+}
+
+/// What stands on the screen, over the picture.
+fn Run.lay_over(mut r: Run, l: face.List, mut bytes: Vec<u8>) needs { face.Native } fails { render.Error } {
+    if l.pieces.len() > 0 && !r.bare {
         r.open_painter()?
         if move r.painter.take() is .Some(p) {
             let done = try p.onto(l, r.models, r.w, r.h, mut bytes)
@@ -979,13 +1005,17 @@ fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.
             if done is .Err(face.Error { reason }) { fail render.Error { reason: reason.clone() } }
         }
     }
+}
+
+/// The renderer gives blue first, and files want red first.
+fn Run.picture_of(r: Run, move bytes: Vec<u8>) -> image.Image {
     for i in 0..bytes.len() / 4 {
         let blue = bytes[i * 4]
         bytes[i * 4] = bytes[i * 4 + 2]
         bytes[i * 4 + 2] = blue
         bytes[i * 4 + 3] = 255
     }
-    image.png_encode(image.Image { w: r.w, h: r.h, pixels: move bytes }) catch { _ => fail render.Error { reason: "the picture could not be written as PNG" } }
+    image.Image { w: r.w, h: r.h, pixels: move bytes }
 }
 
 fn Run.ended(r: Run, i: u64) -> Ended {

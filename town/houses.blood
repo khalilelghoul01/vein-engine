@@ -1,0 +1,392 @@
+/// Houses, each put together from a few numbers. Real depth: windows lie back in the wall, stones stand out of it, so that light and shadow draw it.
+///
+/// The front is at z = 0 and looks along z, the middle of the front is x = 0, and the pavement is y = 0. The walls to the neighbours are bare.
+namespace town
+
+struct Stuff { wall: u32, trim: u32, frame: u32, glass: u32, roof: u32, dark: u32, accent: u32, cloth: u32 }
+
+/// What a house is made of. Two numbers in the name give the rest.
+pub struct HousePlan { pub kind: HouseKind, pub bays: u32, pub floors: u32, pub shop: bool, pub look: u32, pub deep: f32 = DEEP }
+
+pub fn House.plan(h: House) -> HousePlan { HousePlan { kind: h.kind, bays: h.bays, floors: h.floors, shop: h.shop, look: h.own % 2 } }
+
+const HOUSE: str = "town house "
+const KINDS: [HouseKind; 4] = [.Old, .Plain, .Brick, .Glass]
+
+/// The name of its model. The same numbers have the same name.
+pub fn HousePlan.name(p: HousePlan) -> str { "${HOUSE}${match p.kind { .Old => 0u32, .Plain => 1, .Brick => 2, .Glass => 3 }} ${p.bays} ${p.floors} ${if p.shop { 1u32 } else { 0 }} ${p.look}" }
+
+fn house_named(name: str) -> Option<HousePlan> {
+    let n: Vec<u32> = []
+    for w in std.text.split(name, " ") { let x: Option<u32> = try std.num.parse_u32(w); if x is .Some(k) { n.push(k) } }
+    if n.len() != 5 || n[0] > 3 || n[1] < 1 || n[1] > 12 || n[2] < 1 || n[2] > 60 { return .None }
+    .Some(HousePlan { kind: KINDS[n[0].to_u64()], bays: n[1], floors: n[2], shop: n[3] == 1, look: n[4] % 2 })
+}
+
+/// How one window lies in its piece of wall.
+@derive(Copy)
+struct Hole { x0: f32, x1: f32, y0: f32, y1: f32 }
+
+/// The wall around a hole, the sides of the hole, and glass with its frame `deep` metres behind it.
+fn Mold.window(mut m: Mold, s: Stuff, cell: Hole, h: Hole, deep: f32, bars: (u32, u32), size: f32, own: u32) {
+    // Below, above and beside it.
+    m.front(s.wall, cell.x0, cell.x1, cell.y0, h.y0, 0.0, size)
+    m.front(s.wall, cell.x0, cell.x1, h.y1, cell.y1, 0.0, size)
+    m.front(s.wall, cell.x0, h.x0, h.y0, h.y1, 0.0, size)
+    m.front(s.wall, h.x1, cell.x1, h.y0, h.y1, 0.0, size)
+    m.hollow(s.wall, h, 0.0, deep, size)
+    m.pane(s, h, -deep, bars, own)
+}
+
+/// The four sides of a hole that goes from `z` back into the wall.
+fn Mold.hollow(mut m: Mold, of: u32, h: Hole, z: f32, deep: f32, size: f32) {
+    m.face(of, v(h.x0, h.y0, z), v(h.x0, h.y0, z - deep), v(h.x0, h.y1, z - deep), v(h.x0, h.y1, z), size)
+    m.face(of, v(h.x1, h.y0, z - deep), v(h.x1, h.y0, z), v(h.x1, h.y1, z), v(h.x1, h.y1, z - deep), size)
+    m.face(of, v(h.x0, h.y0, z), v(h.x1, h.y0, z), v(h.x1, h.y0, z - deep), v(h.x0, h.y0, z - deep), size)
+    m.face(of, v(h.x0, h.y1, z - deep), v(h.x1, h.y1, z - deep), v(h.x1, h.y1, z), v(h.x0, h.y1, z), size)
+}
+
+/// One bar of a window frame.
+fn Mold.strip(mut m: Mold, of: u32, h: Hole, z: f32, a: f32, b: f32, c: f32, d: f32) {
+    let sides = FRONT | (if b < h.x1 - 0.01 { RIGHT } else { 0 }) | (if a > h.x0 + 0.01 { LEFT } else { 0 }) | (if d < h.y1 - 0.01 { TOP } else { 0 })
+    m.box(of, v(a, c, z), v(b, d, z + 0.045), sides, 0.5)
+}
+
+/// Glass in a frame, with `bars.0` panes side by side and `bars.1` above each other. Behind some there is a blind, half down.
+fn Mold.pane(mut m: Mold, s: Stuff, h: Hole, z: f32, bars: (u32, u32), own: u32) {
+    let t: f32 = 0.055
+    m.front(s.glass, h.x0, h.x1, h.y0, h.y1, z, 0.0)
+    let u = share(own, 3)
+    if u < 0.45 { m.front(s.cloth, h.x0 + t, h.x1 - t, h.y1 - (h.y1 - h.y0) * (0.18 + u), h.y1 - t, z + 0.012, 1.0) }
+    m.strip(s.frame, h, z, h.x0, h.x0 + t, h.y0, h.y1)
+    m.strip(s.frame, h, z, h.x1 - t, h.x1, h.y0, h.y1)
+    m.strip(s.frame, h, z, h.x0 + t, h.x1 - t, h.y0, h.y0 + t)
+    m.strip(s.frame, h, z, h.x0 + t, h.x1 - t, h.y1 - t, h.y1)
+    for k in 1..bars.0 { let x = h.x0 + (h.x1 - h.x0) * k.to_f32() / bars.0.to_f32(); m.strip(s.frame, h, z, x - t * 0.6, x + t * 0.6, h.y0 + t, h.y1 - t) }
+    for k in 1..bars.1 { let y = h.y0 + (h.y1 - h.y0) * k.to_f32() / bars.1.to_f32() + 0.1; m.strip(s.frame, h, z, h.x0 + t, h.x1 - t, y - t * 0.45, y + t * 0.45) }
+}
+
+/// A stone under a window.
+fn Mold.sill(mut m: Mold, of: u32, h: Hole, out: f32) { m.box(of, v(h.x0 - 0.09, h.y0 - 0.09, 0.0), v(h.x1 + 0.09, h.y0, out), ALL & ~BACK, 0.5) }
+
+/// Stones around a window that stand out of the wall a little.
+fn Mold.surround(mut m: Mold, of: u32, h: Hole, wide: f32, out: f32) {
+    m.box(of, v(h.x0 - wide, h.y0, 0.0), v(h.x0, h.y1, out), FRONT | LEFT, 0.5)
+    m.box(of, v(h.x1, h.y0, 0.0), v(h.x1 + wide, h.y1, out), FRONT | RIGHT, 0.5)
+    m.box(of, v(h.x0 - wide, h.y1, 0.0), v(h.x1 + wide, h.y1 + wide * 1.3, out + 0.02), ALL & ~BACK, 0.5)
+}
+
+/// A band of stone along the whole front.
+fn Mold.band(mut m: Mold, of: u32, half: f32, y0: f32, y1: f32, out: f32) { m.box(of, v(-half, y0, 0.0), v(half, y1, out), FRONT | TOP | UNDER, 0.5) }
+
+fn Mold.rail(mut m: Mold, of: u32, a: math.Vec3, b: math.Vec3, w: f32) { m.box(of, a.min(b).sub(v(w, w, w)), a.max(b).add(v(w, w, w)), ALL, 0.5) }
+
+/// Thin iron bars between two rails.
+fn Mold.railing(mut m: Mold, of: u32, x0: f32, x1: f32, y: f32, z: f32) {
+    let r: f32 = 0.018
+    m.rail(of, v(x0, y + 0.98, 0.0), v(x0, y + 0.98, z), r)
+    m.rail(of, v(x1, y + 0.98, 0.0), v(x1, y + 0.98, z), r)
+    m.rail(of, v(x0, y + 0.98, z), v(x1, y + 0.98, z), r * 1.4)
+    m.rail(of, v(x0, y + 0.12, z), v(x1, y + 0.12, z), r)
+    let n = ((x1 - x0) / 0.13).to_u32()
+    for k in 0..n + 1 { let x = x0 + (x1 - x0) * k.to_f32() / n.to_f32(); m.box(of, v(x - 0.008, y + 0.12, z - 0.008), v(x + 0.008, y + 0.98, z + 0.008), FRONT | LEFT | RIGHT | BACK, 0.5) }
+    for k in 1..5u32 { for x in [x0, x1] { let q = z * k.to_f32() / 5.0; m.box(of, v(x - 0.008, y + 0.04, q - 0.008), v(x + 0.008, y + 0.98, q + 0.008), FRONT | LEFT | RIGHT | BACK, 0.5) } }
+}
+
+/// The lowest floor with a shop: large panes over a low wall, a door, a board above it, and over some an awning.
+fn Mold.shop(mut m: Mold, s: Stuff, half: f32, bays: u32, own: u32) {
+    let top = GROUND_FLOOR
+    let step = half * 2.0 / bays.to_f32()
+    let door = mixed(own) % bays
+    let deep: f32 = 0.32
+    m.front(s.trim, -half, half, top - 0.95, top, 0.0, 0.5)
+    // The board with the name, and a thin line of light stone below it.
+    m.box(s.accent, v(-half + 0.25, top - 0.86, 0.0), v(half - 0.25, top - 0.24, 0.09), ALL & ~BACK, 0.5)
+    m.band(s.trim, half, top - 0.16, top, 0.16)
+    for k in 0..bays {
+        let x0 = -half + k.to_f32() * step
+        let wide: f32 = 0.24
+        let h = Hole { x0: x0 + wide, x1: x0 + step - wide, y0: if k == door { 0.03 } else { 0.55 }, y1: top - 0.95 }
+        // Posts, and between them glass from low to high.
+        m.box(s.trim, v(x0, -0.3, -0.05), v(h.x0, h.y1, 0.05), FRONT | RIGHT | LEFT, 0.5)
+        m.box(s.trim, v(h.x1, -0.3, -0.05), v(x0 + step, h.y1, 0.05), FRONT | RIGHT | LEFT, 0.5)
+        if k == door {
+            let mid = (h.x0 + h.x1) * 0.5
+            m.hollow(s.dark, h, 0.0, 0.9, 0.5)
+            m.front(s.dark, h.x0, h.x1, -0.3, h.y0, 0.0, 0.5)
+            m.pane(s, Hole { x0: mid - 0.55, x1: mid + 0.55, y0: 0.03, y1: 2.3 }, -0.86, (1, 1), 7)
+            m.box(s.accent, v(mid - 0.62, 0.03, -0.9), v(mid - 0.5, 2.4, -0.8), FRONT | LEFT | RIGHT, 0.5)
+            m.box(s.accent, v(mid + 0.5, 0.03, -0.9), v(mid + 0.62, 2.4, -0.8), FRONT | LEFT | RIGHT, 0.5)
+            m.pane(s, Hole { x0: h.x0, x1: h.x1, y0: 2.4, y1: h.y1 }, -0.88, (1, 1), 7)
+            m.pane(s, Hole { x0: h.x0, x1: mid - 0.62, y0: 0.03, y1: 2.4 }, -0.88, (1, 1), 7)
+            m.pane(s, Hole { x0: mid + 0.62, x1: h.x1, y0: 0.03, y1: 2.4 }, -0.88, (1, 1), 7)
+            m.box(s.frame, v(mid + 0.32, 0.95, -0.82), v(mid + 0.36, 1.35, -0.77), ALL, 0.5)
+        } else {
+            m.box(s.accent, v(h.x0, -0.3, -0.1), v(h.x1, h.y0, 0.0), FRONT | TOP, 0.5)
+            m.hollow(s.dark, h, -0.02, deep, 0.5)
+            m.pane(s, h, -deep, (if step > 3.2 { 3 } else { 2 }, 1), 7)
+        }
+    }
+    if share(own, 8) < 0.55 {
+        // Cloth on two arms, with a border that hangs down.
+        let (y0, y1, z) = (top - 1.0, top - 1.55, 1.25f32)
+        let (a, b) = (-half + 0.3, half - 0.3)
+        m.face(s.cloth, v(a, y1, z), v(b, y1, z), v(b, y0, 0.06), v(a, y0, 0.06), 0.5)
+        m.face(s.cloth, v(b, y1 - 0.01, z), v(a, y1 - 0.01, z), v(a, y0 - 0.01, 0.06), v(b, y0 - 0.01, 0.06), 0.5)
+        m.front(s.accent, a, b, y1 - 0.22, y1, z, 0.5)
+        m.face(s.accent, v(b, y1 - 0.22, z - 0.01), v(a, y1 - 0.22, z - 0.01), v(a, y1, z - 0.01), v(b, y1, z - 0.01), 0.5)
+    }
+}
+
+/// A door for those who live there, two steps up, in a hole with stones around it.
+fn Mold.door(mut m: Mold, s: Stuff, cell: Hole, size: f32) {
+    let mid = (cell.x0 + cell.x1) * 0.5
+    let h = Hole { x0: mid - 0.72, x1: mid + 0.72, y0: 0.32, y1: 3.0 }
+    m.front(s.wall, cell.x0, cell.x1, h.y1, cell.y1, 0.0, size)
+    m.front(s.wall, cell.x0, h.x0, cell.y0, h.y1, 0.0, size)
+    m.front(s.wall, h.x1, cell.x1, cell.y0, h.y1, 0.0, size)
+    m.hollow(s.trim, h, 0.0, 0.35, 0.5)
+    m.surround(s.trim, h, 0.2, 0.06)
+    m.box(s.trim, v(h.x0 - 0.2, -0.3, 0.0), v(h.x1 + 0.2, 0.16, 0.62), ALL & ~BACK & ~UNDER, 0.5)
+    m.box(s.trim, v(h.x0 - 0.2, 0.16, 0.0), v(h.x1 + 0.2, 0.32, 0.32), ALL & ~BACK & ~UNDER, 0.5)
+    // Two leaves with panels, and a light above them.
+    let z: f32 = -0.33
+    m.front(s.accent, h.x0, h.x1, h.y0, 2.5, z, 0.5)
+    for x in [h.x0 + 0.1, mid + 0.07] { for (y0, y1) in [(0.45f32, 1.0f32), (1.12, 2.38)] { m.box(s.accent, v(x, y0, z), v(x + 0.55, y1, z + 0.035), ALL & ~BACK, 0.5) } }
+    m.box(s.frame, v(mid - 0.02, 1.25, z), v(mid + 0.02, 1.45, z + 0.08), ALL & ~BACK, 0.5)
+    m.pane(s, Hole { x0: h.x0, x1: h.x1, y0: 2.5, y1: h.y1 }, z, (2, 1), 7)
+}
+
+pub fn house_model(p: HousePlan, mut paints: Paints) -> asset.Model {
+    let m = Mold {}
+    let warm = p.look == 0
+    let s = match p.kind {
+        .Old => Stuff { wall: m.printed("Plaster", paints.of(.Plaster), 0.9), trim: m.plain("Stone", 0xd9d2c4, 0.85, 0.0), frame: m.plain("Frames", 0xe9e6df, 0.5, 0.0), glass: 0, roof: m.printed("Slate", paints.of(.Slates), 0.7), dark: m.plain("Iron", 0x1d1e20, 0.5, 0.3), accent: m.plain("Paint", if warm { 0x27443a } else { 0x5b2222 }, 0.45, 0.0), cloth: 0 }
+        .Plain => Stuff { wall: m.printed("Plaster", paints.of(.Plaster), 0.92), trim: m.plain("Concrete", 0xb9b7b2, 0.9, 0.0), frame: m.plain("Frames", 0x3a3d41, 0.4, 0.4), glass: 0, roof: m.printed("Gravel", paints.of(.Gravel), 1.0), dark: m.plain("Steel", 0x2b2d30, 0.45, 0.5), accent: m.plain("Paint", if warm { 0x2f4f6b } else { 0x8a4a22 }, 0.5, 0.0), cloth: 0 }
+        .Brick => Stuff { wall: m.printed("Bricks", paints.of(.Bricks), 0.9), trim: m.plain("Sandstone", 0xcdbf9f, 0.88, 0.0), frame: m.plain("Frames", if warm { 0xeceae4 } else { 0x23282b }, 0.5, 0.0), glass: 0, roof: m.printed("Gravel", paints.of(.Gravel), 1.0), dark: m.plain("Iron", 0x1a1b1d, 0.5, 0.3), accent: m.plain("Paint", if warm { 0x1f2f45 } else { 0x3a4a2a }, 0.45, 0.0), cloth: 0 }
+        .Glass => Stuff { wall: m.plain("Panels", if warm { 0x8f9498 } else { 0x4a4d52 }, 0.35, 0.8), trim: m.plain("Metal", if warm { 0xc7cbce } else { 0x2c2f33 }, 0.3, 0.9), frame: m.plain("Frames", if warm { 0xa9aeb2 } else { 0x24272a }, 0.35, 0.85), glass: 0, roof: m.printed("Gravel", paints.of(.Gravel), 1.0), dark: m.plain("Steel", 0x26282b, 0.4, 0.6), accent: m.plain("Paint", 0x1c2a33, 0.4, 0.2), cloth: 0 }
+    }
+    s.glass = m.plain("Glass", if p.kind == .Glass { if warm { 0x6d8b98 } else { 0x54646f } } else { 0x4d5a63 }, 0.06, 0.85)
+    s.cloth = m.plain("Cloth", if p.kind == .Brick { if warm { 0x8f4a3a } else { 0xc9bfa6 } } else if warm { 0xe4dcc8 } else { 0x8d9a8e }, 0.95, 0.0)
+    let half = p.bays.to_f32() * BAY * 0.5
+    let own = mixed(p.bays * 131 + p.floors * 17 + p.look * 7 + 3)
+    let tall = GROUND_FLOOR + (p.floors - 1).to_f32() * FLOOR
+    if p.kind == .Glass { m.tower(s, p, half, tall) } else { m.rows(s, p, half, tall, own) }
+    m.model()
+}
+
+/// Rows of windows above each other, a roof, and a plain back.
+fn Mold.rows(mut m: Mold, s: Stuff, p: HousePlan, half: f32, tall: f32, own: u32) {
+    let size: f32 = if p.kind == .Brick { 1.0 } else { 0.5 }
+    let entry = (own >> 5) % p.bays
+    if p.shop { m.shop(s, half, p.bays, own) } else {
+        for b in 0..p.bays {
+            let x0 = -half + b.to_f32() * BAY
+            let cell = Hole { x0, x1: x0 + BAY, y0: -0.3, y1: GROUND_FLOOR }
+            if b == entry { m.door(s, cell, size); continue }
+            let h = Hole { x0: x0 + 0.8, x1: x0 + BAY - 0.8, y0: 1.25, y1: 3.3 }
+            m.window(s, cell, h, 0.2, (2, 2), size, own ^ b)
+            m.sill(s.trim, h, 0.1)
+            if p.kind == .Old { m.surround(s.trim, h, 0.14, 0.05) }
+        }
+        m.box(s.trim, v(-half, -0.3, 0.0), v(half, 0.62, 0.07), FRONT | TOP, 0.5)
+        m.band(s.trim, half, GROUND_FLOOR - 0.24, GROUND_FLOOR, 0.13)
+    }
+    for f in 1..p.floors {
+        let y = GROUND_FLOOR + (f - 1).to_f32() * FLOOR
+        for b in 0..p.bays {
+            let x0 = -half + b.to_f32() * BAY
+            let n = mixed(own ^ (f * 41 + b * 7 + 1000))
+            let cell = Hole { x0, x1: x0 + BAY, y0: y, y1: y + FLOOR }
+            match p.kind {
+                .Old => {
+                    // Down to the floor behind iron on the first floor, and lower the higher they are.
+                    let door = f == 1 || (f % 2 == 1 && b % 2 == own % 2)
+                    let h = Hole { x0: x0 + 0.88, x1: x0 + BAY - 0.88, y0: if door { y + 0.12 } else { y + 0.75 }, y1: y + 2.75 }
+                    m.window(s, cell, h, 0.2, (2, 2), size, n)
+                    m.surround(s.trim, h, 0.13, 0.05)
+                    if door {
+                        m.box(s.trim, v(h.x0 - 0.4, y - 0.06, 0.0), v(h.x1 + 0.4, y + 0.1, 0.5), ALL & ~BACK, 0.5)
+                        m.railing(s.dark, h.x0 - 0.34, h.x1 + 0.34, y + 0.08, 0.44)
+                    } else { m.sill(s.trim, h, 0.1) }
+                }
+                .Brick => {
+                    let h = Hole { x0: x0 + 0.72, x1: x0 + BAY - 0.72, y0: y + 0.85, y1: y + 2.7 }
+                    m.window(s, cell, h, 0.16, (3, 2), size, n)
+                    m.sill(s.trim, h, 0.09)
+                    m.box(s.trim, v(h.x0 - 0.16, h.y1, 0.0), v(h.x1 + 0.16, h.y1 + 0.26, 0.03), ALL & ~BACK, 0.5)
+                }
+                _ => {
+                    // Every second pair of bays has a loggia with a railing of glass.
+                    let open = p.bays > 3 && (b + p.look) % 3 == 1
+                    if open {
+                        let h = Hole { x0: x0 + 0.18, x1: x0 + BAY - 0.18, y0: y + 0.1, y1: y + 2.8 }
+                        m.window(s, cell, h, 0.12, (2, 1), size, n)
+                        m.box(s.trim, v(x0 + 0.02, y - 0.1, 0.0), v(x0 + BAY - 0.02, y + 0.1, 1.25), ALL & ~BACK, 0.5)
+                        let (a, c) = (x0 + 0.06, x0 + BAY - 0.06)
+                        m.box(s.glass, v(a, y + 0.1, 1.17), v(c, y + 1.05, 1.19), FRONT | BACK, 0.0)
+                        m.box(s.dark, v(a, y + 1.05, 1.15), v(c, y + 1.1, 1.21), ALL, 0.5)
+                        m.box(s.dark, v(a, y + 1.05, 0.0), v(a + 0.05, y + 1.1, 1.15), ALL, 0.5)
+                        m.box(s.dark, v(c - 0.05, y + 1.05, 0.0), v(c, y + 1.1, 1.15), ALL, 0.5)
+                        m.box(s.glass, v(a + 0.01, y + 0.1, 0.0), v(a + 0.03, y + 1.05, 1.17), LEFT | RIGHT, 0.0)
+                        m.box(s.glass, v(c - 0.03, y + 0.1, 0.0), v(c - 0.01, y + 1.05, 1.17), LEFT | RIGHT, 0.0)
+                    } else {
+                        let h = Hole { x0: x0 + 0.42, x1: x0 + BAY - 0.42, y0: y + 0.95, y1: y + 2.65 }
+                        m.window(s, cell, h, 0.18, (2, 1), size, n)
+                        m.sill(s.dark, h, 0.05)
+                    }
+                }
+            }
+        }
+        if p.kind != .Old || f + 1 < p.floors { if p.kind == .Old || (p.kind == .Brick && f + 1 == p.floors) { m.band(s.trim, half, y + FLOOR - 0.14, y + FLOOR, 0.08) } }
+    }
+    m.back(s, p, half, tall, size, own)
+    if p.kind == .Old { m.old_roof(s, half, tall, p.deep, p.bays, own) } else { m.flat_roof(s, half, tall, p.deep, own, size) }
+}
+
+/// The walls to the neighbours, and the side that looks into the yard.
+fn Mold.back(mut m: Mold, s: Stuff, p: HousePlan, half: f32, tall: f32, size: f32, own: u32) {
+    let z = -p.deep
+    m.face(s.wall, v(half, -0.3, 0.0), v(half, -0.3, z), v(half, tall, z), v(half, tall, 0.0), size)
+    m.face(s.wall, v(-half, -0.3, z), v(-half, -0.3, 0.0), v(-half, tall, 0.0), v(-half, tall, z), size)
+    m.face(s.wall, v(half, -0.3, z), v(-half, -0.3, z), v(-half, tall, z), v(half, tall, z), size)
+    // Simple windows that stand on the wall.
+    for f in 1..p.floors { for b in 0..p.bays {
+        let (x, y) = (-half + (b.to_f32() + 0.5) * BAY, GROUND_FLOOR + (f - 1).to_f32() * FLOOR + 0.9)
+        m.box(s.frame, v(x - 0.62, y, z - 0.05), v(x + 0.62, y + 1.6, z), BACK | TOP | LEFT | RIGHT, 0.5)
+        m.box(s.glass, v(x - 0.55, y + 0.07, z - 0.055), v(x + 0.55, y + 1.53, z), BACK, 0.0)
+    } }
+}
+
+/// A low wall around gravel, a small house for the stairs, a chimney, and boxes for the air.
+fn Mold.flat_roof(mut m: Mold, s: Stuff, half: f32, tall: f32, deep: f32, own: u32, size: f32) {
+    let (h, t): (f32, f32) = (0.85, 0.28)
+    let y = tall + h
+    m.face(s.roof, v(-half, tall + 0.05, 0.0), v(half, tall + 0.05, 0.0), v(half, tall + 0.05, -deep), v(-half, tall + 0.05, -deep), 0.5)
+    for (a, b, sides) in [(v(-half, tall, -t), v(half, y, 0.0), FRONT | BACK | LEFT | RIGHT), (v(-half, tall, -deep), v(half, y, t - deep), FRONT | BACK | LEFT | RIGHT)
+        (v(-half, tall, t - deep), v(t - half, y, -t), LEFT | RIGHT), (v(half - t, tall, t - deep), v(half, y, -t), LEFT | RIGHT)] { m.box(s.wall, a, b, sides, size) }
+    // Its cover stands out a little.
+    for (a, b) in [(v(-half, y, -t - 0.05), v(half, y + 0.09, 0.09)), (v(-half, y, -deep - 0.06), v(half, y + 0.09, t - deep + 0.05)), (v(-half, y, t - deep), v(t - half + 0.05, y + 0.09, -t)), (v(half - t - 0.05, y, t - deep), v(half, y + 0.09, -t))] { m.box(s.trim, a, b, ALL, 0.5) }
+    let x = (share(own, 11) - 0.5) * (half * 2.0 - 5.0)
+    m.box(s.wall, v(x - 1.5, tall, -deep * 0.72), v(x + 1.5, tall + 2.6, -deep * 0.4), ALL & ~UNDER, size)
+    m.box(s.trim, v(x - 1.65, tall + 2.6, -deep * 0.72 - 0.15), v(x + 1.65, tall + 2.75, -deep * 0.4 + 0.15), ALL, 0.5)
+    for k in 0..(if half > 5.0 { 3u32 } else { 2 }) {
+        let (px, pz) = ((share(own, 20 + k) - 0.5) * (half * 2.0 - 2.5), -2.0 - share(own, 30 + k) * (deep * 0.2))
+        m.box(s.trim, v(px - 0.55, tall + 0.2, pz - 0.4), v(px + 0.55, tall + 1.15, pz + 0.4), ALL, 0.5)
+        m.bar(s.dark, v(px, tall + 1.15, pz), v(px, tall + 1.2, pz), 0.33, 0.33, 14, true)
+    }
+    let cx = half - 1.0
+    m.box(s.wall, v(cx - 0.45, tall, -deep + 1.0), v(cx + 0.45, y + 1.3, -deep + 1.8), ALL & ~UNDER, size)
+    for q in [-0.2f32, 0.2] { m.bar(s.dark, v(cx + q, y + 1.3, -deep + 1.4), v(cx + q, y + 1.65, -deep + 1.4), 0.11, 0.11, 10, true) }
+}
+
+/// Steep slates with small windows in them, a flat top, and chimneys at both ends.
+fn Mold.old_roof(mut m: Mold, s: Stuff, half: f32, tall: f32, deep: f32, bays: u32, own: u32) {
+    // The ledge under the roof, on small stones.
+    m.band(s.trim, half, tall - 0.3, tall - 0.12, 0.22)
+    m.band(s.trim, half, tall - 0.12, tall + 0.06, 0.38)
+    let n = (half * 2.0 / 0.6).to_u32()
+    for k in 0..n { let x = -half + (k.to_f32() + 0.5) * half * 2.0 / n.to_f32(); m.box(s.trim, v(x - 0.08, tall - 0.44, 0.0), v(x + 0.08, tall - 0.3, 0.17), ALL & ~BACK & ~TOP, 0.5) }
+    let (high, far): (f32, f32) = (2.9, 1.5)
+    let (a, b) = (tall + 0.06, tall + 0.06 + high)
+    m.face(s.trim, v(-half, a, 0.38), v(half, a, 0.38), v(half, a, 0.1), v(-half, a, 0.1), 0.5)
+    m.face(s.roof, v(-half, a, 0.1), v(half, a, 0.1), v(half, b, -far), v(-half, b, -far), 0.5)
+    m.face(s.roof, v(half, a, -deep), v(-half, a, -deep), v(-half, b, far - deep), v(half, b, far - deep), 0.5)
+    m.face(s.roof, v(-half, b, -far), v(half, b, -far), v(half, b + 0.7, -deep * 0.5), v(-half, b + 0.7, -deep * 0.5), 0.5)
+    m.face(s.roof, v(half, b, far - deep), v(-half, b, far - deep), v(-half, b + 0.7, -deep * 0.5), v(half, b + 0.7, -deep * 0.5), 0.5)
+    m.band(s.trim, half, b - 0.05, b + 0.05, 0.0)
+    // The walls to the neighbours go up with it.
+    for (x, w) in [(-half, 0.3f32), (half - 0.3, 0.3)] {
+        let (l, r) = (x, x + w)
+        m.box(s.wall, v(l, tall, -deep), v(r, b + 0.5, -far * 0.4), ALL & ~UNDER, 0.5)
+        m.face(s.wall, v(l, tall, 0.12), v(r, tall, 0.12), v(r, b + 0.5, -far * 0.4), v(l, b + 0.5, -far * 0.4), 0.5)
+        m.box(s.wall, v(l - 0.06, b + 0.5, -deep * 0.62), v(r + 0.06, b + 1.5, -deep * 0.4), ALL & ~UNDER, 0.5)
+        for k in 0..3u32 { let z = -deep * 0.62 + 0.4 + k.to_f32() * 0.75; m.bar(s.accent, v((l + r) * 0.5, b + 1.5, z), v((l + r) * 0.5, b + 1.95, z), 0.13, 0.1, 10, true) }
+    }
+    for k in 0..bays {
+        if bays > 3 && (k + own) % 4 == 3 { continue }
+        let x = -half + (k.to_f32() + 0.5) * BAY
+        let h = Hole { x0: x - 0.55, x1: x + 0.55, y0: a + 0.55, y1: a + 2.05 }
+        let z: f32 = 0.02
+        m.pane(s, h, z - 0.1, (2, 1), own ^ (k + 90))
+        for (l, r) in [(h.x0 - 0.14, h.x0), (h.x1, h.x1 + 0.14)] { m.box(s.trim, v(l, h.y0 - 0.1, -1.2), v(r, h.y1, z), ALL & ~BACK, 0.5) }
+        m.box(s.trim, v(h.x0 - 0.2, h.y0 - 0.16, -0.4), v(h.x1 + 0.2, h.y0, z + 0.05), ALL & ~BACK, 0.5)
+        m.box(s.trim, v(h.x0 - 0.22, h.y1, -1.35), v(h.x1 + 0.22, h.y1 + 0.16, z + 0.08), ALL & ~BACK, 0.5)
+        m.face(s.roof, v(h.x0 - 0.22, h.y1 + 0.16, z + 0.08), v(h.x1 + 0.22, h.y1 + 0.16, z + 0.08), v(h.x1 + 0.22, h.y1 + 0.45, -1.4), v(h.x0 - 0.22, h.y1 + 0.45, -1.4), 0.5)
+    }
+}
+
+/// Glass all the way up between thin upright bars, with a hall below and machines on top.
+fn Mold.tower(mut m: Mold, s: Stuff, p: HousePlan, half: f32, tall: f32) {
+    let deep = p.deep
+    if p.shop { m.shop(s, half, p.bays, mixed(p.floors)) } else {
+        // The hall is set back behind columns.
+        m.front(s.glass, -half, half, -0.3, GROUND_FLOOR - 0.5, -1.2, 0.0)
+        m.box(s.wall, v(-half, GROUND_FLOOR - 0.5, -1.2), v(half, GROUND_FLOOR, 0.06), FRONT | UNDER | TOP, 0.5)
+        for k in 0..p.bays + 1 { let x = std.num.clamp(-half + k.to_f32() * BAY, 0.3 - half, half - 0.3); m.box(s.trim, v(x - 0.27, -0.3, -0.62), v(x + 0.27, GROUND_FLOOR - 0.5, -0.08), FRONT | BACK | LEFT | RIGHT, 0.5) }
+        for k in 0..p.bays * 2 { let x = -half + (k.to_f32() + 0.5) * BAY * 0.5; m.box(s.frame, v(x - 0.03, -0.3, -1.2), v(x + 0.03, GROUND_FLOOR - 0.5, -1.13), FRONT | LEFT | RIGHT, 0.5) }
+    }
+    for f in 1..p.floors {
+        let y = GROUND_FLOOR + (f - 1).to_f32() * FLOOR
+        for (z, back) in [(0.0f32, false), (-deep, true)] {
+            // One pane for every bay, so that blinds and lights differ, and a band of metal at every floor.
+            for b in 0..p.bays {
+                let (x0, x1) = (-half + b.to_f32() * BAY, -half + (b + 1).to_f32() * BAY)
+                if back { m.face(s.glass, v(x1, y + 0.7, z), v(x0, y + 0.7, z), v(x0, y + FLOOR, z), v(x1, y + FLOOR, z), 0.0); continue }
+                m.front(s.glass, x0, x1, y + 0.7, y + FLOOR, z, 0.0)
+                let u = share(mixed(f * 31 + b), 2)
+                if u < 0.3 { m.front(s.cloth, x0, x1, y + FLOOR - 0.3 - u * 5.0, y + FLOOR, z + 0.01, 1.0) }
+            }
+            if back { m.face(s.wall, v(half, y, z), v(-half, y, z), v(-half, y + 0.7, z), v(half, y + 0.7, z), 0.5) } else { m.box(s.wall, v(-half, y, 0.0), v(half, y + 0.7, 0.05), FRONT | TOP | UNDER, 0.5) }
+        }
+    }
+    let n = p.bays * 2
+    for k in 0..n + 1 { let x = std.num.clamp(-half + k.to_f32() * BAY * 0.5, 0.05 - half, half - 0.05); m.box(s.trim, v(x - 0.045, GROUND_FLOOR, 0.0), v(x + 0.045, tall + 1.1, if k % 2 == 0 { 0.24 } else { 0.13 }), FRONT | LEFT | RIGHT | TOP, 0.5) }
+    m.face(s.wall, v(half, -0.3, 0.0), v(half, -0.3, -deep), v(half, tall, -deep), v(half, tall, 0.0), 0.5)
+    m.face(s.wall, v(-half, -0.3, -deep), v(-half, -0.3, 0.0), v(-half, tall, 0.0), v(-half, tall, -deep), 0.5)
+    m.face(s.wall, v(half, -0.3, -deep), v(-half, -0.3, -deep), v(-half, GROUND_FLOOR, -deep), v(half, GROUND_FLOOR, -deep), 0.5)
+    // Where it stands above its neighbours its sides are glass as well.
+    for f in 2..p.floors {
+        let y = GROUND_FLOOR + (f - 1).to_f32() * FLOOR
+        m.face(s.glass, v(half + 0.02, y + 0.7, -0.6), v(half + 0.02, y + 0.7, 0.6 - deep), v(half + 0.02, y + FLOOR, 0.6 - deep), v(half + 0.02, y + FLOOR, -0.6), 0.0)
+        m.face(s.glass, v(-half - 0.02, y + 0.7, 0.6 - deep), v(-half - 0.02, y + 0.7, -0.6), v(-half - 0.02, y + FLOOR, -0.6), v(-half - 0.02, y + FLOOR, 0.6 - deep), 0.0)
+    }
+    m.flat_roof(Stuff { wall: s.wall, trim: s.trim, frame: s.frame, glass: s.glass, roof: s.roof, dark: s.dark, accent: s.accent, cloth: s.cloth }, half, tall, deep, mixed(p.floors * 3 + p.bays), 0.5)
+}
+
+/// Light behind some of its windows, in front of the glass by a hair. Only shown at night.
+pub fn house_lights(p: HousePlan, mut paints: Paints) -> asset.Model {
+    let m = Mold {}
+    let half = p.bays.to_f32() * BAY * 0.5
+    let own = mixed(p.bays * 131 + p.floors * 17 + p.look * 7 + 3)
+    let tones: [(u32, [f32; 3]); 3] = [(0, [1.0, 0.72, 0.42]), (1, [1.0, 0.84, 0.62]), (2, [0.86, 0.93, 1.0])]
+    let (room, _) = paints.of(.Room)
+    m.pictures.push(move room)
+    for (_, g) in tones { m.materials.push(asset.Material { name: "Light", color: [0.02, 0.02, 0.02, 1.0], glow: [g[0] * 2.1, g[1] * 2.1, g[2] * 2.1], glow_map: .Some(0) }); m.lists.push([]) }
+    // An office has nothing but light behind its glass.
+    if p.kind == .Glass { m.materials[2].glow_map = .None; m.materials[2].glow = [1.2, 1.3, 1.4] }
+    if p.shop {
+        let (shop, _) = paints.of(.Shop)
+        m.pictures.push(move shop)
+        m.materials.push(asset.Material { name: "Shop", color: [0.02, 0.02, 0.02, 1.0], glow: [1.9, 1.62, 1.26], glow_map: .Some(1) })
+        m.lists.push([])
+    }
+    if p.shop {
+        let step = half * 2.0 / p.bays.to_f32()
+        let door = mixed(if p.kind == .Glass { mixed(p.floors) } else { own }) % p.bays
+        for k in 0..p.bays { if k != door { let x0 = -half + k.to_f32() * step; m.front(3, x0 + 0.24, x0 + step - 0.24, 0.55, GROUND_FLOOR - 0.95, -0.31, 0.0) } }
+    }
+    for f in 1..p.floors { for b in 0..p.bays {
+        let u = share(mixed(own ^ (f * 77 + b * 13)), 4)
+        if u > (if p.kind == .Glass { 0.42 } else { 0.36 }) { continue }
+        let (x0, y) = (-half + b.to_f32() * BAY, GROUND_FLOOR + (f - 1).to_f32() * FLOOR)
+        let of: u32 = if p.kind == .Glass { if u < 0.12 { 0 } else { 2 } } else if u < 0.2 { 0 } else { 1 }
+        match p.kind {
+            .Old => { let door = f == 1 || (f % 2 == 1 && b % 2 == own % 2); m.front(of, x0 + 0.88, x0 + BAY - 0.88, if door { y + 0.12 } else { y + 0.75 }, y + 2.75, -0.185, 0.0) }
+            .Brick => { m.front(of, x0 + 0.72, x0 + BAY - 0.72, y + 0.85, y + 2.7, -0.145, 0.0) }
+            .Plain => { if p.bays > 3 && (b + p.look) % 3 == 1 { m.front(of, x0 + 0.18, x0 + BAY - 0.18, y + 0.1, y + 2.8, -0.105, 0.0) } else { m.front(of, x0 + 0.42, x0 + BAY - 0.42, y + 0.95, y + 2.65, -0.165, 0.0) } }
+            .Glass => { m.front(of, x0 + 0.05, x0 + BAY - 0.05, y + 0.72, y + FLOOR, 0.015, 0.0) }
+        }
+    } }
+    m.model()
+}

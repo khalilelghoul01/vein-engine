@@ -15,6 +15,7 @@ priv const NO_PICTURE: u32 = 0xFFFF_FFFF
 /// The model file `model` of the project in `root`, such as `assets/robot.glb`. One that did not come in through `import`,
 /// or whose cache is gone, has no coarser forms: `Model.detail.missing` says so, and `prepare_apart` makes them.
 pub fn load(root: str, model: str) -> Model needs { std.sys.Host } fails { core.Refused } {
+    if pack.is_pack(root) { return carried(root, model)? }
     let s = open_source(find_model(root, model)?, model)?
     let file = cache_file(root, source_key(s))
     if read_cached(file) is .Some(m) { return m }
@@ -70,7 +71,10 @@ priv fn make_space(dir: str, size: u64) needs { std.sys.Host } {
     }
 }
 
-priv fn pack(m: Model) -> Vec<u8> {
+priv fn pack(m: Model) -> Vec<u8> { let spans: Vec<Span> = []; laid_out(m, mut spans) }
+
+/// The same, and where in it the long lists are.
+priv fn laid_out(m: Model, mut spans: Vec<Span>) -> Vec<u8> {
     let out: Vec<u8> = []
     out.push_bytes(b"BLDMODEL")
     out.push_u64_le(0)
@@ -78,6 +82,8 @@ priv fn pack(m: Model) -> Vec<u8> {
     for x in [m.low.x, m.low.y, m.low.z, m.high.x, m.high.y, m.high.z] { out.push_u32_le(x.to_bits()) }
     let at = out.len()
     let _ = out.write_zeroed_u8((m.vertices.len() + m.indices.len()) * 4, { mut dst => dst.len() })
+    spans.push(Span { at, size: m.vertices.len() * 4, row: STRIDE * 4, back: 1 })
+    spans.push(Span { at: at + m.vertices.len() * 4, size: m.indices.len() * 4, row: 12, back: 1 })
     let all: [u8] = out.view_of_mut()
     for i in 0..m.vertices.len() { std.bytes.store_u32_le_slice(mut all, at + i * 4, m.vertices[i].to_bits()) }
     let next = at + m.vertices.len() * 4
@@ -94,13 +100,14 @@ priv fn pack(m: Model) -> Vec<u8> {
     for p in m.pictures {
         out.push_u32_le(p.w)
         out.push_u32_le(p.h)
+        spans.push(Span { at: out.len(), size: p.rgba.len(), row: 4, back: p.w.to_u64() })
         out.push_bytes(p.rgba)
     }
     out.push(if m.detail.missing { 1 } else { 0 })
-    push_words(mut out, m.detail.vertices)
-    push_words(mut out, m.detail.triangles)
-    push_words(mut out, m.detail.clusters)
-    push_words(mut out, m.detail.groups)
+    push_rows(mut out, m.detail.vertices, 4, mut spans)
+    push_rows(mut out, m.detail.triangles, 4, mut spans)
+    push_rows(mut out, m.detail.clusters, CLUSTER * 4, mut spans)
+    push_rows(mut out, m.detail.groups, GROUP * 4, mut spans)
     out.push(if m.figure is .Some { 1 } else { 0 })
     if m.figure is .Some(f) { pack_figure(mut out, f) }
     let sum = std.hash.xxh64(out.view_of()[16..out.len()], VERSION)
@@ -165,6 +172,11 @@ priv fn unpack(bytes: Vec<u8>) -> Option<Model> {
     m.detail = Detail { missing: r.u8()? != 0, vertices: words(mut r)?, triangles: words(mut r)?, clusters: words(mut r)?, groups: words(mut r)? }
     if r.u8()? != 0 { m.figure = .Some(unpack_figure(mut r, counts[0] / STRIDE)?) }
     if r.remaining() == 0 && m.detail.fits(m) { .Some(m) } else { .None }
+}
+
+priv fn push_rows(mut out: Vec<u8>, list: Vec<u32>, row: u64, mut spans: Vec<Span>) {
+    spans.push(Span { at: out.len() + 8, size: list.len() * 4, row, back: 1 })
+    push_words(mut out, list)
 }
 
 priv fn push_words(mut out: Vec<u8>, list: Vec<u32>) {

@@ -12,6 +12,8 @@ struct Effect {
     which: stage.Which = .All
     /// The Particles that it comes from: then all numbers are from there.
     from: Option<core.Particles> = .None
+    /// The entity that it belongs to and one more, 0 for none.
+    of: u32 = 0
     /// Where. It flies along its y.
     world: math.Mat4
     amount: f32 = 1.0
@@ -67,13 +69,13 @@ fn Game.stir_dust(mut g: Game, s: stage.Scene) {
             if g.gone[i] || !g.hears(p.signal) { continue }
             if p.effect.len() > 0 {
                 // A blast begins anew with each signal, and the fire that it lit goes on from the first one.
-                g.begin_effect(Effect { file: p.effect.clone(), which: .Ending, world: g.now[i], lasts: FILE_LASTS })
+                g.begin_effect(Effect { file: p.effect.clone(), which: .Ending, world: g.now[i], of: i.to_u32() + 1, lasts: FILE_LASTS })
                 if !g.effects.burning.any({ b => b.of == i }) { g.effects.burning.push(Burning { of: i, began: g.steps }) }
                 continue
             }
             let kind = stage.dust_kind(p.kind)
             if once(kind) is .Some((ends, lasts)) {
-                g.begin_effect(Effect { kind, world: g.now[i], from: .Some(p.clone()), ends, lasts: longer(lasts, p) })
+                g.begin_effect(Effect { kind, world: g.now[i], of: i.to_u32() + 1, from: .Some(p.clone()), ends, lasts: longer(lasts, p) })
             } else if !g.effects.burning.any({ b => b.of == i }) { g.effects.burning.push(Burning { of: i, began: g.steps }) }
         }
     }
@@ -102,8 +104,8 @@ fn longer(steps: u64, p: core.Particles) -> u64 { (steps.to_f32() * std.num.clam
 
 /// For `s.burst(who, "explosion")` in the code of a game, or with an effect file. When it has a Particles itself, that one's numbers count.
 fn Game.burst(mut g: Game, s: stage.Scene, i: u64, name: str) {
-    if name.starts_with("effects/") {
-        if g.effects.files.contains(name) { g.begin_effect(Effect { file: name.clone(), world: g.now[i], lasts: FILE_LASTS }) } else {
+    if stage.is_effect(name) || name.starts_with("effects/") {
+        if g.effects.files.contains(name) { g.begin_effect(Effect { file: name.clone(), world: g.now[i], of: i.to_u32() + 1, lasts: FILE_LASTS }) } else {
             g.tell(s, .Some(i), News { what: "said", level: .Error, text: "There is no effect file `${name}`. ${core.suggest(name, g.effects.files)}" })
         }
         return
@@ -114,7 +116,7 @@ fn Game.burst(mut g: Game, s: stage.Scene, i: u64, name: str) {
     }
     let kind = if k is .Dust { render.DustKind.Puff } else { stage.dust_kind(k) }
     let (ends, lasts) = once(kind) ?? (0.3f32, 480u64)
-    let e = Effect { kind, world: g.now[i], size: usual_size(kind), ends, lasts }
+    let e = Effect { kind, world: g.now[i], of: i.to_u32() + 1, size: usual_size(kind), ends, lasts }
     if kind is .Puff { e.ends = 0.0 }
     if s.things[i].parts.particles is .Some(p) { e.from = .Some(p.clone()); e.lasts = longer(lasts, p) }
     g.begin_effect(e)
@@ -143,6 +145,7 @@ fn usual_size(k: render.DustKind) -> f32 {
 /// What the news make fly, if anything. Quiet things stay as they are: dust at every step would be a cartoon.
 fn Game.effect_of(g: Game, s: stage.Scene, n: News) -> Option<Effect> {
     let up = math.Mat4.from_translation(n.place)
+    let along = if n.way.length() > 0.5 { math.Mat4.from_rotation_translation(math.Quat.from_rotation_arc(math.Vec3.Y, n.way.normalize_or_zero()), n.place) } else { up }
     match n.what {
         "stepped" => {
             if n.strength < 3.4 || g.wet > 0 && g.steps - g.wet < 20 { return .None }
@@ -162,6 +165,21 @@ fn Game.effect_of(g: Game, s: stage.Scene, n: News) -> Option<Effect> {
             // The ball of fire of size 1 is about as wide as a blast that reaches 5 metres.
             let size = std.num.clamp(n.strength / 5.0, 0.15, 4.0)
             .Some(Effect { kind: .Explosion, world: up, size, lasts: 420 })
+        }
+        // A flash where the shot leaves, no larger than a hand, as it may be right before the eye.
+        "shot" => .Some(Effect { kind: .Flash, world: along, size: 0.08, lasts: 90 })
+        "hit" => {
+            let iron = n.of != NOBODY && (if s.things[n.of.to_u64()].parts.mesh is .Some(m) { m.metallic > 0.5 } else { false })
+            if iron { .Some(Effect { kind: .Sparks, world: up, amount: 0.5, size: 0.04, speed: 0.5, ends: 0.04, lasts: 80 }) } else { .Some(Effect { kind: .Burst, world: up, amount: 0.6, size: 0.22, speed: 0.7, lasts: 60 }) }
+        }
+        // Somebody else is hurt and lives on. The player feels it in other ways, and where a shot went in is shown already.
+        "hurt" => {
+            if n.of == NOBODY || g.played == Option.Some(n.of.to_u64()) || g.fresh.any({ x => x.what == "hit" && x.of == n.of }) { return .None }
+            let i = n.of.to_u64()
+            if g.gone[i] || g.life[i] <= 0.0001 { return .None }
+            let Option.Some(b) = g.box_now(s, i) else { return .None }
+            let wide = std.num.clamp(b.max.sub(b.min).length() * 0.22, 0.08, 0.9)
+            .Some(Effect { kind: .Puff, world: math.Mat4.from_translation(b.min.add(b.max).scale(0.5)), amount: 0.5, size: wide, speed: 1.2, color: g.dust_of(s, n.of), lasts: 90 })
         }
         "knocked" => {
             // Pieces of what broke. Whole things that fall say more about themselves, see `thud_of`.
@@ -233,11 +251,12 @@ pub fn Game.dust(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
     for e in g.effects.all {
         let time = (now - e.began.to_f64() + 1.0) / RATE.to_f64()
         if time < 0.0 { continue }
-        if e.file.len() > 0 { m.begun_effect(e.file, e.world, EFFECTS_FROM + e.number % 0x400000, time, e.which, FILE_CUT, mut f); continue }
+        if e.file.len() > 0 { m.begun_effect(e.file, e.world, EFFECTS_FROM + e.number % 0x400000, e.of, time, e.which, FILE_CUT, mut f); continue }
         let tag = EFFECTS_FROM + e.number % 0x400000
         let d = if e.from is .Some(p) { m.dust_from(p, e.world, tag) } else { render.Dust { world: e.world, amount: e.amount, size: e.size, speed: e.speed, color: e.color, tag } }
         d.kind = e.kind
         d.seed = e.number
+        d.on = e.of
         d.time = time
         d.begins = true
         d.ends = e.ends
@@ -249,6 +268,6 @@ pub fn Game.dust(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
         let Some(p) = g.copy.things[b.of].parts.particles else { continue }
         if g.gone[b.of] || p.signal.len() == 0 { continue }
         let time = (now - b.began.to_f64() + 1.0) / RATE.to_f64()
-        if p.effect.len() > 0 { m.begun_effect(p.effect, places[b.of], b.of.to_u32() + 1, time, .Lasting, 0.0, mut f) } else { m.begun_dust(p, places[b.of], b.of.to_u32() + 1, time, mut f) }
+        if p.effect.len() > 0 { m.begun_effect(p.effect, places[b.of], b.of.to_u32() + 1, b.of.to_u32() + 1, time, .Lasting, 0.0, mut f) } else { m.begun_dust(p, places[b.of], b.of.to_u32() + 1, time, mut f) }
     }
 }

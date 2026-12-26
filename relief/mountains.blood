@@ -1,0 +1,451 @@
+/// Mountains as nature makes them: the ground rises, rain cuts it into valleys that branch, and slopes creep down until their backs are round.
+/// Nobody places a peak. One is where ridges meet, and so none looks like a cone.
+///
+/// It begins on a coarse grid, where the great valleys find their ways, and goes on with squares half as wide, again and again. Each time finer valleys
+/// join, and the great ones stay.
+namespace relief
+
+/// A mountain that somebody wants there. Its top is about `height` metres above the low land, and `wide` metres lie between its feet.
+@derive(Copy)
+pub struct Place { pub x: f32, pub z: f32, pub height: f32, pub wide: f32 }
+
+/// What somebody asks for.
+pub struct Land {
+    /// Metres along x and z, and from the lowest to the highest place.
+    pub size: f32
+    pub height: f32
+    /// How much of it is mountains: 0 is low land, 0.5 leaves wide valleys between the ranges, 1 is mountains all over.
+    pub peaks: f32
+    /// From 0, very old and round, over 0.35, old mountains with broad backs, to 1, young ones with crests.
+    pub rough: f32
+    /// How much water ran down the slopes: gullies, ridges between them, and earth and stones at their feet.
+    pub rain: f32
+    /// Metres around the middle that stay flat.
+    pub level: f32
+    /// How wide the low hills between the mountains are.
+    pub hills: f32
+    pub seed: u32
+    /// Mountains with a place of their own. `height` is only that of the others then.
+    pub places: Vec<Place> = []
+}
+
+/// What makes them what they are, worked out from a `Land`. Lengths are metres.
+@derive(Copy)
+pub struct Nature {
+    /// The height of the highest mountain.
+    pub tall: f32
+    /// How far one range is from the next.
+    pub wide: f32
+    /// How long a slope is from its back down to the first water.
+    pub slope: f32
+    /// Where rivers begin, as a part of `slope` times itself.
+    pub from: f32 = 0.5
+    /// Metres down for a metre along at the foot of a slope.
+    pub foot: f32
+    /// What is steeper than that slides.
+    pub holds: f32
+    /// How fast slopes creep. 1 makes backs as round as the slopes are long.
+    pub creep: f32
+    /// How long each round of rain lasts, as a part of the height, how many there are on the coarse grid, and how many of them each finer one gets.
+    pub time: f32 = 0.05
+    pub rounds: f32 = 44.0
+    pub fewer: f32 = 0.5
+    /// How much the ground rises where there is no range, and where ranges begin and are whole.
+    pub low: f32 = 0.03
+    pub begins: f32
+    pub whole: f32
+    /// How crooked ranges are, how much one part of them rises faster than another, and how much rock differs.
+    pub bends: f32 = 0.45
+    pub varies: f32 = 1.1
+    pub differs: f32 = 0.55
+    /// How far from its rim the land is as high as inside, as a part of its size.
+    pub rim: f32
+    /// How deep earth and stones lie at the foot of the slopes, as a part of the height.
+    pub fill: f32
+}
+
+pub fn nature_of(l: Land, across: u64) -> Nature {
+    let rough = std.num.clamp(l.rough, 0.0, 1.0)
+    let (old, young) = (std.num.min(rough / 0.35, 1.0), std.num.max((rough - 0.35) / 0.65, 0.0))
+    let fresh = young * (2.0 - young)
+    let cell = l.size / (across - 1).to_f32()
+    let tall = if l.peaks > 0.0 { l.height } else { 1.0f32 }
+    for p in l.places { tall = std.num.max(tall, p.height) }
+    Nature {
+        tall
+        wide: std.num.max(tall * blend(5.0, 3.0, young), l.size / 7.0)
+        // Finer than four squares nothing has a shape.
+        slope: std.num.max(tall * blend(blend(0.24, 0.13, old), 0.065, fresh), cell * 4.0)
+        foot: blend(blend(0.48, 0.55, old), 1.2, young), holds: blend(0.82, 1.3, young), creep: blend(blend(1.0, 0.6, old), 0.25, fresh)
+        begins: blend(1.0, 0.05, l.peaks), whole: blend(1.35, 0.95, l.peaks)
+        rim: std.num.clamp(tall * 1.6 / l.size, 0.2, 0.36), fill: 0.03 + 0.03 * l.rain
+    }
+}
+
+/// The land, and how much water comes together at each place: so many square metres send theirs through it.
+pub struct Made { pub land: Sheet, pub water: Vec<f32> }
+
+/// `across` is a power of two and one more, from 129 on. Its low land is about at height 0.
+pub fn mountains(l: Land, q: Nature, across: u64) -> Made {
+    let n: u64 = 129
+    let from = q.slope * q.slope * q.from
+    let w = Shower { time: q.tall * q.time, bite: 1.0 / (q.foot * std.f32.sqrt(from)), from, holds: q.holds }
+    // Slopes creep: so fast that they end as steep as their foot.
+    let creep = q.creep * q.slope / q.foot
+    let s = Sheet { across: n, cell: l.size / (n - 1).to_f32(), v: Vec.filled(n * n, 0.0) }
+    s.v = first_shape(l, q, s, rises(l, q, s))
+    s.shake(l.seed ^ 0x3311, q.tall * 0.01)
+    let gate = gate_of(l, q)
+    let rounds = q.rounds
+    let water: Vec<f32> = []
+    while true {
+        let lift = rises(l, q, s)
+        let ends = ends_of(l, q, s, gate)
+        let hard = hardness(l, q, s)
+        for i in 0..s.v.len() { if ends[i] { s.v[i] = 0.0 } }
+        // Gullies are finer than valleys. So they come last, and there the slopes creep less, or nothing would be left of them.
+        let fine = l.rain * step(300.0, 1000.0, s.across.to_f32())
+        let last = w
+        last.from = w.from * blend(1.0, 0.06, fine)
+        let slow = creep * blend(1.0, 0.3, fine) * w.time / (s.cell * s.cell)
+        let r = Runs.new(s.v.len())
+        for _ in 0..std.num.max(rounds.to_u32(), 2) {
+            r.find(s, ends, l.seed ^ 0x77)
+            s.cut(r, ends, lift, hard, last)
+            s.creep(ends, slow)
+        }
+        if s.across >= across {
+            r.find(s, ends, l.seed ^ 0x77)
+            s.fill(r, from * 6.0, q.tall * q.fill)
+            s.creep(ends, 0.5)
+            s.soften(r, ends, q.tall * 0.035)
+            let area = s.cell * s.cell
+            for g in r.gets { water.push(g * area) }
+            break
+        }
+        s = s.finer()
+        s = s.bent(l.seed ^ 0xa1 ^ s.across.to_u32())
+        s.shake(l.seed ^ s.across.to_u32(), s.cell * 0.03 * q.foot)
+        w.time = w.time * 0.3
+        rounds *= q.fewer
+    }
+    s.settle(l, q)
+    s.crags(l, q)
+    s.roll(l)
+    Made { land: move s, water: move water }
+}
+
+/// How far in from the rim a place lies, from 0 to about 0.35 in the middle, round in the corners. `x` and `z` are parts of the size.
+fn inward(x: f32, z: f32) -> f32 {
+    let (a, b) = (std.num.max(0.5 - std.f32.abs(x), 0.0), std.num.max(0.5 - std.f32.abs(z), 0.0))
+    a * b / std.f32.sqrt(a * a + b * b + 1.0e-9)
+}
+
+/// Where ranges lie: `back` is about 1 on them and below 0 far from them. The rest is the crooked place that belongs to it.
+@derive(Copy)
+struct Range { back: f32, x: f32, z: f32, wx: f32, wz: f32 }
+
+fn range_at(l: Land, q: Nature, x: f32, z: f32) -> Range {
+    let (px, pz) = (x / q.wide, z / q.wide)
+    let (wx, wz) = (waves(px * 0.9, pz * 0.9, l.seed ^ 0x11, 3), waves(px * 0.9 + 7.0, pz * 0.9, l.seed ^ 0x12, 3))
+    let (qx, qz) = (px + q.bends * wx, pz + q.bends * wz)
+    // Longer than wide, as ranges are.
+    let back = 1.0 - std.f32.abs(wave(qx * 0.42 + qz * 0.18, qz * 0.75 - qx * 0.12, l.seed ^ 0x21)) * 1.5
+    Range { back: back + 0.5 * waves(qx * 0.8, qz * 0.8, l.seed ^ 0x31, 3), x: qx, z: qz, wx, wz }
+}
+
+/// 1 on top of a mountain with a place of its own, 0 beside it. Its foot runs in and out, or it would look like something poured from a bucket.
+fn on_place(p: Place, x: f32, z: f32, seed: u32) -> f32 {
+    let (u, v) = (x / p.wide * 1.7, z / p.wide * 1.7)
+    let dx = x - p.x + p.wide * 0.42 * waves(u, v, seed ^ 0x61, 3)
+    let dz = z - p.z + p.wide * 0.42 * waves(u + 9.0, v, seed ^ 0x62, 3)
+    1.0 - step(p.wide * 0.1, p.wide * 0.6, std.f32.sqrt(dx * dx + dz * dz))
+}
+
+/// How far the ground rises at each place, from 0 to 1: ranges with low land between them.
+fn rises(l: Land, q: Nature, s: Sheet) -> Vec<f32> {
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() { row[i] = rise(l, q, (i.to_f32() - half) * s.cell, (j.to_f32() - half) * s.cell) }
+    })
+    out
+}
+
+fn rise(l: Land, q: Nature, x: f32, z: f32) -> f32 {
+    let r = range_at(l, q, x, z)
+    let u: f32 = 0.0
+    if l.peaks > 0.0 {
+        u = step(q.begins, q.whole, r.back) * l.height / q.tall
+        // Its rim is low, but not along a line.
+        let (px, pz) = (x / q.wide, z / q.wide)
+        u *= step(0.0, q.rim, inward(x / l.size, z / l.size) + 0.14 * (r.wx + 0.5 * waves(px * 3.1, pz * 3.1, l.seed ^ 0x13, 2)))
+    }
+    for p in l.places { u = std.num.max(u, p.height / q.tall * on_place(p, x, z, l.seed)) }
+    // Were it the same everywhere, valleys would lie side by side like the teeth of a comb.
+    u *= std.num.clamp(1.0 + q.varies * waves(r.x * 1.9, r.z * 1.9, l.seed ^ 0x15, 3), 0.12, 2.0)
+    if l.level > 0.0 { u *= step(l.level, l.level + q.wide * 0.5 + 1.0, std.f32.sqrt(x * x + z * z) * (1.0 + 0.35 * r.wz)) }
+    q.low + (1.0 - q.low) * u
+}
+
+/// Before any rain: broad humps, so that valleys go where these leave room, and not where the grid does.
+fn first_shape(l: Land, q: Nature, s: Sheet, lift: Vec<f32>) -> Vec<f32> {
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    let per = 1.6 / q.wide
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() { row[i] = lift[j * n + i] * q.tall * (0.35 + waves((i.to_f32() - half) * s.cell * per, (j.to_f32() - half) * s.cell * per, l.seed ^ 0x91, 5)) }
+    })
+    out
+}
+
+/// Rock is not the same everywhere.
+fn hardness(l: Land, q: Nature, s: Sheet) -> Vec<f32> {
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    let per = 2.3 / q.wide
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() { row[i] = std.num.clamp(1.0 + q.differs * waves((i.to_f32() - half) * s.cell * per, (j.to_f32() - half) * s.cell * per, l.seed ^ 0x41, 4), 0.45, 1.8) }
+    })
+    out
+}
+
+/// Water leaves the land only where its rim is lowest. With few ways out valleys join, and join again, instead of running side by side.
+fn gate_of(l: Land, q: Nature) -> f32 {
+    let all: Vec<f32> = []
+    let half = l.size * 0.5
+    for k in 0u32..128 {
+        let p = (k.to_f32() / 128.0 - 0.5) * l.size
+        for (x, z) in [(p, 0.0 - half), (p, half), (0.0 - half, p), (half, p)] { all.push(range_at(l, q, x, z).back) }
+    }
+    all.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    all[24]
+}
+
+fn ends_of(l: Land, q: Nature, s: Sheet, gate: f32) -> Vec<bool> {
+    let n = s.across
+    let out: Vec<bool> = Vec.filled(n * n, false)
+    let half = (n - 1).to_f32() * 0.5
+    let pond = l.level * l.level * 0.03
+    for j in 0..n { for i in 0..n {
+        let (x, z) = ((i.to_f32() - half) * s.cell, (j.to_f32() - half) * s.cell)
+        if i == 0 || j == 0 || i + 1 == n || j + 1 == n { out[j * n + i] = range_at(l, q, x, z).back < gate } else if l.level > 0.0 { out[j * n + i] = x * x + z * z < pond }
+    } }
+    out
+}
+
+/// Brings it to the heights somebody asked for: flat in the middle when that is wanted, and low at the rim.
+fn Sheet.settle(mut s: Sheet, l: Land, q: Nature) {
+    let n = s.across
+    let half = (n - 1).to_f32() * 0.5
+    let cell = s.cell
+    std.slice.chunks_mut_each(mut s.v.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() {
+            let (x, z) = ((i.to_f32() - half) * cell, (j.to_f32() - half) * cell)
+            let f = step(0.0, 0.07, inward(x / l.size, z / l.size))
+            if l.level > 0.0 { f *= step(l.level * 0.8, l.level * 1.25 + q.wide * 0.15, std.f32.sqrt(x * x + z * z) * (1.0 + 0.3 * waves(x / q.wide * 2.0, z / q.wide * 2.0, l.seed ^ 0x51, 3))) }
+            row[i] = row[i] * f
+        }
+    })
+    if l.places.len() == 0 {
+        let top: f32 = 0.001
+        for h in s.v { top = std.num.max(top, h) }
+        let k = l.height / top
+        for i in 0..s.v.len() { s.v[i] = s.v[i] * k }
+        return
+    }
+    // Each mountain as high as it should be, and what lies between them in between.
+    let much: Vec<f32> = []
+    let mean: f32 = 0.0
+    for p in l.places {
+        let top: f32 = 1.0
+        let near = p.wide * p.wide * 0.12
+        for j in 0..n { for i in 0..n {
+            let (x, z) = ((i.to_f32() - half) * cell - p.x, (j.to_f32() - half) * cell - p.z)
+            if x * x + z * z < near { top = std.num.max(top, s.v[j * n + i]) }
+        } }
+        much.push(p.height / top)
+        mean += p.height / top / l.places.len().to_f32()
+    }
+    std.slice.chunks_mut_each(mut s.v.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() {
+            let (x, z) = ((i.to_f32() - half) * cell, (j.to_f32() - half) * cell)
+            let (a, b): (f32, f32) = (0.02, mean * 0.02)
+            for k in 0..l.places.len() {
+                let p = l.places[k]
+                let (dx, dz, r) = (x - p.x, z - p.z, p.wide * p.wide * 0.25)
+                let g = r / (r + dx * dx + dz * dz)
+                a += g * g
+                b += g * g * much[k]
+            }
+            row[i] = row[i] * b / a
+        }
+    })
+}
+
+/// Young mountains are broken rock: ribs between cracks, down to the finest that the squares can hold, and ledges where a hard layer lies on a soft one.
+fn Sheet.crags(mut s: Sheet, l: Land, q: Nature) {
+    let young = std.num.clamp((l.rough - 0.35) / 0.65, 0.0, 1.0)
+    if young <= 0.0 { return }
+    let (n, cell) = (s.across, s.cell)
+    let was = s.v.clone()
+    let layer = std.num.max(q.tall * 0.035, cell * 5.0)
+    let widest = std.num.max(q.slope * 1.3, cell * 14.0)
+    std.slice.chunks_mut_each(mut s.v.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        if j < 2 || j + 2 >= n { return }
+        for i in 2..n - 2 {
+            let k = j * n + i
+            let (gx, gz) = ((was[k + 2] - was[k - 2]) / (cell * 4.0), (was[k + n + n] - was[k - n - n]) / (cell * 4.0))
+            let much = young * step(0.45, 1.0, std.f32.sqrt(gx * gx + gz * gz))
+            if much <= 0.0 { continue }
+            let (x, y, z) = (i.to_f32() * cell, was[k], j.to_f32() * cell)
+            let (more, wide, each): (f32, f32, u32) = (0.0, widest, 0)
+            // The height counts along, so that ribs do not run straight up.
+            while wide > cell * 3.0 {
+                let r = 1.0 - 2.0 * std.f32.abs(wave((x + y * 0.31) / wide, (z - y * 0.27) / wide, l.seed ^ 0xc1 ^ each))
+                more += r * wide * 0.085
+                wide *= 0.52
+                each += 1
+            }
+            let at = y / layer + 2.4 * waves(x / (layer * 14.0), z / (layer * 14.0), l.seed ^ 0xc8, 3)
+            more += layer * (0.17 + 0.38 * waves(x / (layer * 5.0), z / (layer * 5.0), l.seed ^ 0xcb, 2)) * (wave(at, 0.31, l.seed ^ 0xc9) + 0.5 * wave(at * 2.3, 0.77, l.seed ^ 0xca))
+            row[i] = y + much * more
+        }
+    })
+}
+
+/// Low land is not flat either.
+fn Sheet.roll(mut s: Sheet, l: Land) {
+    let (cell, half) = (s.cell, (s.across - 1).to_f32() * 0.5)
+    let wide = std.num.max(l.hills, cell * 6.0)
+    let high = std.num.min(std.num.min(l.hills * 0.12, l.height * 0.05), 12.0)
+    std.slice.chunks_mut_each(mut s.v.view_of_mut(), s.across, |j: u64, mut row: [f32]| -> () {
+        for i in 0..row.len() {
+            let (x, z) = ((i.to_f32() - half) * cell, (j.to_f32() - half) * cell)
+            let much = (1.0 - step(high, high * 8.0 + 1.0, row[i])) * step(0.0, 0.05, inward(x / l.size, z / l.size))
+            if l.level > 0.0 { much *= step(l.level, l.level + wide, std.f32.sqrt(x * x + z * z)) }
+            if much > 0.0 { row[i] = row[i] + much * high * (0.5 + waves(x / wide, z / wide, l.seed ^ 0x81, 4)) }
+        }
+    })
+}
+
+/// A brook runs from square to square in steps, and cuts a line where a valley should be. Stones and earth fill that up: the more water, the wider its floor.
+fn Sheet.soften(mut s: Sheet, r: Runs, ends: Vec<bool>, low: f32) {
+    for (much, from) in [(3.6f32, 9.0f32), (3.6, 60.0), (1.6, 40.0)] {
+        let soft = Sheet { across: s.across, cell: s.cell, v: s.v.clone() }
+        soft.creep(ends, much)
+        let wet: Vec<f32> = Vec.with_capacity(s.v.len())
+        for g in r.gets { wet.push(step(0.0, 1.0, (g - from) / (from * 12.0))) }
+        // As wide as the soft land is.
+        let wide = Sheet { across: s.across, cell: s.cell, v: wet }
+        wide.creep(Vec.filled(s.v.len(), false), much * 0.7)
+        for i in 0..s.v.len() { s.v[i] = blend(s.v[i], soft.v[i], std.num.min(wide.v[i] * 3.0 + 1.0 - step(0.0, low, soft.v[i]), 1.0)) }
+    }
+}
+
+fn Sheet.shake(mut s: Sheet, seed: u32, much: f32) { for i in 0..s.v.len() { s.v[i] = s.v[i] + ((mixed(i.to_u32() ^ seed) >> 8).to_f32() * 0.00000011920929 - 1.0) * much } }
+
+/// Everything loose creeps towards where it is lower. `much`: how far it comes in this time, in squares, times itself.
+fn Sheet.creep(mut s: Sheet, ends: Vec<bool>, much: f32) {
+    let n = s.across
+    let left = much
+    // Not too much at once, or it does not reach far enough.
+    for _ in 0u32..3 {
+        if left <= 0.0 { break }
+        let w = std.num.min(left, 1.2)
+        left -= w
+        let was = s.v.clone()
+        let (a, b, c) = (w * 0.6666667, w * 0.1666667, 1.0 / (1.0 + w * 3.3333333))
+        std.slice.chunks_mut_each(mut s.v.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+            if j == 0 || j + 1 == n { return }
+            let k = j * n
+            let (up, mid, down): ([f32], [f32], [f32]) = (was[k - n..k], was[k..k + n], was[k + n..k + n + n])
+            let e: [bool] = ends[k..k + n]
+            for i in 1..n - 1 {
+                if e[i] { continue }
+                row[i] = (mid[i] + a * (mid[i - 1] + mid[i + 1] + up[i] + down[i]) + b * (up[i - 1] + up[i + 1] + down[i - 1] + down[i + 1])) * c
+            }
+        })
+    }
+}
+
+/// The same land with squares half as wide. The new places lie on a smooth line through four old ones.
+fn Sheet.finer(s: Sheet) -> Sheet {
+    let (n, m) = (s.across, s.across * 2 - 1)
+    let out: Vec<f32> = Vec.filled(m * m, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), m, |j: u64, mut row: [f32]| -> () {
+        let old: Vec<f32> = Vec.with_capacity(n)
+        let k = j / 2
+        if j % 2 == 0 { for i in 0..n { old.push(s.v[k * n + i]) } } else {
+            let (a, d) = (if k > 0 { k - 1 } else { k }, std.num.min(k + 2, n - 1))
+            for i in 0..n { old.push(between(s.v[a * n + i], s.v[k * n + i], s.v[(k + 1) * n + i], s.v[d * n + i])) }
+        }
+        for i in 0..n - 1 {
+            row[i * 2] = old[i]
+            row[i * 2 + 1] = between(old[if i > 0 { i - 1 } else { i }], old[i], old[i + 1], old[std.num.min(i + 2, n - 1)])
+        }
+        row[m - 1] = old[n - 1]
+    })
+    Sheet { across: m, cell: s.cell * 0.5, v: out }
+}
+fn between(a: f32, b: f32, c: f32, d: f32) -> f32 { (b + c) * 0.5625 - (a + d) * 0.0625 }
+
+/// Straight between its places, as its triangles are.
+pub fn Sheet.flat(s: Sheet, u: f32, v: f32) -> f32 { s.at(u, v) }
+
+fn Sheet.at(s: Sheet, u: f32, v: f32) -> f32 {
+    let most = (s.across - 1).to_f32() - 0.001
+    let (x, z) = (std.num.clamp(u, 0.0, most), std.num.clamp(v, 0.0, most))
+    let (i, j) = (x.to_u64(), z.to_u64())
+    let (p, q) = (x - i.to_f32(), z - j.to_f32())
+    let k = j * s.across + i
+    (s.v[k] * (1.0 - p) + s.v[k + 1] * p) * (1.0 - q) + (s.v[k + s.across] * (1.0 - p) + s.v[k + s.across + 1] * p) * q
+}
+
+/// The same on a smooth line through the four places beside it, along x and then along z.
+pub fn Sheet.smooth(s: Sheet, u: f32, v: f32) -> f32 {
+    let n = s.across
+    let most = (n - 1).to_f32()
+    let (x, z) = (std.num.clamp(u, 0.0, most), std.num.clamp(v, 0.0, most))
+    let (i, j) = (std.num.min(x.to_u64(), n - 2), std.num.min(z.to_u64(), n - 2))
+    let (p, q) = (x - i.to_f32(), z - j.to_f32())
+    let (i0, i3) = (if i > 0 { i - 1 } else { i }, std.num.min(i + 2, n - 1))
+    let rows: [f32; 4] = [0.0; 4]
+    for (k, j) in [(0u64, if j > 0 { j - 1 } else { j }), (1, j), (2, j + 1), (3, std.num.min(j + 2, n - 1))] { rows[k] = curve(s.v[j * n + i0], s.v[j * n + i], s.v[j * n + i + 1], s.v[j * n + i3], p) }
+    curve(rows[0], rows[1], rows[2], rows[3], q)
+}
+fn curve(a: f32, b: f32, c: f32, d: f32, t: f32) -> f32 { b + 0.5 * t * (c - a + t * (2.0 * a - 5.0 * b + 4.0 * c - d + t * (3.0 * (b - c) + d - a))) }
+
+/// Water finds eight ways from a square, and nature more. So after each round all is pulled a little out of line, and nothing is left that is straight.
+fn Sheet.bent(s: Sheet, seed: u32) -> Sheet {
+    let n = s.across
+    let out: Vec<f32> = Vec.filled(n * n, 0.0)
+    std.slice.chunks_mut_each(mut out.view_of_mut(), n, |j: u64, mut row: [f32]| -> () {
+        let z = j.to_f32()
+        for i in 0..row.len() {
+            let x = i.to_f32()
+            let k = 3.0 * step(0.0, 8.0, std.num.min(std.num.min(i, n - 1 - i), std.num.min(j, n - 1 - j)).to_f32())
+            row[i] = s.at(x + k * waves(x / 14.0, z / 14.0, seed, 2), z + k * waves(x / 14.0 + 31.0, z / 14.0, seed, 2))
+        }
+    })
+    Sheet { across: n, cell: s.cell, v: out }
+}
+
+/// Earth and stones come to rest at the foot of the slopes: valleys get a floor, and slopes run out into it.
+/// Rivers that carry the water of `from` square metres keep their height.
+fn Sheet.fill(mut s: Sheet, r: Runs, from: f32, much: f32) {
+    let area = s.cell * s.cell
+    let base: Vec<f32> = Vec.filled(s.v.len(), 0.0)
+    for i in r.order {
+        let c = i.to_u64()
+        let to = r.to[c]
+        base[c] = if to == NONE || r.gets[c] * area > from { s.v[c] } else { base[to.to_u64()] }
+    }
+    for i in 0..s.v.len() {
+        let a = std.num.max(s.v[i] - base[i], 0.0)
+        s.v[i] = s.v[i] - much * a / (a + much)
+    }
+}

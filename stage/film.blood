@@ -1,24 +1,191 @@
-/// How the picture is finished: what the camera says about it and the Finish of the scene, as numbers for the renderer.
+/// How the picture is finished: what the camera says about it and the Finishes of the scene, as numbers for the renderer.
 namespace stage
 
 /// Seconds that the shutter of a cinema camera is open: half of the time between two of its 24 pictures.
 const CINEMA: f32 = 1.0 / 48.0
 
-fn finished(s: Scene, v: View) -> render.Film {
+/// A ready look. What the Finish says itself comes on top.
+struct Ready {
+    exposure: f32 = 1.0
+    shine: f32 = 1.0
+    contrast: f32 = 1.0
+    saturation: f32 = 1.0
+    warmth: f32 = 0.0
+    mist: f32 = 0.0
+    shadows: math.Vec3 = math.Vec3.ONE
+    middle: math.Vec3 = math.Vec3.ONE
+    lights: math.Vec3 = math.Vec3.ONE
+}
+
+pub const LOOKS: Vec<str> = ["film", "summer", "winter", "cinema", "faded", "silver", "noir", "sepia", "dream", "moon"]
+
+fn rgb(r: f32, g: f32, b: f32) -> math.Vec3 { math.Vec3.new(r, g, b) }
+
+fn ready_look(name: str) -> Option<Ready> {
+    match name {
+        // Soft in the lights, a little cold in the shade, as negative film.
+        "film" => .Some(Ready { contrast: 1.06, saturation: 0.94, shadows: rgb(0.95, 1.0, 1.07), lights: rgb(1.04, 1.0, 0.94) })
+        "summer" => .Some(Ready { contrast: 1.05, saturation: 1.16, warmth: 0.25, lights: rgb(1.03, 1.0, 0.95) })
+        "winter" => .Some(Ready { contrast: 1.05, saturation: 0.78, warmth: 0.0 - 0.32 })
+        // Skin and lamps warm, everything behind them cold.
+        "cinema" => .Some(Ready { contrast: 1.12, saturation: 1.06, shadows: rgb(0.82, 1.02, 1.18), middle: rgb(1.02, 1.0, 0.98), lights: rgb(1.1, 1.0, 0.86) })
+        "faded" => .Some(Ready { contrast: 0.84, saturation: 0.72, shadows: rgb(1.9, 1.75, 1.95), lights: rgb(0.97, 0.96, 0.9) })
+        // As when the silver is left in the film: hard, and nearly without colours.
+        "silver" => .Some(Ready { contrast: 1.35, saturation: 0.42 })
+        "noir" => .Some(Ready { contrast: 1.38, saturation: 0.0 })
+        "sepia" => .Some(Ready { contrast: 1.02, saturation: 0.0, shadows: rgb(1.25, 1.0, 0.72), middle: rgb(1.14, 0.98, 0.74), lights: rgb(1.05, 0.99, 0.84) })
+        "dream" => .Some(Ready { shine: 1.3, contrast: 0.9, saturation: 1.1, mist: 0.6, shadows: rgb(1.15, 1.0, 1.3), lights: rgb(1.03, 0.99, 1.02) })
+        // Night made of day: much darker, cold, and the colours nearly gone.
+        "moon" => .Some(Ready { exposure: 0.3, contrast: 1.12, saturation: 0.5, warmth: 0.0 - 0.6, shadows: rgb(0.86, 0.97, 1.22) })
+        _ => .None
+    }
+}
+
+fn wheel(v: core.Vec3) -> math.Vec3 { math.Vec3.new(std.num.clamp(v.x, 0.0, 4.0), std.num.clamp(v.y, 0.0, 4.0), std.num.clamp(v.z, 0.0, 4.0)) }
+
+/// So much of the way from as it is to `v`.
+fn part_of(v: f32, part: f32) -> f32 { 1.0 + (v - 1.0) * part }
+fn wheel_part(v: math.Vec3, part: f32) -> math.Vec3 { math.Vec3.ONE.lerp(v, part) }
+
+/// Puts one Finish onto what the lens of the camera already does.
+fn dress(k: core.Finish, v: View, prints: Prints) -> render.Film {
     let out = v.film
-    out.cut = v.cut
-    for t in s.things {
-        let .Some(k) = t.parts.finish else { continue }
-        out.exposure = std.num.max(k.exposure, 0.0)
-        out.shine = std.num.max(k.shine, 0.0)
-        out.contrast = std.num.clamp(k.contrast, 0.0, 4.0)
-        out.saturation = std.num.clamp(k.saturation, 0.0, 4.0)
-        out.warmth = std.num.clamp(k.warmth, -1.0, 1.0)
-        out.corners = std.num.clamp(k.corners, 0.0, 1.0)
-        out.eye = std.num.clamp(k.eye, 0.0, 1.0)
-        out.grain = std.num.clamp(k.grain, 0.0, 1.0)
-        if v.through { out.shutter = std.num.clamp(k.trail, 0.0, 1.0) * CINEMA }
-        break
+    let much = std.num.clamp(k.strength, 0.0, 1.0)
+    let r = ready_look(k.colors) ?? Ready {}
+    out.exposure = std.num.max(k.exposure, 0.0) * part_of(r.exposure, much)
+    out.shine = std.num.max(k.shine, 0.0) * part_of(r.shine, much)
+    out.contrast = std.num.clamp(k.contrast * part_of(r.contrast, much), 0.0, 4.0)
+    out.saturation = std.num.clamp(k.saturation * part_of(r.saturation, much), 0.0, 4.0)
+    out.warmth = std.num.clamp(k.warmth + r.warmth * much, -1.0, 1.0)
+    out.mist = std.num.clamp(k.mist + r.mist * much, 0.0, 1.0)
+    out.shadows = wheel(k.shadows).mul(wheel_part(r.shadows, much))
+    out.middle = wheel(k.middle).mul(wheel_part(r.middle, much))
+    out.lights = wheel(k.lights).mul(wheel_part(r.lights, much))
+    if prints.of(k.colors) is .Some(p) { if is_table(k.colors) { out.table = p.id; out.table_size = p.h; out.table_part = much } }
+    out.corners = std.num.max(out.corners, std.num.clamp(k.corners, 0.0, 1.0))
+    out.eye = std.num.clamp(k.eye, 0.0, 1.0)
+    out.grain = std.num.clamp(k.grain, 0.0, 1.0)
+    out.sharpen = std.num.clamp(k.sharpen, 0.0, 1.0)
+    out.rays = std.num.clamp(k.rays, 0.0, 1.0)
+    // In the editor's own view things have to be where one takes hold of them.
+    if v.through {
+        out.bend = std.num.clamp(out.bend + k.bend, -1.0, 1.0)
+        out.fringe = std.num.max(out.fringe, std.num.clamp(k.fringe, 0.0, 1.0))
+        if out.length == 0.0 {
+            out.shutter = std.num.clamp(k.trail, 0.0, 1.0) * CINEMA
+            if k.focus > 0.0 && !v.flat {
+                out.sensor = 0.024
+                out.length = out.sensor * 0.5 * v.projection.y_axis.y
+                out.opening = 2.0
+                out.focus = std.num.max(k.focus, out.length * 1.5)
+            }
+        }
     }
     out
+}
+
+/// How much a Finish that has a place counts for somebody at `eye`, from 0 to 1.
+fn counts(k: core.Finish, place: math.Mat4, eye: math.Vec3) -> f32 {
+    let p = (place.try_inverse() ?? return 0.0).transform_point3(eye)
+    let (x, y, z) = (place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    let away = if k.within == .Ball { std.num.max(p.length() - 0.5, 0.0) * (x + y + z) / 3.0 } else {
+        math.Vec3.new(std.num.max(p.x.abs() - 0.5, 0.0) * x, std.num.max(p.y.abs() - 0.5, 0.0) * y, std.num.max(p.z.abs() - 0.5, 0.0) * z).length()
+    }
+    if away <= 0.0 { return 1.0 }
+    if away >= k.blend { return 0.0 }
+    let t = 1.0 - away / k.blend
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// From one finished picture to another.
+fn half_way(a: render.Film, b: render.Film, t: f32) -> render.Film {
+    let out = if t < 0.5 { a } else { b }
+    let to = [part_way(a.exposure, b.exposure, t), part_way(a.shine, b.shine, t), part_way(a.contrast, b.contrast, t), part_way(a.saturation, b.saturation, t), part_way(a.warmth, b.warmth, t), part_way(a.corners, b.corners, t),
+        part_way(a.eye, b.eye, t), part_way(a.grain, b.grain, t), part_way(a.sharpen, b.sharpen, t), part_way(a.mist, b.mist, t), part_way(a.rays, b.rays, t), part_way(a.bend, b.bend, t), part_way(a.fringe, b.fringe, t), part_way(a.shutter, b.shutter, t)]
+    out.exposure = to[0]
+    out.shine = to[1]
+    out.contrast = to[2]
+    out.saturation = to[3]
+    out.warmth = to[4]
+    out.corners = to[5]
+    out.eye = to[6]
+    out.grain = to[7]
+    out.sharpen = to[8]
+    out.mist = to[9]
+    out.rays = to[10]
+    out.bend = to[11]
+    out.fringe = to[12]
+    out.shutter = to[13]
+    out.shadows = a.shadows.lerp(b.shadows, t)
+    out.middle = a.middle.lerp(b.middle, t)
+    out.lights = a.lights.lerp(b.lights, t)
+    // One table fades out while the other fades in; two at once would have to be read for every pixel.
+    if a.table != b.table { out.table_part *= if a.table == 0 { t } else if b.table == 0 { 1.0 - t } else { (t - 0.5).abs() * 2.0 } } else { out.table_part = part_way(a.table_part, b.table_part, t) }
+    if a.table != b.table && out.table == 0 { let c = if a.table != 0 { a } else { b }; out.table = c.table; out.table_size = c.table_size; out.table_part = c.table_part * (if a.table != 0 { 1.0 - t } else { t }) }
+    // Where only one of them has a focus, the hole gets so small on the way to the other that all is sharp.
+    if a.length != b.length || a.focus != b.focus {
+        let c = if a.length > 0.0 { a } else { b }
+        let d = if b.length > 0.0 { b } else { a }
+        out.length = c.length
+        out.sensor = c.sensor
+        out.focus = if c.focus > 0.0 && d.focus > 0.0 { glide(c.focus, d.focus, t) } else { out.focus }
+        out.opening = glide(if a.length > 0.0 { a.opening } else { 64.0 }, if b.length > 0.0 { b.opening } else { 64.0 }, t)
+    }
+    out
+}
+
+fn finished(s: Scene, v: View, places: Vec<math.Mat4>, prints: Prints) -> render.Film {
+    let out = v.film
+    for t in s.things {
+        if t.parts.finish is .Some(k) { if k.within == .Scene { out = dress(k, v, prints); break } }
+    }
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.finish else { continue }
+        if k.within == .Scene || i >= places.len() { continue }
+        let part = counts(k, places[i], v.eye)
+        if part > 0.0 { out = half_way(out, dress(k, v, prints), part) }
+    }
+    out.cut = v.cut
+    out
+}
+
+fn is_table(name: str) -> bool { name.ends_with(".cube") }
+
+/// Reads a table of colors as other programs write them: a line LUT_3D_SIZE with the steps to a side, then red, green and blue for each, red fastest. The pixels lie as
+/// `Renderer.colors` wants them.
+fn read_table(name: str, text: str) -> (u32, Vec<u8>) fails { core.Refused } {
+    let again = "Save it again as a 3D table of 33 steps"
+    let size: u64 = 0
+    let out: Vec<u8> = []
+    let at: u64 = 0
+    for line in std.text.split(text, "\n") {
+        let words: Vec<str> = []
+        for w in std.text.split(line.trim().replace("\t", " "), " ") { if w.len() > 0 { words.push(w.clone()) } }
+        if words.len() == 0 || words[0].starts_with("#") { continue }
+        if words[0] == "LUT_1D_SIZE" { fail core.Refused.one(name, "is a table for each color on its own (LUT_1D), which cannot be used here", again) }
+        if words[0] == "LUT_3D_SIZE" {
+            size = if words.len() > 1 { std.num.parse_u64(words[1]) ?? 0 } else { 0 }
+            if size < 2 || size > 65 { fail core.Refused.one(name, "should have 2 to 65 steps to a side", again) }
+            out = Vec.filled(size * size * size * 4, 255)
+            continue
+        }
+        if (words[0] == "DOMAIN_MIN" || words[0] == "DOMAIN_MAX") && words.len() > 1 {
+            let edge = if words[0] == "DOMAIN_MIN" { 0.0 } else { 1.0 }
+            if (std.num.parse_f64(words[1]) ?? edge) != edge { fail core.Refused.one(name, "is for light, not for finished colors: it does not go from 0 to 1", again) }
+            continue
+        }
+        let r = std.num.parse_f64(words[0]) ?? continue          // a title, and what else programs write
+        if words.len() < 3 { continue }
+        let (g, b) = (std.num.parse_f64(words[1]) ?? 0.0, std.num.parse_f64(words[2]) ?? 0.0)
+        if size == 0 { fail core.Refused.one(name, "does not say how many steps it has, with a line LUT_3D_SIZE", again) }
+        if at >= size * size * size { fail core.Refused.one(name, "has more colors than ${size} x ${size} x ${size}", again) }
+        let (i, j, k) = (at % size, at / size % size, at / (size * size))
+        let p = (j * size * size + k * size + i) * 4
+        let c = [r, g, b]
+        for n in 0..3 { out[p + n] = (std.num.clamp(c[n], 0.0, 1.0) * 255.0 + 0.5).to_u8() }
+        at += 1
+    }
+    if size == 0 { fail core.Refused.one(name, "does not say how many steps it has, with a line LUT_3D_SIZE", again) }
+    if at < size * size * size { fail core.Refused.one(name, "ends after ${at} of ${size * size * size} colors", again) }
+    (size.to_u32(), out)
 }

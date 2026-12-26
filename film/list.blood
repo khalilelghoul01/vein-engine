@@ -1,0 +1,74 @@
+/// The list at the end of a .mov: how large the picture is, how long each one stays, and where in the file it lies.
+namespace film
+
+/// Bytes before the pictures' own atom, whose length is known last.
+const HEAD: u64 = 20
+/// Parts of a second, for each picture.
+const PART: u32 = 100
+/// How bright a number is: as on the screen of a computer, which is what the pictures are made for, or as on television.
+const SCREEN: u32 = 13
+const TELEVISION: u32 = 1
+
+fn be16(v: u32) -> Vec<u8> { [(v >> 8 & 255).to_u8(), (v & 255).to_u8()] }
+fn be32(v: u32) -> Vec<u8> { [(v >> 24).to_u8(), (v >> 16 & 255).to_u8(), (v >> 8 & 255).to_u8(), (v & 255).to_u8()] }
+fn be64(v: u64) -> Vec<u8> { let out = be32((v >> 32).to_u32()); out.append_move(be32((v & 0xffff_ffff).to_u32())); out }
+fn text(s: str) -> Vec<u8> { std.bytes.of_str(s).clone() }
+fn none(n: u64) -> Vec<u8> { Vec.filled<u8>(n, 0) }
+
+/// Everything in such a file is a length, four letters, and what belongs to them.
+fn atom(name: str, parts: Vec<Vec<u8>>) -> Vec<u8> {
+    let size: u64 = 8
+    for p in parts { size += p.len() }
+    let out = be32(size.to_u32())
+    out.append_move(text(name))
+    for p in parts { out.append_move(p.clone()) }
+    out
+}
+
+/// Nothing is turned or moved.
+fn as_it_is() -> Vec<u8> {
+    let out: Vec<u8> = []
+    for v in [0x10000u32, 0, 0, 0, 0x10000, 0, 0, 0, 0x40000000] { out.append_move(be32(v)) }
+    out
+}
+
+fn Film.list(f: Film) -> Vec<u8> {
+    let n = f.sizes.len().to_u32()
+    let clock = be32(f.rate * PART)
+    let long = be32(n * PART)
+    let sizes: Vec<u8> = []
+    let places: Vec<u8> = []
+    let at = HEAD + 16
+    for s in f.sizes { sizes.append_move(be32(s)); places.append_move(be64(at)); at += s.to_u64() }
+
+    let name = text("Photo - JPEG")
+    let named: Vec<u8> = [name.len().to_u8()]
+    named.append_move(name)
+    named.append_move(none(32 - named.len()))
+    // The colours of a screen, and the way a JPEG turns them into bright and coloured parts. The converter works out every picture anew for a television, and a
+    // person sees it darker or lighter then. So it is told that they are for one already, and `label` says in the end what they are.
+    let colors = atom("colr", [text("nclc"), be16(1), be16(if f.raw == f.path { SCREEN } else { TELEVISION }), be16(6)])
+    let kind = atom("jpeg", [none(6), be16(1), be16(0), be16(0), none(4), be32(0), be32(1023), be16(f.w), be16(f.h), be32(72 << 16), be32(72 << 16), none(4), be16(1), named, be16(24), be16(0xffff), colors])
+
+    let table = atom("stbl", [
+        atom("stsd", [none(4), be32(1), kind])
+        atom("stts", [none(4), be32(1), be32(n), be32(PART)])
+        atom("stsc", [none(4), be32(1), be32(1), be32(1), be32(1)])
+        atom("stsz", [none(4), be32(0), be32(n), sizes])
+        atom("co64", [none(4), be32(n), places])
+    ])
+    let here = atom("dinf", [atom("dref", [none(4), be32(1), atom("url ", [be32(1)])])])
+    let media = atom("mdia", [
+        atom("mdhd", [none(12), clock.clone(), long.clone(), be16(0x55c4), be16(0)])
+        atom("hdlr", [none(4), text("mhlr"), text("vide"), none(12), none(1)])
+        atom("minf", [atom("vmhd", [be32(1), none(8)]), here, table])
+    ])
+    let track = atom("trak", [
+        atom("tkhd", [be32(15), none(8), be32(1), none(4), long.clone(), none(8), none(8), as_it_is(), be32(f.w << 16), be32(f.h << 16)])
+        media
+    ])
+    atom("moov", [
+        atom("mvhd", [none(12), clock, long, be32(0x10000), be16(0x100), none(10), as_it_is(), none(24), be32(2)])
+        track
+    ])
+}

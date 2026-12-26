@@ -2,11 +2,14 @@
 namespace command
 
 /// Commands, component types and settings by name, or a short list of everything.
-pub fn describe(types: core.Types, args: DescribeArgs) -> std.json.Value fails { core.Refused } {
+pub fn describe(types: core.Types, args: DescribeArgs) -> std.json.Value fails { core.Refused } { describe_with(types, args, [])? }
+
+/// `off`: plugins that the project does not use now. Their components are still known, because things of the scenes have them.
+pub fn describe_with(types: core.Types, args: DescribeArgs, off: Vec<str>) -> std.json.Value fails { core.Refused } {
     let commands = all()
     if args.names.len() == 0 {
         let first = commands.map { h => (h.name.clone(), core.text(in_short(h.schema))) }
-        let second = types.list.map { t => (t.name.clone(), core.text("${if core.is_coming(t.name) { NOT_YET } else { "" }}${in_short(t.schema)}")) }
+        let second = types.list.map { t => (t.name.clone(), core.text("${if off.contains(t.from) { "of the plugin ${t.from}, which is not in use, " } else if core.is_coming(t.name) { NOT_YET } else { "" }}${in_short(t.schema)}")) }
         return core.object([("commands", core.object(move first)), ("components", core.object(move second))
             ("next", core.text("In brackets: the fields, with ? for those you may leave out. Ask again with names for types, defaults and examples."))])
     }
@@ -17,7 +20,7 @@ pub fn describe(types: core.Types, args: DescribeArgs) -> std.json.Value fails {
             let h = commands[i]
             out.push(core.object([("name", core.text(name)), ("is", core.text("command")), ("schema", h.schema.clone()), ("example", std.json.Value.parse(h.example) ?? .Null)]))
         } else if types.find(name) is .Some(t) {
-            out.push(core.object([("name", core.text(name)), ("is", core.text(if t.game { "component of this game" } else if core.is_coming(t.name) { "component, ${NOT_YET}" } else { "component" })), ("not_working_yet", core.list(core.field_names(t.schema).filter { f => core.is_coming("${t.name}.${f}") }.map { f => core.text(f) })), ("schema", t.schema.clone()), ("defaults", t.defaults.clone()), ("example", use_of(t))]))
+            out.push(core.object([("name", core.text(name)), ("is", core.text(if t.from.len() > 0 { "component from the plugin ${t.from}${if off.contains(t.from) { ", which is switched off or was taken out" } else { "" }}" } else if t.game { "component of this game" } else if core.is_coming(t.name) { "component, ${NOT_YET}" } else { "component" })), ("not_working_yet", core.list(core.field_names(t.schema).filter { f => core.is_coming("${t.name}.${f}") }.map { f => core.text(f) })), ("schema", t.schema.clone()), ("defaults", t.defaults.clone()), ("example", use_of(t))]))
         } else {
             let known = commands.map { h => h.name.clone() }
             known.append_move(types.names())

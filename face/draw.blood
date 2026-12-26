@@ -19,6 +19,8 @@ pub extern service Native {
     fn form(p: u64, points: [f32], corners: [u32]) -> u32 = "face_form"
     fn rest(p: u64) = "face_rest"
     fn draw(p: u64, w: u32, h: u32, pieces: [f32], ids: [u32], chart: [f32], which: [u32], wait: u32, mut out: [u64]) -> u32 = "face_draw"
+    fn through(p: u64, w: u32, h: u32, pieces: [f32], ids: [u32], chart: [f32], which: [u32], target: u64) -> u32 = "face_through"
+    fn through_done(p: u64) -> u32 = "face_through_done"
     fn onto(p: u64, w: u32, h: u32, pieces: [f32], ids: [u32], chart: [f32], which: [u32], mut pixels: [u8]) -> u32 = "face_onto"
     /// For a thing in the scene to wear, see draw.m.
     fn board(p: u64, n: u32, w: u32, h: u32, pieces: [f32], ids: [u32], target: u64, wait: u32, mut out: [u32]) -> u32 = "face_board"
@@ -30,6 +32,8 @@ pub struct Error { pub reason: str }
 
 pub struct Painter {
     gpu: u64
+    /// The project's folder.
+    root: str
     /// Images and models by name, as numbers of the graphics card. 0 is one that is not there.
     images: Map<str, u32>
     forms: Map<str, u32>
@@ -43,7 +47,13 @@ pub struct Painter {
     ids: Vec<u32> = []
     charts: Vec<f32> = []
     which: Vec<u32> = []
+    /// The land under a map of paper that lies on the graphics card, as the numbers it was made from. It is drawn again only when these are others. Empty is none, or another map.
+    land: Vec<f32> = []
+    /// The picture that takes a new one there. A window leaves out a picture when the card is behind, so this one is asked for until it is done.
+    ask: Option<Owed> = .None
 }
+
+struct Owed { numbers: Vec<f32>, ids: Vec<u32>, charts: Vec<f32>, which: Vec<u32>, land: Vec<f32>, w: u32, h: u32 }
 
 fn problem() -> Error needs { Native } {
     let text = Vec.filled<u8>(400, 0)
@@ -55,7 +65,7 @@ fn problem() -> Error needs { Native } {
 pub fn Painter.open(root: str) -> Painter needs { Native } fails { Error } {
     let gpu = Native.open(std.bytes.of_str(root))
     if gpu == 0 { fail problem() }
-    Painter { gpu, images: Map.new(), forms: Map.new(), guests: Map.new(), boards: Map.new() }
+    Painter { gpu, root: root.clone(), images: Map.new(), forms: Map.new(), guests: Map.new(), boards: Map.new() }
 }
 
 pub fn Painter.close(move p: Painter) needs { Native } { Native.close(p.gpu) }
@@ -76,26 +86,68 @@ pub struct Layer {
 pub fn Painter.layer(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32, wait: bool) -> Layer needs { Native } fails { Error } {
     if l.pieces.len() == 0 || w == 0 || h == 0 {
         if !p.empty { Native.rest(p.gpu); p.empty = true }
+        p.ask = .None
         return Layer { texture: 0, settled: true }
     }
     p.empty = false
-    p.lay(l, models)
     let out: Vec<u64> = [0, 0, 0]
+    if p.ask.take() is .Some(a) {
+        if a.w == w && a.h == h && !wait {
+            if Native.draw(p.gpu, w, h, a.numbers, a.ids, a.charts, a.which, 0, mut out) == 0 { fail problem() }
+            // The next picture is what the list says now.
+            if out[1] != 0 { p.land = a.land.clone() } else { p.ask = .Some(a) }
+            return Layer { texture: out[0], settled: false, took: out[2].to_u32() }
+        }
+    }
+    let land = p.lay(l, models)
     if Native.draw(p.gpu, w, h, p.numbers, p.ids, p.charts, p.which, if wait { 1 } else { 0 }, mut out) == 0 { fail problem() }
+    if land.len() > 0 {
+        if out[1] != 0 { p.land = land } else { p.ask = .Some(Owed { numbers: p.numbers.clone(), ids: p.ids.clone(), charts: p.charts.clone(), which: p.which.clone(), land, w, h }) }
+    }
     Layer { texture: out[0], settled: out[1] != 0, took: out[2].to_u32() }
+}
+
+/// The interface of a finished game, straight into its own window. Begun here, before the picture under it is got ready, and there after `through_done`, so
+/// that both belong to the same moment. `true` when something was begun.
+pub fn Painter.through(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32, mut r: render.Renderer) -> bool needs { Native, render.Native } fails { render.Error } {
+    if l.pieces.len() == 0 || w == 0 || h == 0 {
+        if !p.empty { Native.rest(p.gpu); p.empty = true }
+        r.bare()
+        return false
+    }
+    p.empty = false
+    let land = p.lay(l, models)
+    let target: u64 = 0
+    let begun = false
+    for _n in 0..2u64 {
+        match Native.through(p.gpu, w, h, p.numbers, p.ids, p.charts, p.which, target) {
+            0 => fail render.Error { reason: problem().reason }
+            1 => break
+            2 => target = r.over(w, h)?
+            _ => { begun = true; break }
+        }
+    }
+    if land.len() > 0 { p.land = land }
+    begun
+}
+pub fn Painter.through_done(mut p: Painter, mut r: render.Renderer) needs { Native, render.Native } fails { render.Error } {
+    if Native.through_done(p.gpu) == 0 { fail render.Error { reason: problem().reason } }
+    r.over_done()?
 }
 
 /// Draws over a picture as `render.Renderer.draw` makes it: blue, green, red, alpha, top row first.
 pub fn Painter.onto(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32, mut pixels: Vec<u8>) needs { Native } fails { Error } {
     if l.pieces.len() == 0 { return }
-    p.lay(l, models)
+    p.ask = .None
+    let land = p.lay(l, models)
     if Native.onto(p.gpu, w, h, p.numbers, p.ids, p.charts, p.which, mut pixels) == 0 { fail problem() }
+    if land.len() > 0 { p.land = land }
 }
 
 /// Paints a list without holes onto the sheet called `word`, see `render.Renderer.sheet`, when something on it is new. Returns the sheet when a new picture is on it, and whether
 /// there is nothing left to do. `wait` returns only when it is there.
 fn Painter.board(mut p: Painter, l: List, models: stage.Models, word: str, w: u32, h: u32, mut r: render.Renderer, wait: bool) -> (Option<render.Page>, bool) needs { Native, render.Native } fails { render.Error } {
-    p.lay(l, models)
+    let _ = p.lay(l, models)
     let page: Option<render.Page> = .None
     let target: u64 = 0
     let out: Vec<u32> = [0]
@@ -120,7 +172,7 @@ pub fn Painter.took(p: Painter) -> u32 needs { Native } { Native.took(p.gpu) }
 pub fn Painter.refresh(mut p: Painter) -> bool needs { Native } { Native.refresh(p.gpu) != 0 }
 
 /// Image files of Panels that cannot be read.
-pub fn Painter.problems(mut p: Painter, s: stage.Scene) -> Vec<core.Problem> needs { Native } {
+pub fn Painter.problems(mut p: Painter, s: stage.Scene) -> Vec<core.Problem> needs { Native, std.sys.Fs } {
     let out: Vec<core.Problem> = []
     for t in s.things {
         let .Some(k) = t.parts.panel else { continue }
@@ -131,6 +183,7 @@ pub fn Painter.problems(mut p: Painter, s: stage.Scene) -> Vec<core.Problem> nee
         }
         let id = p.picture(k.image)
         if id != 0 && Native.image_state(p.gpu, id, 1) == 1 { continue }
+        if doc.not_here(p.root, k.image) is .Some(q) { out.push(core.Problem { at: "${t.name} Panel.image in ${s.doc}", reason: "`${k.image}` ${q.reason}", fix: q.fix.clone() }); continue }
         out.push(core.Problem { at: "${if t.name == t.id { t.name } else { "${t.name} (${t.id})" }} Panel.image in ${s.doc}", reason: "`${k.image}` is not there, or is no image", fix: "Put a png or jpg file into assets and write its path, such as assets/title.png" })
     }
     out
@@ -164,14 +217,19 @@ fn uv_of(v: stage.View, at: math.Vec3) -> (f32, f32) {
 /// No camera has a word that begins with a space.
 const VEIL_NAME: str = " veil"
 
-/// Turns a list into the numbers that draw.m reads.
-fn Painter.lay(mut p: Painter, l: List, models: stage.Models) needs { Native } {
+/// Smaller than so many pixels nothing is drawn on a sheet of land.
+const SPECK: f32 = 5.0
+
+/// Turns a list into the numbers that draw.m reads. When a new sheet of land is in them, it returns what to note in `Painter.land` as soon as that is drawn.
+fn Painter.lay(mut p: Painter, l: List, models: stage.Models) -> Vec<f32> needs { Native } {
     p.numbers.clear()
     p.ids.clear()
     p.charts.clear()
     p.which.clear()
+    let sheet: Option<Piece> = .None
     for one in l.pieces {
         let q = one
+        if q.kind == .Chart { if q.more[3] < 0.0 { sheet = .Some(q); continue }; p.land.clear() }
         if q.kind == .View {
             // A camera's picture under a map. It slides along with the player until there is a newer one.
             let k: view Sight = l.sights[q.id.to_u64()]
@@ -202,8 +260,7 @@ fn Painter.lay(mut p: Painter, l: List, models: stage.Models) needs { Native } {
             if id != old { p.guests.insert(VEIL_NAME.clone(), id) }
             q.id = id
         }
-        p.numbers.append_copy([number_of(q.kind), q.x, q.y, q.w, q.h, q.color[0], q.color[1], q.color[2], q.color[3], q.more[0], q.more[1], q.more[2], q.more[3],
-            q.other[0], q.other[1], q.other[2], q.other[3], q.turn, q.about_x, q.about_y])
+        p.number(q)
         p.ids.push(if q.kind == .Image {
             let name = l.images[q.id.to_u64()].clone()
             if stage.camera_word(name) is .Some(word) { p.guest(models, word) } else { p.picture(name) }
@@ -213,16 +270,39 @@ fn Painter.lay(mut p: Painter, l: List, models: stage.Models) needs { Native } {
         let id: u32 = if p.forms.get_cloned(c.model) is .Some(n) { n } else {
             let n: u32 = 0
             if models.form(c.model) is .Some((points, corners)) { n = Native.form(p.gpu, points.view_of(), corners.view_of()) }
-            p.forms.insert(c.model.clone(), n)
+            // A model may still be on its way.
+            if n != 0 { p.forms.insert(c.model.clone(), n) }
             n
         }
         if id == 0 { continue }
+        if sheet is .Some(q) { if wide_on(models.box(c.model), c.rows) * q.other[0] * 0.5 < SPECK { continue } }
         p.which.push(id)
         p.charts.append_copy(c.rows)
     }
+    let .Some(q) = sheet else { return [] }
+    let now = p.charts.clone()
+    for id in p.which { now.push(id.to_f32()) }
+    now.append_copy([q.more[1], q.more[2], q.more[3], q.other[0], q.other[2]])
+    if now == p.land { p.charts.clear(); p.which.clear(); return [] }
+    // Whatever becomes of this picture, the one before is not to be relied on.
+    p.land.clear()
+    p.number(q)
+    p.ids.push(0)
+    now
+}
+
+fn Painter.number(mut p: Painter, q: Piece) {
+    p.numbers.append_copy([number_of(q.kind), q.x, q.y, q.w, q.h, q.color[0], q.color[1], q.color[2], q.color[3], q.more[0], q.more[1], q.more[2], q.more[3],
+        q.other[0], q.other[1], q.other[2], q.other[3], q.turn, q.about_x, q.about_y])
+}
+
+/// How wide a model is on a drawn map, 2 is all of it.
+fn wide_on(b: math.Aabb, rows: Vec<f32>) -> f32 {
+    let d = b.max.sub(b.min)
+    std.num.max(rows[0].abs() * d.x + rows[1].abs() * d.y + rows[2].abs() * d.z, rows[4].abs() * d.x + rows[5].abs() * d.y + rows[6].abs() * d.z)
 }
 
 /// As in draw.metal.
 fn number_of(k: Kind) -> f32 {
-    match k { .Box => 0.0, .Words => 1.0, .Image => 3.0, .Heart => 4.0, .Bar => 5.0, .Coin => 6.0, .Cover => 7.0, .Arrow => 8.0, .Dim => 9.0, .Chart => 10.0, .Ring => 11.0, .Shade => 12.0, .Star => 13.0, .View => 14.0, .Sign => 15.0, .Veil => 16.0 }
+    match k { .Box => 0.0, .Words => 1.0, .Image => 3.0, .Heart => 4.0, .Bar => 5.0, .Coin => 6.0, .Cover => 7.0, .Arrow => 8.0, .Dim => 9.0, .Chart => 10.0, .Ring => 11.0, .Shade => 12.0, .Star => 13.0, .View => 14.0, .Sign => 15.0, .Veil => 16.0, .Paper => 17.0, .Stroke => 18.0 }
 }

@@ -1,0 +1,45 @@
+namespace render
+
+/// A ball of many triangles, as a game would have it.
+fn fine_ball(rings: u64) -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.8, 0.5, 0.3, 1.0], roughness: 0.6 }], low: math.Vec3.splat(-0.5), high: math.Vec3.splat(0.5) }
+    for j in 0..rings + 1 { for i in 0..rings * 2 + 1 {
+        let (a, b) = (j.to_f32() / rings.to_f32() * std.f32.PI, i.to_f32() / rings.to_f32() * std.f32.PI)
+        let n = math.Vec3.new(std.f32.sin(a) * std.f32.cos(b), std.f32.cos(a), std.f32.sin(a) * std.f32.sin(b))
+        m.vertices.append_copy([n.x * 0.5, n.y * 0.5, n.z * 0.5, n.x, n.y, n.z, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+    } }
+    let row = (rings * 2 + 1).to_u32()
+    for j in 0..rings.to_u32() { for i in 0..row - 1 {
+        let at = j * row + i
+        m.indices.append_copy([at, at + 1, at + row, at + 1, at + row + 1, at + row])
+    } }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    m
+}
+
+test "a single picture waits for the coarser forms, and a model that is gone before its forms come leaves them to nobody" {
+    provide { Native } {
+        let r = Renderer.open()?
+        let gone = r.put(fine_ball(60))?
+        r.drop(gone)
+        // It gets the place of the one that is gone, and it is too light for forms of its own.
+        let small = r.put(fine_ball(5))?
+        let ball = r.put(fine_ball(48))?
+        assert r.asked_forms.len() == 2
+        let eye = math.Vec3.new(0.0, 0.0, 40.0)
+        let f = Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.8, 1.6, 0.1, 200.0), eye, items: [Item { model: ball, world: math.Mat4.IDENTITY }, Item { model: small, world: math.Mat4.from_translation(math.Vec3.new(1.5, 0.0, 0.0)) }] }
+        let out: Vec<u8> = []
+        r.draw(f, 320, 180, mut out)?
+        assert r.asked_forms.len() == 0
+        let .Some(.Some(h)) = r.models.get_view(ball.n.to_u64() - 1) else { assert false; return }
+        assert h.forms.len() >= 2 && h.forms[0].first == h.count && h.forms[0].count * 3 <= h.count && h.forms[0].count > 0
+        for k in 1..h.forms.len() { assert h.forms[k].count < h.forms[k - 1].count && h.forms[k].error > h.forms[k - 1].error }
+        let .Some(.Some(s)) = r.models.get_view(small.n.to_u64() - 1) else { assert false; return }
+        assert s.forms.len() == 0
+        // The same again, however the threads ran.
+        let again: Vec<u8> = []
+        r.draw(f, 320, 180, mut again)?
+        assert again == out
+        r.close()
+    }
+}

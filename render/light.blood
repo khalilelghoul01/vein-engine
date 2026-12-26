@@ -82,12 +82,15 @@ fn Plan.light(mut p: Plan, f: Frame, models: Vec<Option<Held>>, l: Lens) -> Ligh
     out
 }
 
-/// The angle that the sun fills in the sky.
-const REAL_SUN: f32 = 0.0093
+/// The angle that a sun fills in the sky when it does not say, 2.25 degrees. The real one has 0.53, but thin haze around it widens the edges of its shadows,
+/// and what one remembers of a shadow is wider still. At this angle a house throws an edge of 80 cm from 20 m away.
+const WIDE_SUN: f32 = 0.0393
 
 priv fn write_lamp(mut out: Vec<f32>, x: Lamp, dir: math.Vec3, shadow: f32) {
     let kind: f32 = match x.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 }
     let half = std.f32.clamp(x.angle * 0.5, 0.01, 1.57)
+    // The light of a cone fades towards its edge. A very wide one, like that of a street lamp, would draw a line on the walls behind it, so it fades over more of its width.
+    let full: f32 = 0.75 - 0.20 * std.num.clamp((half - 0.8) / 0.6, 0.0, 1.0)
     // The eye gets used to the colour of a light, a picture does not: so coloured light is a little paler than its number. Without that,
     // a shadow from a blue light looks bright yellow where a warm lamp still reaches.
     let now = if x.now.is_finite() { std.f32.clamp(x.now, 0.0, 10.0) } else { 1.0f32 }
@@ -95,11 +98,11 @@ priv fn write_lamp(mut out: Vec<f32>, x: Lamp, dir: math.Vec3, shadow: f32) {
     let grey = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
     let keep: f32 = 0.82
     // Half the angle of a sun, as metres at a distance of one.
-    let size = if x.kind is .Sun { std.f32.tan(std.num.clamp(if x.size > 0.0 { x.size } else { REAL_SUN }, 0.0001, 0.5) * 0.5) } else { std.num.clamp(if x.size > 0.0 { x.size } else { std.num.clamp(x.range * 0.006, 0.02, 0.06) }, 0.001, 2.0) }
+    let size = if x.kind is .Sun { std.f32.tan(std.num.clamp(if x.size > 0.0 { x.size } else { WIDE_SUN }, 0.0001, 0.5) * 0.5) } else { std.num.clamp(if x.size > 0.0 { x.size } else { std.num.clamp(x.range * 0.006, 0.02, 0.06) }, 0.001, 2.0) }
     out.append_copy([
         x.position.x, x.position.y, x.position.z, x.range,
         grey + (c[0] - grey) * keep, grey + (c[1] - grey) * keep, grey + (c[2] - grey) * keep, kind,
-        dir.x, dir.y, dir.z, std.f32.cos(half), std.f32.cos(half * 0.75), shadow, 0.0, size,
+        dir.x, dir.y, dir.z, std.f32.cos(half), std.f32.cos(half * full), shadow, 0.0, size,
     ])
 }
 
@@ -188,7 +191,7 @@ priv fn Plan.cascades(mut p: Plan, models: Vec<Option<Held>>, l: Lens, dir: math
         let x = std.f32.floor(b.at.dot(right) / texel) * texel
         let y = std.f32.floor(b.at.dot(top) / texel) * texel
         // What throws a shadow from farther away than `before` counts as being there.
-        let before = (b.r * 1.25).max(60.0)
+        let before = (b.r * 1.25).max(130.0)
         let z = b.at.dot(b.dir) - before
         let i = 1.0 / b.r
         let deep = before + b.r * 1.25

@@ -11,11 +11,24 @@ fn Editor.choices(e: Editor) -> Vec<Choice> {
     match e.menu {
         .Add => {
             for o in offers() { all.push(Choice { name: o.name.clone(), note: e.lettered(o.note), symbol: o.symbol.clone(), group: o.group.clone(), msg: .Create { what: o.what.clone() } }) }
+            // What plugins bring stands under their names.
+            for g in e.goods {
+                let from = doc.plugin_of(g.what)
+                if from.len() == 0 || doc.is_scene(g.what) { continue }
+                if is_surface(g.what) {
+                    if e.picked.len() > 0 { all.push(Choice { name: surface_name(g.what), note: "For what is selected", symbol: "paintbrush", slot: g.shows(), group: capital(from), msg: .TileAdd { what: g.what.clone() } }) }
+                    continue
+                }
+                let (note, symbol) = if doc.is_prefab(g.what) { ("Prefab", PREFAB) } else if asset.is_sound(g.what) { ("Sound", "speaker.wave.2") } else { ("Model", "cube") }
+                all.push(Choice { name: stem(model_name(g.what)), note, symbol, slot: g.shows(), group: capital(from), msg: .Place { prefab: g.what.clone() } })
+            }
             // The project's own things are in Files, and come up here when they are searched for.
-            if seek.len() > 0 { for g in e.goods { if !g.shape && !doc.is_scene(g.what) { all.push(Choice { name: stem(model_name(g.what)), note: "From Files", symbol: "cube", slot: g.slot, group: "Files", msg: .Place { prefab: g.what.clone() } }) } } }
+            if seek.len() > 0 { for g in e.goods { if !g.shape && !doc.is_scene(g.what) && doc.plugin_of(g.what).len() == 0 { all.push(Choice { name: stem(model_name(g.what)), note: "From Files", symbol: "cube", slot: g.shows(), group: "Files", msg: .Place { prefab: g.what.clone() } }) } } }
         }
         .Components => for t in e.copy.types.list {
             if core.is_coming(t.name) || e.sections.find_index({ s => s.kind == t.name }) is .Some { continue }
+            // Of a plugin that is off, or gone: it could not be added.
+            if t.from.len() > 0 && !(if e.copy.tree.plugin(t.from) is .Some(p) { p.on } else { false }) { continue }
             all.push(Choice { name: spaced(t.name), note: e.lettered(kind_note(t)), symbol: kind_symbol(t.name), group: kind_group(t), msg: .AddComponent { kind: t.name.clone() } })
         }
         .Model { at } => {
@@ -23,8 +36,9 @@ fn Editor.choices(e: Editor) -> Vec<Choice> {
             // A Mesh always has one, and particles only when they should be pieces.
             if at == "Particles|model" { all.push(Choice { name: "None", symbol: "xmark", group: "Shapes", on: now.len() == 0, msg: .Set { at: at.clone(), value: "\"\"" } }) }
             for g in e.goods {
-                if doc.is_prefab(g.what) || doc.is_scene(g.what) || std.text.starts_with(g.what, MAKE) { continue }
-                all.push(Choice { name: stem(model_name(g.what)), symbol: "cube", slot: g.slot, group: if g.shape { "Shapes" } else { "Files" }, on: g.what == now, msg: .Set { at: at.clone(), value: core.quoted(g.what) } })
+                if doc.is_prefab(g.what) || doc.is_scene(g.what) || is_surface(g.what) || stage.is_effect(g.what) || asset.is_sound(g.what) || std.text.starts_with(g.what, MAKE) { continue }
+                let from = doc.plugin_of(g.what)
+                all.push(Choice { name: stem(model_name(g.what)), symbol: "cube", slot: g.shows(), group: if g.shape { "Shapes" } else if from.len() > 0 { capital(from) } else { "Files" }, on: g.what == now, msg: .Set { at: at.clone(), value: core.quoted(g.what) } })
             }
         }
         _ => ()
@@ -45,9 +59,20 @@ const SEEK_H: f32 = 34.0
 fn tall(list: Vec<Choice>, name: str) -> f32 { HEAD_H + (list.filter { c => c.group == name }).len().to_f32() * OFFER_H }
 
 /// Everything there is to add is shown at once, side by side: what plays, what nature is made of, and shapes with lights.
-fn columns(groups: Vec<str>) -> Vec<Vec<str>> {
-    let rest: Vec<str> = groups.filter { g => g != "Play" && g != "Nature" }
-    [["Play"].to_vec(), ["Nature"].to_vec(), rest].to_vec()
+/// What plugins bring comes under the shortest one.
+fn columns(groups: Vec<str>, list: Vec<Choice>) -> Vec<Vec<str>> {
+    let ours = offers()
+    let out: Vec<Vec<str>> = [["Play"].to_vec(), ["Nature"].to_vec(), groups.filter { g => g != "Play" && g != "Nature" && ours.any({ o => o.group == g }) }].to_vec()
+    let high: Vec<f32> = []
+    for c in out { let own: f32 = 0.0; for g in c { own += tall(list, g) }; high.push(own) }
+    for g in groups {
+        if ours.any({ o => o.group == g }) { continue }
+        let at: u64 = 0
+        for i in 1..high.len() { if high[i] < high[at] { at = i } }
+        out[at].push(g.clone())
+        high[at] += tall(list, g)
+    }
+    out
 }
 
 fn chooser(e: Editor, mut v: ui.View<Msg>) {
@@ -62,7 +87,7 @@ fn chooser(e: Editor, mut v: ui.View<Msg>) {
     let w: f32 = if pictures { 372.0 } else if wide { std.f32.min(860.0, e.win_w - 16.0) } else { 330.0 }
     let content: f32 = 0.0
     if pictures { for g in groups { content += HEAD_H + (((list.filter { c => c.group == g }).len() + 3) / 4).to_f32() * 96.0 } }
-    else if wide { for c in columns(groups) { let own: f32 = 0.0; for g in c { own += tall(list, g) }; content = std.f32.max(content, own) } }
+    else if wide { for c in columns(groups, list) { let own: f32 = 0.0; for g in c { own += tall(list, g) }; content = std.f32.max(content, own) } }
     else { for g in groups { content += tall(list, g) } }
     if list.len() == 0 { content = 60.0 }
     let h = std.f32.min(content + SEEK_H + 24.0, e.win_h - 24.0)
@@ -90,7 +115,7 @@ fn chooser(e: Editor, mut v: ui.View<Msg>) {
                 }
                 if !wide { for g in groups { group(e, k, mut v, list, g, pictures) }; return }
                 v.row("side", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
-                    let all = columns(groups)
+                    let all = columns(groups, list)
                     for i in 0..all.len() { v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => for g in all[i] { group(e, k, mut v, list, g, false) } } }
                 }
             }

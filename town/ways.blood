@@ -1,0 +1,224 @@
+/// Where people walk and where cars drive.
+namespace town
+
+/// A straight piece of way for people, both ways. On a crossing `zebra` says which: twice the number of the street, and one more at its end.
+@derive(Copy)
+pub struct Walk {
+    pub a: u32
+    pub b: u32
+    /// Length 1, from `a` to `b`.
+    pub way: math.Vec3
+    pub long: f32
+    /// How far from its middle line people may be.
+    pub half: f32
+    pub zebra: u32 = NONE
+    /// How many people there are against the others.
+    pub busy: f32 = 1.0
+}
+
+pub struct Walks {
+    pub places: Vec<math.Vec3> = []
+    pub all: Vec<Walk> = []
+    /// The pieces that meet at place `n` are `out[first[n]]` up to `out[first[n + 1]]`.
+    pub first: Vec<u32> = []
+    pub out: Vec<u32> = []
+}
+
+pub fn Walks.add(mut w: Walks, a: u32, b: u32, half: f32, zebra: u32, busy: f32) {
+    let d = w.places[b.to_u64()].sub(w.places[a.to_u64()])
+    let long = std.f32.sqrt(d.x * d.x + d.z * d.z)
+    if long < 0.05 { return }
+    w.all.push(Walk { a, b, way: math.Vec3.new(d.x / long, 0.0, d.z / long), long, half, zebra, busy })
+}
+
+/// Sorts the pieces by the places where they meet. After the last `add`.
+pub fn Walks.tie(mut w: Walks) {
+    let n = w.places.len()
+    w.first = Vec.filled(n + 1, 0u32)
+    for k in 0..w.all.len() { w.first[w.all[k].a.to_u64() + 1] += 1; w.first[w.all[k].b.to_u64() + 1] += 1 }
+    for k in 0..n { w.first[k + 1] += w.first[k] }
+    let at = w.first.clone()
+    w.out = Vec.filled(w.all.len() * 2, 0u32)
+    for k in 0..w.all.len() {
+        for end in [w.all[k].a.to_u64(), w.all[k].b.to_u64()] { w.out[at[end].to_u64()] = k.to_u32(); at[end] += 1 }
+    }
+}
+
+/// Where the middle of the free part of a pavement is, from its kerb, and how wide it is to both sides. Lamps and trees have the first metre.
+fn free_part(walk: f32) -> (f32, f32) { let from = if walk > 4.0 { 1.7 } else { 1.25 }; ((from + walk - 0.45) * 0.5, (walk - 0.45 - from) * 0.5) }
+
+/// Around every block, and across the streets where they meet.
+fn Town.lay_walks(mut t: Town) {
+    let w = Walks {}
+    // Twelve places for every block: its corners, and for each side where people step on the street at its start and at its end.
+    for b in 0..t.blocks.len() {
+        let kerb = t.blocks[b].kerb
+        let sides = t.blocks[b].sides
+        let deep: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4u64 { deep[k] = free_part(t.streets[sides[k].to_u64()].walk).0 }
+        let mid = inset(kerb, deep)
+        for k in 0..4u64 { w.places.push(math.Vec3.new(mid[k].x, KERB, mid[k].z)) }
+        for k in 0..4u64 { for end in 0..2u64 {
+            let s = t.streets[sides[k].to_u64()]
+            let from = t.crossings[(if end == 0 { s.a } else { s.b }).to_u64()].place
+            let way = if end == 0 { s.way } else { s.way.neg() }
+            let toward = mid[0].add(mid[2]).scale(0.5).sub(from).dot(right(s.way))
+            let p = from.add(way.scale(s.zebra[end])).add(right(s.way).scale((if toward > 0.0 { 1.0 } else { -1.0 }) * (s.wide * 0.5 + 0.45)))
+            w.places.push(math.Vec3.new(p.x, KERB, p.z))
+        } }
+    }
+    let over: Vec<(u32, u32)> = Vec.filled(t.streets.len() * 2, (NONE, NONE))
+    for b in 0..t.blocks.len() {
+        for k in 0..4u64 {
+            let id = t.blocks[b].sides[k].to_u64()
+            let s = t.streets[id]
+            let (one, two) = ((b * 12 + k).to_u32(), (b * 12 + (k + 1) % 4).to_u32())
+            w.add(one, two, free_part(s.walk).1, NONE, if s.main { 1.6 } else { 0.55 })
+            for end in 0..2u64 {
+                let at = (b * 12 + 4 + k * 2 + end).to_u32()
+                let corner = if (k < 2) == (end == 0) { one } else { two }
+                let z = id * 2 + end
+                // The one side is found before the other. A street at the edge of the town has only one, and nobody crosses it.
+                if over[z].0 == NONE { over[z] = (at, corner) } else {
+                    w.add(over[z].1, over[z].0, 0.7, NONE, 1.0)
+                    w.add(corner, at, 0.7, NONE, 1.0)
+                    w.add(over[z].0, at, ZEBRA - 0.3, z.to_u32(), 1.0)
+                }
+            }
+        }
+    }
+    w.tie()
+    t.zebras = Vec.filled(t.streets.len() * 2, false)
+    for l in w.all { if l.zebra != NONE { t.zebras[l.zebra.to_u64()] = true } }
+    t.walks = w
+}
+
+/// A piece of the way of a car. Those along a street end at the line where cars stop, the others lead from there over the crossing.
+pub struct Lane {
+    pub points: Vec<math.Vec3>
+    /// How far each point is from the first.
+    pub far: Vec<f32>
+    pub long: f32
+    /// Metres per second.
+    pub fast: f32
+    pub next: Vec<u32> = []
+    pub street: u32
+    /// The crossing it leads to, or the one it leads over.
+    pub crossing: u32
+    pub over: bool = false
+    pub group: u32
+    pub main: bool
+    /// -1 to the left, 1 to the right.
+    pub turn: i32 = 0
+    /// Where people cross next: at its end, or when it leads over a crossing, before it leaves. `NONE` where nobody does.
+    pub zebra: u32 = NONE
+    /// How far from its end a car stops for them.
+    pub short: f32 = 0.0
+    /// Others over the same crossing that it cannot be driven together with.
+    pub hits: Vec<u32> = []
+}
+
+pub fn Lane.at(l: Lane, s: f32) -> math.Vec3 {
+    let n = l.points.len()
+    let k: u64 = 1
+    while k + 1 < n && l.far[k] < s { k += 1 }
+    let d = l.far[k] - l.far[k - 1]
+    l.points[k - 1].lerp(l.points[k], (s - l.far[k - 1]) / std.num.max(d, 0.001))
+}
+
+fn lane_of(points: Vec<math.Vec3>, fast: f32, street: u32, crossing: u32, group: u32, main: bool) -> Lane {
+    let far: Vec<f32> = [0.0]
+    for k in 1..points.len() { far.push(far[k - 1] + points[k].distance(points[k - 1])) }
+    let long = far[far.len() - 1]
+    Lane { points: points.clone(), far, long, fast, street, crossing, group, main }
+}
+
+/// How far from the middle of a street its cars drive. Along a wide one others are parked.
+fn Street.side(s: Street) -> f32 { if s.main { 2.0 } else { 1.85 } }
+
+/// Two lanes for every street, number `2 * street` from its start to its end and the next one back, and then the ways over all crossings.
+fn Town.lay_lanes(mut t: Town) {
+    for id in 0..t.streets.len() {
+        let s = t.streets[id]
+        for back in 0..2u64 {
+            let (a, b) = (t.crossings[s.a.to_u64()].place, t.crossings[s.b.to_u64()].place)
+            let way = if back == 0 { s.way } else { s.way.neg() }
+            let (from, to) = if back == 0 { (a, b) } else { (b, a) }
+            let off = right(way).scale(s.side())
+            let p = from.add(way.scale(s.zebra[back] + ZEBRA + 0.4)).add(off)
+            let q = to.sub(way.scale(s.zebra[1 - back] + ZEBRA + STOP)).add(off)
+            let l = lane_of([p, q], if s.main { 11.5 } else { 8.0 }, id.to_u32(), if back == 0 { s.b } else { s.a }, s.group, s.main)
+            l.zebra = (id * 2 + 1 - back).to_u32()
+            t.lanes.push(l)
+        }
+    }
+    for c in 0..t.crossings.len() {
+        let first = t.lanes.len()
+        for i in 0..4u64 {
+            let come = t.crossings[c].arms[i]
+            if come == NONE { continue }
+            let s = t.streets[come.to_u64()]
+            // The lane that ends here.
+            let on = come.to_u64() * 2 + if s.b.to_u64() == c { 0u64 } else { 1u64 }
+            let (p, d) = (t.lanes[on].points[1], t.lanes[on].points[1].sub(t.lanes[on].points[0]).normalize_or_zero())
+            for j in 0..4u64 {
+                let go = t.crossings[c].arms[j]
+                if go == NONE || j == i { continue }
+                let g = t.streets[go.to_u64()]
+                let off = go.to_u64() * 2 + if g.a.to_u64() == c { 0u64 } else { 1u64 }
+                let (q, e) = (t.lanes[off].points[0], t.lanes[off].points[1].sub(t.lanes[off].points[0]).normalize_or_zero())
+                let bent = cross2(d, e)
+                let turn: i32 = if bent.abs() < 0.5 { 0 } else if bent > 0.0 { 1 } else { -1 }
+                let points: Vec<math.Vec3> = []
+                let mid = if turn == 0 { p.add(q).scale(0.5) } else { meet(p, d, q, e) }
+                // Straight on is hardly ever quite straight in an old town.
+                let (h0, h1) = if turn == 0 { (p.add(d.scale(p.distance(q) * 0.33)), q.sub(e.scale(p.distance(q) * 0.33))) } else { (p.lerp(mid, 0.72), q.lerp(mid, 0.72)) }
+                for n in 0..11u32 {
+                    let u = n.to_f32() / 10.0
+                    let v = 1.0 - u
+                    points.push(p.scale(v * v * v).add(h0.scale(3.0 * v * v * u)).add(h1.scale(3.0 * v * u * u)).add(q.scale(u * u * u)))
+                }
+                let l = lane_of(points, if turn == 0 { if s.main { 11.0 } else { 7.0 } } else if turn == 1 { 4.6 } else { 5.6 }, go, c.to_u32(), s.group, s.main)
+                l.over = true
+                l.turn = turn
+                l.next = [off.to_u32()]
+                l.zebra = (go.to_u64() * 2 + if g.a.to_u64() == c { 0u64 } else { 1u64 }).to_u32()
+                l.short = ZEBRA * 2.0 + 0.9
+                t.lanes[on].next.push(t.lanes.len().to_u32())
+                t.lanes.push(l)
+            }
+        }
+        // Who gets in whose way. Two that come from the same lane follow each other instead.
+        for x in first..t.lanes.len() { for y in first..t.lanes.len() {
+            if x == y || t.lanes[x].points[0].distance(t.lanes[y].points[0]) < 0.5 { continue }
+            let near = false
+            for p in t.lanes[x].points { for q in t.lanes[y].points { if (p.x - q.x) * (p.x - q.x) + (p.z - q.z) * (p.z - q.z) < 5.3 { near = true } } }
+            if near { t.lanes[x].hits.push(y.to_u32()) }
+        } }
+    }
+}
+
+/// Seconds that the lights of a crossing need for all of their colours.
+pub const ROUND_OF_LIGHTS: f32 = 30.0
+
+@derive(Copy, Eq)
+pub enum Light { Green, Amber, Red }
+
+/// What cars of a group see `now` seconds after the start.
+pub fn Crossing.light(c: Crossing, group: u32, now: f64) -> Light {
+    let s = c.second(now, group)
+    if s < 11.5 { .Green } else if s < 13.5 { .Amber } else { .Red }
+}
+
+/// Seconds since its own green began, up to a whole round.
+fn Crossing.second(c: Crossing, now: f64, group: u32) -> f32 {
+    let s = now + c.ahead.to_f64() + if group == 0 { 0.0 } else { (ROUND_OF_LIGHTS * 0.5).to_f64() }
+    let r = ROUND_OF_LIGHTS.to_f64()
+    (s - (s / r).floor() * r).to_f32()
+}
+
+/// Whether somebody who needs `long` seconds may start to cross a street of this group.
+pub fn Crossing.may_walk(c: Crossing, group: u32, now: f64, long: f32) -> bool {
+    let s = c.second(now, group)
+    s > 14.5 && s + long < ROUND_OF_LIGHTS + 1.0
+}

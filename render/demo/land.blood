@@ -1,0 +1,107 @@
+/// A land of blocks in pieces that come and go while somebody flies over it and digs, as `voxel` gives them to the renderer.
+namespace render_demo
+
+const WIDE: i32 = 32
+
+fn high(x: i32, z: i32) -> f32 {
+    let a = x.to_f32()
+    let b = z.to_f32()
+    std.f32.floor(14.0 + 7.0 * std.f32.sin(a * 0.041) * std.f32.cos(b * 0.033) + 4.0 * std.f32.sin(a * 0.11 + b * 0.07) + 1.5 * std.f32.sin(a * 0.31 - b * 0.23))
+}
+
+fn quad(mut m: asset.Model, a: math.Vec3, u: math.Vec3, v: math.Vec3) {
+    let n = u.cross(v).normalize_or_zero()
+    let t = u.normalize_or_zero()
+    let from = (m.vertices.len() / asset.STRIDE).to_u32()
+    for (s, r) in [(0.0f32, 0.0f32), (1.0, 0.0), (1.0, 1.0), (0.0, 1.0)] {
+        let p = a.add(u.scale(s)).add(v.scale(r))
+        m.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, s, r, t.x, t.y, t.z, 1.0])
+    }
+    m.indices.append_copy([from, from + 1, from + 2, from, from + 2, from + 3])
+}
+
+fn dug(px: i32, pz: i32, hole: i32, x: i32, z: i32) -> f32 {
+    high(px * WIDE + x, pz * WIDE + z) - (if x >= 13 && x < 19 && z >= 13 && z < 19 { hole.to_f32() } else { 0.0 })
+}
+
+/// The blocks of one piece. `hole`: how deep somebody has dug in its middle.
+fn piece(px: i32, pz: i32, hole: i32) -> asset.Model {
+    let m = asset.Model {}
+    for z in 0..WIDE { for x in 0..WIDE {
+        let h = dug(px, pz, hole, x, z)
+        let p = math.Vec3.new(x.to_f32(), h, z.to_f32())
+        quad(mut m, p, math.Vec3.new(0.0, 0.0, 1.0), math.Vec3.new(1.0, 0.0, 0.0))
+        for (dx, dz) in [(1i32, 0i32), (-1, 0), (0, 1), (0, -1)] {
+            let low = dug(px, pz, hole, x + dx, z + dz)
+            if low >= h { continue }
+            let up = math.Vec3.new(0.0, h - low, 0.0)
+            let foot = math.Vec3.new(p.x + (if dx > 0 { 1.0 } else { 0.0 }), low, p.z + (if dz > 0 { 1.0 } else { 0.0 }))
+            let along = if dx != 0 { math.Vec3.new(0.0, 0.0, 1.0) } else { math.Vec3.new(1.0, 0.0, 0.0) }
+            if dx > 0 || dz < 0 { quad(mut m, foot, up, along) } else { quad(mut m, foot, along, up) }
+        }
+    } }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    m.materials = [asset.Material { color: [0.33, 0.42, 0.2, 1.0], roughness: 0.95 }]
+    m.low = math.Vec3.new(0.0, -10.0, 0.0)
+    m.high = math.Vec3.new(WIDE.to_f32(), 40.0, WIDE.to_f32())
+    m
+}
+
+/// Flies for `n` pictures at 20 metres a second. `dig`: a block near by goes every quarter of a second as well. The last picture goes to `path`.
+fn land(path: str, n: u64, dig: bool) needs { render.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let far: i32 = 10
+    let r = render.Renderer.open()?
+    let there: Vec<(i32, i32, render.ModelId)> = []
+    for z in -far..far + 1 { for x in -far..far + 1 { there.push((x, z, r.put(piece(x, z, 0))?)) } }
+    let card: Vec<u32> = []
+    let call: Vec<u64> = []
+    let news: u32 = 0
+    let next = std.perf.now_ns()
+    let last = render.Live { texture: 0, w: 0, h: 0, settled: false, took: 0, share: 0 }
+    for k in 0..n + 200 {
+        // First it stands, until all light is there.
+        let t = if k < 200 { 0.0 } else { (k - 200).to_f32() / 120.0 }
+        let eye = math.Vec3.new(16.0, 34.0, 16.0 - t * 20.0)
+        let f = camera(eye, eye.add(math.Vec3.new(std.f32.sin(t * 0.7) * 0.5, -0.35, -1.0)), 16.0 / 9.0)
+        f.around = render.Surroundings { top: [0.2, 0.42, 0.75], horizon: [0.75, 0.84, 0.92], ground: [0.32, 0.31, 0.3] }
+        f.lamps = [sun(0.6, -0.7, -0.35, 2.0)]
+        let row = std.f32.floor(eye.z / WIDE.to_f32()).to_i32()
+        // One of those that are too far behind goes, and the one that is missing in front comes in its place, in one picture.
+        let gone = there.find_index({ p => p.1 > row + far })
+        if gone is .Some(i) {
+            let x = there[i].0
+            let z = there[i].1 - 2 * far - 1
+            let id = r.put(piece(x, z, 0))?
+            r.drop(there[i].2)
+            there[i] = (x, z, id)
+            news += 1
+        }
+        if dig && k >= 200 && k % 30 == 0 {
+            let near = there.find_index({ p => p.0 == 0 && p.1 == row - 1 })
+            if near is .Some(i) {
+                let id = r.put(piece(0, row - 1, (k / 30 % 7).to_i32() + 1))?
+                r.drop(there[i].2)
+                there[i] = (0, row - 1, id)
+                news += 1
+            }
+        }
+        for i in 0..there.len() {
+            f.items.push(render.Item { model: there[i].2, world: math.Mat4.from_translation(math.Vec3.new((there[i].0 * WIDE).to_f32(), 0.0, (there[i].1 * WIDE).to_f32())), tag: 1 + i.to_u32() })
+        }
+        let a = std.perf.now_ns()
+        last = r.live(f, 1600, 900)?
+        if k >= 200 { call.push((std.perf.now_ns() - a) / 1000); card.push(last.took) }
+        next += 8_333_000
+        let now = std.perf.now_ns()
+        if next > now { std.time.sleep(std.time.nanos(next - now)) } else { next = now }
+    }
+    let pixels: Vec<u8> = []
+    let (w, h) = r.live_picture(mut pixels)?
+    std.sys.Fs.write(path, png(pixels, w, h)?)?
+    card.sort()
+    call.sort()
+    let m = n / 2
+    let s = n * 95 / 100
+    std.sys.Stdio.write_out("land, 1600x900, ${news} pieces new in ${n} pictures. Card: middle ${card[m]} us, 95 of 100 under ${card[s]}, slowest ${card[n - 1]}. Call: ${call[m]}, ${call[s]}, ${call[n - 1]}\n")?
+    r.close()
+}

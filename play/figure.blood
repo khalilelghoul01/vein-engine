@@ -78,7 +78,7 @@ fn Game.cast_figures(mut g: Game, s: stage.Scene, models: stage.Models) {
         if n is .None { for q in k.guessed { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "The bones were guessed for ${q}. Place them in the Rig if it moves wrongly" }) } }
         let cast = n ?? g.figures.len()
         if n is .None { g.figures.push(cast_of(name, move f, k)) }
-        g.come_on(Actor { of: i, cast: cast.to_u32(), place: stage.origin(g.now[i]), yaw: yaw_of(g.now[i]), time: (i % 97).to_f32() * 0.37 })
+        g.come_on(Actor { of: i, cast: cast.to_u32(), place: stage.origin(g.now[i]), yaw: yaw_of(g.now[i]), time: own_time(s, i) })
     }
     for i in 0..s.things.len() {
         let .Some(w) = s.things[i].parts.worn.clone() else { continue }
@@ -163,6 +163,18 @@ priv fn cast_of(model: str, move f: bone.Figure, k: stage.Skin) -> Cast {
     Cast { swift: move swift, model: model.clone(), figure: move f, body: move body, beast: move beast, look: move look, around, tall: std.num.max(high - low, 0.0), paces }
 }
 
+/// Where in its breath somebody begins, so that a crowd does not breathe as one. What has joints below a figure, a coat or a
+/// cape, begins where the figure does.
+priv fn own_time(s: stage.Scene, i: u64) -> f32 {
+    let of = i
+    let up = s.parent(i)
+    while up is .Some(p) {
+        if s.things[p].parts.animated is .Some && s.things[p].parts.mesh is .Some { of = p }
+        up = s.parent(p)
+    }
+    (of % 97).to_f32() * 0.37
+}
+
 /// In the order of the things. One in the same place is another one now.
 priv fn Game.come_on(mut g: Game, a: Actor) {
     let at = g.actors.find_index { x => x.of >= a.of }
@@ -177,7 +189,7 @@ fn Game.cast_copy(mut g: Game, one: Game, first: u64) {
         let cast = n ?? g.figures.len()
         if n is .None { g.figures.push(Cast { swift: c.swift.clone(), model: c.model.clone(), figure: c.figure.clone(), body: c.body.clone(), beast: c.beast.clone(), look: c.look.clone(), around: c.around.clone(), tall: c.tall, paces: c.paces.clone() }) }
         let of = a.of + first
-        g.come_on(Actor { of, cast: cast.to_u32(), place: stage.origin(g.now[of]), yaw: yaw_of(g.now[of]), time: (of % 97).to_f32() * 0.37, ..a })
+        g.come_on(Actor { of, cast: cast.to_u32(), place: stage.origin(g.now[of]), yaw: yaw_of(g.now[of]), time: a.time + (first % 97).to_f32() * 0.37, ..a })
     }
     for w in one.wears { g.wears.retain { x => x.of != w.of + first }; g.wears.push(Wearing { of: w.of + first, figure: w.figure + first, grip: w.grip }) }
 }
@@ -426,7 +438,7 @@ priv fn pose_all(was: Vec<math.Mat4>, mut s: stage.Scene, m: stage.Models, secon
         let size = std.num.max(now[i].y_axis.length(), 1.0e-4)
         let went = if i < was.len() { stage.origin(now[i]).sub(stage.origin(was[i])).scale(1.0 / DT / size) } else { math.Vec3.ZERO }
         let level = math.Vec3.new(went.x, 0.0, went.z).length()
-        let a = Actor { of: i, cast: n.to_u32(), speed: if level * size > PUT || level < 0.02 { 0.0 } else { level }, time: second + (i % 97).to_f32() * 0.37 }
+        let a = Actor { of: i, cast: n.to_u32(), speed: if level * size > PUT || level < 0.02 { 0.0 } else { level }, time: second + own_time(s, i) }
         a.act = c.act_of(wish.clip, a, false)
         a.at = second * std.num.clamp(wish.speed, 0.0, 100.0)
         if a.act is .Clip { n: q } {

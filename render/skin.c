@@ -26,7 +26,7 @@ uint32_t render_skin(uint64_t handle, const float *v, size_t vn, const uint32_t 
     for (size_t k = 0; k < in; k++) if (ix[k] >= count) { fail("an index points past the vertices"); return 0; }
     g->skins.size = sizeof(Skin);
     const uint32_t a = (uint32_t)vn * 4, b = (uint32_t)count * 8, c = (uint32_t)in * 4;
-    Skin s = { buffer(g, a, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ), buffer(g, b, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ), buffer(g, c, SDL_GPU_BUFFERUSAGE_INDEX), (uint32_t)count, (uint32_t)in };
+    Skin s = { buffer(g, a, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ), buffer(g, b, SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ), buffer(g, c, SDL_GPU_BUFFERUSAGE_INDEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ), (uint32_t)count, (uint32_t)in };
     SDL_GPUTransferBuffer *t = SDL_CreateGPUTransferBuffer(g->device, &(SDL_GPUTransferBufferCreateInfo){ .usage = SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD, .size = a + b + c });
     char *at = t && s.base && s.holds && s.indices ? SDL_MapGPUTransferBuffer(g->device, t, false) : NULL;
     uint32_t id = 0;
@@ -97,7 +97,7 @@ static bool skin_lay(Gpu *g) {
         if (g->bodies) SDL_ReleaseGPUBuffer(g->device, g->bodies);
         if (g->bodies_were) SDL_ReleaseGPUBuffer(g->device, g->bodies_were);
         g->bodies_room = all + all / 4;
-        g->bodies = buffer(g, g->bodies_room * 48, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
+        g->bodies = buffer(g, g->bodies_room * 48, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_READ | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
         g->bodies_were = buffer(g, g->bodies_room * 12, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
         if (!g->bodies || !g->bodies_were) { g->bodies_room = 0; return fail("no memory for figures"); }
     }
@@ -168,10 +168,10 @@ static bool skin_send(Frame *f) {
         if (window) { memcpy(b->rows_was, b->rows, b->holds * 48); b->was_look = b->look; }
     }
     SDL_UnmapGPUTransferBuffer(g->device, g->rows_up);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(f->c);
+    SDL_GPUCopyPass *p = render_sends(f->c);
     if (!p) return fail("pass");
     SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->rows_up, 0 }, &(SDL_GPUBufferRegion){ g->rows, 0, need }, true);
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     /* Never other buffers in their place: who is not due keeps what is in there. */
     SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, NULL, 0, (SDL_GPUStorageBufferReadWriteBinding[2]){ { .buffer = g->bodies }, { .buffer = g->bodies_were } }, 2);
     if (!c) return fail("pass");

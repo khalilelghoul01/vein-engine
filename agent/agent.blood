@@ -22,7 +22,7 @@ const DESCRIBE: str = """
     everything. Do this before your first `apply`, and whenever a name or field was refused. The components that make a scene
     playable are Player, Body, Pickup, Goal, Hazard, Harm, Health, Checkpoint, Switch, Holdable, Sign, Mover, Path, Swing, Spin,
     LookAt, Creature, Chaser, Follow, Ray, Ladder, Launcher, Portal, Passage (to another scene), Zone, Vehicle (to drive) and
-    Spawner (makes copies of a prefab), Shooter, Joint, Countdown, Breakable, Blast, Daytime. Try them out with `play`.
+    Spawner (makes copies of a prefab), Shooter, Joint, Countdown, Breakable, Blast, Daytime, City (a whole town with people and cars) and Crowd. Try them out with `play`.
     """
 
 const QUERY: str = """
@@ -78,6 +78,8 @@ fn serve(given: str, name: str) needs { keep.Native, std.sys.Host, render.Native
         ray_tool()?.with_annotations(look.clone()),
         play_tool()?.with_annotations(look.clone()),
         code_tool()?,
+        plugin_tool()?,
+        ship_tool()?,
     ])?
     let config = mcp.Session.Config { instructions: .Some(tidy(GUIDE)), ..mcp.Session.Config.new("engine", "0.1.0") }
     let session = mcp.Session.new(move config, move catalog)?
@@ -146,6 +148,8 @@ fn Desk.answer(mut d: Desk, tool: str, arguments: str) -> mcp.Tool.Result needs 
     if tool == "ray" { return d.ray(arguments) }
     if tool == "play" { return d.play(arguments) }
     if tool == "code" { return d.code(arguments) }
+    if tool == "plugin" { return d.plugin(arguments) }
+    if tool == "ship" { return d.ship(arguments) }
     let method = match tool {
         "project_overview" => "overview"
         "describe" | "query" | "apply" | "history" => tool.clone()
@@ -178,7 +182,10 @@ fn Desk.ask(mut d: Desk, method: str, params: str) -> wire.Reply needs { std.sys
             .Err(core.Refused { .. }) => fail core.Refused.one(client.new_place(d.given)?, "there is no project here yet", r#"Create one with `apply`: {"commands":[{"do":"project.create","name":"My game"}]}. Commands after it can fill it in the same call"#)
         }
     }
-    d.link.ask(method, params)
+    let reply = d.link.ask(method, params)
+    // A change can bring a plugin back whose components were forgotten.
+    if reply.ok && (method == "apply" || method == "history") && std.text.contains(reply.result, "lugin") { code.catch_up(d.link.root) }
+    reply
 }
 
 /// The creation in the arguments of `apply`. Arguments that cannot be read are for the host to explain.

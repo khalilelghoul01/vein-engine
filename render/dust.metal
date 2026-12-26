@@ -4,8 +4,8 @@
 // between is exact, whatever the window does, and who is born within the step begins at its own moment.
 
 constant uint DUST_BLOCK = 256;                              // chunks in one sum
-enum DustLook : uint { SPARK, EMBER, MOTE, PUFF, FLAME, DROP, FLAKE, FOLIAGE, PAPER, BUBBLE, ARC, GLOW, PRINT, CARD, PIECE, STAR = 16, CROWN, LINK };        // STAR: a spark that bursts. CROWN: a drop that hit something. LINK: a piece of a trail
-enum DustClass : uint { THICK, FLAMES, SOLID, THIN };        // as in dust.h. Only the first two are sorted: they lie in PUFFS
+enum DustLook : uint { SPARK, EMBER, MOTE, PUFF, FLAME, DROP, FLAKE, FOLIAGE, PAPER, BUBBLE, ARC, GLOW, PRINT, CARD, PIECE, TONGUE, STAR, CROWN, LINK };        // STAR: a spark that bursts. CROWN: a drop that hit something. LINK: a piece of a trail
+enum DustClass : uint { THICK, FLAMES, SOLID, THIN, OWN, CLASSES = 8 };     // as in dust.h. Only the first two are sorted: they lie in PUFFS. From OWN on: with a shader of the project
 
 struct DustLayer {
     uint4 what;                                              // seed, look, flags, first place in the store
@@ -21,7 +21,7 @@ struct DustLayer {
     float4 size;                                             // metres across, how much that differs, times larger at the end, seconds of the way that show as a streak
     float4 air;                                              // falls with m/s2, takes on the way of the air (1/s), rises in it (m/s), turns (radians/s)
     float4 swirl;                                            // m/s, metres wide, how fast it changes, and how much of it is there at birth
-    float4 wind;                                             // m/s
+    float4 wind;                                             // m/s; how much light they throw on what is near, see dust_shine
     float4 ground;                                           // how much of its speed it keeps when it bounces and when it rubs, below 0: it flies through everything; lies there; flutters
     float4 young, old;                                       // colour and how thick
     float4 hot;                                              // kelvin at birth and at the end, how bright, how much it flickers
@@ -29,7 +29,7 @@ struct DustLayer {
                                                              // how fast they go around their place; how different their colours are from each other: 1 any between the two, 2 any colour
 };
 struct DustSpeck { packed_float3 at; float a; packed_float3 way; float b; };      // `way` brought it here from the last step
-struct DustAll { uint chunks, layers, borders[5], solid; };   // borders: where the chunks of each class begin
+struct DustAll { uint chunks, layers, borders[9], solid, shines, per, from; };   // borders: where the chunks of each class begin
 // 32 bytes for each that is drawn. along: from its middle to its end. light: what it gives or sends back.
 struct DustSeen { packed_float3 at; half wide, thick; packed_half3 along; half turn; uint light; ushort look, own; };
 
@@ -109,6 +109,56 @@ static float3 dust_air(device const DustLayer &l, float3 at, float age, float t)
 }
 
 // Where it begins, and how fast. All in the measure of the effect, whose way is up.
+// On the surface of a model: `at` in the model's own measure, `n` out of it in the world. Of a few triangles it takes one by chance, the larger ones more often, and those that
+// look up more than those below, as fire and dust do. `start`: 7, nothing, the first triangle of the model, and how many there are.
+// `try_`: which of these few. Gives back how much there is of it.
+static float dust_spot(device const DustLayer &l, const device TreeTriangle *triangles, uint own, uint try_, thread float3 &p, thread float3 &n) {
+    const uint first = as_type<uint>(l.start.z), count = as_type<uint>(l.start.w);
+    const float3 a = l.rows[0].xyz, b = l.rows[1].xyz, c = l.rows[2].xyz;
+    const device TreeTriangle &t = triangles[first + min(uint(dust_chance(own, 60 + try_) * float(count)), count - 1)];
+    float3 u = t.u, v = t.v;
+    if (t.color >> 26 & 1) {                                 // a cloud of leaves, see in_cloud
+        const float3 d = dust_ball(own, 90 + try_ * 2);
+        p = float3(t.a) + u * d;
+        n = normalize(float3(dot(a, d), dot(b, d), dot(c, d)));
+        const float wide = length(float3(dot(a, u), dot(b, u), dot(c, u)));
+        return wide * wide * 6;
+    }
+    float x = dust_chance(own, 120 + try_), y = dust_chance(own, 140 + try_);
+    if (x + y > 1) { x = 1 - x; y = 1 - y; }
+    p = float3(t.a) + u * x + v * y;
+    u = float3(dot(a, u), dot(b, u), dot(c, u)); v = float3(dot(a, v), dot(b, v), dot(c, v));
+    const float3 m = cross(u, v) * (dot(cross(a, b), c) < 0 ? -1 : 1);        // a mirrored one is inside out
+    const float twice = length(m);
+    n = twice > 0 ? m / twice : float3(0, 1, 0);
+    return twice * 0.5;
+}
+static uint dust_surface(device const DustLayer &l, const device TreeTriangle *triangles, uint own, thread float3 &at, thread float3 &n) {
+    float all = 0;
+    uint which = 0;
+    at = 0; n = float3(0, 1, 0);
+    for (uint j = 0; j < 12; j++) {
+        float3 p, m;
+        const float weight = dust_spot(l, triangles, own, j, p, m) * (0.35 + 0.65 * saturate(m.y + 0.5));
+        all += weight;
+        if (weight > 0 && dust_chance(own, 160 + j) * all <= weight) { at = p; n = m; which = j; }
+    }
+    return which;
+}
+// Of what walks or bends: some of its triangles as they are in this picture, in the measure of the layer, so that the rest goes as with a model that stays as it is.
+struct DustBody { float4 back[3]; uint first, corners, base, unused; };       // back: from the world to that measure
+constant uint BODY = 1024;
+kernel void dust_body(uint k [[thread_position_in_grid]], constant DustBody &j [[buffer(0)]], device const packed_float3 *corners [[buffer(1)]], device const uint *order [[buffer(2)]],
+                      device TreeTriangle *out [[buffer(3)]]) {
+    const uint n = j.corners / 3;
+    if (k >= BODY || !n) return;
+    const uint t = min(uint((float(k) + dust_chance(k, 5)) / BODY * float(n)), n - 1) * 3;
+    float3 p[3];
+    for (uint i = 0; i < 3; i++) { const float4 q = float4(float3(corners[(j.base + order[t + i]) * 4]), 1); p[i] = float3(dot(j.back[0], q), dot(j.back[1], q), dot(j.back[2], q)); }
+    out[j.first + k] = { p[0], 0, p[1] - p[0], 0, p[2] - p[0], 0 };
+}
+static float3 dust_put_there(device const DustLayer &l, float3 p) { return float3(dot(l.rows[0], float4(p, 1)), dot(l.rows[1], float4(p, 1)), dot(l.rows[2], float4(p, 1))); }
+
 static void dust_birth(device const DustLayer &l, uint own, float ago, thread float3 &at, thread float3 &way) {
     const float u = dust_chance(own, 1), a = dust_chance(own, 2) * 2 * M_PI_F;
     const uint form = uint(l.start.x);
@@ -170,7 +220,7 @@ static float3 dust_sky(device const DustLayer &l, uint own, float3 way) {
 
 kernel void dust_go(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], constant DustAll &a [[buffer(0)]], device const DustLayer *layers [[buffer(1)]],
                     device const uint2 *chunks [[buffer(2)]], const device Solid *solids [[buffer(3)]], const device TreeNode *top [[buffer(4)]], const device TreeNode *nodes [[buffer(5)]],
-                    const device TreeTriangle *triangles [[buffer(6)]], device DustSpeck *specks [[buffer(7)]]) {
+                    const device TreeTriangle *triangles [[buffer(6)]], const device TreeTriangle *bodies [[buffer(7)]], device DustSpeck *specks [[buffer(8)]]) {
     if (at >= a.chunks) return;
     device const DustLayer &l = layers[chunks[at].x];
     const uint place = chunks[at].y + k;
@@ -178,6 +228,7 @@ kernel void dust_go(uint at [[threadgroup_position_in_grid]], uint k [[thread_in
     if ((l.go.z <= 0 && l.start.x != 5) || !o.there || float(o.steps - 1) > o.life) return;
     device DustSpeck &to = specks[l.what.w + place];
     const World w = { solids, top, nodes, triangles };
+    const bool held = l.start.x == 7 && l.what.y == FLAME;   // it stays where it is on the model
     if (l.start.x == 5) {
         const float3 way = dust_falls(l, o.own), p = dust_sky(l, o.own, way), was = float3(to.at) + way * (float(l.go.z) / 60);
         const uint mark = o.own ^ as_type<uint>(way.x);
@@ -191,20 +242,35 @@ kernel void dust_go(uint at [[threadgroup_position_in_grid]], uint k [[thread_in
         return;
     }
     const float h = 1.0 / 60, take = 1 - exp(-l.air.y * h);
-    float3 p, v;
+    float3 p, v, n;
     float lies = 0, turned = 0;                              // above 0: on the ground, since that age. turned: seconds that it tumbled, fewer when it is slow
     int left = min(o.steps, l.go.z);
     if (o.steps < l.go.z) {
         dust_birth(l, o.own, float(o.steps) + o.part, p, v);
+        if (l.start.x == 7) {
+            float3 on;
+            const uint which = dust_surface(l, l.at.y ? bodies : triangles, o.own, on, n);
+            if (held) { to.at = on; to.way = n; to.a = -1 - float(which); to.b = 0; return; }        // how the surface is turned there, for the way that it burns
+            p += dust_put_there(l, on) - float3(l.rows[0].w, l.rows[1].w, l.rows[2].w) + n * 0.004;
+            // What does not rise flies away from the surface.
+            const float3 up = normalize(float3(l.rows[0].y, l.rows[1].y, l.rows[2].y)), along = v - l.way.xyz * l.push.w, q = cross(up, n);
+            const float c = dot(up, n);
+            if (l.air.z <= 0) v += (c > -0.999 ? along * c + cross(q, along) + q * dot(q, along) / (1 + c) : -along) - along;
+        }
         p += v * (o.part * h);
-    } else { p = to.at; v = to.way; lies = to.a; turned = to.b; }
+    } else if (held) {
+        // On somebody who walks the same spot is somewhere else now.
+        float3 on;
+        if (l.at.y && dust_spot(l, bodies, o.own, uint(-1 - to.a), on, n) > 0) { to.at = on; to.way = n; }
+        return;
+    }
+    else { p = to.at; v = to.way; lies = to.a; turned = to.b; }
     for (; left > 0 && lies <= 0; left--) {
         const int lived = o.steps - left;
         v.y -= l.air.x * h;
         turned += h * saturate(length(v) * 0.6);
         if (take > 0) v += (dust_air(l, p, (float(lived) + o.part) * h, float(l.at.x - left) * h) - v) * take;
         const float far = length(v) * h;
-        float3 n;
         if (l.what.y == PUFF && l.ground.x >= 0 && a.solid && far > 1e-5) {
             // Smoke does not go through a roof or a wall: it gathers there and creeps along to the sides. One ray in each step, by turns up and along its way.
             const float share = (float(lived) + o.part) / o.life, room = l.size.x * (1 - l.size.y * dust_chance(o.own, 7)) * mix(1.0, l.size.z, sqrt(saturate(share))) * 0.3;
@@ -278,7 +344,8 @@ static DustNow dust_now(device const DustLayer &l, DustOne o, DustSpeck s) {
     }
     if (l.what.y == FLAME) {                                 // a flame stays with what burns, wherever that goes
         float3 way;
-        dust_birth(l, o.own, 60 * l.when.x, n.at, way);
+        if (l.start.x == 7) n.at = dust_put_there(l, float3(s.at)) + float3(0, l.more[0].w, 0);
+        else dust_birth(l, o.own, 60 * l.when.x, n.at, way);
     }
     return n;
 }
@@ -343,7 +410,7 @@ kernel void dust_look(uint at [[threadgroup_position_in_grid]], uint k [[thread_
         const DustNow n = dust_now(l, o, s);
         if (n.age >= 0 && n.share < 1 && n.edge > 0) {
             const float4 c = g.clip * float4(n.at, 1);
-            const float r = n.size * (l.what.y == FLAME ? 2.0 : l.what.y == PUFF ? 0.75 : 0.5) + length(float3(s.way)) * l.size.w;
+            const float r = n.size * (l.what.y == TONGUE ? 2.5 : l.what.y == FLAME ? 2.0 : l.what.y == PUFF ? 0.75 : 0.5) + length(float3(s.way)) * l.size.w;
             const float x = length(float3(g.clip[0].x, g.clip[1].x, g.clip[2].x)) * r, y = length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) * r;
             seen = abs(c.x) < c.w + x && abs(c.y) < c.w + y && (c.w > 0.02 || g.eye.w == 0) && c.z < c.w && dust_stands(g, l, o, n.size, c.w) > 0;
         }
@@ -371,10 +438,11 @@ kernel void dust_sums(uint at [[threadgroup_position_in_grid]], uint k [[thread_
 }
 struct DustArgs { uint corners, copies, first, first_copy; };
 kernel void dust_totals(constant DustAll &a [[buffer(0)]], device const uint4 *tally [[buffer(1)]], device uint *sums [[buffer(2)]], device DustArgs *args [[buffer(3)]]) {
+    args[CLASSES] = { 0, 0, 0, 0 };                               // the first one is what dust_puff adds to
     uint all = 0;
     for (uint b = 0; b * DUST_BLOCK < a.chunks; b++) { const uint n = sums[b]; sums[b] = all; all += n; }
     uint from = 0;
-    for (uint c = 0; c < 4; c++) {
+    for (uint c = 0; c < CLASSES; c++) {
         const uint x = a.borders[c + 1], to = x < a.chunks ? sums[x / DUST_BLOCK] + tally[x].z : all;
         args[c] = { 4, to - from, 0, from };
         from = to;
@@ -436,6 +504,99 @@ static float3 dust_lit(thread const DustLight &t, float3 p, float3 away, float a
     return sum * 0.25 + soft * (1 - 0.8 * ahead);
 }
 
+static float4 dust_colour(device const DustLayer &l, DustOne o, float share) {
+    float4 c = mix(l.young, l.old, l.more[1].y == 1 ? dust_chance(o.own, 23) : share);
+    if (l.more[1].y == 2) c.rgb = l.young.rgb * pow(saturate(0.5 + 0.55 * cos(2 * M_PI_F * (dust_chance(o.own, 23) + float3(0, 0.33, 0.67)))), 2.2);
+    return c;
+}
+// How brightly something glows that turns and burns unevenly.
+static float3 dust_glow(device const DustLayer &l, DustOne o, DustNow n, float there, float3 colour) {
+    if (l.what.y == FLAME) return colour * float3(1, 0.41, 0.1) * l.hot.z * there * there;       // as the lamp of a fire
+    if (l.what.y == GLOW) return colour * (l.hot.x > 0 ? dust_heat(mix(l.hot.x, l.hot.y, n.share)).rgb : float3(1)) * l.hot.z * there * (1 - l.hot.w * dust_chance(uint(n.age * 40) + o.own, 24));
+    const float cool = l.what.y == SPARK ? n.share : n.share * n.share;
+    const float4 heat = l.hot.x > 0 ? dust_heat(mix(l.hot.x, l.hot.y, cool) * (1 - 0.08 * dust_chance(o.own, 10))) : float4(1);
+    const float beat = n.age * (5 + 9 * dust_chance(o.own, 11)) + dust_chance(o.own, 12) * 40, flicker = 1 - l.hot.w * (0.5 + 0.5 * sin(beat) * sin(beat * 0.61 + 1.3));
+    const float uneven = exp2((dust_chance(o.own, 13) + dust_chance(o.own, 14) + dust_chance(o.own, 15) - 1.5) * l.more[0].x);
+    return heat.rgb * heat.w * l.hot.z * there * flicker * uneven * colour;
+}
+
+// ---- the light that sparks and other small glowing things throw on what is near them. Some that were born one after the other fly near each other, so they are one light without a
+// shadow. All of these together are added to the finished light at half the size, see fs_dust_shine: a lamp of the scene for each would cost far more than it shows.
+constant uint DUST_SHINES = 64;
+struct DustShine { float4 at, light; };                      // at.w: how far they are from each other, as a square. light.w: metres that it reaches, below 0 after the last one
+kernel void dust_shine(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],
+                       uint groups [[simdgroups_per_threadgroup]], constant DustAll &a [[buffer(0)]], device const DustLayer *layers [[buffer(1)]], device const uint2 *chunks [[buffer(2)]],
+                       device const DustSpeck *specks [[buffer(3)]], device DustShine *out [[buffer(4)]]) {
+    threadgroup float4 lights[16], places[16];
+    float4 light = 0, place = 0;                             // w: how much they weigh; the squares of how far they are from the place of the effect
+    float3 middle = 0;
+    if (at < a.shines) {
+        const uint2 c = chunks[a.from + at];
+        device const DustLayer &l = layers[c.x];
+        middle = float3(l.rows[0].w, l.rows[1].w, l.rows[2].w);
+        for (uint j = c.y + k; j < min(c.y + a.per, uint(l.go.w)); j += 64) {
+            const DustOne o = dust_one(l, j);
+            if (!o.there) continue;
+            const DustNow n = dust_now(l, o, specks[l.what.w + j]);
+            if (!(n.age >= 0 && n.share < 1 && n.edge > 0)) continue;
+            const float3 c = dust_glow(l, o, n, dust_there(l, n.share) * n.edge, dust_colour(l, o, n.share).rgb) * (n.size * n.size * l.wind.w), p = n.at - middle;
+            const float w = max3(c);
+            light += float4(c, w); place += float4(p, dot(p, p)) * w;
+        }
+    }
+    light = simd_sum(light); place = simd_sum(place);
+    if (lane == 0) { lights[group] = light; places[group] = place; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k > 0) return;
+    for (uint j = 1; j < groups; j++) { light += lights[j]; place += places[j]; }
+    DustShine s = { float4(0), float4(0, 0, 0, at < a.shines ? 0 : -1) };
+    if (light.w > 1e-6) {
+        const float3 p = place.xyz / light.w;
+        s = { float4(middle + p, max(place.w / light.w - dot(p, p), 0.0)), float4(light.rgb, clamp(sqrt(light.w / 0.003), 0.3, 6.0)) };
+    }
+    out[at] = s;
+}
+
+// Which of them reach what stands in each 32 by 32 pixels, one bit for each. Most of the picture sees none, and is left alone then.
+constant int DUST_TILE = 16;                                      // pixels of the picture at half the size
+static uint2 dust_tiled(constant Globals &g) { return (uint2(ceil(g.size.xy * 0.5)) + DUST_TILE - 1) / DUST_TILE; }
+kernel void dust_tiles(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], uint lane [[thread_index_in_simdgroup]], uint group [[simdgroup_index_in_threadgroup]],
+                       uint groups [[simdgroups_per_threadgroup]], constant Globals &g [[buffer(0)]], device const DustShine *all [[buffer(1)]], device uint2 *out [[buffer(2)]], depth2d<float> near [[texture(0)]]) {
+    threadgroup float3 lows[16], highs[16];
+    const uint2 tiles = dust_tiled(g), full = uint2(g.size.xy);
+    const int2 from = int2(at % tiles.x, at / tiles.x) * DUST_TILE;
+    float3 low = 1e9, high = -1e9;
+    for (uint j = 0; j < 4; j++) {                           // the same pixels that fs_dust_shine looks at, so nothing is missed
+        const uint2 p = uint2(from + int2(k % 8, k / 8) * 2 + int2(j & 1, j >> 1)) * 2;
+        if (any(p >= full + 1)) continue;
+        const uint2 q = min(p, full - 1);
+        const float z = near.read(q);
+        if (z >= 1) continue;
+        const float3 w = world_at(g, seen_from(g, int2(q), z));
+        low = min(low, w); high = max(high, w);
+    }
+    low = simd_min(low); high = simd_max(high);
+    if (lane == 0) { lows[group] = low; highs[group] = high; }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k > 0) return;
+    for (uint j = 1; j < groups; j++) { low = min(low, lows[j]); high = max(high, highs[j]); }
+    uint2 bits = 0;
+    if (low.x <= high.x) for (uint j = 0; j < DUST_SHINES; j++) {
+        const DustShine s = all[j];
+        if (s.light.w < 0) break;
+        const float3 off = s.at.xyz - clamp(s.at.xyz, low, high);
+        if (dot(off, off) < s.light.w * s.light.w) bits[j >> 5] |= 1u << (j & 31);
+    }
+    out[at] = bits;
+}
+struct DustTile { float4 at [[position]]; uint2 bits [[flat]]; };
+static DustTile dust_tile(uint k, uint n, uint2 bits, float2 pixels, float2 size, uint across) {
+    const float2 p = min((float2(n % across, n / across) + float2(k & 1, k >> 1)) * pixels / size, 1.0);
+    return { any(bits != 0) ? float4(p.x * 2 - 1, 1 - p.y * 2, 0, 1) : float4(2, 2, 2, 1), bits };
+}
+vertex DustTile vs_dust_shine(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const uint2 *tiles [[buffer(1)]]) { return dust_tile(k, n, tiles[n], DUST_TILE, ceil(g.size.xy * 0.5), dust_tiled(g).x); }
+vertex DustTile vs_dust_shone(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const uint2 *tiles [[buffer(1)]]) { return dust_tile(k, n, tiles[n], DUST_TILE * 2, g.size.xy, dust_tiled(g).x); }
+
 kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], constant Globals &g [[buffer(0)]], constant DustAll &a [[buffer(1)]], constant AirAll &air [[buffer(2)]],
                      device const DustLayer *layers [[buffer(3)]], device const uint2 *chunks [[buffer(4)]], device const DustSpeck *specks [[buffer(5)]], device const uint4 *tally [[buffer(6)]],
                      device const uint *sums [[buffer(7)]], constant Lamp *lamps [[buffer(8)]], constant Shadow *shadows [[buffer(9)]], device DustSeen *seen [[buffer(10)]],
@@ -458,11 +619,14 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
     const float4 in_picture = g.clip * float4(n.at, 1);
     const float2 uv = saturate(in_picture.xy / max(in_picture.w, 0.02) * float2(0.5, -0.5) + 0.5);
     const float4 fog = air_front(g, air, shadows, sun, air_sum, air_suns, uv, max(-(g.view * float4(n.at, 1)).z, 0.02), dust_chance(o.own, 18));
-    float4 colour = mix(l.young, l.old, l.more[1].y == 1 ? dust_chance(o.own, 23) : n.share);
-    if (l.more[1].y == 2) colour.rgb = l.young.rgb * pow(saturate(0.5 + 0.55 * cos(2 * M_PI_F * (dust_chance(o.own, 23) + float3(0, 0.33, 0.67)))), 2.2);
+    float4 colour = dust_colour(l, o, n.share);
+    colour.rgb *= water_tints(g, far_away);
+    if (l.hot.x <= 0) colour.rgb *= water_day(g, n.at).left;
 
     DustSeen q;
-    q.look = ushort(l.what.y); q.own = ushort(l.what.y == PRINT || l.what.y == CARD ? l.what.z >> 8 : o.own >> 16);
+    const bool square_ = l.what.y == PRINT || l.what.y == CARD;
+    // For a shader: how old it is, and a chance for each one.
+    q.look = ushort(l.what.y | (l.what.z >> 16 ? o.own >> 21 << 5 : 0)); q.own = ushort(square_ ? (l.what.z >> 8 & 31) | uint(saturate(n.share) * 2047) << 5 : o.own >> 16);
     q.turn = half((dust_chance(o.own, 8) * 2 - 1) * M_PI_F + (dust_chance(o.own, 9) * 2 - 1) * l.air.w * n.age);
     q.wide = half(n.size * 0.5);
     // Its way through the picture, not more than it has flown since it was born.
@@ -472,14 +636,7 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
     float3 light = 0;
     float thick = 0;
     if (l.what.y == SPARK || l.what.y == EMBER) {
-        const float cool = l.what.y == SPARK ? n.share : n.share * n.share;
-        const float4 heat = l.hot.x > 0 ? dust_heat(mix(l.hot.x, l.hot.y, cool) * (1 - 0.08 * dust_chance(o.own, 10))) : float4(1);
-        // Something that turns and burns unevenly.
-        const float beat = n.age * (5 + 9 * dust_chance(o.own, 11)) + dust_chance(o.own, 12) * 40;
-        const float flicker = 1 - l.hot.w * (0.5 + 0.5 * sin(beat) * sin(beat * 0.61 + 1.3));
-        const float uneven = exp2((dust_chance(o.own, 13) + dust_chance(o.own, 14) + dust_chance(o.own, 15) - 1.5) * l.more[0].x);
-        light = heat.rgb * heat.w * l.hot.z * there * flicker * uneven * colour.rgb;
-        light *= (1 - gone) * fog.a;
+        light = dust_glow(l, o, n, there, colour.rgb) * (1 - gone) * fog.a;
         if (l.ground.w > 0) q.look = LINK;
         // Steel with carbon in it bursts at the end: small bright rays to all sides.
         const float left = (1 - n.share) * o.life / 60;
@@ -488,10 +645,15 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
             q.look = STAR; q.at = n.at; q.along = 0;
             q.wide = half(l.more[0].z * (0.4 + 0.6 * dust_chance(o.own, 17)) * (0.35 + 0.65 * u));
             q.turn = half(u);
+            const float uneven = exp2((dust_chance(o.own, 13) + dust_chance(o.own, 14) + dust_chance(o.own, 15) - 1.5) * l.more[0].x);
             light = dust_heat(2300).rgb * l.hot.z * 0.55 * uneven * (1 - u * u) * colour.rgb * (1 - gone) * fog.a;
         }
-    } else if (l.what.y == ARC || l.what.y == GLOW) {
+    } else if (l.what.y == ARC || l.what.y == GLOW || l.what.y == TONGUE) {
         q.at = n.at; q.along = 0;
+        if (l.what.y == TONGUE) {                            // it stands on its place and points along the y of that
+            const float3 half_way = normalize(float3(l.rows[0].y, l.rows[1].y, l.rows[2].y)) * n.size * (0.7 + 0.5 * dust_chance(o.own, 25));
+            q.at = n.at + half_way; q.along = packed_half3(half3(half_way));
+        }
         if (l.what.y == ARC) {                               // from where it is to its place
             const float3 end = (n.at - float3(l.rows[0].w, l.rows[1].w, l.rows[2].w)) * 0.5;
             q.at = n.at - end; q.along = packed_half3(half3(end));
@@ -520,19 +682,21 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
             const float side = dot(up, away) > 0 ? 1 : -1;
             const float3 n_ = up * side;
             thick = there;
-            float3 sum = 0;
+            float3 sum = 0, through = 0;
             for (uint k = 0; k < g.counts.x + g.counts.y; k++) {
                 const Lamp m = lamps[k];
                 float3 from = m.dir.xyz, c = m.color.rgb; float d = 0;
                 if (k < g.counts.x) { if (m.extra.y >= 0) c *= dust_sun(all, n.at); }
                 else { const float reach = lamp_reach(m, n.at, from, d); if (reach <= 0) continue; c *= reach * dust_lamp(all, m, from, d, n.at); }
                 const float w = dot(n_, from);               // light falls through a leaf, and paper shines
-                sum += c * (max(w, 0.0) + max(-w, 0.0) * (l.what.y == FOLIAGE ? 0.55 : 0.25)) / M_PI_F;
+                sum += c * (max(w, 0.0) + (l.what.y == FOLIAGE ? 0.0 : max(-w, 0.0) * 0.25)) / M_PI_F;
+                // Mostly straight on, so before a low sun it glows. It is never quite flat, so some comes through from every side.
+                if (l.what.y == FOLIAGE) through += c * smoothstep(0.2, -0.2, w) * (0.2 + 0.8 * max(-w, 0.0)) * (0.5 + 1.5 * pow(saturate(-dot(from, away)), 4.0)) / M_PI_F;
                 if (l.what.y == PAPER) sum += c * pow(max(dot(normalize(from + away), n_), 0.0), 60.0) * 2.5;
             }
             float3 room = sky_color(g, around.sample(clamp, float2(0.75, 32.5 / 33), level(0)).rgb) * (0.7 + 0.3 * n_.y);
             if (g.field.x > 0) { const Arriving here = probe_light(g, all.probes, n.at, n_, n_, n_, false); room = mix(room, here.soft.rgb, here.soft.a); }
-            light = (sum + room) * colour.rgb * thick;
+            light = ((sum + room) * colour.rgb + through * pow(max(colour.rgb, 0.0), 0.65)) * thick;
             light = mix(light, haze_color(g, -away) * thick, gone) * fog.a + fog.rgb * thick;
         } else if (l.what.y == PRINT) {                      // it sways a little. `hot`: it glows by itself, and how bright
             q.at = n.at; q.along = 0;
@@ -554,7 +718,8 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
                 q.at = n.at; q.along = packed_half3(half3(g.counts.x > 0 ? lamps[0].dir.xyz : normalize(float3(0.4, 0.8, 0.45))));
                 q.turn = half(n.age);
                 const float left = (1 - n.share) * o.life / 60;
-                if (left < 0.09) { q.look = CROWN; q.along = 0; q.turn = half(1 - left / 0.09); q.wide *= 1.5; thick *= 0.4; }
+                if (g.wet[0].w > 0) { if (n.at.y > g.wet[1].x) q.wide = 0; }        // air in water does not burst: it is gone when it gets to the surface
+                else if (left < 0.09) { q.look = CROWN; q.along = 0; q.turn = half(1 - left / 0.09); q.wide *= 1.5; thick *= 0.4; }
             }
             light = mix(light, haze_color(g, -away) * thick, gone) * fog.a + fog.rgb * thick;
         } else {
@@ -587,8 +752,9 @@ struct DustThin {
     float3 aside [[flat]];                                   // for a bubble: where the strongest light is, as the camera sees it
 };
 // Specks and streaks. None is narrower than a pixel or so: a finer one is drawn that wide and fainter, so that nothing twinkles that should not.
-vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustSeen *seen [[buffer(1)]]) {
-    const DustSeen s = seen[n];
+// `world` and `normal`: only of squares, for shaders of the project.
+static DustThin dust_thin(uint k, DustSeen s, constant Globals &g, thread float3 &world, thread float3 &normal) {
+    world = float3(s.at); normal = float3(0, 0, 1);
     const bool round_ = s.look == BUBBLE;
     const float3 along = round_ ? float3(0) : float3(half3(s.along));
     float4 a = g.clip * float4(float3(s.at) - along, 1), b = g.clip * float4(float3(s.at) + along, 1);
@@ -601,8 +767,9 @@ vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], const
         const float3 x0 = float3(g.view[0].x, g.view[1].x, g.view[2].x), y0 = float3(g.view[0].y, g.view[1].y, g.view[2].y);
         const float3 x = x0 * cos(o.turn) + y0 * sin(o.turn), y = y0 * cos(o.turn) - x0 * sin(o.turn);
         const float per = 0.5 * g.size.y / (g.unproject[1][1] * max(a.w, 0.02)), pixels = float(s.wide) * per, grows = max(1.0, 0.8 / max(pixels, 0.05));
-        o.at = g.clip * float4(float3(s.at) + (x * c.x + y * c.y) * float(s.wide) * grows, 1);
-        o.q = c; o.own = s.own; o.light = dust_unpack(s.light) / (grows * grows); o.thick = float(s.thick) / (grows * grows);
+        world = float3(s.at) + (x * c.x + y * c.y) * float(s.wide) * grows; normal = float3(g.view[0].z, g.view[1].z, g.view[2].z);
+        o.at = g.clip * float4(world, 1);
+        o.q = c; o.own = s.own & 31; o.light = dust_unpack(s.light) / (grows * grows); o.thick = float(s.thick) / (grows * grows);
         return o;
     }
     if (s.look == FOLIAGE || s.look == PAPER || s.look == CARD) {        // flat, and rolled around its length
@@ -611,9 +778,12 @@ vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], const
         const float3 up = up0 * cos(o.turn) - x0 * sin(o.turn), x = cross(e, up);
         const float2 c = float2(k & 2 ? 1 : -1, k & 1 ? 1 : -1);
         const float per = 0.5 * g.size.y / (g.unproject[1][1] * max(a.w, 0.02)), pixels = float(s.wide) * per, grows = max(1.0, 0.8 / max(pixels, 0.05));
-        o.at = g.clip * float4(float3(s.at) + (e * (c.y * len) + x * (c.x * float(s.wide))) * grows * 1.1, 1);
-        o.own = s.look == CARD ? float(s.own) : o.own;
-        o.q = c * 1.1; o.ends = pixels; o.light = dust_unpack(s.light) / (grows * grows); o.thick = float(s.thick) / (grows * grows);
+        // Right before a lens a leaf is out of focus: a soft edge, a few millimetres wide, and no veins. Paper stays sharp.
+        const float soft = s.look == FOLIAGE ? max(1.0, min(per * 0.007, 40.0)) : 1.0, wider = 1.1 + min(0.5 * soft / max(pixels, 0.8), 1.0) * step(1.5, soft);
+        world = float3(s.at) + (e * (c.y * len) + x * (c.x * float(s.wide))) * grows * wider; normal = up;
+        o.at = g.clip * float4(world, 1);
+        o.own = s.look == CARD ? float(s.own & 31) : o.own;
+        o.q = c * wider; o.ends = pixels / soft; o.light = dust_unpack(s.light) / (grows * grows); o.thick = float(s.thick) / (grows * grows);
         return o;
     }
     if (a.w < near && b.w < near) return o;
@@ -626,10 +796,10 @@ vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], const
     way = len > 1e-3 ? way / len : float2(0, 1);
     // An eye or a lens makes points that are near wider and fainter.
     const bool star = s.look == STAR;
-    const float least = 0.75 * max(g.share.x, 0.6), blur = s.look == MOTE ? min(per * 0.0012 , 14.0) : 0, real = max(wide, 1e-4);
+    const float least = 0.75 * max(g.share.x, 0.6), blur = s.look == MOTE ? (g.wet[0].w > 0 ? min(per * 0.004, 28.0) : min(per * 0.0012, 14.0)) : 0, real = max(wide, 1e-4);
     wide = sqrt(wide * wide + least * least + blur * blur);
     const bool crown = s.look == CROWN;
-    const float weaker = star || crown ? min(real * 0.3, 1.0) : s.look == ARC ? 1.0 : real * (len * 0.5 + real) / (wide * (len * 0.5 + wide));
+    const float weaker = star || crown ? min(real * 0.3, 1.0) : s.look == ARC || s.look == TONGUE ? 1.0 : real * (len * 0.5 + real) / (wide * (len * 0.5 + wide));
     const bool end = k & 1;
     const float side = k & 2 ? 1 : -1;
     const float4 c = end ? b : a;
@@ -650,7 +820,31 @@ vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], const
     return o;
 }
 
+vertex DustThin vs_dust_thin(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustSeen *seen [[buffer(1)]]) {
+    float3 world, normal;
+    DustSeen s = seen[n];
+    s.look &= 31;                                            // while a shader is still being compiled
+    return dust_thin(k, s, g, world, normal);
+}
+
 struct DustOut { float4 light [[color(0)]]; };
+// Most of the small ones are plain specks and streaks, often tens of thousands. These have a way of their own that knows nothing else, see fs_dust_plain.
+static bool dust_plain(uint look) { return look <= MOTE || look == DROP || look == LINK; }
+vertex DustThin vs_dust_rest(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustSeen *seen [[buffer(1)]]) {
+    if (dust_plain(seen[n].look & 31)) { DustThin o = {}; o.at = float4(2, 2, 2, 1); return o; }
+    float3 world, normal;
+    return dust_thin(k, seen[n], g, world, normal);
+}
+struct DustPlain { float4 at [[position]]; float2 q; half3 light [[flat]]; half3 thick [[flat]]; };         // thick: how much it hides; how long, below 0 for a piece of a trail; how much fainter its tail is
+vertex DustPlain vs_dust_plain(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustSeen *seen [[buffer(1)]]) {
+    const uint look = seen[n].look & 31;
+    if (!dust_plain(look)) return { float4(2, 2, 2, 1), 0, 0, 0 };
+    DustSeen s = seen[n];
+    s.look = look;
+    float3 world, normal;
+    const DustThin o = dust_thin(k, s, g, world, normal);
+    return { o.at, o.q, half3(o.light), half3(half(o.thick), half(look == LINK ? -max(o.ends, 1e-3) : o.ends), look == SPARK ? half(saturate(o.ends * 0.5)) : 0.0h) };
+}
 // Lays light over the picture, which holds light / (1 + the brightest of the three). `thick`: how much of what is behind is lost. The fourth number is 1 for
 // everything else and says to fs_settle how much the past counts there: where they fly the picture before was another one.
 static DustOut dust_over(float4 was, float3 light, float thick) {
@@ -678,7 +872,8 @@ fragment DustOut fs_dust_thin(DustThin i [[stage_in]], float4 was [[color(0)]], 
                                texture2d_array<float> prints [[texture(1)]], sampler smooth [[sampler(1)]]) {
     float much = 0;
     if (i.look == PRINT || i.look == CARD) {                 // a picture of the project
-        const float4 c = prints.sample(smooth, i.q * float2(0.5, -0.5) + 0.5, uint(i.own + 0.5));
+        // Without one it waits for a shader of the project: a soft disc until that is compiled.
+        const float4 c = i.own > 30.5 ? float4(1, 1, 1, smoothstep(1.0, 0.6, length(i.q))) : prints.sample(smooth, i.q * float2(0.5, -0.5) + 0.5, uint(i.own + 0.5));
         much = any(abs(i.q) > 1) ? 0 : c.a;
         i.light *= c.rgb;
     } else if (i.look == STAR) {
@@ -705,9 +900,9 @@ fragment DustOut fs_dust_thin(DustThin i [[stage_in]], float4 was [[color(0)]], 
         const float d = (length(ring) - (0.15 + u)) / max(thin * 1.6 / mix(flat_, 1.0, abs(ring.x) / max(length(ring), 1e-3)), 0.08);
         much = (much + 0.45 * exp(-d * d)) * (1 - u) * 0.9;
     } else if (i.look == FOLIAGE) {
-        const float y = i.q.y, half_ = pow(max(1 - y * y, 0.0), 0.75) * (0.92 - 0.25 * y), x = abs(i.q.x), aa = 1 / max(i.ends, 0.8);
-        const float stem = saturate((0.05 - x) / aa + 0.5) * step(y, -0.8);
-        much = max(saturate((half_ - x) / aa + 0.5) * step(abs(y), 1.0), stem);
+        const float y = i.q.y, half_ = pow(max(1 - y * y, 0.0), 0.75) * (0.92 - 0.25 * y) - max(abs(y) - 1, 0.0) * 1.2, x = abs(i.q.x), aa = 1 / max(i.ends, 0.8);
+        const float stem = saturate((0.05 - x) / aa + 0.5) * step(y, -0.8) * step(-1.1, y);
+        much = max(saturate((half_ - x) / aa + 0.5), stem);
         const float vein = exp(-x * x * 900) + 0.5 * exp(-pow((fract(y * 3.2 - x * 1.9) - 0.5) * 7, 2.0)) * step(0.04, x);
         i.light *= (1 - 0.3 * vein * saturate(i.ends * 0.12)) * (0.85 + 0.3 * dust_chance(uint(i.own * 65536), 40));
     } else if (i.look == PAPER) {
@@ -741,6 +936,34 @@ fragment DustOut fs_dust_thin(DustThin i [[stage_in]], float4 was [[color(0)]], 
         }
         much = much * saturate((1 - abs(i.q.x) / EDGE) * 2.2) * smoothstep(1.0, 0.9, abs(s)) + halo;
         i.light = mix(i.light, float3(max3(i.light)), saturate(exp(-d * d * 2600) * 0.8));
+    } else if (i.look == TONGUE) {
+        // Gas that burns before a gun, for a few pictures: torn tongues out of one foot. From the side they lie one beside the other, from behind they make a star.
+        const uint own = uint(i.own * 65536);
+        const float2 foot = float2(0, -i.ends);
+        for (uint k = 0; k < 9; k++) {
+            const float a = (float(k) + dust_chance(own, k)) * M_PI_F * 0.25, far_ = dust_chance(own, k + 9), to = k == 8 ? 0.12 : 0.35 + 0.65 * far_;
+            const float2 way = float2(cos(a), sin(a)) * to + float2(0, 2 * i.ends * (k == 8 ? 1.0 : 0.2 + 0.55 * dust_chance(own, k + 18)));
+            const float long_ = max(length(way), 1e-3), h = saturate(dot(i.q - foot, way) / (long_ * long_));
+            float2 off = i.q - foot - way * h;
+            off += float2(-way.y, way.x) / long_ * 0.05 * h * sin(h * 9 + far_ * 40) * min(long_, 1.5);        // none of them is straight
+            const float wide = (k == 8 ? 0.36 : 0.23) * pow(h + 0.05, 0.4) * (1.03 - h);
+            much += exp(-dot(off, off) / (wide * wide)) * (1.3 - h) * (k == 8 ? 1.0 : 0.65);
+        }
+        much *= saturate((EDGE - abs(i.q.x)) * 3) * saturate((EDGE + i.ends - abs(i.q.y)) * 3);
+        i.light *= mix(float3(1, 0.34, 0.07), float3(1, 0.86, 0.62), smoothstep(0.1, 1.1, much));        // white where it is thick, orange where it tears
+    } else if (i.look == BUBBLE && g.wet[0].w > 0) {
+        // Air in water. It rises flat and wobbles. Light that comes in farther out than three quarters of its radius is thrown back whole, so there it is a mirror, and its middle is clear.
+        const float own = float(i.own) * 40, beat = i.turn * (9 + 4 * fract(own)) + own;
+        float2 q = i.q * float2(1 - 0.10 * sin(beat), 1.28 + 0.14 * sin(beat));
+        q.y += 0.10 * sin(q.x * 3.2 + beat * 0.7); q.x += 0.08 * sin(q.y * 3.0 - beat * 1.3);
+        const float r = length(q), aa = max(fwidth(r), 1e-3), inside_ = saturate((1 - r) / aa + 0.5);
+        if (inside_ <= 0 || near.read(uint2(i.at.xy)) < i.at.z) discard_fragment();
+        const float3 n = float3(q, sqrt(max(1 - r * r, 0.0))), m = 2 * n.z * n - float3(0, 0, 1);
+        const float high = m.y * sqrt(max(1 - i.ends * i.ends, 0.0)) + m.z * i.ends, mirror = 0.04 + 0.96 * smoothstep(0.66, 0.80, r) * (1 - 0.35 * smoothstep(0.93, 1.0, r));
+        // It mirrors the bright surface above it, and the dark water everywhere else. Of the sky one sees only a round window there.
+        const float sky = 0.10 + 0.30 * smoothstep(-0.4, 0.6, high) + 1.7 * smoothstep(0.50, 0.78, high);
+        const float flash = pow(max(dot(m, i.aside), 0.0), 60.0) * 7 + pow(max(dot(float3(-m.xy, m.z), i.aside), 0.0), 24.0) * 0.5;
+        return dust_over(was, i.light * (mirror * sky * 1.6 + flash) * inside_, saturate(i.thick * mirror * 0.75) * inside_);
     } else if (i.look == BUBBLE) {
         const float r2 = dot(i.q, i.q);
         if (r2 > 1.0) discard_fragment();
@@ -771,6 +994,20 @@ fragment DustOut fs_dust_thin(DustThin i [[stage_in]], float4 was [[color(0)]], 
     return dust_over(was, i.light * much, saturate(i.thick * much));
 }
 
+fragment DustOut fs_dust_plain(DustPlain i [[stage_in]], float4 was [[color(0)]], depth2d<float> near [[texture(0)]]) {
+    const float ends = i.thick.y;
+    float much;
+    if (ends < 0) much = exp(-1.8 * i.q.x * i.q.x) * (smoothstep(-0.9, 0.9, i.q.y - ends) - smoothstep(-0.9, 0.9, i.q.y + ends));        // where two pieces meet, both halves together are as bright as either
+    else {
+        const float past = max(abs(i.q.y) - ends, 0.0);
+        much = (exp(-1.8 * (i.q.x * i.q.x + past * past)) - 0.00998) * 1.01;        // reaches 0 at the edge
+        const float u = saturate((i.q.y / (ends + 0.7)) * 0.5 + 0.5);               // the head is where it is now, the tail where it was
+        much *= mix(1.0, u * u * 1.9, float(i.thick.z));
+    }
+    if (much <= 0.002 || near.read(uint2(i.at.xy)) < i.at.z) discard_fragment();
+    return dust_over(was, float3(i.light) * much, saturate(float(i.thick.x) * much));
+}
+
 // ---------------------------------------------------------------- smoke and fire
 // Both are pictures of a small fluid simulation, see dust_bake: a puff that swells and tears, seen from its birth to its end, and a flame that burns on and on. For the
 // puffs that simulation also worked out how much light gets through from each of six sides, so any light can fall on them, and for both where each bit goes until the
@@ -793,7 +1030,7 @@ constant float PUFF_FRAMES = 36, FLAME_FRAMES = 64;
 
 kernel void dust_puff(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], constant Globals &g [[buffer(0)]], constant DustAll &a [[buffer(1)]],
                       device const DustLayer *layers [[buffer(2)]], device const uint2 *chunks [[buffer(3)]], device const DustSpeck *specks [[buffer(4)]], device const uint4 *tally [[buffer(5)]],
-                      device const uint *sums [[buffer(6)]], device DustPuff *puffs [[buffer(7)]]) {
+                      device const uint *sums [[buffer(6)]], device DustPuff *puffs [[buffer(7)]], device atomic_uint *args [[buffer(8)]]) {
     if (at >= a.borders[SOLID]) return;
     const uint4 t = tally[at];
     const uint half_ = k >> 5, bit = k & 31;
@@ -804,7 +1041,7 @@ kernel void dust_puff(uint at [[threadgroup_position_in_grid]], uint k [[thread_
     const DustSpeck s = specks[l.what.w + chunks[at].y + k];
     const DustNow n = dust_now(l, o, s);
     const float there = dust_there(l, n.share), wide = n.size * 0.5;
-    const float3 to = g.eye.xyz - n.at * g.eye.w, front = normalize(to), r0 = float3(g.view[0].x, g.view[1].x, g.view[2].x), u0 = float3(g.view[0].y, g.view[1].y, g.view[2].y);
+    const float3 to = g.eye.xyz - n.at * g.eye.w, front = normalize(to), r0 = float3(g.view[0].x, g.view[1].x, g.view[2].x);
     DustPuff q;
     q.own = ushort(o.own >> 16);
     float3 right, up;
@@ -812,17 +1049,25 @@ kernel void dust_puff(uint at [[threadgroup_position_in_grid]], uint k [[thread_
         // It stands upright and turns to the camera; from above one looks into it.
         const float3 lean = l.wind.xyz * 0.22 - l.way.xyz * 0.16;
         up = normalize(float3(0, 1, 0) + lean / max(1.0, length(lean)));
+        const float3 out = l.start.x == 7 ? float3(s.way) : float3(0);
+        if (out.y < 0) {
+            // Below something it runs along until it is free: upright it would be inside.
+            const float3 rises = float3(0, 1, 0) - out * out.y;
+            up = normalize(mix(up, length(rises) > 0.1 ? normalize(rises) : normalize(cross(out, dust_ball(o.own, 31))), saturate(-out.y * 3) * 0.95));
+        }
         up = normalize(up - front * dot(up, front) * 0.75);
         right = normalize(cross(up, front));
         const float size = mix(0.55, 1.0, smoothstep(0.0, 1.0, there));
         q.wide = wide * mix(0.8, 1.0, size); q.high = wide * 2 * size * (0.8 + 0.4 * dust_chance(o.own, 21));
         q.at = n.at + up * q.high * 0.9;
+        // On the surface of something round, half of it would be inside.
+        if (l.start.x == 7) q.at += front * q.wide * 0.5 + out * q.wide * 0.35;
         if (dust_chance(o.own, 20) < 0.5) right = -right;
         // Small flames are quicker.
         const float pace = 24 * clamp(sqrt(0.55 / max(wide * 2, 0.02)), 0.75, 1.8);
         q.frame = fmod(dust_chance(o.own, 19) * FLAME_FRAMES + n.age * pace, FLAME_FRAMES);
         q.thick = half(smoothstep(0.0, 1.0, there));
-        q.sheet = 0;
+        q.sheet = l.start.x == 7 ? 1 : 0;                    // 1: licks out of a surface
     } else {
         const float turn = dust_chance(o.own, 8) * 2 * M_PI_F + (dust_chance(o.own, 9) * 2 - 1) * l.air.w * n.age, c = cos(turn), i = sin(turn);
         const float3 r = normalize(r0 - front * dot(r0, front)), u = cross(front, r);
@@ -847,6 +1092,15 @@ kernel void dust_puff(uint at [[threadgroup_position_in_grid]], uint k [[thread_
     for (int j = 0; j < 6; j++) q.light[j] = 0;
     q.sun = 0; q.shade = 0; q.to_sun = 0; q.fog = 0; q.left = 1;
     puffs[slot] = q;
+    if (l.what.y != PUFF) return;
+    float2 lo = 1, hi = -1;
+    for (int j = 0; j < 4; j++) {
+        const float4 c = g.clip * float4(q.at + right * (j & 1 ? wide : -wide) + up * (j & 2 ? wide : -wide), 1);
+        if (c.w < 0.05) { lo = -1; hi = 1; break; }          // around the camera
+        lo = min(lo, c.xy / c.w); hi = max(hi, c.xy / c.w);
+    }
+    const float2 seen = max(min(hi, 1.0) - max(lo, -1.0), 0.0) * 0.5;
+    atomic_fetch_add_explicit(args + CLASSES * 4, uint(seen.x * seen.y * 1024), memory_order_relaxed);
 }
 
 // Light that gets through so much smoke. What has been thrown about many times reaches deeper.
@@ -869,7 +1123,7 @@ kernel void dust_shade(uint i [[thread_position_in_grid]], constant Globals &g [
 
     uint before = 0;
     float4 sunny = 0;                                        // at its four corners
-    float above = 0, seen = 0;
+    float above = 0, under = 0, seen = 0;                    // smoke over it, below it, and in front of a flame
     const float3 across = float3(q.right) * q.wide * 0.55, along = float3(q.up) * q.wide * 0.55;
     const float4 cs = dot(across, sun_at) * float4(-1, 1, -1, 1) + dot(along, sun_at) * float4(-1, -1, 1, 1);
     for (uint j = 0; j < thick; j++) {
@@ -883,7 +1137,8 @@ kernel void dust_shade(uint i [[thread_position_in_grid]], constant Globals &g [
         // From each corner: how far to it, and how far past it the sun's ray goes.
         const float4 dx = x - cs, dd = d2 + dot(across, across) + dot(along, along) - 2 * (dot(d, across) * float4(-1, 1, -1, 1) + dot(d, along) * float4(-1, -1, 1, 1));
         sunny += tau * exp(-max(dd - dx * dx, 0.0) * part) * saturate(0.5 + 0.5 * dx / r);
-        above += tau * exp(-(d2 - y * y) * part) * saturate(0.5 + 0.5 * y / r);
+        const float upright = tau * exp(-(d2 - y * y) * part), over = saturate(0.5 + 0.5 * y / r);
+        above += upright * over; under += upright * (1 - over);
     }
     if (flame) for (uint j = thick; j < all_n; j++) { const float far_ = dot(float3(puffs[j].at), ahead); before += far_ > deep || (far_ == deep && j < i); }
     order[(flame ? thick : 0) + before] = i;
@@ -925,7 +1180,9 @@ kernel void dust_shade(uint i [[thread_position_in_grid]], constant Globals &g [
             float d;
             const float reach = lamp_reach(l, p, from, d);
             if (reach <= 0) continue;
-            c = l.color.rgb * reach * dust_lamp(t, l, from, d, p) * mix(1.0, dust_ahead(dot(from, -front), 0.6), 0.5);
+            c = l.color.rgb * reach * dust_lamp(t, l, from, d, p) * mix(1.0, dust_ahead(dot(from, -front), 0.6), 0.8);
+            // Smoke over a fire takes its light from the smoke above that: below it glows, and further up it is dark.
+            c *= dust_arrives(0.6 * from.y * from.y * (from.y < 0 ? under : above));
             c *= d * d / (d * d + q.wide * q.wide);   // it is no point: a lamp in its middle does not burn a hole into it
         }
         for (int j = 0; j < 6; j++) { const float w = max(dot(from, sides[j]), 0.0); light[j] += c * w * w; }
@@ -934,7 +1191,7 @@ kernel void dust_shade(uint i [[thread_position_in_grid]], constant Globals &g [
 }
 
 struct DustSheet { float4 at [[position]]; float2 uv; float deep [[flat]]; uint n [[flat]]; };
-vertex DustSheet vs_dust_sheet(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustPuff *puffs [[buffer(1)]], device const uint *order [[buffer(2)]]) {
+static DustSheet dust_sheet(uint k, uint n, constant Globals &g, device const DustPuff *puffs, device const uint *order) {
     DustSheet o;
     o.n = order[n];
     device const DustPuff &q = puffs[o.n];
@@ -946,18 +1203,38 @@ vertex DustSheet vs_dust_sheet(uint k [[vertex_id]], uint n [[instance_id]], con
     return o;
 }
 
+vertex DustSheet vs_dust_sheet(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustPuff *puffs [[buffer(1)]], device const uint *order [[buffer(2)]]) { return dust_sheet(k, n, g, puffs, order); }
+
+// How large smoke is drawn: half the size each way, and smaller when a lot of it fills the picture, as around a camera that stands in it. Then each puff is so large that
+// nothing more is in it anyway. `filled`: how often all puffs together would cover the picture, in 1024ths, see dust_puff.
+constant float DUST_FILL = 1.3e6;
+static float dust_half(constant Globals &g, uint filled) { return clamp(sqrt(DUST_FILL / max(float(filled) / 1024 * g.size.x * g.size.y, 1.0)), 0.1, 0.5); }
+struct DustSmoke { float4 at [[position]]; float2 uv; float deep [[flat]]; uint n [[flat]]; float half_ [[flat]]; };
+struct DustSmokeOut { float4 at [[position]]; float2 uv; float deep [[flat]]; uint n [[flat]]; float half_ [[flat]]; float rim [[clip_distance]] [2]; };
+vertex DustSmokeOut vs_dust_smoke(uint k [[vertex_id]], uint n [[instance_id]], constant Globals &g [[buffer(0)]], device const DustPuff *puffs [[buffer(1)]], device const uint *order [[buffer(2)]], device const uint *args [[buffer(3)]]) {
+    const DustSheet s = dust_sheet(k, n, g, puffs, order);
+    DustSmokeOut o;
+    o.uv = s.uv; o.deep = s.deep; o.n = s.n;
+    o.half_ = dust_half(g, args[CLASSES * 4]);
+    // Into the corner at the top left of its picture.
+    const float2 part = g.size.xy * o.half_ / float2((uint2(g.size.xy) + 1) / 2);
+    o.at = float4((s.at.x + s.at.w) * part.x - s.at.w, s.at.w - (s.at.w - s.at.y) * part.y, s.at.zw);
+    o.rim[0] = s.at.w - s.at.x; o.rim[1] = s.at.w + s.at.y;
+    return o;
+}
+
 constexpr sampler DUST_SHEETS(filter::linear, mip_filter::linear, address::clamp_to_edge, max_anisotropy(1));
 // Movement as pack.c wrote it: from -1/8 to 1/8 of a frame per picture, finer near none.
 static float2 dust_moved(float2 v) { v = v * 2 - 1; v = select(v, float2(0), abs(v) < 0.02); return sign(v) * v * v * 0.125; }
 // Where in the whole sheet a place of one frame is.
 static float2 dust_cell(uint f, float2 uv, uint across, float2 frames, float2 rim) { return (float2(f % across, f / across) + clamp(uv, rim, 1 - rim)) / frames; }
-// Smoke, drawn at half the size each way: what it sends on, and how much of what is behind is lost.
-fragment float4 fs_dust_thick(DustSheet i [[stage_in]], constant Globals &g [[buffer(0)]], device const DustPuff *puffs [[buffer(1)]], depth2d<float> near [[texture(0)]], texture2d_array<float> sheets [[texture(1)]]) {
+// Smoke: what it sends on, and how much of what is behind is lost.
+fragment float4 fs_dust_thick(DustSmoke i [[stage_in]], constant Globals &g [[buffer(0)]], device const DustPuff *puffs [[buffer(1)]], depth2d<float> near [[texture(0)]], texture2d_array<float> sheets [[texture(1)]]) {
     const DustPuff q = puffs[i.n];
     // As a ball: only the part of it between the camera and what stands there counts.
     const float2 r = i.uv * 2 - 1;
     const float r2 = dot(r, r), half_ = q.wide * 0.8 * sqrt(max(1 - r2 * 0.8, 0.08));
-    const float wall = dust_deep(g, near.read(uint2(i.at.xy) * 2));
+    const float wall = dust_deep(g, near.read(min(uint2(floor(i.at.xy) / i.half_), uint2(g.size.xy) - 1)));
     const float part = (min(wall, i.deep + half_) - max(0.05, i.deep - half_)) / (2 * half_);
     if (part <= 0) discard_fragment();
     const uint f = uint(q.frame), next = min(f + 1, uint(PUFF_FRAMES) - 1), sheet = (uint(q.sheet) - 1) * 2;
@@ -990,18 +1267,64 @@ fragment float4 fs_dust_thick(DustSheet i [[stage_in]], constant Globals &g [[bu
     return float4(c * covers, covers);
 }
 
+// The light of dust_shine on what stands there, at half the size: all of them for each pixel, as they are few.
+fragment float4 fs_dust_shine(DustTile i [[stage_in]], constant Globals &g [[buffer(0)]], device const DustShine *all [[buffer(1)]], depth2d<float> near [[texture(0)]], texture2d<float> ways [[texture(1)]]) {
+    const uint2 at = min(uint2(i.at.xy) * 2, uint2(g.size.xy) - 1);
+    const float z = near.read(at);
+    if (z >= 1) return 0;
+    const float3 p = world_at(g, seen_from(g, int2(at), z)), n = unfold(ways.read(at).xy);
+    float3 sum = 0;
+    for (uint2 left = i.bits; any(left != 0);) {
+        const uint j = left.x ? 0 : 1;
+        const DustShine s = all[j * 32 + ctz(left[j])];
+        left[j] &= left[j] - 1;
+        const float3 to = s.at.xyz - p;
+        const float d2 = dot(to, to), far = d2 / max(s.light.w * s.light.w, 1e-4);
+        if (far >= 1) continue;
+        // Not from one point: some of them are to the side of what looks past their middle.
+        const float wide = sqrt(s.at.w) * 0.6, c = max((dot(n, to) + wide * 0.5) / (sqrt(d2) + wide), 0.0);
+        const float ends = 1 - far * far;
+        sum += s.light.rgb * (c * ends * ends / (d2 + s.at.w + 0.004));
+    }
+    return float4(sum, 1);
+}
+
 vertex Full vs_dust_whole(uint k [[vertex_id]]) { const float2 p = float2(k == 1 ? 3 : -1, k == 2 ? 3 : -1); return { float4(p, 1, 1), p }; }
-// Lays the smoke over the picture. At edges of things only those of the four nearest count that lie as deep.
-fragment DustOut fs_dust_lay(Full i [[stage_in]], float4 was [[color(0)]], constant Globals &g [[buffer(0)]], depth2d<float> near [[texture(0)]], texture2d<float> smoke [[texture(1)]]) {
+// Lays that light over the picture, in the colour of what it falls on.
+fragment DustOut fs_dust_shone(DustTile i [[stage_in]], float4 was [[color(0)]], constant Globals &g [[buffer(0)]], depth2d<float> near [[texture(0)]], texture2d<float> shone [[texture(1)]],
+                               texture2d<float> base [[texture(2)]], texture2d<uint> what [[texture(3)]]) {
     const uint2 p = uint2(i.at.xy);
-    const float2 where = (i.at.xy) * 0.5 - 0.25 - 0.25, low = floor(where), f = where - low;
-    const int2 last = (int2(g.size.xy) + 1) / 2 - 1;
+    const float z = near.read(p);
+    if (z >= 1) discard_fragment();
+    const float2 where = i.at.xy * 0.5 - 0.5, low = floor(where), f = where - low;
+    const int2 last = int2(ceil(g.size.xy * 0.5)) - 1;
+    const float own = dust_deep(g, z);
+    float3 sum = 0; float total = 0;
+    for (int k = 0; k < 4; k++) {
+        const int2 off = int2(k & 1, k >> 1), at = clamp(int2(low) + off, int2(0), last);
+        const float2 part = mix(1 - f, f, float2(off));
+        const float there = dust_deep(g, near.read(min(uint2(at) * 2, uint2(g.size.xy) - 1))), w = (part.x * part.y + 0.002) / (0.02 + abs(there - own) / min(there, own));
+        sum += shone.read(uint2(at)).rgb * w; total += w;
+    }
+    sum /= total;
+    if (max3(sum) < 1e-4) discard_fragment();
+    const float3 c = base.read(p).rgb;
+    const uint k = what.read(p).r >> 20 & 63;
+    return dust_over(was, sum * c * c * (k < 60 ? 1 - float(k) / 63 : 1) * (1 - fogged(g, own)), 0);
+}
+
+// Lays the smoke over the picture. At edges of things only those of the four nearest count that lie as deep.
+fragment DustOut fs_dust_lay(Full i [[stage_in]], float4 was [[color(0)]], constant Globals &g [[buffer(0)]], device const uint *args [[buffer(1)]], depth2d<float> near [[texture(0)]], texture2d<float> smoke [[texture(1)]]) {
+    const uint2 p = uint2(i.at.xy);
+    const float half_ = dust_half(g, args[CLASSES * 4]);
+    const float2 where = i.at.xy * half_ - 0.5, low = floor(where), f = where - low;
+    const int2 last = int2(ceil(g.size.xy * half_)) - 1;
     const float own = dust_deep(g, near.read(p));
     float4 sum = 0; float total = 0;
     for (int k = 0; k < 4; k++) {
         const int2 off = int2(k & 1, k >> 1), at = clamp(int2(low) + off, int2(0), last);
         const float2 part = mix(1 - f, f, float2(off));
-        const float there = dust_deep(g, near.read(uint2(at) * 2)), w = (part.x * part.y + 0.002) / (0.02 + abs(there - own) / min(there, own));
+        const float there = dust_deep(g, near.read(min(uint2(float2(at) / half_), uint2(g.size.xy) - 1))), w = (part.x * part.y + 0.002) / (0.02 + abs(there - own) / min(there, own));
         sum += smoke.read(uint2(at)) * w; total += w;
     }
     sum /= total;
@@ -1029,7 +1352,12 @@ fragment DustOut fs_dust_flame(DustSheet i [[stage_in]], float4 was [[color(0)]]
     // A young or dying one is not paler but smaller: only its hottest parts are left.
     const float there = float(q.thick), hot = v.g * 3;
     float e = v.r * v.r * 3;
-    const float rim = smoothstep(0.72, 1.0, up) + smoothstep(0.7, 1.0, abs(i.uv.x * 2 - 1)) * 0.6;       // nor does it end where its picture does
+    float rim = smoothstep(0.72, 1.0, up) + smoothstep(0.7, 1.0, abs(i.uv.x * 2 - 1)) * 0.6;       // nor does it end where its picture does
+    if (q.sheet == 1) {
+        // A camp fire has wood before its feet. One on cloth or on somebody begins narrow, or it stands there like a sticker.
+        const float room = mix(0.12, 1.0, smoothstep(0.0, 0.42, up));
+        rim += smoothstep(room * 0.45, room * 1.25, abs(i.uv.x * 2 - 1 + 0.25 * sin(own * 50) * (1 - up))) * smoothstep(0.55, 0.2, up);
+    }
     e = max(e - min(1 - there + rim, 1.0) * 1.1 * (0.35 + e * 0.6), 0.0) * part * smoothstep(0.0, 0.07, up - 0.12 * (i.uv.x * 2 - 1) * (i.uv.x * 2 - 1));       // round below, as if it came out of something
     if (e < 0.0015) discard_fragment();
     const float3 c = float3(1, clamp(0.13 + 0.30 * (hot - 0.6), 0.05, 0.62), clamp(0.13 * (hot - 1.1), 0.004, 0.25));

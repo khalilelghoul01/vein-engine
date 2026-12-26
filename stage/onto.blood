@@ -47,6 +47,8 @@ pub struct Painting {
     pub also: Vec<str> = []
     /// Also what this camera sees, as `flat_picture(THROUGH)`, whether it draws onto something or not: for the small picture in the editor.
     pub through: Option<Through> = .None
+    /// Particles that the game began, see play/dust.blood. Those of the scene itself are in every picture already.
+    pub begun: Vec<render.Dust> = []
 }
 
 /// An entity with a Camera, and the size of its picture.
@@ -107,13 +109,13 @@ pub fn Models.paint(mut m: Models, s: Scene, v: View, places: Vec<math.Mat4>, go
         }
         for k in 0..needs.len() {
             if turn != Option.Some(k) && (p.still || needs[k].often > 0.0) { continue }
-            let _ = m.draw_onto(s, needs[k], places, all, true, now, mut r)?
+            let _ = m.draw_onto(s, needs[k], places, all, p.begun, true, now, mut r)?
         }
         if p.still { settled = needs.all { n => if m.canvases.get_view(n.name) is .Some(c) { c.settled && (!n.flat || c.stamp == c.begun) } else { false } } }
     } else {
         // Twice, so that a screen that sees a screen, or itself, does not see it dark.
         let deep = needs.len() > 0 && s.things.any { t => if t.parts.mesh is .Some(k) { k.visible && canvas_name(k.picture, t.id) is .Some } else { false } }
-        for _n in 0..if deep { 2 } else { 1u64 } { for n in needs { let _ = m.draw_onto(s, n, places, all, false, 0.0, mut r)? } }
+        for _n in 0..if deep { 2 } else { 1u64 } { for n in needs { let _ = m.draw_onto(s, n, places, all, p.begun, false, 0.0, mut r)? } }
     }
     m.tidy(needs, mut r)
     settled
@@ -138,8 +140,9 @@ fn Models.screen(m: Models, i: render.Item, name: str) -> render.Item {
     out
 }
 
-priv fn Models.draw_onto(mut m: Models, s: Scene, n: Need, places: Vec<math.Mat4>, gone: Vec<bool>, live: bool, now: f64, mut r: render.Renderer) -> render.Painted needs { render.Native } fails { render.Error } {
+priv fn Models.draw_onto(mut m: Models, s: Scene, n: Need, places: Vec<math.Mat4>, gone: Vec<bool>, begun: Vec<render.Dust>, live: bool, now: f64, mut r: render.Renderer) -> render.Painted needs { render.Native } fails { render.Error } {
     let shown = build_at(s, m, n.view, places, gone, Marks {})
+    for d in begun { put_dust(d, mut shown.frame) }
     let done = r.onto(n.name, shown.frame, n.view.w.to_u32(), n.view.h.to_u32(), render.Onto { live, mirrored: n.mirrored, flat: n.flat })?
     let c = m.canvases.get_cloned(n.name) ?? Canvas {}
     c.picture = done.picture
@@ -258,7 +261,8 @@ pub fn Scene.camera_onto(s: Scene, word: str, places: Vec<math.Mat4>, gone: Vec<
         let h = if c.tall > 0.0 { std.num.clamp(c.tall, 16.0, LARGEST).round() } else { w }
         let place = places[i]
         if s.things[i].parts.follow is .None { if middle is .Some(q) { place = over(place, q, turns) } }
-        return .Some((i, camera_view(place, c, w, h), c.often))
+        let glass = s.things[i].parts.lens.clone()
+        return .Some((i, camera_through(place, c, glass, w, h, s.focus_of(glass, places)), c.often))
     }
     .None
 }

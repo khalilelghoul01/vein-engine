@@ -12,6 +12,8 @@ static const char OWN_BEFORE[] = {
     ,
 #embed "sky.metal"
     ,
+#embed "wet.metal"
+    ,
 #embed "trace.metal"
     ,
 #embed "soft.metal"
@@ -36,11 +38,30 @@ static const char OWN_WORDS[] = {
 static const char OWN_BEHIND[] = {
 #embed "custom.metal"
     , 0 };
+static const char OWN_DUST[] = {                             /* for particles, see dust.c */
+#embed "common.metal"
+    ,
+#embed "sky.metal"
+    ,
+#embed "wet.metal"
+    ,
+#embed "trace.metal"
+    ,
+#embed "soft.metal"
+    ,
+#embed "air.metal"
+    ,
+#embed "dust.metal"
+    , 0 };
+static const char OWN_SPECKS[] = {
+#embed "custom_dust.metal"
+    , 0 };
 
 enum { BENDS = 1, MOVES_ON = 2, SEEN_THROUGH = 4, HOLES = 8, BEHIND = 16, INSIDE = 32 };  /* what a file does, as in custom.blood: moves corners, uses the time, is see-through, has holes, looks at what is behind, lets light into it */
-enum { AS_THING, AS_THROUGH, AS_MARK, AS_TAG, AS_SUN, AS_LAMP, AS_MOVE, AS_ALL };
+enum { AS_THING, AS_THROUGH, AS_MARK, AS_TAG, AS_SUN, AS_LAMP, AS_MOVE, AS_DUST, AS_ALL };
 enum { AS_MEAN = AS_ALL * KINDS, MEAN_THREADS = 64 };         /* the last job: what it is like on the whole */
 enum { WAITS, READY, WRONG };
+enum { TRIES = 3 };
 enum { OWN_NUMBERS = 32 * 4 };                               /* of one look, the first four for the time */
 
 typedef struct {
@@ -85,19 +106,22 @@ static uint32_t custom_of(Gpu *g, uint32_t material) {
 static char *custom_source(const OwnShader *s, uint32_t as, uint32_t kind) {
     const bool detail = kind & DETAIL && !(kind & MANY), many = kind & MANY;
     char *all = NULL;
+    if (as == AS_DUST) { SDL_asprintf(&all, "%s%s%s%s", OWN_DUST, OWN_WORDS, s->code, OWN_SPECKS); return all; }
     SDL_asprintf(&all, "%s%s%s%s%s%s%s%s%s%s%s%s%s%s%s", as == AS_ALL ? "#define OWN_MEAN\n" : "", as == AS_THING && s->flags & INSIDE ? "#define OWN_INSIDE\n" : "", as == AS_MOVE ? "#define OWN_MOVES\n" : "", as == AS_THROUGH ? "#define OWN_THROUGH\n" : "#define SURFACE_ONLY\n", as == AS_THROUGH && s->flags & BEHIND ? "#define OWN_BEHIND\n" : "", s->flags & BENDS ? "#define OWN_BENDS\n" : "", s->flags & HOLES ? "#define OWN_HOLES\n" : "",
         detail ? "#define OWN_DETAIL\n" : "", many ? "#define OWN_MANY\n" : "", OWN_BEFORE, detail || many ? OWN_DETAILED : "", many ? OWN_SWARMS : "", OWN_WORDS, s->code, OWN_BEHIND);
     return all;
 }
 
-static SDL_GPUGraphicsPipeline *custom_make(Gpu *g, const OwnShader *s, uint32_t slot, char **wrong) {
+/* `text`: it is the text that is wrong, so another try would say the same. */
+static SDL_GPUGraphicsPipeline *custom_make(Gpu *g, const OwnShader *s, uint32_t slot, char **wrong, bool *text) {
     const uint32_t as = slot / KINDS, k = slot % KINDS;
     const bool many = k & MANY, detail = !many && k & DETAIL, cut = k & CUT, holes = s->flags & HOLES;
     const SDL_GPUCompareOp LESS = SDL_GPU_COMPAREOP_LESS, SAME = SDL_GPU_COMPAREOP_LESS_OR_EQUAL;
     char *code = custom_source(s, as, k);
     if (!code) return NULL;
     char *said = custom_wrong(code);
-    if (said) { *wrong = SDL_strdup(said); free(said); SDL_free(code); return NULL; }
+    if (said) { *wrong = SDL_strdup(said); *text = true; free(said); SDL_free(code); return NULL; }
+    if (as == AS_DUST) { SDL_GPUGraphicsPipeline *made = dust_own(g->device, code); if (!made) *wrong = SDL_strdup(SDL_GetError()); SDL_free(code); return made; }
     Look l = { .code = code, .vs = "vs_own_thin", .vs_uniforms = 1, .vs_buffers = many ? MANY_SLOT + MANY_BUFFERS : detail ? DETAIL_SLOT + DETAIL_BUFFERS + 1 : 4, .mesh = !detail && !many,
         .cull = k & TWO_SIDED || s->flags & HOLES ? 0 : k & MIRRORED && !many ? 2 : 1, .compare = LESS, .depth_write = true };
     /* As the usual ones in `pipelines` and `many_pipelines`, with one more buffer. */
@@ -135,7 +159,13 @@ static void custom_mean_make(Gpu *g, OwnShader *s) {
 static void custom_do(Gpu *g, OwnShader *s, uint32_t slot) {
     char *wrong = NULL;
     if (slot == AS_MEAN) { if (SDL_GetAtomicInt(&s->state) == READY) custom_mean_make(g, s); SDL_AddAtomicInt(&g->custom->made, 1); return; }
-    SDL_GPUGraphicsPipeline *made = SDL_GetAtomicInt(&s->state) == WRONG ? NULL : custom_make(g, s, slot, &wrong);
+    SDL_GPUGraphicsPipeline *made = NULL;
+    bool text = false;
+    /* The compiler is another program: with the disk or the memory full it goes away for a moment, and nobody would ask for this one again. */
+    for (int k = 0; k < TRIES && !made && !text && SDL_GetAtomicInt(&s->state) != WRONG && !SDL_GetAtomicInt(&g->custom->end); k++) {
+        if (k) { SDL_free(wrong); wrong = NULL; SDL_Delay(300); }
+        made = custom_make(g, s, slot, &wrong, &text);
+    }
     if (made) SDL_SetAtomicPointer(&s->pipe[slot], made);
     if (SDL_GetAtomicInt(&s->state) == WAITS) {
         if (!made) { s->wrong = wrong ? wrong : SDL_strdup("it cannot be compiled"); wrong = NULL; }
@@ -173,6 +203,14 @@ static void custom_ask(Gpu *g, OwnShader *s, uint32_t slot) {
     if (ok) { c->jobs[c->jobs_n++] = (OwnJob){ s, slot }; SDL_AddAtomicInt(&s->jobs, 1); s->asked[slot] = true; }
     SDL_UnlockMutex(c->lock);
     if (ok) SDL_SignalSemaphore(c->work);
+}
+
+/* Until everything that was asked for so far is compiled. A window shows the usual surface meanwhile, a film would keep it for good. */
+static void custom_wait(Gpu *g) {
+    for (uint32_t k = 1; g->custom && k <= g->custom->shaders.count; k++) {
+        OwnShader **s = list_at(&g->custom->shaders, k);
+        while (*s && SDL_GetAtomicInt(&(*s)->jobs) > 0) SDL_Delay(1);
+    }
 }
 
 /* What the compiler has against a shader, without a window or anything drawn. Returns how long that is, 0 when it is fine. */
@@ -323,6 +361,29 @@ static SDL_GPUGraphicsPipeline *custom_pipeline(Gpu *g, uint32_t look, SDL_GPUGr
     while (SDL_GetAtomicInt(&s->jobs) > 0 && !(own = SDL_GetAtomicPointer(&s->pipe[slot]))) SDL_Delay(1);
     if (!own) own = SDL_GetAtomicPointer(&s->pipe[slot]);
     return own ? own : usual;
+}
+
+/* What draws particles with a look, and its numbers. NULL while there is nothing of its own. */
+static SDL_GPUGraphicsPipeline *custom_dust(void *gpu, uint32_t look, SDL_GPUBuffer **numbers) {
+    Gpu *g = gpu;
+    const Worn *w = worn_at(g, look);
+    OwnShader *s = w && w->sent ? own_shader(g, w->shader) : NULL;
+    if (!s) return NULL;
+    while (!g->o->live && SDL_GetAtomicInt(&s->state) == WAITS) SDL_Delay(1);
+    if (SDL_GetAtomicInt(&s->state) != READY) return NULL;
+    *numbers = w->buffer;
+    SDL_GPUGraphicsPipeline *own = SDL_GetAtomicPointer(&s->pipe[AS_DUST * KINDS]);
+    if (own) return own;
+    custom_ask(g, s, AS_DUST * KINDS);
+    while (!g->o->live && SDL_GetAtomicInt(&s->jobs) > 0 && !SDL_GetAtomicPointer(&s->pipe[AS_DUST * KINDS])) SDL_Delay(1);
+    return SDL_GetAtomicPointer(&s->pipe[AS_DUST * KINDS]);
+}
+/* As `custom_number`, for the looks of particles. */
+static uint64_t custom_dust_number(Gpu *g, uint64_t h) {
+    uint32_t looks[DUST_OWNS];
+    const uint32_t n = g->custom ? dust_looks(g->dust, looks) : 0;
+    for (uint32_t k = 0; k < n; k++) { const Worn *w = worn_at(g, looks[k]); if (w) h = mix(h, (uint32_t[2]){ w->version, (uint32_t)SDL_GetAtomicInt(&g->custom->made) }, 8); }
+    return h;
 }
 
 /* Binds the numbers of a look for the next draw, behind what the usual one reads. Swarms use every place: there they lie where the tags are, which swarms do not read. */
@@ -481,7 +542,7 @@ static bool custom_begin(Gpu *g, SDL_GPUCommandBuffer *c) {
     if (!transfer(g, &u->upload, &u->upload_size, (uint64_t)n * OWN_NUMBERS * 4, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return false;
     char *at = SDL_MapGPUTransferBuffer(g->device, u->upload, true);
     if (!at) return fail("transfer memory");
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+    SDL_GPUCopyPass *p = render_sends(c);
     uint32_t off = 0;
     for (uint32_t k = 1; k <= u->looks.count; k++) {
         Worn *w = worn_at(g, k);
@@ -494,7 +555,7 @@ static bool custom_begin(Gpu *g, SDL_GPUCommandBuffer *c) {
         off += OWN_NUMBERS * 4;
         w->sent = true;
     }
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     SDL_UnmapGPUTransferBuffer(g->device, u->upload);
     return true;
 }
@@ -521,7 +582,7 @@ static bool custom_moves(Frame *f, uint32_t first, uint32_t n, const Settle *k, 
             push(f, f->globals);
             SDL_PushGPUFragmentUniformData(f->c, 1, k, sizeof *k);
             bind_vertex_stores(f, r);
-            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ t->near[t->now], g->clamp }, 1);
+            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ in_front(g), g->clamp }, 1);
             SDL_BindGPUFragmentStorageBuffers(r, 0, &g->o->stores[MOVES].buffer, 1);
         }
         SDL_BindGPUGraphicsPipeline(r, own);

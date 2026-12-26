@@ -134,6 +134,8 @@ pub struct SavedThing {
     @std.Json(omit_empty: true) pub clock: Option<SavedClock> = .None
     /// Steps until its Blast goes off, or 0 when it only was in somebody's hands.
     @std.Json(omit_empty: true) pub burns: Option<u64> = .None
+    /// Who walks and drives in its City or Crowd.
+    @std.Json(omit_empty: true) pub town: Option<town.Kept> = .None
     /// The page its Sign is at.
     @std.Json(omit_empty: true) pub page: Option<u64> = .None
     @std.Json(omit_empty: true) pub parts: Vec<SavedPart> = []
@@ -220,6 +222,7 @@ pub struct Saved {
     @std.Json(omit_empty: true) pub seat: str = ""
     pub calm: u64 = 0
     pub aside: core.Vec3 = core.Vec3 {}
+    pub shoulder: f32 = 0.0
     pub wide: f32 = 0.0
     /// Vehicles on their roofs, for how many steps.
     @std.Json(omit_empty: true) pub over: Vec<SavedTouch> = []
@@ -309,7 +312,7 @@ pub fn Game.kept(g: Game) -> Saved {
         airborne: g.airborne, thrown: g.thrown, blown: put3(g.blown), leapt: g.leapt, top: g.top, yaw: g.look.yaw, pitch: g.look.pitch, boom: g.look.boom, lag: g.look.lag, rise: g.look.rise
         wished: std.num.min(g.wished, 1000), held: g.held, using: g.using, parried: g.parried, sprung: g.sprung, toss: g.toss, stride: g.stride, let_go: g.let_go, rung: g.rung, wet: g.wet, refused: g.refused
         back_at: put3(g.back.at), back_yaw: g.back.yaw, back_stood: g.back.stood, kept: g.memory.clone(), chance: "${g.chance.state}"
-        next: g.next.clone(), brought: g.brought.clone(), aside: put3(g.look.aside), wide: g.look.wide
+        next: g.next.clone(), brought: g.brought.clone(), aside: put3(g.look.aside), wide: g.look.wide, shoulder: g.look.over
     }
     for w in g.exits { if w.open || w.held || w.inside > 0 { out.ways.push(SavedTouch { who: g.id_of(w.of), by: if w.open { "open" } else { "" }, seen: w.inside, last: if w.held { 1 } else { 0 } }) } }
     if g.seat is .Some(k) { out.seat = g.id_of(g.wagons[k.wagon].of); out.calm = k.calm }
@@ -429,6 +432,7 @@ pub fn Game.kept(g: Game) -> Saved {
     for u in g.guns { if u.wait != 0.0 && !g.gone[u.of] { let n = out.about(mut where_, g, u.of); out.things[n].loads = .Some(u.wait) } }
     for t in g.ties { if g.gone[t.of] { continue }; if t.kept() is .Some(x) { let n = out.about(mut where_, g, t.of); out.things[n].tie = .Some(x) } }
     for b in g.bombs { if (b.held || b.due > 0) && !g.gone[b.of] { let n = out.about(mut where_, g, b.of); out.things[n].burns = .Some(if b.due > g.steps { b.due - g.steps } else if b.due > 0 { 1 } else { 0 }) } }
+    for q in g.quarters { if q.begun && !g.gone[q.of] { let n = out.about(mut where_, g, q.of); out.things[n].town = .Some(q.kept()) } }
     for c in g.clocks { if (c.on || c.done) && !g.gone[c.of] { let n = out.about(mut where_, g, c.of); out.things[n].clock = .Some(SavedClock { on: c.on, done: c.done, age: c.age }) } }
     for x in g.nests {
         if g.gone[x.of] && (x.found == 0 || x.of >= g.base) { continue }
@@ -478,7 +482,7 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
     n.blown = get3(k.blown)
     n.leapt = k.leapt
     n.top = sound_number(k.top)
-    n.look = Sight { feet: n.walker.feet, lag: sound_number(k.lag), yaw: sound_number(k.yaw), pitch: std.num.clamp(sound_number(k.pitch), -89.0, 89.0), boom: std.num.clamp(sound_number(k.boom), 0.0, 100.0), rise: std.num.clamp(sound_number(k.rise), -89.0, 89.0), aside: get3(k.aside), wide: std.num.clamp(sound_number(k.wide), -60.0, 60.0) }
+    n.look = Sight { feet: n.walker.feet, lag: sound_number(k.lag), yaw: sound_number(k.yaw), pitch: std.num.clamp(sound_number(k.pitch), -89.0, 89.0), boom: std.num.clamp(sound_number(k.boom), 0.0, 100.0), rise: std.num.clamp(sound_number(k.rise), -89.0, 89.0), aside: get3(k.aside), wide: std.num.clamp(sound_number(k.wide), -60.0, 60.0), over: std.num.clamp(sound_number(k.shoulder), -1.0, 1.0) }
     n.earlier = n.look
     n.wished = std.num.min(k.wished, 1000)
     n.held = k.held
@@ -568,6 +572,7 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
         }
         if guns.get_cloned(i) is .Some(a) { if t.loads is .Some(wait) { n.guns[a].wait = std.num.clamp(sound_number(wait), -1.0, 6_000_000.0) } }
         if t.burns is .Some(x) { if n.bombs.find_index({ b => b.of == i }) is .Some(a) { n.bombs[a] = Bomb { of: i, due: if x > 0 { now + std.num.min(x, 36000 * RATE) } else { 0 }, held: true } } }
+        if t.town is .Some(x) { if n.quarters.find_index({ q => q.of == i }) is .Some(a) { n.take_town(a, x); for post in x.towed { s.towed.push((i.to_u32(), post)) } } }
         if t.clock is .Some(x) { if n.clocks.find_index({ c => c.of == i }) is .Some(a) { n.clocks[a] = Clock { of: i, on: x.on, done: x.done, age: std.num.min(x.age, now) } } }
         if nests.get_cloned(i) is .Some(a) {
             if t.nest is .Some(x) {

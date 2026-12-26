@@ -3,11 +3,13 @@ namespace host
 
 /// `names` as for `command.describe`, and also `shaders` for all shader files, or one of them, such as `shaders/lava.shader`.
 fn Host.describe(h: Host, a: command.DescribeArgs) -> std.json.Value needs { std.sys.Fs } fails { core.Refused } {
-    let files = a.names.filter { n => n.starts_with("shaders") }
-    if files.len() == 0 { return command.describe(h.project.types, a)? }
+    let off: Vec<str> = []
+    for t in h.project.types.list { if t.from.len() > 0 && !off.contains(t.from) && !(if h.project.tree.plugin(t.from) is .Some(p) { p.on } else { false }) { off.push(t.from.clone()) } }
+    let files = a.names.filter { n => is_about_shaders(n) }
+    if files.len() == 0 { return command.describe_with(h.project.types, a, off)? }
     let out: Vec<std.json.Value> = []
-    let rest = a.names.filter { n => !n.starts_with("shaders") }
-    if rest.len() > 0 { let all = command.describe(h.project.types, command.DescribeArgs { names: rest })?; for i in 0..all.len() { if all.at_view(i) is .Some(v) { out.push(v.to_owned()) } } }
+    let rest = a.names.filter { n => !is_about_shaders(n) }
+    if rest.len() > 0 { let all = command.describe_with(h.project.types, command.DescribeArgs { names: rest }, off)?; for i in 0..all.len() { if all.at_view(i) is .Some(v) { out.push(v.to_owned()) } } }
     for name in files {
         if name != "shaders" { out.push(shader_as_type(name, h.shader_file(name)?)); continue }
         for n in h.shader_names() {
@@ -21,16 +23,24 @@ fn Host.describe(h: Host, a: command.DescribeArgs) -> std.json.Value needs { std
 /// Those of the project, then those that come with the engine.
 fn Host.shader_names(h: Host) -> Vec<str> needs { std.sys.Fs } {
     let out: Vec<str> = []
-    let all = std.sys.Fs.list("${h.root}/shaders") catch { _ => [] }
-    for e in all { if shade.is_name("shaders/${e.name}") { out.push("shaders/${e.name}") } }
-    out.sort()
+    for dir in doc.folders(h.root, "shaders") {
+        let mine: Vec<str> = []
+        for e in std.sys.Fs.list("${h.root}/${dir}") ?? [] { if shade.is_name("${dir}/${e.name}") { mine.push("${dir}/${e.name}") } }
+        mine.sort()
+        out.append_move(mine)
+    }
     for n in shade.ready_names() { if !out.contains(n) { out.push(n.clone()) } }
     out
 }
 
+fn is_about_shaders(name: str) -> bool { name.starts_with("shaders") || core.in_folder(name, "shaders/") }
+
 fn Host.shader_file(h: Host, name: str) -> shade.Shader needs { std.sys.Fs } fails { core.Refused } {
     if !shade.is_name(name) { fail refuse(name, "there is no such shader", core.suggest(name, h.shader_names())) }
-    let text = std.sys.Fs.read_text("${h.root}/${name}") catch { _ => match shade.ready(name) { .Some(t) => t, .None => fail refuse(name, "there is no such shader", core.suggest(name, h.shader_names())) } }
+    let text = std.sys.Fs.read_text("${h.root}/${name}") catch { _ => match shade.ready(name) {
+        .Some(t) => t
+        .None => { if doc.not_here(h.root, name) is .Some(p) { fail core.Refused { problems: [p] } }; fail refuse(name, "there is no such shader", core.suggest(name, h.shader_names())) }
+    } }
     shade.read(name, text)?
 }
 

@@ -1,0 +1,44 @@
+namespace stage
+
+/// A scene written down as it is in a file: name, and components as JSON.
+priv fn scene_of(things: Vec<(str, str)>) -> Scene {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    for (id, text) in things {
+        m.tree.write(doc.entity_key(d, id), .Some("true"))
+        for (name, v) in core.members(std.json.Value.parse(text) ?? .Null) ?? [] {
+            m.tree.write(doc.component_key(d, id, name), .Some("true"))
+            for (field, x) in core.members(v) ?? [] { m.tree.write(doc.field_key(d, id, name, field), .Some(std.json.Value.encode(x))) }
+        }
+    }
+    Scene.of(m, d)
+}
+
+priv fn planted(count: f32, y: f32) -> str { "{\"Transform\":{\"position\":[0,${y},0]},\"Scatter\":{\"model\":\"cube\",\"count\":${count},\"around\":18,\"seed\":4}}" }
+
+// This is how a valley is built: fine ground where one walks, and wide land around it. Trees that grow on the wide one stand in the ground up to their crowns.
+test "what is scattered over a Terrain within a wider one stands on it" {
+    provide { std.sys.Host } {
+        let s = scene_of([
+            ("wide", r#"{"Transform":{"position":[0,-3,0]},"Terrain":{"size":900,"height":0.5,"hills":200,"seed":2}}"#)
+            ("fine", r#"{"Transform":{},"Terrain":{"size":60,"height":9,"hills":14,"seed":5}}"#)
+            ("house", r#"{"Transform":{"position":[0,3,0],"scale":[6,14,6]},"Mesh":{"model":"cube"}}"#)
+            ("wood", planted(300.0, 0.0))])
+        let m = Models.new("/nowhere")
+        m.read(s)
+        let .Some(x) = m.sown.get_view("wood") else { assert false; return }
+        assert x.soil == "fine"
+        let places = s.places([])
+        let n: u32 = 0
+        for row in x.rows { for p in row.members {
+            let .Some((y, _)) = ground_at(s, m, places, p.place.x, p.place.z) else { assert false; return }
+            // A cube reaches half a metre below its middle.
+            assert p.place.y - 0.5 * 1.3 < y + 0.01 && p.place.y > y - 1.5
+            // And none in the house, which stands on the fine one.
+            assert p.place.x.abs() > 2.9 || p.place.z.abs() > 2.9
+            n += 1
+        } }
+        assert n > 200
+    }
+}

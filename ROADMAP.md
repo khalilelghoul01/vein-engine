@@ -16,6 +16,7 @@ Two rules hold for everything:
 - [x] Tools for agents over MCP, and everything in the terminal
 - [x] Game code in Blood, checked and reloaded while the game plays
 - [x] Pictures and a list of what is on them, raycasts, and a game that agents play step by step
+- [x] Plugins: components, prefabs, models, shaders and sounds that somebody else made, added with one command
 
 **Picture**
 - [x] Physically based materials, sun with soft shadows, lamps, bounced light, mirrors
@@ -48,14 +49,13 @@ Two rules hold for everything:
 - [x] Doors from one scene to another
 - [x] Saved games, encrypted, with an optional password
 - [x] Sound in space
+- [x] Games as apps of their own, with icon, menu and settings, for people without the engine ([how](docs/APPS.md))
 
 ## Being built now
 
 - [ ] **Camera lens.** Focal length, aperture, shutter, ISO and focus as on a real camera, motion blur in 0.4 ms
 - [ ] **Worlds of blocks** that one can dig and build in, with light, caves and trees
 - [ ] **A town** with houses, streets, traffic, people and lamps at night
-- [ ] **Games as apps of their own**, with their icon, menu and settings, for people without the engine
-- [ ] **Plugins**: components, models and shaders that somebody else made, added with one command
 - [ ] **Working together in the window**: see where an agent is looking, pause agents, pin notes to a place
 - [ ] **Speed.** Every sample in 4 milliseconds, water scenes in 6 (17 to 25 now), no single slow picture, no waiting when a large wood opens, and a command that measures it all
 - [ ] **Baking.** Surfaces described in a small file (brick, marble, leather, wet sand) and baked on the graphics card: colour, normal, height, roughness, metal, 16 bits per channel. The same for HDR surroundings, out of any sky or place in a scene

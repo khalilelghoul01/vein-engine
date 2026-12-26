@@ -1,0 +1,395 @@
+/// A town from a seed and a few numbers: where its streets, pavements, houses and lamps are, where people walk and where cars drive. Nothing here draws
+/// or moves. The same numbers always give the same town, so nobody has to save it.
+///
+/// Streets run along a net of crossings that is bent the more the older the town is. What lies between four crossings is a block. x goes to the right and
+/// z towards us, so on the right of somebody who goes along `d` is `-d.z, d.x`.
+namespace town
+
+pub const NONE: u32 = 0xffffffff
+
+@derive(Copy, Eq)
+pub struct Spec {
+    /// Metres from the middle to the edge, and from one street to the next.
+    pub reach: f32 = 400.0
+    pub streets: f32 = 80.0
+    /// From 0, a grid, to 1, an old town.
+    pub crooked: f32 = 0.2
+    /// Metres of the highest houses.
+    pub high: f32 = 60.0
+    pub seed: u32 = 1
+}
+
+/// Every third street is a wide one with shops, lights and cars that park along it.
+const WIDE: f32 = 12.4
+const SLIM: f32 = 7.6
+const WIDE_WALK: f32 = 4.6
+const SLIM_WALK: f32 = 3.4
+/// How high a pavement is above the street.
+pub const KERB: f32 = 0.14
+/// Metres of a round corner of a pavement.
+pub const ROUND: f32 = 2.6
+/// Half of how wide people cross the street, and how far from it cars stop.
+pub const ZEBRA: f32 = 1.6
+const STOP: f32 = 1.1
+/// Metres from the front of a house to its back.
+const DEEP: f32 = 11.0
+/// Houses are made of pieces so wide, and so high.
+pub const BAY: f32 = 3.0
+pub const FLOOR: f32 = 3.3
+/// The lowest floor is higher.
+pub const GROUND_FLOOR: f32 = 4.2
+
+pub struct Crossing {
+    pub place: math.Vec3
+    /// The streets to the right, towards us, to the left and away. `NONE` at the edge of the town.
+    pub arms: [u32; 4]
+    pub lights: bool = false
+    /// Seconds by which its lights are ahead of others.
+    pub ahead: f32 = 0.0
+}
+
+@derive(Copy)
+pub struct Street {
+    pub a: u32
+    pub b: u32
+    /// From kerb to kerb, and one pavement.
+    pub wide: f32
+    pub walk: f32
+    pub main: bool
+    /// Its lights are green when those of the others are red: 0 for those from left to right, 1 for the others.
+    pub group: u32
+    /// Length 1, from `a` to `b`.
+    pub way: math.Vec3
+    pub long: f32
+    /// How far from `a` and from `b` people cross it, in the middle of their way.
+    pub zebra: [f32; 2]
+}
+
+/// A pavement all around, with houses or a park on it. Its corners go around clockwise as seen from above, and side `k` goes from corner `k` to the next one.
+pub struct Block {
+    pub kerb: [math.Vec3; 4]
+    /// Where the pavement ends and the houses begin.
+    pub line: [math.Vec3; 4]
+    pub sides: [u32; 4]
+    pub park: bool = false
+}
+
+@derive(Copy, Eq)
+pub enum HouseKind { Old, Plain, Brick, Glass }
+
+@derive(Copy)
+pub struct House {
+    /// The middle of its front, on the ground.
+    pub place: math.Vec3
+    /// Radians around y. Its front looks along its own z.
+    pub turn: f32
+    pub kind: HouseKind
+    /// How many pieces of `BAY` it is wide, and how much wider than that each has to be so that no gap is left.
+    pub bays: u32
+    pub stretch: f32
+    pub deep: f32
+    pub floors: u32
+    /// Has a shop below.
+    pub shop: bool
+    pub own: u32
+}
+pub fn House.wide(h: House) -> f32 { h.bays.to_f32() * BAY * h.stretch }
+pub fn House.tall(h: House) -> f32 { GROUND_FLOOR + (h.floors - 1).to_f32() * FLOOR }
+
+@derive(Copy, Eq)
+pub enum PostKind { Lamp, Light, Tree, Bench, Bin, Parked }
+
+/// Something small that stands at the street.
+@derive(Copy)
+pub struct Post {
+    pub kind: PostKind
+    pub place: math.Vec3
+    /// Radians. A lamp and a light reach over the street along their own z.
+    pub turn: f32
+    pub own: u32
+    /// Of a light: its crossing and its group. The group of a tree is 1 in a park, where it has room, and 0 at the kerb.
+    pub at: u32 = NONE
+    pub group: u32 = 0
+}
+
+pub struct Town {
+    pub spec: Spec
+    pub crossings: Vec<Crossing> = []
+    pub streets: Vec<Street> = []
+    pub blocks: Vec<Block> = []
+    pub houses: Vec<House> = []
+    pub posts: Vec<Post> = []
+    pub walks: Walks = Walks {}
+    /// Where people cross a street: twice its number, and one more at its end.
+    pub zebras: Vec<bool> = []
+    pub lanes: Vec<Lane> = []
+}
+
+/// Numbers that look like chance and always come out the same.
+pub fn mixed(x: u32) -> u32 {
+    let a = (x ^ (x >> 16)).wrapping_mul(0x7feb352d)
+    let b = (a ^ (a >> 15)).wrapping_mul(0x846ca68b)
+    b ^ (b >> 16)
+}
+/// Number `k` of what belongs to `own`, from 0 up to 1.
+pub fn share(own: u32, k: u32) -> f32 { (mixed(own.wrapping_add(k.wrapping_mul(0x9e3779b9))) >> 8).to_f32() / 16777216.0 }
+
+pub fn right(d: math.Vec3) -> math.Vec3 { math.Vec3.new(-d.z, 0.0, d.x) }
+fn cross2(a: math.Vec3, b: math.Vec3) -> f32 { a.x * b.z - a.z * b.x }
+/// Radians around y of somebody whose front, along its own z, looks along `d`.
+pub fn turn_to(d: math.Vec3) -> f32 { std.f32.atan2(d.x, d.z) }
+
+/// Where two lines meet. Two that hardly differ meet between `a` and `b`.
+fn meet(a: math.Vec3, da: math.Vec3, b: math.Vec3, db: math.Vec3) -> math.Vec3 {
+    let c = cross2(da, db)
+    if c.abs() < 0.02 { return a.add(b).scale(0.5) }
+    a.add(da.scale(cross2(b.sub(a), db) / c))
+}
+
+/// Four corners, each side moved to the right by its own number of metres.
+fn inset(q: [math.Vec3; 4], by: [f32; 4]) -> [math.Vec3; 4] {
+    let out = q
+    for k in 0..4u64 {
+        let p = (k + 3) % 4
+        let (d0, d1) = (q[k].sub(q[p]).normalize_or_zero(), q[(k + 1) % 4].sub(q[k]).normalize_or_zero())
+        out[k] = meet(q[k].add(right(d0).scale(by[p])), d0, q[k].add(right(d1).scale(by[k])), d1)
+    }
+    out
+}
+
+/// So many streets on each side of the middle.
+fn Spec.count(s: Spec) -> i64 { std.num.clamp((s.reach / std.num.max(s.streets, 30.0)).round(), 1.0, 40.0).to_i64() }
+
+/// A smooth hill between -1 and 1 over the net.
+fn bend(x: f32, z: f32, seed: u32) -> f32 {
+    let (i, j) = (x.floor(), z.floor())
+    let (u, v) = (x - i, z - j)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), v * v * (3.0 - 2.0 * v))
+    let at: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for k in 0..4u64 {
+        let (p, q) = ((i.to_i64() + (k & 1).to_i64() + 4096).to_u32(), (j.to_i64() + (k >> 1).to_i64() + 4096).to_u32())
+        at[k] = share(mixed(p.wrapping_mul(0x9e3779b1) ^ q.wrapping_mul(0x85ebca77)).wrapping_add(seed), 1) * 2.0 - 1.0
+    }
+    (at[0] * (1.0 - a) + at[1] * a) * (1.0 - b) + (at[2] * (1.0 - a) + at[3] * a) * b
+}
+
+pub fn town(s: Spec) -> Town {
+    let out = streets_of(s)
+    out.lay_lanes()
+    out.build_houses()
+    out.put_posts()
+    out
+}
+
+/// Only its streets, blocks and ways for people: enough for the ground.
+fn streets_of(s: Spec) -> Town {
+    let out = Town { spec: s }
+    let n = s.count()
+    let side = 2 * n + 1
+    let step = std.num.max(s.streets, 30.0)
+    let old = std.num.clamp(s.crooked, 0.0, 1.0)
+    for j in -n..n + 1 { for i in -n..n + 1 {
+        let (x, z) = (i.to_f32(), j.to_f32())
+        // Long bends that whole streets follow, and a little that every crossing has for itself.
+        let own = mixed(((i + 64) * 131 + j + 64).to_u32() ^ mixed(s.seed))
+        let dx = bend(x * 0.31 + 7.0, z * 0.31, s.seed) * 0.75 + (share(own, 1) - 0.5) * 0.34
+        let dz = bend(x * 0.31, z * 0.31 + 19.0, s.seed ^ 77) * 0.75 + (share(own, 2) - 0.5) * 0.34
+        out.crossings.push(Crossing { place: math.Vec3.new((x + dx * old) * step, 0.0, (z + dz * old) * step), arms: [NONE, NONE, NONE, NONE], ahead: share(own, 3) * ROUND_OF_LIGHTS })
+    } }
+    let across: Vec<u32> = Vec.filled((side * side).to_u64(), NONE)
+    let along: Vec<u32> = Vec.filled((side * side).to_u64(), NONE)
+    for j in -n..n + 1 { for i in -n..n + 1 { for group in 0..2u32 {
+        let (p, q) = if group == 0 { (i + 1, j) } else { (i, j + 1) }
+        if p > n || q > n { continue }
+        let (a, b) = (((j + n) * side + i + n).to_u64(), ((q + n) * side + p + n).to_u64())
+        let d = out.crossings[b].place.sub(out.crossings[a].place)
+        let main = (if group == 0 { j } else { i }) % 3 == 0
+        let id = out.streets.len().to_u32()
+        out.streets.push(Street { a: a.to_u32(), b: b.to_u32(), wide: if main { WIDE } else { SLIM }, walk: if main { WIDE_WALK } else { SLIM_WALK }, main, group, way: d.normalize_or_zero(), long: d.length(), zebra: [0.0, 0.0] })
+        out.crossings[a].arms[group.to_u64()] = id
+        out.crossings[b].arms[group.to_u64() + 2] = id
+        if group == 0 { across[a] = id } else { along[a] = id }
+    } } }
+    for c in 0..out.crossings.len() {
+        let (arms, mains): (u32, u32) = (0, 0)
+        for k in 0..4u64 { let a = out.crossings[c].arms[k]; if a != NONE { arms += 1; if out.streets[a.to_u64()].main { mains += 1 } } }
+        out.crossings[c].lights = arms >= 3 && mains >= 2
+    }
+    for j in -n..n { for i in -n..n {
+        let (a, b, c, d) = (((j + n) * side + i + n).to_u64(), ((j + n) * side + i + 1 + n).to_u64(), ((j + 1 + n) * side + i + 1 + n).to_u64(), ((j + 1 + n) * side + i + n).to_u64())
+        let q: [math.Vec3; 4] = [out.crossings[a].place, out.crossings[b].place, out.crossings[c].place, out.crossings[d].place]
+        let sides: [u32; 4] = [across[a], along[b], across[d], along[a]]
+        let half: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let front: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        for k in 0..4u64 { let t = out.streets[sides[k].to_u64()]; half[k] = t.wide * 0.5; front[k] = t.wide * 0.5 + t.walk }
+        let own = mixed((a.to_u32() + 1).wrapping_mul(0x51ed270b) ^ mixed(s.seed ^ 5))
+        // The middle of a town is full. Every eighth block or so beside it is a park.
+        let block = Block { kerb: inset(q, half), line: inset(q, front), sides, park: share(own, 9) < 0.13 && (i != 0 || j != 0) }
+        // As far from the crossing as the corners of its blocks.
+        for k in 0..4u64 { for end in 0..2u64 {
+            let t = sides[k].to_u64()
+            let first = (k < 2) == (end == 0)
+            let corner = block.kerb[if first { k } else { (k + 1) % 4 }]
+            let from = out.crossings[(if end == 0 { out.streets[t].a } else { out.streets[t].b }).to_u64()].place
+            let far = corner.sub(from).dot(out.streets[t].way).abs()
+            // People go from the middle of one pavement to the middle of the other.
+            let walk = out.streets[sides[if first { (k + 3) % 4 } else { (k + 1) % 4 }].to_u64()].walk
+            out.streets[t].zebra[end] = std.num.max(out.streets[t].zebra[end], far + walk * 0.5)
+        } }
+        out.blocks.push(block)
+    } }
+    out.lay_walks()
+    out
+}
+
+/// The highest houses stand in the middle, and no two of a row are the same.
+fn Town.floors_at(t: Town, p: math.Vec3, own: u32) -> u32 {
+    let far = std.num.clamp(std.f32.sqrt(p.x * p.x + p.z * p.z) / std.num.max(t.spec.reach, 1.0), 0.0, 1.0)
+    let most = std.num.max(t.spec.high, 7.5)
+    let mid = std.f32.exp(-far * far * 7.0)
+    let usual = std.num.min(most, 14.0 + std.num.max(most - 14.0, 0.0) * mid * (0.35 + 0.65 * share(own, 4)))
+    let tall = usual * (0.72 + 0.42 * share(own, 5))
+    std.num.clamp(1.0 + ((std.num.min(tall, most) - GROUND_FLOOR) / FLOOR).round(), 2.0, 40.0).to_u32()
+}
+
+/// So many floors as there is a model for: high houses differ by more than one.
+fn even_floors(n: u32) -> u32 { if n <= 7 { n } else if n <= 13 { n - (n - 7) % 2 } else { n - (n - 13) % 4 } }
+
+/// How far from a corner the first house of a side begins, so that it is in no house of the other side. `lean`: the cosine of the angle of the corner. `first`: the
+/// side the corner belongs to, whose house only has to keep its back inside of the block.
+fn free_corner(lean: f32, first: bool) -> f32 {
+    let sine = std.num.max(std.f32.sqrt(std.num.max(1.0 - lean * lean, 0.0)), 0.5)
+    let sharp = std.num.max(lean, 0.0)
+    if first { sharp * DEEP / sine } else { (1.0 + sharp) * DEEP / sine + 0.05 }
+}
+
+/// Houses in a row along all four sides of a block, wall to wall.
+fn Town.build_houses(mut t: Town) {
+    for b in 0..t.blocks.len() {
+        if t.blocks[b].park { continue }
+        let q = t.blocks[b].line
+        let sides = t.blocks[b].sides
+        for k in 0..4u64 {
+            let (a, z) = (q[k], q[(k + 1) % 4])
+            let d = z.sub(a)
+            let long = d.length()
+            let way = d.normalize_or_zero()
+            let inward = right(way)
+            let main = t.streets[sides[k].to_u64()].main
+            // The corners belong to two of the sides. In a corner that is not square a house begins where its back still is inside.
+            let before = a.sub(q[(k + 3) % 4]).normalize_or_zero()
+            let after = q[(k + 2) % 4].sub(z).normalize_or_zero()
+            let corner = k % 2 == 0
+            let (lean0, lean1) = (before.neg().dot(way), after.dot(way.neg()))
+            let start = free_corner(lean0, corner)
+            let stop = long - free_corner(lean1, corner)
+            let room = stop - start
+            if room < BAY * 2.5 { continue }
+            // In a block that is too thin for two rows there is only one.
+            if k >= 2 && std.num.min(q[(k + 2) % 4].sub(a).dot(inward), q[(k + 3) % 4].sub(a).dot(inward)) < DEEP * 2.0 + 0.5 { continue }
+            let own = mixed((b * 4 + k).to_u32().wrapping_mul(0x2545f491) ^ mixed(t.spec.seed ^ 11))
+            let bays = (room / BAY).round().to_i64()
+            let stretch = room / (bays.to_f32() * BAY)
+            let at: i64 = 0
+            let n: u32 = 0
+            while at < bays {
+                n += 1
+                let mine = mixed(own.wrapping_add(n.wrapping_mul(0x9e3779b9)))
+                let many = 3 + (share(mine, 1) * 4.0).to_i64()
+                // No rest that is too slim for a house.
+                if bays - at - many < 3 { many = if bays - at <= 6 { bays - at } else { 3 } }
+                let mid = a.add(way.scale(start + (at.to_f32() + many.to_f32() * 0.5) * BAY * stretch))
+                let floors = even_floors(t.floors_at(mid, mine))
+                let u = share(mine, 2)
+                let kind: HouseKind = if floors > 9 { if u < 0.6 { .Glass } else { .Plain } } else if u < 0.42 { .Old } else if u < 0.72 { .Brick } else { .Plain }
+                t.houses.push(House { place: math.Vec3.new(mid.x, KERB, mid.z), turn: turn_to(inward.neg()), kind, bays: many.to_u32(), stretch, deep: DEEP, floors, shop: main && share(mine, 3) < 0.85, own: mine })
+                at += many
+            }
+        }
+    }
+}
+
+/// Lamps, trees, benches and parked cars along the kerb, where nobody walks. All stay clear of the crossings.
+fn Town.put_posts(mut t: Town) {
+    for b in 0..t.blocks.len() {
+        let q = t.blocks[b].kerb
+        for k in 0..4u64 {
+            let id = t.blocks[b].sides[k]
+            let main = t.streets[id.to_u64()].main
+            let (a, z) = (q[k], q[(k + 1) % 4])
+            let long = z.sub(a).length()
+            let way = z.sub(a).normalize_or_zero()
+            let inward = right(way)
+            let own = mixed((b * 4 + k).to_u32().wrapping_mul(0x2f6e2b1) ^ mixed(t.spec.seed ^ 23))
+            let clear: f32 = 7.5
+            let gaps = std.num.max(((long - clear * 2.0) / 24.0).round(), 1.0).to_u32()
+            let gap = (long - clear * 2.0) / gaps.to_f32()
+            if gap < 6.0 { continue }
+            for n in 0..gaps + 1 {
+                let mine = mixed(own.wrapping_add((n + 1).wrapping_mul(0x9e3779b9)))
+                let s = clear + n.to_f32() * gap
+                // A slim street has them on one side only.
+                if k < 2 || main { t.posts.push(Post { kind: .Lamp, place: on_kerb(a, way, inward, s, 0.55), turn: turn_to(inward.neg()), own: mine }) }
+                if n == gaps { break }
+                if main && share(mine, 2) < 0.8 { t.posts.push(Post { kind: .Tree, place: on_kerb(a, way, inward, s + gap * 0.5, 0.95), turn: share(mine, 3) * 6.28, own: mine }) }
+                if main && share(mine, 4) < 0.3 { t.posts.push(Post { kind: .Bench, place: on_kerb(a, way, inward, s + gap * 0.5 + 2.6, 0.85), turn: turn_to(inward), own: mine }) }
+                if share(mine, 5) < 0.3 { t.posts.push(Post { kind: .Bin, place: on_kerb(a, way, inward, s + 1.1, 0.5), turn: turn_to(inward), own: mine }) }
+                if main { for x in 0..std.num.max((gap / 6.2).floor(), 1.0).to_u32() {
+                    if share(mine, 20 + x) > 0.5 { continue }
+                    let p = a.add(way.scale(s + 3.1 + x.to_f32() * 6.2)).sub(inward.scale(1.12))
+                    t.posts.push(Post { kind: .Parked, place: p, turn: turn_to(way.neg()), own: mixed(mine ^ x) })
+                } }
+            }
+        }
+    }
+    for b in 0..t.blocks.len() { if t.blocks[b].park { t.plant_park(b) } }
+    for c in 0..t.crossings.len() {
+        if !t.crossings[c].lights { continue }
+        for k in 0..4u64 {
+            let id = t.crossings[c].arms[k]
+            if id == NONE { continue }
+            let s = t.streets[id.to_u64()]
+            let end: u64 = if s.a.to_u64() == c { 0 } else { 1 }
+            let way = if end == 0 { s.way } else { s.way.neg() }
+            // On the right of those who come towards the crossing, beside where people cross.
+            let p = t.crossings[c].place.add(way.scale(s.zebra[end] + ZEBRA + 0.5)).add(right(way.neg()).scale(s.wide * 0.5 + 0.55))
+            t.posts.push(Post { kind: .Light, place: math.Vec3.new(p.x, KERB, p.z), turn: turn_to(way), own: mixed(c.to_u32()), at: c.to_u32(), group: s.group })
+        }
+    }
+}
+
+/// Trees all over a park, but not on its paths, and benches beside those.
+fn Town.plant_park(mut t: Town, b: u64) {
+    let q = t.blocks[b].line
+    let mid = q[0].add(q[2]).scale(0.5)
+    let ends: [math.Vec3; 4] = [q[0].lerp(q[1], 0.5), q[1].lerp(q[2], 0.5), q[2].lerp(q[3], 0.5), q[3].lerp(q[0], 0.5)]
+    let own = mixed(b.to_u32() ^ mixed(t.spec.seed ^ 77))
+    let (nu, nv) = (std.num.clamp(q[0].distance(q[1]) / 10.0, 2.0, 12.0).to_u32(), std.num.clamp(q[1].distance(q[2]) / 10.0, 2.0, 12.0).to_u32())
+    for i in 0..nu { for j in 0..nv {
+        let mine = mixed(own.wrapping_add((i * 16 + j + 1).wrapping_mul(0x9e3779b9)))
+        if share(mine, 1) > 0.62 { continue }
+        let (u, w) = ((i.to_f32() + 0.2 + 0.6 * share(mine, 2)) / nu.to_f32(), (j.to_f32() + 0.2 + 0.6 * share(mine, 3)) / nv.to_f32())
+        let p = q[0].lerp(q[1], u).lerp(q[3].lerp(q[2], u), w)
+        let far = p.distance(mid)
+        if far < 6.5 { continue }
+        let on_path = false
+        for e in ends { let d = e.sub(mid).normalize_or_zero(); let s = p.sub(mid).dot(d); if s > 0.0 && p.sub(mid.add(d.scale(s))).length() < 2.8 { on_path = true } }
+        if on_path { continue }
+        t.posts.push(Post { kind: .Tree, place: math.Vec3.new(p.x, KERB, p.z), turn: share(mine, 4) * 6.28, own: mine, group: 1 })
+    } }
+    for k in 0..4u64 {
+        let d = ends[k].sub(mid).normalize_or_zero()
+        let (long, side) = (ends[k].distance(mid), right(d))
+        for n in 0u32..2 {
+            let s = 7.5 + n.to_f32() * (long - 12.0) * 0.55
+            if s > long - 3.0 { continue }
+            let by: f32 = if n % 2 == 0 { 1.0 } else { -1.0 }
+            let p = mid.add(d.scale(s)).add(side.scale(1.75 * by))
+            t.posts.push(Post { kind: .Bench, place: math.Vec3.new(p.x, KERB, p.z), turn: turn_to(side.scale(-by)), own: mixed(own ^ (k.to_u32() * 2 + n)) })
+            let l = mid.add(d.scale(s + 2.2)).add(side.scale(1.75 * by))
+            t.posts.push(Post { kind: .Lamp, place: math.Vec3.new(l.x, KERB, l.z), turn: turn_to(side.scale(-by)), own: mixed(own ^ (90 + k.to_u32() * 2 + n)) })
+        }
+    }
+}
+
+priv fn on_kerb(a: math.Vec3, way: math.Vec3, inward: math.Vec3, s: f32, deep: f32) -> math.Vec3 { let p = a.add(way.scale(s)).add(inward.scale(deep)); math.Vec3.new(p.x, KERB, p.z) }

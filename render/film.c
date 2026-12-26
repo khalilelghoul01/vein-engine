@@ -1,6 +1,7 @@
 /* The finished picture: many looks put together into one with smooth edges, exposure, glow and the curve of the film. Part of gpu.c, which includes it.
    What the numbers mean is in film.blood, what the shaders do in film.metal. */
 
+#define PACE SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT
 static bool film_open(Gpu *g) {
     FilmLooks *l = &g->films;
     bool ok = true;
@@ -11,8 +12,36 @@ static bool film_open(Gpu *g) {
     FULL(l->eye, "fs_eye", .fs_uniforms = 1, .fs_textures = 2, .color = NUMBER);
     FULL(l->down, "fs_down", .fs_uniforms = 1, .fs_textures = 3, .color = SPILL);
     FULL(l->up, "fs_up", .fs_uniforms = 1, .fs_textures = 1, .color = SPILL, .add = true);
-    FULL(l->cube, "fs_cube", .fs_uniforms = 1, .color = HDR);
+    FULL(l->cube, "fs_cube", .fs_uniforms = 1, .fs_textures = 1, .color = HDR);
     FULL(l->finish, "fs_finish", .fs_uniforms = 2, .fs_textures = 8, .color = LDR);
+    return ok;
+}
+/* What a lens and motion blur need. Made in the background too, so that nothing stops when a film cuts to its first lens. */
+static bool film_more(Gpu *g) {
+    FilmLooks *l = &g->films;
+    bool ok = true;
+    FULL(l->finish_smear, "fs_finish_smear", .fs_uniforms = 3, .fs_textures = 10, .color = LDR);
+    FULL(l->finish_rich, "fs_finish_rich", .fs_uniforms = 3, .fs_textures = 10, .color = LDR);
+    FULL(l->flare, "fs_flare", .fs_uniforms = 3, .fs_textures = 4, .color = SPILL);
+    FULL(l->line[0], "fs_line_from", .fs_uniforms = 3, .fs_textures = 2, .color = PACE);
+    FULL(l->line[1], "fs_line_piece", .fs_uniforms = 3, .fs_textures = 1, .color = PACE);
+    FULL(l->line[2], "fs_line_long", .fs_uniforms = 3, .fs_textures = 2, .color = PACE);
+    FULL(l->finish_lens, "fs_finish_lens", .fs_uniforms = 3, .fs_textures = 10, .color = LDR);
+    FULL(l->focus, "fs_focus", .fs_uniforms = 3, .fs_textures = 2, .color = NUMBER);
+    FULL(l->settle_lens, "fs_settle_lens", .fs_uniforms = 4, .fs_textures = 8, .color = HDR, .more = { PLAIN, HDR });
+    FULL(l->small, "fs_lens_small", .fs_uniforms = 3, .fs_textures = 4, .color = HDR, .more = { HDR });
+    FULL(l->reach, "fs_lens_reach", .fs_uniforms = 1, .fs_textures = 2, .color = PACE);
+    FULL(l->reached, "fs_lens_reached", .fs_uniforms = 1, .fs_textures = 1, .color = PACE);
+    FULL(l->hole, "fs_lens_hole", .fs_uniforms = 1, .fs_textures = 1, .color = HDR);
+    FULL(l->wide, "fs_lens_wide", .fs_uniforms = 1, .fs_textures = 1, .color = PACE);
+    FULL(l->blur, "fs_lens_blur", .fs_uniforms = 1, .fs_textures = 3, .color = HDR, .more = { HDR });
+    FULL(l->fill, "fs_lens_fill", .fs_uniforms = 1, .fs_textures = 9, .color = HDR, .more = { HDR });
+    FULL(l->lens, "fs_lens", .fs_uniforms = 1, .fs_textures = 3, .color = HDR);
+    FULL(l->crisp, "fs_crisp", .fs_uniforms = 3, .fs_textures = 3, .color = HDR);
+    FULL(l->fastest, "fs_fastest", .fs_uniforms = 1, .fs_textures = 1, .color = HDR);
+    FULL(l->faster, "fs_faster", .fs_uniforms = 1, .fs_textures = 1, .color = HDR);
+    FULL(l->nearby, "fs_nearby", .fs_uniforms = 1, .fs_textures = 1, .color = HDR);
+    FULL(l->smear, "fs_smear", .fs_uniforms = 1, .fs_textures = 3, .color = HDR);
     return ok;
 }
 static void film_close(Gpu *g) {
@@ -69,11 +98,9 @@ static bool focus_on(Frame *f, uint32_t w, uint32_t h, float brighter) {
     Gpu *g = f->g;
     FilmTargets *m = &g->o->t.film;
     if (!has_lens(g)) { m->crisp_there = false; return true; }
-    bool ok = true;
-    if (!g->films.focus) FULL(g->films.focus, "fs_focus", .fs_uniforms = 3, .fs_textures = 2, .color = NUMBER);
     const float part_ = brighter < 1 && g->film.pull > 0 ? 1 - SDL_powf(1 - brighter, 1.5f / g->film.pull) : 1;
     const bool past = m->focus[0] && m->focus[1] && part_ < 1;
-    if (!ok || !room_for(g, &m->focus[0], NUMBER, 1, 1) || !room_for(g, &m->focus[1], NUMBER, 1, 1)) return false;
+    if (!room_for(g, &m->focus[0], NUMBER, 1, 1) || !room_for(g, &m->focus[1], NUMBER, 1, 1)) return false;
     SDL_GPUTexture *old = m->focus[0];
     m->focus[0] = m->focus[1]; m->focus[1] = old;            /* the newest one is always the first */
     push(f, f->globals);
@@ -105,10 +132,7 @@ static bool settle(Frame *f, const Settle *k, uint32_t w, uint32_t h) {
     Settle how = *k;
     how.last_size[2] = file_from(g) > 0;                      /* who has the last place of the memo, see MEMO in film.metal */
     if (has_lens(g)) {
-        bool ok = true;
-        if (!g->films.settle_lens) FULL(g->films.settle_lens, "fs_settle_lens", .fs_uniforms = 4, .fs_textures = 8, .color = HDR, .more = { PLAIN, HDR });
-        for (int n = 0; n < 2; n++) ok = ok && target(g, &t->film.crisp[n], HDR, false);
-        if (!ok) return false;
+        if (!target(g, &t->film.crisp[0], HDR, false) || !target(g, &t->film.crisp[1], HDR, false)) return false;
         if (!t->film.crisp_there) how.how[2] = 0;            /* the lens is new: begin again */
         t->film.crisp_there = true;
     }
@@ -119,35 +143,43 @@ static bool settle(Frame *f, const Settle *k, uint32_t w, uint32_t h) {
     return settle_once(f, w, h) && part(f, "settling");
 }
 
-#define PACE SDL_GPU_TEXTUREFORMAT_R16G16_FLOAT
+
+/* Whether the finished picture is bent, sharpened or gets light of its own. Then it has to be there as a whole before the last step. */
+static bool rich(const Gpu *g) {
+    const FilmGiven *a = &g->film;
+    return a->raw <= 0 && (a->bend != 0 || a->fringe > 0 || a->breathes > 0 || a->sharpen > 0 || a->flare > 0 || a->rays > 0);
+}
 
 /* What a lens makes of `light`: sharp at one distance, and softer the farther something is from there. When nothing is smeared after it, the finish does the last step: `last` is
    then the part of the light that is sharp. */
+/* The background of the lens in smaller and smaller pictures. The numbers of the lens are told again afterwards. */
+static bool holes(Frame *f, uint32_t full_w, uint32_t full_h, uint32_t w, uint32_t h) {
+    Gpu *g = f->g;
+    FilmTargets *m = &g->o->t.film;
+    for (int k = 0; k < BEHINDS; k++) {
+        SDL_PushGPUFragmentUniformData(f->c, 0, (float[4]){ (float)w, (float)h }, 16);
+        w = (w + 1) / 2; h = (h + 1) / 2;
+        if (!WHOLE({ m->hole[k] }, w, h, g->films.hole, IN({ k ? m->hole[k - 1] : m->far[0], g->clamp }))) return false;
+    }
+    push_lens(f, full_w, full_h, 0, 0, 1, true);
+    return true;
+}
 static bool through_lens(Frame *f, SDL_GPUTexture **light, SDL_GPUTexture **last, uint32_t w, uint32_t h) {
     Gpu *g = f->g;
     Targets *t = &g->o->t;
     FilmTargets *m = &t->film;
     FilmLooks *l = &g->films;
     if (!has_lens(g)) return true;
-    bool ok = true;
-    const bool joins = m->open > 0 && t->move;                /* the smear wants the whole picture */
-    if (!l->small) FULL(l->small, "fs_lens_small", .fs_uniforms = 3, .fs_textures = 4, .color = HDR, .more = { HDR });
-    if (!l->reach) FULL(l->reach, "fs_lens_reach", .fs_uniforms = 1, .fs_textures = 2, .color = PACE);
-    if (!l->wide) FULL(l->wide, "fs_lens_wide", .fs_uniforms = 1, .fs_textures = 1, .color = PACE);
-    if (!l->blur) FULL(l->blur, "fs_lens_blur", .fs_uniforms = 1, .fs_textures = 3, .color = HDR, .more = { HDR });
-    if (!l->fill) FULL(l->fill, "fs_lens_fill", .fs_uniforms = 1, .fs_textures = 4, .color = HDR, .more = { HDR });
-    if (joins && !l->lens) FULL(l->lens, "fs_lens", .fs_uniforms = 1, .fs_textures = 3, .color = HDR);
-    if (!ok) return false;
+    const bool joins = (m->open > 0 && t->move) || rich(g);   /* who comes next wants the whole picture */
     const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2, most_w = (t->w + 1) / 2, most_h = (t->h + 1) / 2;
-    const uint32_t tile = (uint32_t)most_soft(h) + 1, tw = (hw + tile - 1) / tile, th = (hh + tile - 1) / tile;
     if (!room_for(g, &m->small, HDR, most_w, most_h) || !room_for(g, &m->ahead, HDR, most_w, most_h)
-        || !room_for(g, &m->reach, PACE, most_w / 5 + 1, most_h / 5 + 1) || !room_for(g, &m->wide, PACE, most_w / 5 + 1, most_h / 5 + 1)
+        || !room_for(g, &m->reach, PACE, most_w / 4 + 1, most_h / 4 + 1) || !room_for(g, &m->reached, PACE, most_w / 16 + 1, most_h / 16 + 1) || !room_for(g, &m->wide, PACE, most_w / 16 + 1, most_h / 16 + 1)
         || (joins && !target(g, &m->drawn, HDR, false))) return false;
+    for (int k = 0; k < BEHINDS; k++) if (!room_for(g, &m->hole[k], HDR, (most_w >> (k + 1)) + 1, (most_h >> (k + 1)) + 1)) return false;
     for (int k = 0; k < 2; k++) if (!room_for(g, &m->far[k], HDR, most_w, most_h) || !room_for(g, &m->close[k], HDR, most_w, most_h)) return false;
     SDL_GPUTexture *near = seen_depth(g), *crisp = m->crisp[t->now];
     if (g->film.edges != EDGES_BEST) {                       /* one picture alone: its sharp part is worked out here */
-        if (!l->crisp) FULL(l->crisp, "fs_crisp", .fs_uniforms = 3, .fs_textures = 3, .color = HDR);
-        if (!ok || !target(g, &m->crisp[t->now], HDR, false)) return false;
+        if (!target(g, &m->crisp[t->now], HDR, false)) return false;
         crisp = m->crisp[t->now];
         m->crisp_there = false;
         push(f, f->globals);
@@ -159,9 +191,11 @@ static bool through_lens(Frame *f, SDL_GPUTexture **light, SDL_GPUTexture **last
     push_lens(f, w, h, 1, 2, 1, true);
     if (!WHOLE({ m->small, m->ahead }, hw, hh, l->small, IN({ *light, g->clamp }, { near, g->clamp }, { m->focus[0], g->clamp }, { crisp, g->clamp }))) return false;
     push_lens(f, w, h, 0, 0, 1, true);
-    if (!WHOLE({ m->reach }, tw, th, l->reach, IN({ m->small, g->clamp }, { m->ahead, g->clamp })) || !WHOLE({ m->wide }, tw, th, l->wide, IN({ m->reach, g->clamp }))
+    if (!WHOLE({ m->reach }, (hw + 3) / 4, (hh + 3) / 4, l->reach, IN({ m->small, g->clamp }, { m->ahead, g->clamp }))
+        || !WHOLE({ m->reached }, (hw + 15) / 16, (hh + 15) / 16, l->reached, IN({ m->reach, g->clamp })) || !WHOLE({ m->wide }, (hw + 15) / 16, (hh + 15) / 16, l->wide, IN({ m->reached, g->clamp }))
         || !WHOLE({ m->far[0], m->close[0] }, hw, hh, l->blur, IN({ m->small, g->clamp }, { m->ahead, g->clamp }, { m->wide, g->clamp }))
-        || !WHOLE({ m->far[1], m->close[1] }, hw, hh, l->fill, IN({ m->far[0], g->clamp }, { m->close[0], g->clamp }, { m->small, g->clamp }, { m->wide, g->clamp }))
+        || !holes(f, w, h, hw, hh) || !WHOLE({ m->far[1], m->close[1] }, hw, hh, l->fill, IN({ m->far[0], g->clamp }, { m->close[0], g->clamp }, { m->small, g->clamp }, { m->wide, g->clamp },
+            { m->hole[0], g->clamp }, { m->hole[1], g->clamp }, { m->hole[2], g->clamp }, { m->hole[3], g->clamp }, { m->hole[4], g->clamp }))
         || (joins && !WHOLE({ m->drawn }, w, h, l->lens, IN({ crisp, g->clamp }, { m->far[1], g->clamp }, { m->close[1], g->clamp })))) return false;
     }
     if (joins) *light = m->drawn;
@@ -169,9 +203,16 @@ static bool through_lens(Frame *f, SDL_GPUTexture **light, SDL_GPUTexture **last
     return part(f, "lens");
 }
 
-/* Smears what moves while the shutter is open: `light` is the settled picture before and the smeared one after. Needs where everything was one picture before. */
-#define TILE 16                                              /* the smallest side of a tile, in pixels */
-static bool smear(Frame *f, SDL_GPUTexture **light, uint32_t w, uint32_t h) {
+/* `side`: of a tile, in 16 pixels of the picture with the movements. */
+static float tile_of(const Frame *f, uint32_t h, uint32_t side) { return (float)(16 * side) * (float)h / f->globals[53]; }
+static void push_smear(Frame *f, uint32_t w, uint32_t h, uint32_t slot, float open, uint32_t side) {
+    const float *shift = ((const Field *)(f->globals + GIVEN / 4))->shift;
+    SDL_PushGPUFragmentUniformData(f->c, slot, (float[12]){ (float)w, (float)h, 1 / (float)w, 1 / (float)h, open / 2, tile_of(f, h, side), (float)(f->g->o->past.turns % 64), (float)side,
+        shift[0] * 0.5f, shift[1] * -0.5f, f->globals[52], f->globals[53] }, 48);
+}
+/* Smears what moves while the shutter is open: `light` is the settled picture before and the smeared one after. Needs where everything was one picture before.
+   When nobody else wants the smeared picture, `last` is set instead, to the side of a tile, and the finish does it. */
+static bool smear(Frame *f, SDL_GPUTexture **light, uint32_t w, uint32_t h, float *opened, uint32_t *last) {
     Gpu *g = f->g;
     Targets *t = &g->o->t;
     FilmTargets *m = &t->film;
@@ -179,23 +220,25 @@ static bool smear(Frame *f, SDL_GPUTexture **light, uint32_t w, uint32_t h) {
     const float open = m->open;
     m->open = 0;
     if (open <= 0 || !t->move) return true;
-    bool ok = true;
-    if (!l->fastest) FULL(l->fastest, "fs_fastest", .fs_uniforms = 2, .fs_textures = 1, .color = PACE);
-    if (!l->nearby) FULL(l->nearby, "fs_nearby", .fs_uniforms = 2, .fs_textures = 1, .color = PACE);
-    if (!l->smear) FULL(l->smear, "fs_smear", .fs_uniforms = 2, .fs_textures = 3, .color = HDR);
-    const uint32_t most_w = t->w / TILE + 1, most_h = t->h / TILE + 1, tile = SDL_max(h / 30, TILE), tw = (w + tile - 1) / tile, th = (h + tile - 1) / tile;
-    if (!ok || !room_for(g, &m->fastest, PACE, most_w, most_h) || !room_for(g, &m->nearby, PACE, most_w, most_h) || !target(g, &m->smeared, HDR, false)) return false;
-    push(f, f->globals);
-    SDL_PushGPUFragmentUniformData(f->c, 1, (float[8]){ (float)w, (float)h, 1 / (float)w, 1 / (float)h, open / 2, (float)tile, (float)(g->o->past.turns % 64) }, 32);
-    for (int n = TIMES(g, MOTION); n--;) if (!WHOLE({ m->fastest }, tw, th, l->fastest, IN({ t->move, g->clamp })) || !WHOLE({ m->nearby }, tw, th, l->nearby, IN({ m->fastest, g->clamp }))
-        || !WHOLE({ m->smeared }, w, h, l->smear, IN({ *light, g->clamp }, { t->move, g->clamp }, { m->nearby, g->clamp }))) return false;
+    const uint32_t iw = (uint32_t)f->globals[52], ih = (uint32_t)f->globals[53], side = SDL_clamp((ih / 30 + 8) / 16, 1, 4);
+    const uint32_t tw = (iw + 16 * side - 1) / (16 * side), th = (ih + 16 * side - 1) / (16 * side);
+    if (!room_for(g, &m->fastest, HDR, (t->w + 3) / 4, (t->h + 3) / 4) || !room_for(g, &m->faster, HDR, (t->w + 15) / 16, (t->h + 15) / 16) || !room_for(g, &m->nearby, HDR, (t->w + 15) / 16, (t->h + 15) / 16)) return false;
+    push_smear(f, w, h, 0, open, side);
+    for (int n = TIMES(g, MOTION); n--;) if (!WHOLE({ m->fastest }, (iw + 3) / 4, (ih + 3) / 4, l->fastest, IN({ t->move, g->clamp })) || !WHOLE({ m->faster }, (iw + 15) / 16, (ih + 15) / 16, l->faster, IN({ m->fastest, g->clamp }))
+        || !WHOLE({ m->nearby }, tw, th, l->nearby, IN({ m->faster, g->clamp }))) return false;
+    if (g->film.raw <= 0 && !rich(g)) { *opened = open; *last = side; return part(f, "motion blur"); }
+    if (!target(g, &m->smeared, HDR, false)) return false;
+    for (int n = TIMES(g, MOTION); n--;) if (!WHOLE({ m->smeared }, w, h, l->smear, IN({ *light, g->clamp }, { t->move, g->clamp }, { m->nearby, g->clamp }))) return false;
     *light = m->smeared;
     return part(f, "motion blur");
 }
 
-/* Light around bright things: halved again and again, then added up from small to big. Each picture twice as wide gives FADES as much of its light as the one before: a narrow bright part and a wide faint one, as in an eye and in a lens. */
-#define FADES 0.55f
-#define GLOW 0.08f
+/* The light that goes astray in a lens or an eye: a twentieth of all there is, most of it close by, the rest farther and farther away. The picture is halved again and
+   again, then added up from small to big; each one, twice as wide, gets FADES as much as the one before. What a dark wall sends astray nobody sees; a lamp at night
+   gets its glow from it. */
+#define FADES 0.75f
+#define ALL_FADES 3.0508f                                    /* 1 + FADES + FADES^2 ... for STEPS pictures */
+#define ASTRAY 0.05f
 static bool spill(Frame *f, SDL_GPUTexture *light, uint32_t w, uint32_t h) {
     Gpu *g = f->g;
     Targets *t = &g->o->t;
@@ -212,20 +255,12 @@ static bool spill(Frame *f, SDL_GPUTexture *light, uint32_t w, uint32_t h) {
         bool down = pass < STEPS;
         int from = down ? pass : 2 * STEPS - pass, to = down ? pass + 1 : from - 1;
         float per_x = (float)vw[from] / (float)vw[to] / (float)tw[from], per_y = (float)vh[from] / (float)vh[to] / (float)th[from];
-        float step[8] = { per_x, per_y, 1.0f / (float)tw[from], 1.0f / (float)th[from],
-            ((float)vw[from] - 0.5f) / (float)tw[from], ((float)vh[from] - 0.5f) / (float)th[from], pass == 0 ? SDL_max(g->film.exposure, 1e-4f) : 0, pass == 0 ? file_from(g) : to == 1 ? FADES * FADES / (1 + FADES) : FADES };
+        float step[12] = { per_x, per_y, 1.0f / (float)tw[from], 1.0f / (float)th[from],
+            ((float)vw[from] - 0.5f) / (float)tw[from], ((float)vh[from] - 0.5f) / (float)th[from], pass == 0 ? SDL_max(g->film.exposure, 1e-4f) : 0, pass == 0 ? file_from(g) : FADES };
         SDL_PushGPUFragmentUniformData(f->c, 0, step, sizeof step);
         if (!WHOLE({ all[to] }, vw[to], vh[to], down ? g->films.down : g->films.up, IN({ all[from], g->clamp }, { t->eye[t->eye_now], g->clamp }, { file_in(g), g->clamp }), .add = !down)) return false;
     }
     return part(f, "glow");
-}
-
-/* How much of a day it is outside, from 0 to 1. The sky tells: an overcast day has 0.3, dusk 0.06, a night with a moon 0.02. A scene without a sky of its own gets
-   one that is as bright as its sun. */
-static float day_of(const float *globals) {
-    const float *top = globals + 56, *horizon = globals + 60;
-    const float light = (0.21f * (top[0] + horizon[0]) + 0.72f * (top[1] + horizon[1]) + 0.07f * (top[2] + horizon[2])) / 2, x = SDL_clamp((light - 0.06f) / 0.19f, 0.0f, 1.0f);
-    return x * x * (3 - 2 * x);
 }
 
 /* How bright the picture is to be. `darker` and `brighter`: how far it goes there with this picture, from 0 to 1; both 1 for a picture that has no past. */
@@ -237,7 +272,9 @@ static bool look_around(Frame *f, SDL_GPUTexture *light, uint32_t w, uint32_t h,
     if (!t->eye[0] || !t->eye[1]) return fail("memory");
     const uint32_t was = t->eye_now;
     t->eye_now ^= 1;
-    SDL_PushGPUFragmentUniformData(f->c, 0, (float[8]){ (float)w / (float)t->w, (float)h / (float)t->h, g->film.eye, day_of(f->came), darker, brighter, !past, g->film.bright }, 32);
+    /* Under water it gets used to the dark far less: the deep has to stay the deep. */
+    const float eye = g->film.eye * (((const Field *)(f->came + GIVEN / 4))->wet[3] > 0 ? 0.3f : 1);
+    SDL_PushGPUFragmentUniformData(f->c, 0, (float[8]){ (float)w / (float)t->w, (float)h / (float)t->h, eye, f->came[67], darker, brighter, !past, g->film.bright }, 32);
     return WHOLE({ t->eye[t->eye_now] }, 1, 1, g->films.eye, IN({ light, g->clamp }, { past ? t->eye[was] : g->white, g->clamp })) && part(f, "eye");
 }
 
@@ -248,30 +285,50 @@ static bool film(Frame *f, const Ranges *n, uint32_t w, uint32_t h, float darker
     Targets *t = &g->o->t;
     const bool marks = n->marks_n > 0 || flat_marked(g), over = n->handles_n > 0 || n->top_lines_n > 0;
     SDL_GPUTexture *light = t->settled[t->now], *crisp = NULL;
-    if (!target(g, &t->out, LDR, false) || !through_lens(f, &light, &crisp, w, h) || !smear(f, &light, w, h) || !look_around(f, light, w, h, darker, brighter) || !spill(f, light, w, h)) return false;
+    uint32_t tile = 0;                                       /* the finish smears too when it is not 0 */
+    float open = 0;
+    if (!target(g, &t->out, LDR, false) || !through_lens(f, &light, &crisp, w, h) || !smear(f, &light, w, h, &open, &tile) || !look_around(f, light, w, h, darker, brighter) || !spill(f, light, w, h)) return false;
     push(f, f->plain);
     uint32_t sw = (t->w + 3) / 4, sh = (t->h + 3) / 4, pw = (w + 3) / 4, ph = (h + 3) / 4;
     const FilmGiven *a = &g->film;
-    const float look[4] = { 1, a->contrast, a->saturation, a->warmth };
+    SDL_GPUTexture *table = a->table > 0 && a->table_by > 0 && a->table_n >= 2 ? picture_at(g, (uint32_t)a->table) : NULL;
+    const float look[24] = { 1, a->contrast, a->saturation, a->warmth, a->shadows[0], a->shadows[1], a->shadows[2], 0, a->middle[0], a->middle[1], a->middle[2], 0,
+        a->lights[0], a->lights[1], a->lights[2], 0, table ? a->table_by : 0, a->table_n, 0, 0, a->table };
     if (!room_for(g, &t->film.cube, HDR, 48 * 48, 48)) return false;
     if (!t->film.cube_there || memcmp(look, t->film.cube_for, sizeof look)) {
-        SDL_PushGPUFragmentUniformData(f->c, 0, look, sizeof look);
-        if (!WHOLE({ t->film.cube }, 48 * 48, 48, g->films.cube)) return false;
+        SDL_PushGPUFragmentUniformData(f->c, 0, look, 20 * sizeof *look);
+        if (!WHOLE({ t->film.cube }, 48 * 48, 48, g->films.cube, IN({ table ? table : g->white, g->clamp }))) return false;
         memcpy(t->film.cube_for, look, sizeof look); t->film.cube_there = true;
         push(f, f->plain);
     }
+    const bool flat = f->plain[51] == 0;                     /* drawn, not photographed: no lens and no eye */
     struct { uint32_t has[4]; float spill[4], glow[4], look[4], more[4]; } more = { { marks, over, g->film.raw > 0, marks || over || a->grain > 0 }, { (float)pw / (float)w / (float)sw, (float)ph / (float)h / (float)sh,
-        ((float)pw - 0.5f) / (float)sw, ((float)ph - 0.5f) / (float)sh }, { GLOW * (1 + FADES) * a->shine, file_from(g) }, { a->exposure, a->contrast, a->saturation, a->warmth }, { a->corners, a->grain, (float)(g->o->past.turns % 64) } };
+        ((float)pw - 0.5f) / (float)sw, ((float)ph - 0.5f) / (float)sh }, { SDL_min(ASTRAY * a->shine * (1 + 5 * a->mist), 0.9f), file_from(g), 1 / ALL_FADES, flat ? 0 : 0.014f }, { a->exposure, a->contrast, a->saturation, a->warmth }, { flat ? a->corners : SDL_min(0.12f + 0.88f * a->corners, 1.0f), a->grain, (float)(g->o->past.turns % 64), flat ? 0 : a->eye } };
     SDL_PushGPUFragmentUniformData(f->c, 1, &more, sizeof more);
-    if (crisp && !g->films.finish_lens) {
-        bool ok = true;
-        FULL(g->films.finish_lens, "fs_finish_lens", .fs_uniforms = 3, .fs_textures = 10, .color = LDR);
-        if (!ok) return false;
+    if (rich(g)) {
+        const bool shines = a->flare > 0 || a->rays > 0, breathes = a->breathes > 0 && has_lens(g), lines = a->flare > 0 && a->squeeze > 1.1f;
+        if (shines && !room_for(g, &t->film.extra, SPILL, sw, sh)) return false;
+        for (int n = 0; n < 2; n++) if (lines && !room_for(g, &t->film.line[n], PACE, sw, sh)) return false;
+        const float *q = f->plain, *way = q + 68, *lit_ = q + 72, at_w = q[3] * way[0] + q[7] * way[1] + q[11] * way[2];
+        const float at_x = q[0] * way[0] + q[4] * way[1] + q[8] * way[2], at_y = q[1] * way[0] + q[5] * way[1] + q[9] * way[2], most = SDL_max(SDL_max(lit_[0], lit_[1]), SDL_max(lit_[2], 1e-4f));
+        const float how[16] = { a->bend, a->fringe, breathes ? a->breathes * a->length : 0, (float)w / (float)h, a->sharpen, a->flare, a->rays, a->squeeze,
+            at_w > 0.02f ? 0.5f + 0.5f * at_x / at_w : 9, at_w > 0.02f ? 0.5f - 0.5f * at_y / at_w : 9, 0, way[3] > 0 ? SDL_clamp((at_w - 0.1f) / 0.5f, 0.0f, 1.0f) : 0, lit_[0] / most, lit_[1] / most, lit_[2] / most, 0 };
+        SDL_PushGPUFragmentUniformData(f->c, 2, how, sizeof how);
+        for (int n = TIMES(g, FINISH); n--;) {
+            if (lines && (!WHOLE({ t->film.line[0] }, pw, ph, g->films.line[0], IN({ light, g->clamp }, { t->eye[t->eye_now], g->clamp })) || !WHOLE({ t->film.line[1] }, pw, ph, g->films.line[1], IN({ t->film.line[0], g->clamp }))
+                || !WHOLE({ t->film.line[0] }, pw, ph, g->films.line[2], IN({ t->film.line[1], g->clamp }, { t->eye[t->eye_now], g->clamp })))) return false;
+            if (shines && !WHOLE({ t->film.extra }, pw, ph, g->films.flare, IN({ t->spill[0], g->clamp }, { lines ? t->film.line[0] : g->white, g->clamp }, { seen_depth(g), g->clamp }, { t->eye[t->eye_now], g->clamp }))) return false;
+            if (!WHOLE({ t->out }, w, h, g->films.finish_rich, IN({ light, g->clamp }, { marks ? t->mark : g->white, g->clamp }, { marks ? t->seen : g->white, g->clamp }, { over ? t->over : g->white, g->clamp },
+                { t->spill[0], g->clamp }, { t->eye[t->eye_now], g->clamp }, { t->film.cube, g->clamp }, { file_in(g), g->clamp }, { breathes ? t->film.focus[0] : g->white, g->clamp }, { shines ? t->film.extra : g->white, g->clamp }))) return false;
+        }
+        return part(f, "finish");
     }
     if (crisp) push_lens(f, w, h, 2, 0, 1, true);
+    if (tile) push_smear(f, w, h, 2, open, tile);
     #define FINISHED { marks ? t->mark : g->white, g->clamp }, { marks ? t->seen : g->white, g->clamp }, { over ? t->over : g->white, g->clamp }, \
         { t->spill[0], g->clamp }, { t->eye[t->eye_now], g->clamp }, { t->film.cube, g->clamp }, { file_in(g), g->clamp }
     for (int n = TIMES(g, FINISH); n--;) if (crisp ? !WHOLE({ t->out }, w, h, g->films.finish_lens, IN({ crisp, g->clamp }, FINISHED, { t->film.far[1], g->clamp }, { t->film.close[1], g->clamp }))
+        : tile ? !WHOLE({ t->out }, w, h, g->films.finish_smear, IN({ light, g->clamp }, FINISHED, { t->move, g->clamp }, { t->film.nearby, g->clamp }))
         : !WHOLE({ t->out }, w, h, g->films.finish, IN({ light, g->clamp }, FINISHED))) return false;
     return part(f, "finish");
 }

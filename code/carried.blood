@@ -573,7 +573,7 @@ pub enum SwarmMoves { Still, Drift, Flock, Chase, Flee, Orbit, Fall }
 /// the player and from hunters, or after the player. For things that push each other, use a Body.
 @derive(game.Component)
 pub struct Swarm {
-    /// A model file, a built-in shape, or a creature that moves its wings or fins: `starling`, `bat`, `goose`, `butterfly`, `bee` or `fish`, 1 metre wide at a `scale` of 1.
+    /// A model file, a built-in shape, or a creature that moves its wings or fins: `starling`, `bat`, `goose`, `crane`, `butterfly`, `bee` or `fish`, 1 metre wide at a `scale` of 1.
     pub model: str = "sphere"
     pub count: f32 = 1000.0
     /// They begin anywhere within this many metres, and stay about there.
@@ -643,14 +643,16 @@ pub struct Light {
     pub kind: LightKind = .Point
     /// Red, green and blue from 0 to 1.
     pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How strong it is. A sun: 3 is a clear day at noon. A lamp: 1 gives 30 lux at a distance of 1 metre, as much as a well lit street has. So a candle is 0.05, a bulb in a room 2 to 5
+    /// and a street lamp 5 metres up 15. With a Daytime lamps have this strength by night; by day the sun is so much stronger that their light is not seen.
     pub intensity: f32 = 1.0
     /// How far a point or spot light reaches, in metres.
     pub range: f32 = 10.0
     /// Full opening angle of a spot light, in degrees.
     pub angle: f32 = 45.0
     pub shadows: bool = false
-    /// How big the light itself is: a larger one makes softer shadows. For a lamp in m across, for the sun in ° of the sky, where the
-    /// real one has 0.53. 0 is a bulb, or the real sun.
+    /// How big the light itself is: a larger one makes softer shadows. For a lamp in m across, for the sun in ° of the sky. 0 is a bulb,
+    /// or a sun of 2.25, a little wider than the real one with 0.53, so that its shadows end softly.
     pub size: f32 = 0.0
     /// How much it flickers, from 0 to 1, as a flame does.
     pub flicker: f32 = 0.0
@@ -949,6 +951,9 @@ pub struct Button {
     pub color: Vec3 = Vec3 { x: 0.98, y: 0.56, z: 0.16 }
 }
 
+@derive(Copy, game.Value)
+pub enum BarLook { Plain, Brush }
+
 /// A bar that fills and empties, for health, time or points.
 @derive(game.Component)
 pub struct Bar {
@@ -963,7 +968,12 @@ pub struct Bar {
     pub height: f32 = 2.0
     /// Red, green and blue from 0 to 1.
     pub color: Vec3 = Vec3 { x: 0.92, y: 0.27, z: 0.22 }
+    /// `plain` has round ends. `brush` is one stroke of a dry brush with rough ends, over a thin dark one that shows how long it was.
+    pub look: BarLook = .Plain
 }
+
+@derive(Copy, game.Value)
+pub enum MapLook { Plain, Paper }
 
 /// A small map on the screen, seen from above, with the player in the middle.
 @derive(game.Component)
@@ -982,12 +992,16 @@ pub struct Minimap {
     pub discover: bool = false
     /// The letter that opens it large over the whole picture, while the game stands still. Empty has none.
     pub opens: str = "m"
+    /// `plain` is cut open over the player's head, so that rooms can be seen into. `paper` is for open land: ink on torn paper, with hills, water, a line for each height, and north.
+    /// With a `camera` only the large map is drawn like this.
+    pub look: MapLook = .Plain
 }
 
 /// Shows on the small map where this is.
 @derive(game.Component)
 pub struct Marker {
-    /// `dot`, `star`, `flag`, `heart`, `key`, `door`, `person`, `danger` or `house`.
+    /// `dot`, `star`, `flag`, `heart`, `key`, `door`, `person`, `danger`, `house`, `lock` or `gate`. `way` has no sign: on a map of paper the thing's own shape is drawn as a trail, also
+    /// when its Mesh is not visible.
     pub symbol: str = "dot"
     /// Red, green and blue from 0 to 1.
     pub color: Vec3 = Vec3 { x: 1.0, y: 0.76, z: 0.2 }
@@ -1088,7 +1102,7 @@ pub struct Sprite {
 pub enum ParticleKind { Fire, Smoke, Sparks, Dust, Rain, Snow, Bubbles, Magic, Leaves, Burst, Embers, Steam, Splash, Confetti, Electric, Explosion }
 
 @derive(Copy, game.Value)
-pub enum ParticlePlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone }
+pub enum ParticlePlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone, Surface }
 
 /// Many small things that fly: fire, smoke, rain.
 @derive(game.Component)
@@ -1128,7 +1142,10 @@ pub struct Particles {
     pub picture: str = ""
     /// A model, named as in Mesh: each of them is such a piece, bounces and comes to rest. `scale` 1 is then 10 cm wide.
     pub model: str = ""
-    /// Where they begin, `size` metres wide: `point`, all of a `ball` or `box`, a flat `disc`, its rim as a `ring`, a `line` from side to side, or a `cone` that opens upwards.
+    /// A shader file such as `shaders/ring.shader`: its function says how each of them looks, on a square that is 10 cm wide at `scale` 1. Not together with `model`.
+    pub shader: str = ""
+    /// What is set differently from the shader's own values, as in Mesh.
+    /// Where they begin, `size` metres wide: `point`, all of a `ball` or `box`, a flat `disc`, its rim as a `ring`, a `line` from side to side, a `cone` that opens upwards, or the `surface` of the entity's own model.
     pub from: ParticlePlace = .Usual
     /// An effect file such as `effects/blast.effect.json`: several of these together, each at its own time and place. It replaces all other fields but `signal`.
     pub effect: str = ""
@@ -1164,16 +1181,28 @@ pub struct Water {
 @derive(Copy, game.Value)
 pub enum TerrainGround { Grass, Sand }
 
-/// Ground with hills, made from a number. It is solid.
-@derive(Copy, game.Component)
+/// A mountain at a place of its own in a Terrain.
+@derive(Copy, game.Value)
+pub struct Mountain {
+    /// Metres from the middle of the Terrain.
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    /// Metres from the low land to its top.
+    pub height: f32 = 500.0
+    /// Metres from one foot to the other. Three to six times its height looks right.
+    pub wide: f32 = 2500.0
+}
+
+/// Ground with hills or mountains, made from a number. It is solid.
+@derive(game.Component)
 pub struct Terrain {
-    /// Metres along x and z.
+    /// Metres along x and z. Mountains need room: 3000 to 10000.
     pub size: f32 = 100.0
     /// From the lowest to the highest place, in metres.
     pub height: f32 = 12.0
     /// How wide hills are, in metres.
     pub hills: f32 = 35.0
-    /// From 0, round, to 1, broken rock.
+    /// From 0, round, to 1, broken rock. Mountains are very old and round at 0, old with broad backs at 0.35, and young with sharp crests at 1.
     pub rough: f32 = 0.35
     /// Metres around the middle that stay level, for building on.
     pub level: f32 = 0.0
@@ -1186,12 +1215,38 @@ pub struct Terrain {
     pub grass: Vec3 = Vec3 { x: 0.33, y: 0.42, z: 0.2 }
     /// On steep slopes. Red, green and blue from 0 to 1.
     pub rock: Vec3 = Vec3 { x: 0.33, y: 0.3, z: 0.27 }
+    /// Mountains instead of hills, and how much of the land they take: 0 is none, 0.5 leaves wide valleys between them, 1 is mountains all over.
+    pub peaks: f32 = 0.0
+    /// How much water carved the mountains, from 0 to 1: gullies, ridges between them, earth and stones at their feet.
+    pub rain: f32 = 0.5
+    /// How much of the mountains is covered with woods as one sees them from far, from 0 to 1. Trees to walk among are a Scatter.
+    pub woods: f32 = 0.6
+    /// Above this height in the scene snow lies, where it is not too steep. In metres, 0 is no snow.
+    pub snow: f32 = 0.0
+    /// Mountains where somebody wants them, each with its place, height and width. With `peaks` at 0 only these stand there.
+    pub mountains: Vec<Mountain> = []
+}
+
+@derive(Copy, game.Value)
+pub enum TrailGround { Earth, Gravel, Stones }
+
+/// A trail, a path or a road over a Terrain. The ground under it is level from side to side and runs softly up and down, nothing sown grows on it, and where
+/// Water is below, it leaves a gap for a bridge.
+@derive(game.Component)
+pub struct Trail {
+    /// Where it goes, one place after the other, in metres from this entity along x and z. It bends softly through them and lies on the ground, so `y` does
+    /// not matter.
+    pub points: Vec<Vec3> = []
+    /// Metres from side to side.
+    pub width: f32 = 2.0
+    /// `earth` is trodden by feet, `gravel` is a road, `stones` have the colour of the Terrain's rock.
+    pub ground: TrailGround = .Earth
 }
 
 /// Many copies of a model spread over the ground: grass, trees, stones. They are drawn together, so thousands cost little.
 @derive(game.Component)
 pub struct Scatter {
-    /// A model file, a built-in shape, `grass`, or a kind of Plant as `oak`, `pine`, `flower` or `rock`. Several with spaces between are mixed.
+    /// A model file, a built-in shape, `grass`, tall grass as `meadow`, or a kind of Plant as `oak`, `pine`, `flower` or `rock`. Several with spaces between are mixed.
     pub model: str = "grass"
     pub count: f32 = 500.0
     /// They stand anywhere within this many metres.
@@ -1235,6 +1290,30 @@ pub enum PlantKind {
     Maple
     /// A trunk that fell long ago, with moss on it and dry sticks around it. It lies along x, and its height is how thick it is.
     Log
+    /// A maple as gardeners cut it for a street, 8 m high: a straight bare trunk that one can walk and drive under, and a small round crown.
+    StreetTree
+    /// A small maple from a Japanese garden, red as in autumn, 5 m high and wider: a trunk that leans, and leaves in flat layers.
+    Acer
+    /// A few red poppies, one large flower on every stalk. Sow them in thousands with Scatter: light shines through their petals.
+    Poppy
+    /// Reeds 2 m high with pale plumes that glow when the sun is behind them.
+    Pampas
+    /// A dark slim conifer 18 m high with boughs nearly down to the ground. Whole woods of them stand on slopes.
+    Cedar
+    /// An old spruce from the middle of a wood, 30 m high: a thick bare trunk with dead twigs on it, and high above it boughs that hang like curtains.
+    Spruce
+    /// A young spruce, 2.6 m high and green from the ground on, as they stand between the old ones.
+    Sapling
+    /// Undergrowth half a metre high: thin stalks with oval leaves that lie flat to the light, which shines through them.
+    Herb
+    /// Bare red-brown shoots as high as a child, which bend and fork, with a handful of yellow leaves.
+    Brush
+    /// Dead twigs with brown needles and cones between them, a patch 1.6 m wide on the ground.
+    Sticks
+    /// An old stump that broke, with moss on it.
+    Stump
+    /// A stone as it lies in a damp wood, 0.7 m high: dark, with lichen, and thick moss on top.
+    MossRock
 }
 
 /// A tree, a bush, a flower or a rock, grown from a number: no two are alike. For whole meadows and forests use Scatter.
@@ -1305,24 +1384,53 @@ pub struct Layer {
     pub name: str = ""
 }
 
-/// How the whole picture is finished, as a photographer would. The first one in the scene counts.
-@derive(Copy, game.Component)
+/// How the whole picture is finished, as a photographer would. The first one without a place counts everywhere, and those with a place (`within`) take over inside of it.
+@derive(game.Component)
 pub struct Finish {
+    /// `scene` is everywhere. `box` and `ball` count only while the camera is inside the entity, 1 metre wide times its scale: a cave, a dream, a memory. Everything of this
+    /// Finish then takes the place of the one of the scene.
+    pub within: FogSpace = .Scene
+    /// How many metres before the box or ball the picture begins to glide from the look outside to the one inside.
+    pub blend: f32 = 1.0
+    /// A ready look: `film`, `summer`, `winter`, `cinema`, `faded`, `silver`, `noir`, `sepia`, `dream` or `moon`. Or a table of colours from another program, as
+    /// `looks/evening.cube`. What is set below comes on top. Empty is neither.
+    pub colors: str = ""
+    /// How much of `colors`, from 0 to 1.
+    pub strength: f32 = 1.0
     /// 1 is as it is, 2 twice as bright.
     pub exposure: f32 = 1.0
-    /// How much bright places shine beyond their edges.
+    /// How much light goes astray in the lens and lies around what is bright (photographers: glare, bloom). 1 is a good lens, which sends a twentieth of all light astray: a lamp at
+    /// night gets its glow, a wall by day does not change. 0 is none, 3 an old lens.
     pub shine: f32 = 1.0
     pub contrast: f32 = 1.0
     /// 0 is black and white.
     pub saturation: f32 = 1.0
     /// From -1, cold, to 1, warm.
     pub warmth: f32 = 0.0
-    /// Darker towards the corners, from 0 to 1.
+    /// Tints the dark parts of the picture: red, green and blue are multiplied with these, 1 1 1 leaves them (photographers: colour wheels, lift). 0.9 1 1.15 makes shade cold.
+    pub shadows: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// The same for what is neither dark nor bright (gamma).
+    pub middle: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// The same for the bright parts (gain). 1.1 1 0.88 makes the light warm.
+    pub lights: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Darker towards the corners, from 0 to 1. A trace of it is always there, as with every lens.
     pub corners: f32 = 0.0
-    /// Metres from the camera at which things are sharpest, and everything else gets soft. 0 is sharp everywhere.
+    /// Fine things get crisper, from 0 to 1. Edges get no bright lines. 0.3 is enough for most.
+    pub sharpen: f32 = 0.0
+    /// Bright things throw a soft veil around them, as with a mist filter in front of the lens, from 0 to 1.
+    pub mist: f32 = 0.0
+    /// Beams that come from the sun between leaves and through gaps while it is in the picture, from 0 to 1. For beams that stand in the air, wherever the sun is, take a Fog.
+    pub rays: f32 = 0.0
+    /// Straight lines bend, from -1, drawn in, over 0 to 1, bulging. Only in the game. A Lens has the same and is the better place when it belongs to a camera.
+    pub bend: f32 = 0.0
+    /// Red and blue lie apart towards the edges of the picture, from 0 to 1 (photographers: chromatic aberration). Only in the game.
+    pub fringe: f32 = 0.0
+    /// Metres from the camera at which things are sharpest, while everything else gets soft, as with a lens at f/2. 0 is sharp everywhere. Only in the game, and only for a
+    /// camera without a Lens, which says more.
     pub focus: f32 = 0.0
-    /// Gets used to dark and bright places as an eye does (photographers: automatic exposure), from 0, not at all, to 1. A room by day gets up to 3 stops brighter, which
-    /// is 8 times, within 1.5 seconds; snow in the sun gets darker; a night stays a night. With 0 the brightness is fixed, and `exposure` alone decides.
+    /// Gets used to dark and bright places as an eye does (photographers: automatic exposure), from 0, not at all, to 1. A wood at noon gets 3 stops brighter, which is 8 times,
+    /// within 1.5 seconds; snow in the sun gets darker but stays white; a night stays a night, and where only the moon shines, everything looks blue and has little colour. With 0
+    /// the brightness is fixed, and `exposure` alone decides.
     pub eye: f32 = 1.0
     /// Fast movements leave a soft trail, from 0 to 1 (photographers: motion blur). 1 is what a cinema camera shows, whose shutter is open for 1/48 of a second.
     /// Things that stand still, and things in front of what moves, stay sharp. Only in the game, never in the editor's own view.
@@ -2586,6 +2694,8 @@ pub fn Scene.lose(mut s: Scene, why: str) { s.out.push(LOSE); words(mut s.out, w
 pub fn Scene.enter(mut s: Scene, name: str) { s.out.push(GO); words(mut s.out, name) }
 /// Shows a line to the player for a moment.
 pub fn Scene.say(mut s: Scene, text: str) { s.out.push(SAY); words(mut s.out, text) }
+/// Somebody says it: the name stands above the words. `s.says("Smith", "Good evening")`. Empty words end what is said now.
+pub fn Scene.says(mut s: Scene, who: str, text: str) { s.out.push(SAYS); words(mut s.out, who); words(mut s.out, text) }
 /// Particles where the entity is, once: `s.burst(me, "explosion")`. The names are the kinds of a Particles, such as `sparks`, `dust`, `splash` or `confetti`. When it has
 /// a Particles itself, that one's size, amount, color and speed count.
 pub fn Scene.burst(mut s: Scene, who: Entity, kind: str) { if s.wish(BURST, who) { put_text(mut s.scratch, kind); s.wished(who) } }
@@ -3356,8 +3466,10 @@ pub const GO_TO: u8 = 25
 pub const SCARE: u8 = 26
 /// Particles where an entity is, once: the entity, the name of the kind.
 pub const BURST: u8 = 27
+/// Words that somebody says: the name, the words.
+pub const SAYS: u8 = 28
 /// The last one.
-pub const WISHES: u8 = 27
+pub const WISHES: u8 = 28
 
 pub const NOTE: u8 = 0
 pub const WARNING: u8 = 1
@@ -3549,7 +3661,7 @@ Lengths are metres, times are seconds, `y` is up. A place is `game.at(x, y, z)`,
 | Signals | `s.send("gate")`, `s.heard("gate")`: the same words as in a Switch or a Mover |
 | Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot` |
 | Time and chance | `s.time`, `s.step`, `s.every(0.5)`, `s.random()`, `s.between(1.0, 6.0)`. The same game gets the same numbers |
-| The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
+| The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.says("Smith", "Good evening")` with the name above it, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
 
 Something that is not there does no harm: `s.find` of a wrong name gives `game.NOBODY`, says so once in the console, and all you do with it does nothing.
 

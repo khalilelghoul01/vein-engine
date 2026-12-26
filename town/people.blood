@@ -1,0 +1,491 @@
+/// People on the ways of a town. Everybody has a piece of way, goes along it on the right, knows the next one, and gets past the others without a bump.
+///
+/// Only those near the player are there. Who gets too far away is taken out, and somebody else begins somewhere at the edge of it, so that a town of
+/// thousands costs as much as the two hundred that can be seen.
+namespace town
+
+@derive(Copy, Eq, std.Json)
+pub enum Mood { Walks, Waits, Stands, Flees, Lies }
+
+@derive(Copy, Eq, std.Json)
+pub struct Person {
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub z: f32 = 0.0
+    pub vx: f32 = 0.0
+    pub vz: f32 = 0.0
+    /// Radians around y. At 0 it looks along negative z.
+    pub turn: f32 = 0.0
+    /// The same one step earlier, for what is drawn in between.
+    pub turned: f32 = 0.0
+    /// How much higher the ground is there than its way says.
+    pub lift: f32 = 0.0
+    /// Where it is in its steps, from 0 to 1, as `bone.Doing.step`.
+    pub step: f32 = 0.0
+    pub mood: Mood = .Walks
+    /// The step of the game in which its mood began, and until when it lasts.
+    pub since: u64 = 0
+    pub until: u64 = 0
+    /// Its piece of way, whether it goes back along it, and the next one.
+    pub walk: u32 = 0
+    pub back: bool = false
+    pub next: u32 = NONE
+    pub next_back: bool = false
+    /// How far to the right of the middle it likes to be, from -1 to 1, and how fast it goes.
+    pub side: f32 = 0.5
+    pub fast: f32 = 1.4
+    /// Its number for everything that differs from one to the next, the one its ways come from, which two who belong together share, and how many
+    /// pieces it has gone.
+    pub own: u32 = 0
+    pub path: u32 = 0
+    pub hops: u32 = 0
+    /// Which of the numbers of the picture it has. Nobody else has it at the same time.
+    pub key: u32 = 0
+    /// What it runs away from.
+    pub fear_x: f32 = 0.0
+    pub fear_z: f32 = 0.0
+}
+
+/// Who plays, for those around: they go out of the way, and nobody appears in front of the eyes.
+@derive(Copy)
+pub struct Eye {
+    pub place: math.Vec3
+    /// Length 1.
+    pub way: math.Vec3 = math.Vec3.ZERO
+    pub vx: f32 = 0.0
+    pub vz: f32 = 0.0
+    /// How wide, half. 0 is nobody that anybody could run into.
+    pub radius: f32 = 0.0
+    /// From its middle to its front, for what is longer than wide.
+    pub nose: math.Vec3 = math.Vec3.ZERO
+}
+
+/// More people around a place than elsewhere.
+@derive(Copy)
+pub struct Haunt {
+    pub x: f32
+    pub z: f32
+    /// Metres. 0 is everywhere.
+    pub reach: f32 = 0.0
+    /// How many more on a metre of way, and how fast those go.
+    pub thick: f32
+    pub speed: f32 = 1.4
+}
+fn Haunt.has(h: Haunt, x: f32, z: f32) -> bool { h.reach <= 0.0 || (x - h.x) * (x - h.x) + (z - h.z) * (z - h.z) < h.reach * h.reach }
+
+pub struct People {
+    pub all: Vec<Person> = []
+    /// Metres per second.
+    pub speed: f32 = 1.4
+    pub afraid: bool = true
+    /// How many there are on a metre of way, near the player.
+    pub thick: f32 = 0.1
+    pub haunts: Vec<Haunt> = []
+    /// The most of them.
+    pub most: u64 = 300
+    /// Metres from the player within which they are.
+    pub far: f32 = 110.0
+    pub seed: u32 = 1
+    /// How many have ever been put somewhere.
+    pub ever: u32 = 0
+    /// How many are on each crossing for people, how many want to be, and which of those numbers are not 0.
+    pub over: Vec<u8> = []
+    pub want: Vec<u8> = []
+    marked: Vec<u32> = []
+    /// Those who are on the street somewhere, for the cars.
+    pub loose: Vec<u32> = []
+    near: Near = Near {}
+    crowd: mind.Crowd = mind.Crowd {}
+    heights: Vec<(f32, f32)> = []
+    others: Vec<mind.Other> = []
+}
+
+/// The pieces of way around the player, with the sum of their weights up to each.
+struct Near { x: f32 = 1.0e9, z: f32 = 1.0e9, of: Vec<u32> = [], sums: Vec<f32> = [] }
+
+fn Near.weight(n: Near) -> f32 { if n.sums.len() == 0 { 0.0 } else { n.sums[n.sums.len() - 1] } }
+fn Near.pick(n: Near, u: f32) -> u32 {
+    let goal = u * n.weight()
+    let (lo, hi): (u64, u64) = (0, n.sums.len())
+    while lo + 1 < hi { let mid = (lo + hi) / 2; if n.sums[mid - 1] > goal { hi = mid } else { lo = mid } }
+    n.of[lo]
+}
+
+/// Half as wide as somebody is.
+const BODY: f32 = 0.27
+/// Everybody closer than this thinks thirty times a second, the others ten times.
+const CLOSE: f32 = 45.0
+/// Steps in a second.
+pub const STEPS: f32 = 60.0
+
+/// How much further somebody is in its steps after a second. As `bone.Body.pace` with legs of 0.86 metres.
+pub fn pace(speed: f32) -> f32 { speed / (std.num.max(2.3 * std.f32.pow(speed * speed / 8.44, 0.3), 0.3) * 0.86) }
+
+/// Where a piece starts for somebody who goes along it, and the way it goes.
+@inline(always)
+fn Walks.start(w: Walks, k: u32, back: bool) -> (math.Vec3, math.Vec3, u32) {
+    let l = w.all[k.to_u64()]
+    if back { (w.places[l.b.to_u64()], l.way.neg(), l.a) } else { (w.places[l.a.to_u64()], l.way, l.b) }
+}
+
+/// How likely somebody who comes along piece `k` the way `d` to place `end` goes on along piece `e`.
+fn Walks.weigh(w: Walks, e: u32, k: u32, end: u32, d: math.Vec3, away: Option<math.Vec3>) -> f32 {
+    if e == k { return 0.0 }
+    let l = w.all[e.to_u64()]
+    let out = if l.a == end { l.way } else { l.way.neg() }
+    // Away from danger, whatever way that is.
+    if away is .Some(p) { let u = std.num.max(out.dot(p) + 1.05, 0.05); return u * u }
+    (0.22 + std.num.max(out.dot(d), 0.0) * 1.3) * (0.4 + l.busy)
+}
+
+/// The piece after this one: most go straight on, and only at the end of a way back again.
+fn Walks.after(w: Walks, k: u32, back: bool, chance: f32, away: Option<math.Vec3>) -> (u32, bool) {
+    let (_, d, end) = w.start(k, back)
+    let (from, to) = (w.first[end.to_u64()].to_u64(), w.first[end.to_u64() + 1].to_u64())
+    let sum: f32 = 0.0
+    for n in from..to { sum += w.weigh(w.out[n], k, end, d, away) }
+    if sum <= 0.0 { return (k, !back) }
+    let goal = chance * sum
+    let best = k
+    for n in from..to {
+        let much = w.weigh(w.out[n], k, end, d, away)
+        if much <= 0.0 { continue }
+        best = w.out[n]
+        goal -= much
+        if goal <= 0.0 { break }
+    }
+    (best, w.all[best.to_u64()].b == end)
+}
+
+/// Finds the pieces around the player again when it has moved on.
+fn People.look_around(mut p: People, w: Walks, e: Eye) {
+    if (p.near.x - e.place.x).abs() + (p.near.z - e.place.z).abs() < 12.0 { return }
+    p.near = Near { x: e.place.x, z: e.place.z }
+    let sum: f32 = 0.0
+    let most = p.far * p.far
+    for k in 0..w.all.len() {
+        let l = w.all[k]
+        if l.zebra != NONE || l.long < 3.0 { continue }
+        let a = w.places[l.a.to_u64()]
+        let (mx, mz) = (a.x + l.way.x * l.long * 0.5, a.z + l.way.z * l.long * 0.5)
+        let (x, z) = (mx - e.place.x, mz - e.place.z)
+        if x * x + z * z > most { continue }
+        let thick = p.thick
+        for h in p.haunts { if h.has(mx, mz) { thick += h.thick } }
+        if thick <= 0.0 { continue }
+        sum += l.long * l.busy * thick
+        p.near.of.push(k.to_u32())
+        p.near.sums.push(sum)
+    }
+}
+
+/// Takes those out who are too far away, and lets others begin. `all`: everywhere, for the first picture.
+pub fn People.fill(mut p: People, t: Town, e: Eye, all: bool) {
+    p.look_around(t.walks, e)
+    let far = p.far + 14.0
+    let n: u64 = 0
+    while n < p.all.len() {
+        let (x, z) = (p.all[n].x - e.place.x, p.all[n].z - e.place.z)
+        if x * x + z * z > far * far { let _ = try p.all.swap_remove(n) } else { n += 1 }
+    }
+    if p.near.of.len() == 0 { return }
+    let goal = std.num.min(p.near.weight().round().to_u64(), p.most)
+    let tries: u64 = if all { goal * 3 } else { 6 }
+    while p.all.len() < goal && tries > 0 {
+        tries -= 1
+        p.ever += 1
+        let own = mixed(p.ever ^ mixed(p.seed))
+        let k = p.near.pick(share(own, 1))
+        let l = t.walks.all[k.to_u64()]
+        let back = share(own, 2) < 0.5
+        let (from, d, _) = t.walks.start(k, back)
+        let s = share(own, 3) * l.long
+        let side = share(own, 4) * 1.15 - 0.2
+        let at = from.add(d.scale(s)).add(right(d).scale(side * l.half))
+        let (x, z) = (at.x - e.place.x, at.z - e.place.z)
+        let gap = std.f32.sqrt(x * x + z * z)
+        if !all && (gap < p.far * 0.62 || (gap < p.far * 0.88 && (x * e.way.x + z * e.way.z) > gap * 0.45)) { continue }
+        if all && gap < 2.5 { continue }
+        let near = false
+        for o in p.all { if (o.x - at.x).abs() + (o.z - at.z).abs() < 0.9 { near = true; break } }
+        if near { continue }
+        // Whose place it is says how fast they go.
+        let (speed, of) = (p.speed, p.thick)
+        for h in p.haunts { if h.has(at.x, at.z) { of += h.thick; if share(own, 9) * of < h.thick { speed = h.speed } } }
+        let fast = speed * (0.82 + 0.4 * share(own, 5))
+        // Two in five are not alone.
+        let two = share(own, 6) < 0.22 && p.all.len() + 1 < p.most
+        for m in 0..(if two { 2u32 } else { 1 }) {
+            let who = if m == 0 { own } else { mixed(own ^ 0x5bd1e995) }
+            let beside = if m == 0 { math.Vec3.ZERO } else { right(d).scale(if side > 0.4 { -0.72 } else { 0.72 }) }
+            let a = Person {
+                x: at.x + beside.x, y: at.y, z: at.z + beside.z, vx: d.x * fast, vz: d.z * fast, turn: std.f32.atan2(-d.x, -d.z), turned: std.f32.atan2(-d.x, -d.z), step: share(who, 7)
+                walk: k, back, fast, own: who, path: own, side: side + (if m == 0 { 0.0 } else if side > 0.4 { -0.72 / l.half } else { 0.72 / l.half })
+            }
+            let (next, next_back) = t.walks.after(k, back, share(own, 1000), .None)
+            a.next = next; a.next_back = next_back
+            a.key = p.free_key()
+            p.all.push(a)
+        }
+    }
+}
+
+/// A number for the picture that nobody has, and that nobody had for a long time.
+fn People.free_key(p: People) -> u32 {
+    let k = (p.ever * 2) & 4095
+    while p.all.any({ o => o.key == k }) { k = (k + 1) & 4095 }
+    k
+}
+
+/// One step. `now` is the time of the lights in seconds, `count` the number of the step.
+pub fn People.step(mut p: People, t: Town, cars: Cars, now: f64, count: u64, e: Eye) {
+    let dt = 1.0 / STEPS
+    let w: view Walks = t.walks
+    if p.over.len() != t.streets.len() * 2 { p.over = Vec.filled(t.streets.len() * 2, 0u8); p.want = p.over.clone(); p.marked = [] }
+    if count % 8 == 0 { p.fill(t, e, false) }
+    for z in p.marked { p.over[z.to_u64()] = 0; p.want[z.to_u64()] = 0 }
+    p.marked.clear()
+    p.loose.clear()
+    // Everybody, and the player as the last one.
+    p.crowd.all.clear()
+    p.heights.clear()
+    for a in p.all {
+        p.crowd.all.push(mind.Other { x: a.x, z: a.z, vx: a.vx, vz: a.vz, radius: if a.mood == .Lies { 0.5 } else { BODY }, ours: if a.mood is .Lies | .Stands { 1.0 } else { 0.5 } })
+        p.heights.push((a.y, a.y + 1.7))
+        let l = w.all[a.walk.to_u64()]
+        if l.zebra != NONE { p.over[l.zebra.to_u64()] = std.num.min(p.over[l.zebra.to_u64()], 200) + 1; p.marked.push(l.zebra) }
+        if a.mood == .Waits { let z = w.all[a.next.to_u64()].zebra; if z != NONE { p.want[z.to_u64()] = std.num.min(p.want[z.to_u64()], 200) + 1; p.marked.push(z) } }
+    }
+    if e.radius > 0.0 { p.around(e) }
+    // A car that somebody left on the pavement.
+    for o in cars.others { p.around(o) }
+    p.crowd.sort()
+    for n in 0..p.all.len() {
+        let a = p.all[n]
+        let (ex, ez) = (a.x - e.place.x, a.z - e.place.z)
+        let every: u64 = if ex * ex + ez * ez < CLOSE * CLOSE { 2 } else { 6 }
+        if (count + n) % every == 0 { p.think(t, cars, now, count, n, mut a) }
+        a.turned = a.turn
+        a.x += a.vx * dt
+        a.z += a.vz * dt
+        let speed = std.f32.sqrt(a.vx * a.vx + a.vz * a.vz)
+        if a.mood != .Lies {
+            a.step += pace(speed) * dt
+            if a.step >= 1.0 { a.step -= 1.0 }
+            // Turning on the spot looks odd, so who hardly moves does not turn.
+            let look = if a.mood is .Waits | .Stands && speed < 0.4 {
+                let l = w.all[a.next.to_u64()]
+                // Who waits looks over the street. Who stands looks at the shops, or at who came along.
+                let d = if a.mood == .Waits { if a.next_back { l.way.neg() } else { l.way } } else { math.Vec3.new(std.f32.sin(a.own.to_f32()), 0.0, std.f32.cos(a.own.to_f32())) }
+                std.f32.atan2(-d.x, -d.z)
+            } else if speed > 0.25 { std.f32.atan2(-a.vx, -a.vz) } else { a.turn }
+            let by = look - a.turn
+            if by > std.f32.PI { by -= std.f32.TAU } else if by < -std.f32.PI { by += std.f32.TAU }
+            a.turn += by * std.num.min((if speed > 0.6 { 7.0 } else { 3.5 }) * dt, 1.0)
+            if a.turn > std.f32.PI { a.turn -= std.f32.TAU } else if a.turn < -std.f32.PI { a.turn += std.f32.TAU }
+        }
+        a.y = w.height(a) + a.lift
+        if w.all[a.walk.to_u64()].zebra != NONE || a.mood is .Flees | .Lies { p.loose.push(n.to_u32()) }
+        p.all[n] = a
+    }
+}
+
+/// Down from the kerb and up again on the other side.
+@inline(always)
+fn Walks.height(w: Walks, a: Person) -> f32 {
+    let l = w.all[a.walk.to_u64()]
+    let (from, to) = (w.places[l.a.to_u64()], w.places[l.b.to_u64()])
+    let s = (a.x - from.x) * l.way.x + (a.z - from.z) * l.way.z
+    if l.zebra != NONE { return from.y - KERB * std.num.clamp((std.num.min(s, l.long - s) - 0.35) * 5.0, 0.0, 1.0) }
+    from.y + (to.y - from.y) * std.num.clamp(s / l.long, 0.0, 1.0)
+}
+
+/// Whether somebody may step on the street now.
+fn People.may_cross(t: Town, cars: Cars, zebra: u32, long: f32, now: f64) -> bool {
+    let s = t.streets[zebra.to_u64() / 2]
+    let c: view Crossing = t.crossings[(if zebra & 1 == 0 { s.a } else { s.b }).to_u64()]
+    if c.lights && !c.may_walk(s.group, now, long / 1.5) { return false }
+    cars.rush.len() == 0 || cars.rush[zebra.to_u64()] == 0
+}
+
+/// What somebody wants, and the speed that does it without running into anybody.
+/// Somebody or something that people walk around. What is long is three round ones.
+fn People.around(mut p: People, e: Eye) {
+    let long = e.nose != math.Vec3.ZERO
+    for k in [0.0f32, -1.0, 1.0] {
+        p.crowd.all.push(mind.Other { x: e.place.x + e.nose.x * k, z: e.place.z + e.nose.z * k, vx: e.vx, vz: e.vz, radius: e.radius, ours: 0.0 })
+        p.heights.push((e.place.y, e.place.y + 1.7))
+        if !long { break }
+    }
+}
+
+fn People.think(mut p: People, t: Town, cars: Cars, now: f64, count: u64, n: u64, mut a: Person) {
+    let w: view Walks = t.walks
+    if a.mood == .Lies { a.vx = 0.0; a.vz = 0.0; if a.until > a.since && count >= a.until { a.mood = .Flees; a.since = count; a.until = count + (6.0 * STEPS).to_u64() }; return }
+    if a.mood is .Flees | .Stands && count >= a.until { a.mood = .Walks }
+    let (from, d, _) = w.start(a.walk, a.back)
+    let l = w.all[a.walk.to_u64()]
+    let s = (a.x - from.x) * d.x + (a.z - from.z) * d.z
+    let next = w.all[a.next.to_u64()]
+    let shut = a.mood != .Flees && next.zebra != NONE && l.zebra == NONE && !People.may_cross(t, cars, next.zebra, next.long, now)
+    if s > l.long - (if shut { 0.0 } else { 0.4 }) && !shut {
+        // On to the next piece.
+        a.walk = a.next
+        a.back = a.next_back
+        a.hops += 1
+        if a.mood == .Waits { a.mood = .Walks }
+        let away: Option<math.Vec3> = if a.mood == .Flees { .Some(math.Vec3.new(a.x - a.fear_x, 0.0, a.z - a.fear_z).normalize_or_zero()) } else { .None }
+        let (k, back) = w.after(a.walk, a.back, share(a.path, 1000 + a.hops), away)
+        a.next = k
+        a.next_back = back
+        // Some stop and look at something.
+        if a.mood == .Walks && l.zebra == NONE && w.all[a.walk.to_u64()].busy > 1.2 && share(a.own, 5000 + a.hops) < 0.07 {
+            a.mood = .Stands
+            a.since = count
+            a.until = count + ((5.0 + 14.0 * share(a.own, 6000 + a.hops)) * STEPS).to_u64()
+        }
+        return
+    }
+    let wide = l.half + 0.3
+    let goal = math.Vec3.ZERO
+    let fast = if a.mood == .Flees { 4.0 + 1.3 * share(a.own, 8) } else if l.zebra != NONE { a.fast * 1.12 } else { a.fast }
+    let off = right(d)
+    if a.mood == .Stands {
+        // To the side, out of the way of the others.
+        goal = math.Vec3.new(a.x, 0.0, a.z).add(off.scale(l.half * 0.95 - ((a.x - from.x) * off.x + (a.z - from.z) * off.z)))
+        fast = 0.5
+    } else if shut && s > l.long - 1.6 {
+        // At the kerb, beside those who wait already.
+        if a.mood != .Waits { a.mood = .Waits; a.since = count }
+        let (m, out, _) = w.start(a.next, a.next_back)
+        goal = m.add(right(out).scale(a.side * next.half)).sub(out.scale(0.25 + 0.7 * share(a.own, 9)))
+        fast = 0.7
+    } else {
+        if a.mood == .Waits { a.mood = .Walks }
+        let ahead = if a.mood == .Flees { 3.0 } else { 1.8 }
+        let u = std.num.max(s, 0.0) + ahead
+        goal = if u > l.long && !shut {
+            let (m, out, _) = w.start(a.next, a.next_back)
+            m.add(out.scale(u - l.long)).add(right(out).scale(a.side * next.half))
+        } else { from.add(d.scale(std.num.min(u, l.long))).add(off.scale(a.side * l.half)) }
+    }
+    let (gx, gz) = (goal.x - a.x, goal.z - a.z)
+    let far = std.f32.sqrt(gx * gx + gz * gz)
+    // Slowly up to where it stops.
+    let want = if a.mood is .Waits | .Stands { std.num.min(far * 1.5, fast) } else { fast }
+    let k = if far < 0.12 { 0.0 } else { want / far }
+    p.crowd.near(n, p.heights, mut p.others)
+    let (vx, vz) = mind.avoid(a.x, a.z, BODY, a.vx, a.vz, gx * k, gz * k, std.num.max(fast * 1.25, 1.2), p.others)
+    // Not off the pavement and not into a house, however full it is.
+    let across = (a.x - from.x) * off.x + (a.z - from.z) * off.z
+    let v = vx * off.x + vz * off.z
+    if a.mood != .Flees && s > 0.8 && s < l.long - 0.8 && across.abs() > wide && across * v > -0.2 {
+        let by = v + across.signum() * 0.4
+        vx -= off.x * by
+        vz -= off.z * by
+    }
+    a.vx += (vx - a.vx) * 0.55
+    a.vz += (vz - a.vz) * 0.55
+}
+
+/// A shot, a blast or a car on the pavement: who is near runs.
+pub fn People.scare(mut p: People, w: Walks, at: math.Vec3, reach: f32, count: u64) {
+    if !p.afraid { return }
+    for n in 0..p.all.len() {
+        let a = p.all[n]
+        let (x, z) = (a.x - at.x, a.z - at.z)
+        let far = std.f32.sqrt(x * x + z * z)
+        // Who is further away sometimes thinks it was nothing.
+        if a.mood == .Lies || far > reach * (0.6 + 0.4 * share(a.own, 60)) { continue }
+        let anew = a.mood != .Flees
+        a.mood = .Flees
+        a.since = count
+        a.until = count + ((5.0 + 6.0 * share(a.own, 61)) * STEPS).to_u64()
+        a.fear_x = at.x
+        a.fear_z = at.z
+        if anew {
+            let (_, d, _) = w.start(a.walk, a.back)
+            if d.x * x + d.z * z < 0.0 { a.back = !a.back }
+            let (k, back) = w.after(a.walk, a.back, share(a.own, 62), .Some(math.Vec3.new(x, 0.0, z).normalize_or_zero()))
+            a.next = k
+            a.next_back = back
+        }
+        p.all[n] = a
+    }
+}
+
+/// Number `n` falls down. After `seconds` it gets up and runs away, or never when that is 0.
+pub fn People.fell(mut p: People, n: u64, count: u64, seconds: f32) {
+    p.all[n].mood = .Lies
+    p.all[n].since = count
+    p.all[n].until = if seconds > 0.0 { count + (seconds * STEPS).to_u64() } else { 0 }
+    p.all[n].vx = 0.0
+    p.all[n].vz = 0.0
+}
+
+/// The nearest who is hit by a line, and how far along it.
+pub fn People.hit(p: People, from: math.Vec3, way: math.Vec3, far: f32) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    let least = far
+    for n in 0..p.all.len() {
+        let a = p.all[n]
+        if a.mood == .Lies { continue }
+        let (x, z) = (a.x - from.x, a.z - from.z)
+        let q = way.x * way.x + way.z * way.z
+        if q < 1.0e-6 { continue }
+        let u = (x * way.x + z * way.z) / q
+        if u < 0.0 || u > least { continue }
+        let (dx, dz) = (x - way.x * u, z - way.z * u)
+        let y = from.y + way.y * u - a.y
+        if dx * dx + dz * dz > 0.075 || y < 0.0 || y > 1.78 { continue }
+        least = u
+        best = .Some((n, u))
+    }
+    best
+}
+
+/// Metres of way where those of `h` walk, busy ones counted more.
+pub fn Walks.long_in(w: Walks, h: Haunt) -> f32 {
+    let sum: f32 = 0.0
+    for l in w.all {
+        let a = w.places[l.a.to_u64()]
+        if h.has(a.x + l.way.x * l.long * 0.5, a.z + l.way.z * l.long * 0.5) { sum += l.long * l.busy }
+    }
+    sum
+}
+
+/// The way next to a place that is no crossing, and how far along it that is.
+fn Walks.nearest(w: Walks, at: math.Vec3) -> Option<(u32, f32)> {
+    let least: f32 = 1.0e18
+    let best: Option<(u32, f32)> = .None
+    for k in 0..w.all.len() {
+        let l = w.all[k]
+        if l.zebra != NONE { continue }
+        let from = w.places[l.a.to_u64()]
+        let s = std.num.clamp((at.x - from.x) * l.way.x + (at.z - from.z) * l.way.z, 0.0, l.long)
+        let (x, z) = (from.x + l.way.x * s - at.x, from.z + l.way.z * s - at.z)
+        if x * x + z * z < least { least = x * x + z * z; best = .Some((k.to_u32(), s)) }
+    }
+    best
+}
+/// The nearest place where people walk.
+pub fn Town.pavement(t: Town, at: math.Vec3) -> Option<math.Vec3> {
+    let .Some((k, s)) = t.walks.nearest(at) else { return .None }
+    let l = t.walks.all[k.to_u64()]
+    .Some(t.walks.places[l.a.to_u64()].add(math.Vec3.new(l.way.x, 0.0, l.way.z).scale(s)))
+}
+
+/// Somebody who comes from nowhere, out of a car, and runs away from there.
+pub fn People.add(mut p: People, t: Town, at: math.Vec3, own: u32, count: u64) {
+    let w: view Walks = t.walks
+    let .Some((walk, s)) = w.nearest(at) else { return }
+    if p.all.len() >= p.most + 20 { return }
+    let a = Person { x: at.x, z: at.z, walk, back: s < w.all[walk.to_u64()].long * 0.5, own, path: own, fast: 1.4, mood: .Flees, since: count, until: count + (9.0 * STEPS).to_u64(), fear_x: at.x, fear_z: at.z, side: 0.5 }
+    a.key = p.free_key()
+    p.ever += 1
+    let (k, back) = w.after(a.walk, a.back, share(own, 62), .None)
+    a.next = k
+    a.next_back = back
+    a.y = w.height(a)
+    p.all.push(a)
+}

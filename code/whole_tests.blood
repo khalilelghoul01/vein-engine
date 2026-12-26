@@ -248,6 +248,69 @@ test "code from somebody else does not run before somebody agreed" {
     }
 }
 
+priv const TALKER: str = r#"namespace talk
+
+/// Says something.
+@derive(game.Component)
+struct Talker { n: i64 = 0 }
+fn Talker.step(mut t: Talker, me: game.Entity, mut s: game.Scene) { t.n += once() }
+fn once() -> i64 { 2 }
+pub fn twice() -> i64 { once() * 2 }
+"#
+
+test "the code of a plugin runs once somebody agreed to it, and only as it was then" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/plugin-test"
+        let theirs = "${root}/plugins/talk/src/talk.blood"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.Fs.make_dir_all("${root}/plugins/talk/src")?
+        // The plugin has a function with the same name as one of the game, and the game uses one of the plugin.
+        std.sys.write_text("${root}/src/counter.blood", std.text.replace(COUNTER, "c.n += 1", "c.n += once()"))?
+        std.sys.write_text("${root}/src/help.blood", "namespace code\nfn once() -> i64 { 1 }\n")?
+        // Another text each time, or an earlier run of this test would have agreed already.
+        std.sys.write_text(theirs, "${TALKER}// ${std.sys.Clock.now()}\n")?
+        std.sys.write_text("${root}/project.json", r#"{"format":1,"name":"T","plugins":{"talk":{"id":"1","on":true}}}"#)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"One","components":{"Counter":{"n":5}}},"b":{"name":"Two","components":{"Talker":{}}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        let r = start(m, root)?
+        assert why(r) == "" && r.waits.len() == 1 && r.waits[0].name == "talk"
+        let s = stage.Scene.of(m, "scenes/one")
+        let g = play.Game.start(s, stage.Models.new(root))
+        g.step(play.Input {}); r.step(mut g)
+        assert values_of(r, g, "One") == r#"{"n":6,"friend":1}"# && values_of(r, g, "Two") == "{}"
+
+        assert (try agree_plugin(root, "tolk", "")) is .Err(_) && (try agree_plugin(root, "talk", "what stood there before")) is .Err(_)
+        let files: Vec<str> = agree_plugin(root, "talk", "") catch { core.Refused { .. } => [] }
+        assert files == ["plugins/talk/src/talk.blood"]
+        write_code("${root}/src/help.blood", "namespace code\nfn once() -> i64 { talk.twice() }\n")
+        r.renew()
+        assert why(r) == "" && r.waits.len() == 0
+        g.step(play.Input {}); r.step(mut g)
+        assert values_of(r, g, "One") == r#"{"n":10,"friend":1}"# && values_of(r, g, "Two") == r#"{"n":2}"#
+        assert std.text.contains(read_quiet("${root}/schema.json"), "\"from\": \"talk\"")
+
+        // Forgotten while it was away: a change that brings it back makes its components known again.
+        write_code("${root}/schema.json", "{\"components\":{}}")
+        catch_up(root)
+        assert std.text.contains(read_quiet("${root}/schema.json"), "\"from\": \"talk\"")
+
+        // A mistake in it is shown where the person finds it.
+        write_code(theirs, std.text.replace(TALKER, "t.n += once()", "t.m += once()"))
+        assert (try agree_plugin(root, "talk", "")) is .Ok(_)
+        r.renew()
+        assert r.problems.len() == 1 && r.problems[0].at == "plugins/talk/src/talk.blood:6:69"
+
+        // Other text than the one that was agreed to: it does not run, and what needs it says why.
+        write_code(theirs, "${TALKER}// changed ${std.sys.Clock.now()}\n")
+        r.renew()
+        assert waiting(root) == ["talk"] && r.problems.len() == 1 && std.text.contains(r.problems[0].fix, "engine plugin agree talk")
+        r.stop()
+    }
+}
+
 test "the examples of the guide are in order, all three" {
     provide { std.sys.Host } {
         if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }

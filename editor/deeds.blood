@@ -19,6 +19,11 @@ pub fn deed_name(command: str) -> str {
         "prefab.apply" => "Update the prefab from this copy"
         "prefab.detach" => "Detach from the prefab"
         "prefab.delete" => "Delete a prefab"
+        "plugin.add" => "Add a plugin"
+        "plugin.on" => "Switch a plugin on"
+        "plugin.off" => "Switch a plugin off"
+        "plugin.remove" => "Take a plugin out"
+        "plugin.run" => "Run a command of a plugin"
         // A command added later still shows up under its own name, and the parity test asks for a better one.
         _ => command.clone()
     }
@@ -29,6 +34,8 @@ pub fn Editor.deeds(e: Editor) -> Vec<Deed> {
     let runs = e.run is .Some(_)
     all.push(Deed { name: if runs { "Stop playing" } else { "Play the scene" }, note: e.lettered("Walk with W A S D, Space jumps, Escape stops"), msg: .Play, symbol: if runs { "stop.fill" } else { "play.fill" }, key: "Cmd P" })
     for o in offers() { all.push(Deed { name: "Add ${std.text.lower(o.name)}", note: e.lettered(o.note), msg: .Create { what: o.what.clone() }, symbol: o.symbol.clone() }) }
+    all.push(Deed { name: "Make an app", note: "The finished game as a program of its own, in the folder build", msg: .MakeApp, symbol: "shippingbox" })
+    if e.apps.done.len() > 0 { all.push(Deed { name: "Show the app in the Finder", note: name_of_file(e.apps.done), msg: .ShowApp, symbol: "folder" }) }
     all.push(Deed { name: "Import a model", note: "A .glb or .gltf file from this computer", msg: .Import, symbol: "square.and.arrow.down" })
     for s in e.copy.scenes() { all.push(Deed { name: "Open ${plain(s)}", note: "Scene", msg: .OpenScene { scene: s.clone() }, symbol: "mountain.2" }) }
     for (name, how, symbol, key) in [("Look from the top", "top", "square.3.layers.3d.top.filled", ""), ("Look from the front", "front", "rectangle", ""), ("Look from the side", "side", "rectangle.portrait", ""), ("Look with or without perspective", "flat", "perspective", ""), ("Show the selection", "picked", "viewfinder", "F"), ("Show everything", "all", "arrow.up.left.and.down.right.magnifyingglass", "")] {
@@ -40,8 +47,19 @@ pub fn Editor.deeds(e: Editor) -> Vec<Deed> {
     all.push(Deed { name: "Undo", note: "", msg: .Undo, symbol: "arrow.uturn.backward", key: "Cmd Z" })
     all.push(Deed { name: "Redo", note: "", msg: .Redo, symbol: "arrow.uturn.forward", key: "Shift Cmd Z" })
     for h in command.all() { all.push(Deed { name: deed_name(h.name), note: without_ticks(first_line(text_in(h.schema, "description"))), msg: .PaletteOpenOn { command: h.name.clone() } }) }
-    for m in e.models { all.push(Deed { name: "Place ${stem(model_name(m))}", note: "Model", msg: .Place { prefab: m.clone() }, symbol: "cube" }) }
-    for p in e.copy.prefabs() { all.push(Deed { name: "Place ${plain(p)}", note: "Prefab", msg: .Place { prefab: p.clone() }, symbol: PREFAB }) }
+    for m in e.models { all.push(Deed { name: "Place ${stem(model_name(m))}", note: e.kind_of_good("Model", m), msg: .Place { prefab: m.clone() }, symbol: "cube" }) }
+    for g in e.goods {
+        if asset.is_sound(g.what) { all.push(Deed { name: "Place the sound ${stem(model_name(g.what))}", note: e.kind_of_good("Sound", g.what), msg: .Place { prefab: g.what.clone() }, symbol: "speaker.wave.2" }) }
+        else if is_surface(g.what) && doc.plugin_of(g.what).len() > 0 { all.push(Deed { name: "Put on ${surface_name(g.what)}", note: e.kind_of_good("For what is selected", g.what), msg: .TileAdd { what: g.what.clone() }, symbol: "paintbrush" }) }
+    }
+    for p in e.copy.prefabs() { all.push(Deed { name: "Place ${plain(p)}", note: e.kind_of_good("Prefab", p), msg: .Place { prefab: p.clone() }, symbol: PREFAB }) }
+    // What plugins bring, with the name of the plugin, so that searching for it finds all of them.
+    for p in e.plugs.all {
+        if !p.of.on { continue }
+        for d in p.of.commands {
+            all.push(Deed { name: "${capital(p.of.name)}: ${if d.about.len() > 0 { d.about.clone() } else { d.name.clone() }}", note: "From the plugin ${p.of.name}", msg: .Plugs { act: .Run { name: p.of.name.clone(), command: d.name.clone(), ask: true } }, symbol: "puzzlepiece.extension" })
+        }
+    }
     if e.palette.text.trim().len() > 0 {
         for i in e.items { all.push(Deed { name: i.name.clone(), note: "Select this object", msg: .Pick { id: i.id.clone(), more: false }, symbol: i.symbol.clone() }) }
     }
@@ -53,6 +71,9 @@ pub fn Editor.deeds(e: Editor) -> Vec<Deed> {
         ok
     }
 }
+
+/// `Prefab`, and for one that a plugin brings also from which.
+fn Editor.kind_of_good(e: Editor, kind: str, what: str) -> str { let from = e.origin_of(doc.plugin_of(what)); if from.len() > 0 { "${kind}. ${from}" } else { kind.clone() } }
 
 fn first_line(s: str) -> str { for i in 0..s.len() { if s.byte(i) == '.' { return s[0..i].clone() } }; s.clone() }
 
@@ -107,6 +128,15 @@ fn Editor.make_prefab(mut e: Editor) {
 
 fn Editor.send_form(mut e: Editor) {
     let .Some(f) = e.palette.form else { return }
+    if f.deed.len() > 0 {
+        let given: Vec<(str, std.json.Value)> = []
+        for one in f.fields { if one.text.trim().len() > 0 { given.push((one.name.clone(), if one.json { std.json.Value.parse(one.text) ?? core.text(one.text) } else { core.text(one.text) })) } }
+        let at = std.text.split(f.command, ".")
+        e.form_sent = true
+        e.pick_made = true
+        e.apply("[${run_line(at[0], at[1], core.object(given))}]", f.deed)
+        return
+    }
     let parts: Vec<str> = ["\"do\":${core.quoted(f.command)}"]
     for one in f.fields {
         if one.text.trim().len() == 0 { continue }

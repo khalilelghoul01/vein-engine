@@ -39,7 +39,7 @@ static bool folk_moves(Frame *f, const Ranges *n, const Settle *k, uint32_t iw, 
             if (!(r = SDL_BeginGPURenderPass(f->c, &to, 1, NULL))) return fail("pass");
             view(r, 0, 0, iw, ih);
             SDL_BindGPUGraphicsPipeline(r, g->folk_move);
-            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ t->near[t->now], g->clamp }, 1);
+            SDL_BindGPUFragmentSamplers(r, 0, &(SDL_GPUTextureSamplerBinding){ in_front(g), g->clamp }, 1);
             many_bind(g->many, r);
         }
         many_draw(g->many, r, x->mesh, x->first, SDL_min(x->count, 2));

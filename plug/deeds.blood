@@ -1,0 +1,101 @@
+/// Commands and panels of a plugin. Both are data in its `plugin.json`: a command is a list of the engine's own commands with gaps to fill in, a
+/// panel is a list of words, buttons and lists. Nothing of a plugin runs inside the editor.
+///
+///   "commands": [{"name": "trader", "about": "Somebody who talks", "takes": {"name": {"about": "What the person is called", "usual": "Trader"}},
+///                 "does": [{"do": "entity.create", "name": "${name}", "prefab": "plugins/dialogue/prefabs/trader"}]}]
+///   "panels":   [{"title": "People", "rows": [{"text": "Everybody who talks"}, {"list": "Talker", "shows": "opening"}, {"button": "One more", "command": "trader"}]}]
+namespace plug
+
+/// One gap in a command. `usual` is JSON; without it the gap has to be filled in. `object` stands for a thing of the scene: the window fills in the
+/// one that is selected.
+@derive(std.Json)
+pub struct Take { pub name: str, @std.Json(omit_empty: true) pub about: str = "", @std.Json(raw: true, omit_empty: true) pub usual: str = "", pub object: bool = false }
+
+@derive(std.Json)
+pub struct Deed {
+    pub name: str
+    /// A few words for the person, such as `Somebody who talks`.
+    pub about: str = ""
+    @std.Json(omit_empty: true) pub takes: Vec<Take> = []
+    /// The engine's commands as a JSON list.
+    @std.Json(raw: true) pub does: str = "[]"
+}
+
+@derive(std.Json)
+pub struct Panel { pub title: str, pub rows: Vec<Row> = [] }
+
+/// Words, or a button with the command of this plugin that it runs, or all things with a component and the value of one of its fields.
+@derive(std.Json)
+pub struct Row {
+    @std.Json(omit_empty: true) pub text: str = ""
+    @std.Json(omit_empty: true) pub button: str = ""
+    @std.Json(omit_empty: true) pub command: str = ""
+    @std.Json(omit_empty: true) pub list: str = ""
+    @std.Json(omit_empty: true) pub shows: str = ""
+}
+
+priv const MOST: u64 = 40
+
+fn read_deeds(v: std.json.Value, mut p: Plugin, mut wrong: Vec<core.Problem>) {
+    if !v.is_array() { wrong.push(core.Problem { at: "${SHEET}: commands", reason: "should be a list", fix: "" }); return }
+    for i in 0..std.num.min(v.len(), MOST) {
+        let .Some(one) = v.at_view(i) else { continue }
+        let at = "${SHEET}: commands[${i}]"
+        unknown(one, ["name", "about", "takes", "does"], at, mut wrong)
+        let d = Deed { name: said(one, "name"), about: said(one, "about") }
+        if !doc.is_name(d.name) { wrong.push(core.Problem { at, reason: "needs a name", fix: "Letters, digits, `_` and `-`, such as \"name\": \"trader\"" }); continue }
+        if p.commands.any({ c => c.name == d.name }) { wrong.push(core.Problem { at, reason: "there are two commands called `${d.name}`", fix: "" }); continue }
+        if one.get_view("takes") is .Some(t) {
+            for (name, about) in core.members(t) ?? [] {
+                unknown(about, ["about", "usual", "object"], "${at}.takes.${name}", mut wrong)
+                d.takes.push(Take { name: name.clone(), about: said(about, "about"), usual: if about.get_view("usual") is .Some(u) { std.json.Value.encode(u) } else { "" }, object: if about.get_view("object") is .Some(o) { o.as_bool() ?? false } else { false } })
+            }
+        }
+        let steps = one.get_view("does")
+        let count: u64 = if steps is .Some(s) { if s.is_array() { s.len() } else { 0 } } else { 0 }
+        if count == 0 || count > MOST { wrong.push(core.Problem { at: "${at}.does", reason: "should be a list of the engine's commands, at most ${MOST}", fix: "Such as [{\"do\": \"entity.create\", \"name\": \"Lamp\"}]" }); continue }
+        if steps is .Some(s) {
+            for n in 0..count { if s.at_view(n) is .Some(x) {
+                let what = said(x, "do")
+                if what.len() == 0 { wrong.push(core.Problem { at: "${at}.does[${n}]", reason: "has no `do`", fix: "The engine's commands: engine help do" }) }
+                // A plugin does not bring in, switch or remove others behind somebody's back.
+                if what.starts_with("plugin.") { wrong.push(core.Problem { at: "${at}.does[${n}]", reason: "`${what}` is only for the person and for agents", fix: "" }) }
+            } }
+            d.does = std.json.Value.encode(s)
+        }
+        p.commands.push(d)
+    }
+}
+
+fn read_panels(v: std.json.Value, mut p: Plugin, mut wrong: Vec<core.Problem>) {
+    if !v.is_array() { wrong.push(core.Problem { at: "${SHEET}: panels", reason: "should be a list", fix: "" }); return }
+    for i in 0..std.num.min(v.len(), MOST) {
+        let .Some(one) = v.at_view(i) else { continue }
+        let at = "${SHEET}: panels[${i}]"
+        unknown(one, ["title", "rows"], at, mut wrong)
+        let panel = Panel { title: said(one, "title") }
+        if panel.title.len() == 0 { wrong.push(core.Problem { at: at.clone(), reason: "needs a title", fix: "" }) }
+        if one.get_view("rows") is .Some(rows) {
+            for n in 0..std.num.min(if rows.is_array() { rows.len() } else { 0 }, MOST) {
+                let .Some(x) = rows.at_view(n) else { continue }
+                let here = "${at}.rows[${n}]"
+                unknown(x, ["text", "button", "command", "list", "shows"], here, mut wrong)
+                let row = Row { text: said(x, "text"), button: said(x, "button"), command: said(x, "command"), list: said(x, "list"), shows: said(x, "shows") }
+                let kinds = (if row.text.len() > 0 { 1u32 } else { 0 }) + (if row.button.len() > 0 { 1u32 } else { 0 }) + (if row.list.len() > 0 { 1u32 } else { 0 })
+                if kinds != 1 { wrong.push(core.Problem { at: here, reason: "should be one of `text`, `button` and `list`", fix: "Such as {\"button\": \"One more\", \"command\": \"trader\"}" }); continue }
+                if row.button.len() > 0 && !(p.commands.any { c => c.name == row.command }) {
+                    wrong.push(core.Problem { at: here, reason: "there is no command `${row.command}` in this plugin", fix: core.suggest(row.command, p.commands.map { c => c.name.clone() }) })
+                    continue
+                }
+                panel.rows.push(row)
+            }
+        }
+        p.panels.push(panel)
+    }
+}
+
+fn said(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { std.text.trim(x.as_str() ?? "").clone() } else { "" } }
+
+fn unknown(v: std.json.Value, known: Vec<str>, at: str, mut wrong: Vec<core.Problem>) {
+    for (name, _) in core.members(v) ?? [] { if !known.contains(name) { wrong.push(core.Problem { at: "${at}.${name}", reason: "is not known here", fix: core.suggest(name, known) }) } }
+}

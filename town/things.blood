@@ -1,0 +1,106 @@
+/// Small things along a street. Upright, their foot at the origin, and what looks somewhere looks along z.
+namespace town
+
+fn thing_named(name: str) -> Option<asset.Model> {
+    match name {
+        "town lamp" => .Some(lamp(false))
+        "town lamp lit" => .Some(lamp(true))
+        "town light green" => .Some(lights(2))
+        "town light amber" => .Some(lights(1))
+        "town light red" => .Some(lights(0))
+        "town bench" => .Some(bench())
+        "town bin" => .Some(bin())
+        "town wheel" => .Some(wheel_model())
+        _ => {
+            // Such as `town car 2`, `town car 2 whole`, `town car 2 lamps` and `town car 2 brakes`.
+            let words = std.text.split(name, " ")
+            if words.len() < 3 || words[1] != "car" { return .None }
+            let read: Option<u32> = try std.num.parse_u32(words[2])
+            let .Some(kind) = read else { return .None }
+            if kind >= CAR_KINDS { return .None }
+            if words.len() == 3 { return .Some(car_model(kind, false)) }
+            match words[3] { "whole" => .Some(car_model(kind, true)), "lamps" => .Some(car_lights(kind, false)), "brakes" => .Some(car_lights(kind, true)), _ => .None }
+        }
+    }
+}
+
+/// Where the light of a lamp comes from, seen from its foot.
+pub const LAMP_HEAD: math.Vec3 = math.Vec3 { x: 0.0, y: 5.62, z: 1.25 }
+
+fn lamp(lit: bool) -> asset.Model {
+    let m = Mold {}
+    let iron = m.plain("Iron", 0x23272a, 0.45, 0.5)
+    m.bar(iron, v(0.0, -0.2, 0.0), v(0.0, 0.9, 0.0), 0.105, 0.09, 14, false)
+    m.bar(iron, v(0.0, 0.9, 0.0), v(0.0, 0.98, 0.0), 0.09, 0.055, 14, false)
+    m.bar(iron, v(0.0, 0.98, 0.0), v(0.0, 5.2, 0.0), 0.055, 0.04, 12, false)
+    // The arm bends over the street.
+    let last = v(0.0, 5.2, 0.0)
+    for k in 1..9u32 {
+        let (s, c) = std.f32.sin_cos(k.to_f32() / 8.0 * std.f32.PI * 0.5)
+        let p = v(0.0, 5.2 + s * 0.5, (1.0 - c) * 0.75)
+        m.bar(iron, last, p, 0.04, 0.036, 10, false)
+        last = p
+    }
+    m.box(iron, v(-0.13, 5.64, 0.7), v(0.13, 5.74, 1.62), ALL, 0.5)
+    m.box(iron, v(-0.09, 5.74, 0.8), v(0.09, 5.79, 1.5), ALL & ~UNDER, 0.5)
+    let glass = m.plain("Glass", 0xe9ecef, 0.3, 0.0)
+    if lit { m.materials[glass.to_u64()].glow = [16.0, 11.5, 6.6] }
+    m.box(glass, v(-0.1, 5.625, 0.85), v(0.1, 5.645, 1.55), ALL & ~TOP, 0.0)
+    m.model()
+}
+
+/// Three colours for cars, of which one shines, and a small pair for people on the side.
+fn lights(on: u32) -> asset.Model {
+    let m = Mold {}
+    let iron = m.plain("Iron", 0x2a2d2f, 0.5, 0.4)
+    let black = m.plain("Box", 0x111213, 0.55, 0.1)
+    m.bar(iron, v(0.0, -0.2, 0.0), v(0.0, 3.35, 0.0), 0.06, 0.055, 12, true)
+    m.box(black, v(-0.17, 2.25, 0.07), v(0.17, 3.27, 0.27), ALL, 0.5)
+    m.box(black, v(0.07, 1.95, -0.13), v(0.24, 2.5, 0.13), ALL, 0.5)
+    let tones: [(u32, [f32; 3]); 3] = [(0x5a0f0c, [9.0, 0.5, 0.3]), (0x5a3d08, [9.0, 4.2, 0.3]), (0x0d4a28, [0.4, 8.0, 2.6])]
+    for k in 0..3u32 {
+        let y = 3.09 - k.to_f32() * 0.33
+        let of = m.plain("Lens", tones[k.to_u64()].0, 0.25, 0.0)
+        if k == on { m.materials[of.to_u64()].glow = tones[k.to_u64()].1 }
+        m.bar(of, v(0.0, y, 0.262), v(0.0, y, 0.285), 0.115, 0.105, 18, true)
+        // A small roof over each, against the sun.
+        for n in 0..7u32 {
+            let (s0, c0) = std.f32.sin_cos((n.to_f32() / 6.0 - 0.5) * 2.5)
+            let (s1, c1) = std.f32.sin_cos(((n + 1).to_f32() / 6.0 - 0.5) * 2.5)
+            if n == 6 { break }
+            let (r, z0, z1): (f32, f32, f32) = (0.13, 0.27, 0.43)
+            m.face(black, v(s0 * r, y + c0 * r, z1), v(s1 * r, y + c1 * r, z1), v(s1 * r, y + c1 * r, z0), v(s0 * r, y + c0 * r, z0), 0.5)
+            m.face(black, v(s1 * r, y + c1 * r, z1), v(s0 * r, y + c0 * r, z1), v(s0 * r, y + c0 * r, z0), v(s1 * r, y + c1 * r, z0), 0.5)
+        }
+    }
+    m.model()
+}
+
+fn bench() -> asset.Model {
+    let m = Mold {}
+    let wood = m.plain("Wood", 0x6b4a30, 0.7, 0.0)
+    let iron = m.plain("Iron", 0x1f2224, 0.5, 0.5)
+    for k in 0..4u32 { let z = -0.2 + k.to_f32() * 0.115; m.box(wood, v(-0.85, 0.42, z), v(0.85, 0.46, z + 0.095), ALL, 1.0) }
+    for k in 0..3u32 { let y = 0.55 + k.to_f32() * 0.125; let z = -0.25 - k.to_f32() * 0.035; m.box(wood, v(-0.85, y, z - 0.03), v(0.85, y + 0.1, z), ALL, 1.0) }
+    for x in [-0.65f32, 0.65] {
+        m.bar(iron, v(x, 0.0, 0.2), v(x, 0.42, 0.2), 0.022, 0.022, 8, false)
+        m.bar(iron, v(x, 0.0, -0.25), v(x, 0.42, -0.2), 0.022, 0.022, 8, false)
+        m.bar(iron, v(x, 0.42, -0.22), v(x, 0.92, -0.35), 0.02, 0.02, 8, true)
+        m.bar(iron, v(x, 0.41, -0.22), v(x, 0.41, 0.24), 0.02, 0.02, 8, true)
+        m.bar(iron, v(x, 0.64, -0.28), v(x, 0.64, 0.18), 0.018, 0.018, 8, true)
+        m.bar(iron, v(x, 0.42, 0.18), v(x, 0.65, 0.18), 0.018, 0.018, 8, true)
+    }
+    m.model()
+}
+
+fn bin() -> asset.Model {
+    let m = Mold {}
+    let green = m.plain("Paint", 0x24402f, 0.5, 0.2)
+    let black = m.plain("Inside", 0x0c0d0d, 0.9, 0.0)
+    m.bar(green, v(0.0, 0.05, 0.0), v(0.0, 0.82, 0.0), 0.2, 0.225, 20, false)
+    m.bar(green, v(0.0, 0.82, 0.0), v(0.0, 0.86, 0.0), 0.24, 0.24, 20, true)
+    m.bar(black, v(0.0, 0.861, 0.0), v(0.0, 0.862, 0.0), 0.17, 0.17, 20, true)
+    m.bar(green, v(0.0, 1.02, 0.0), v(0.0, 1.06, 0.0), 0.26, 0.05, 20, true)
+    for k in 0..3u32 { let (s, c) = std.f32.sin_cos(k.to_f32() * 2.1); m.bar(green, v(s * 0.2, 0.8, c * 0.2), v(s * 0.2, 1.03, c * 0.2), 0.012, 0.012, 6, false) }
+    m.model()
+}

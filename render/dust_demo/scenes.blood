@@ -1,8 +1,8 @@
 namespace dust_demo
 
-fn names() -> Vec<str> { ["sparks", "embers", "dust", "many", "mist", "fire", "fires", "near", "smoke", "steam", "rain", "snow", "splash", "leaves", "confetti", "bubbles", "magic", "electric", "explosion", "burst", "roof", "puff", "small", "numbers", "forms", "wind", "trails", "inside", "pieces", "prints"] }
+fn names() -> Vec<str> { ["sparks", "embers", "dust", "many", "mist", "fire", "fires", "near", "smoke", "steam", "rain", "snow", "splash", "leaves", "confetti", "bubbles", "magic", "electric", "explosion", "burst", "roof", "puff", "small", "numbers", "forms", "wind", "trails", "inside", "pieces", "prints", "surface", "burning", "own"] }
 
-struct Kit { cube: render.ModelId, ball: render.ModelId, plane: render.ModelId, tube: render.ModelId, stone: render.ModelId, coin: render.ModelId }
+struct Kit { cube: render.ModelId, ball: render.ModelId, plane: render.ModelId, tube: render.ModelId, stone: render.ModelId, coin: render.ModelId, ring: render.LookId }
 
 fn shape(name: str) -> asset.Model { asset.shape(name) ?? asset.Model {} }
 
@@ -25,13 +25,29 @@ fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native, asset.Cook } f
     }
     asset.measure(mut coin)
     asset.measure(mut stone)
-    let k = Kit { cube: r.put(shape("cube"))?, ball: r.put(shape("sphere"))?, plane: r.put(shape("plane"))?, tube: r.put(shape("cylinder"))?, stone: r.put(stone)?, coin: r.put(coin)? }
+    let ring = r.look(render.LookId {}, r.shader(render.Written { code: RING })?, [0.4, 0.8, 1.0, 0.0])?
+    let k = Kit { ring, cube: r.put(shape("cube"))?, ball: r.put(shape("sphere"))?, plane: r.put(shape("plane"))?, tube: r.put(shape("cylinder"))?, stone: r.put(stone)?, coin: r.put(coin)? }
     r.crowd_model(k.stone, stone, 8192)?
     r.crowd_model(k.coin, coin, 8192)?
     r.print(1, print({ (x, y) -> f32 => { let h = x * x + (y * 1.1 - 0.12 - 0.62 * std.f32.sqrt(x.abs())) * (y * 1.1 - 0.12 - 0.62 * std.f32.sqrt(x.abs())); 0.62 - h } }, [225, 30, 60]))?
     r.print(2, print({ (x, y) -> f32 => { let a = std.f32.atan2(x, y) * 5.0 / 6.2831853; let u = (a - std.f32.floor(a) - 0.5).abs() * 2.0; 0.38 + 0.55 * u * u - std.f32.sqrt(x * x + y * y) } }, [255, 214, 90]))?
     k
 }
+
+/// As shade/shader.blood makes it of a file: a ring that opens and fades.
+const RING: str = r#"
+namespace own {
+struct Settings { float3 color; };
+static Settings own_settings(constant float4 *n) { return { n[1].xyz }; }
+Look surface(Look s, Place p, Settings my) {
+    float far = length(p.uv - 0.5) * 2;
+    float ring = ramp(0.12, 0.0, abs(far - p.age * 0.85));
+    s.glow = my.color * ring * 6;
+    s.opacity = ring * (1 - p.age);
+    return s;
+}
+}
+"#
 
 /// A picture of one form: `inside` is above 0 within it, for places from -1 to 1.
 fn print(inside: fn(f32, f32) -> f32, color: [u8; 3]) -> Vec<u8> {
@@ -94,8 +110,41 @@ fn build(scene: str, k: Kit, aspect: f32, seconds: f64, walk: f32, count: u32) -
             let f = stand(k, aspect, seconds, walk, .Smoke, 1.5)
             f.dust.clear()
             for i in 0..5 { f.dust.push(render.Dust { kind: .Smoke, world: at(-2.0 + i.to_f32(), 0.0, 1.6 - 0.5 * i.to_f32()), size: 1.6, amount: 1.6, time: seconds, tag: i.to_u32() + 1, seed: i.to_u32() }) }
+            // Thin things in it show whether its edges are clean.
+            for i in 0..5 { thing(mut f, k.tube, sized(at(-0.9 + 0.45 * i.to_f32(), 1.9, 0.75 - 0.22 * i.to_f32()), 0.03, 1.6, 0.03), [0.5, 0.1, 0.06], 0.6, 0.0) }
             let c = camera(math.Vec3.new(walk * 0.1, 1.9, 1.4), math.Vec3.new(0.0, 1.9, -2.0), 62.0, aspect)
             f.view_from = c.view_from; f.projection = c.projection; f.eye = c.eye
+            f
+        }
+        "own" => {                                           // rings of light by a function of the project
+            let f = stand(k, aspect, seconds, walk, .Burst, 0.5)
+            f.dust.clear()
+            f.dust.push(render.Dust { kind: .Bubbles, world: at(-1.2, 0.2, 0.0), size: 0.8, time: seconds, tag: 1, look: k.ring, scale: 4.0 })
+            f.dust.push(render.Dust { kind: .Leaves, world: at(1.2, 1.2, 0.0), size: 1.2, time: seconds, tag: 2, look: k.ring, print: 1, scale: 2.0 })
+            f
+        }
+        "burning" => {                                       // the same at night: what burns lights the ground and itself
+            let f = dark(k, aspect, seconds, walk, .Explosion, 0.4)
+            let day = build("surface", k, aspect, seconds, walk, count)
+            f.dust = [day.dust[0], day.dust[1]]
+            let from = day.items.len() - 3
+            for i in from..day.items.len() { f.items.push(day.items[i]) }
+            f.lamps.clear()
+            for d in f.dust { if d.lamp() is .Some(l) { f.lamps.push(l) } }
+            f
+        }
+        "surface" => {                                       // a ball that burns, a crate that glimmers, and a tube that steams
+            let f = stand(k, aspect, seconds, walk, .Burst, 0.5)
+            f.dust.clear()
+            let way = math.Vec3.new(0.3, 1.0, 0.0).normalize_or_zero()
+            let all: Vec<(render.ModelId, math.Mat4, render.DustKind, f32)> = [
+                (k.ball, at(-1.5, 0.7, 0.3), .Fire, 0.3), (k.cube, turned(0.15, 0.95, 0.0, way, 40.0), .Magic, 0.5), (k.tube, turned(1.6, 0.6, 0.3, math.Vec3.Z, 70.0), .Steam, 0.4)]
+            for i in 0..all.len() {
+                let (model, world, kind, size) = all[i]
+                let tag = 90 + i.to_u32()
+                f.items.push(render.Item { model, world: sized(world, 0.9, 0.9, 0.9), color: [0.09, 0.07, 0.06], roughness: 0.8, tag })
+                f.dust.push(render.Dust { kind, world, size, from: .Surface, on: tag, time: seconds, tag, seed: i.to_u32() })
+            }
             f
         }
         "pieces" => {                                        // stones that something threw out, and coins

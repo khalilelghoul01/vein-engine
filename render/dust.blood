@@ -5,7 +5,7 @@
 namespace render
 
 @derive(Copy, Eq, Show)
-pub enum DustKind { Fire, Smoke, Steam, Sparks, Embers, Dust, Rain, Snow, Splash, Leaves, Confetti, Bubbles, Magic, Electric, Explosion, Burst, Puff }
+pub enum DustKind { Fire, Smoke, Steam, Sparks, Embers, Dust, Rain, Snow, Splash, Leaves, Confetti, Bubbles, Magic, Electric, Explosion, Burst, Puff, Flash }
 
 /// For `Frame.dust`.
 @derive(Copy)
@@ -47,13 +47,17 @@ pub struct Dust {
     pub trail: f32 = 0.0
     /// Where they begin.
     pub from: DustPlace = .Usual
+    /// For `Surface`: the `tag` of the Item on which they begin.
+    pub on: u32 = 0
     /// Every one of them is this model, or shows this picture, see `Renderer.print`: 1 is the first, 0 none. `scale` 1 is then 10 cm wide, whatever the kind.
     pub model: ModelId = ModelId {}
     pub print: u32 = 0
+    /// A shader of the project that says how each of them looks, on a square of that size.
+    pub look: LookId = LookId {}
 }
 
 /// Pictures that particles can show, and pixels to a side.
-pub const DUST_PRINTS: u32 = 32
+pub const DUST_PRINTS: u32 = 31
 pub const DUST_PRINT: u32 = 256
 
 /// Gives the graphics card a picture for `Dust.print`, `at` from 1 to `DUST_PRINTS`: red, green, blue and how solid, for `DUST_PRINT` times as many pixels.
@@ -64,13 +68,13 @@ pub fn Renderer.print(r: Renderer, at: u32, rgba: [u8]) needs { Native } fails {
 /// A place of `Dust.size` metres where they begin: as usual for the kind, one point, all of a ball, a box, a disc that lies flat, its rim, a line from side to side, or a
 /// small opening from which they fly apart.
 @derive(Copy, Eq, Show)
-pub enum DustPlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone }
+pub enum DustPlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone, Surface }
 
 /// How one looks, as `DustLook` in dust.metal.
-priv enum DustLook { Spark, Ember, Mote, Puff, Flame, Drop, Flake, Leaf, Paper, Bubble, Arc, Glow, Print, Card, Piece }
+priv enum DustLook { Spark, Ember, Mote, Puff, Flame, Drop, Flake, Leaf, Paper, Bubble, Arc, Glow, Print, Card, Piece, Tongue }
 /// Where they begin: from a point, in a ball, a box, a flat disc, or along a line. `Sky`: always there and everywhere around the camera, in a box of `place`
 /// metres that repeats itself; `rate` is then how many there are in it.
-priv enum DustFrom { Point, Ball, Box, Disc, Line, Sky, Cone }
+priv enum DustFrom { Point, Ball, Box, Disc, Line, Sky, Cone, Surface }
 
 priv enum DustTints { Age, Between, Any }
 
@@ -146,7 +150,7 @@ priv fn DustKind.layers(k: DustKind) -> Vec<DustLayer> {
             DustLayer { look: .Flame, rate: 3.6, grows: 0.7, life: [1.9, 0.4], from: .Disc, place: [0.62, 0.0, 0.0], size: [0.72, 0.5], scales: 0.75, bright: 7.0, flickers: 0.25, fades: [0.3, 0.42] },
             DustLayer { look: .Flame, rate: 7.0, grows: 0.8, life: [1.2, 0.5], from: .Disc, place: [0.95, 0.0, 0.0], size: [0.25, 0.5], scales: 0.75, bright: 5.0, flickers: 0.3, fades: [0.3, 0.45] },
             DustLayer { look: .Puff, bounce: 0.0, rate: 6.0, grows: 0.4, life: [4.6, 0.35], from: .Disc, place: [0.35, 0.1, 0.0], above: 1.45, speed: [0.7, 0.5], side: 0.4, takes: 0.4, size: [0.42, 0.35], larger: 4.2, scales: 0.8,
-                drag: 1.1, rises: 1.25, swirl: [0.35, 0.6, 0.35, 0.4], turns: 0.5, young: [0.2, 0.18, 0.17, 0.13], old: [0.3, 0.29, 0.28, 0.03], fades: [0.4, 0.6] },
+                drag: 1.1, rises: 1.25, swirl: [0.35, 0.6, 0.35, 0.4], turns: 0.5, young: [0.1, 0.092, 0.088, 0.22], old: [0.17, 0.165, 0.16, 0.045], fades: [0.4, 0.6] },
             DustLayer { look: .Ember, rate: 12.0, grows: 1.0, life: [3.6, 0.75], from: .Disc, place: [0.8, 0.1, 0.0], above: 0.1, speed: [1.6, 0.8], side: 0.4, takes: 0.6, size: [0.0075, 0.75], streak: 0.016,
                 drag: 1.7, rises: 1.4, swirl: [1.5, 0.8, 0.5, 0.6], heat: [2000.0, 1050.0], bright: 30.0, flickers: 0.85, fades: [0.02, 0.3], uneven: 4.5 },
             DustLayer { look: .Spark, rate: 20.0, grows: 1.0, life: [1.2, 0.75], from: .Disc, place: [0.7, 0.1, 0.0], above: 0.1, speed: [2.8, 0.7], side: 0.4, takes: 0.6, size: [0.003, 0.6], streak: 0.024,
@@ -237,6 +241,14 @@ priv fn DustKind.layers(k: DustKind) -> Vec<DustLayer> {
             DustLayer { look: .Drop, rate: 26.0, grows: 0.5, life: [0.8, 0.5], from: .Disc, place: [1.0, 0.05, 0.6], speed: [2.3, 0.75], side: 1.1, size: [0.006, 0.7], streak: 0.012, lasts: 0.04, falls: 9.81, drag: 0.8, bounce: 0.15, rubs: 0.7, lies: true,
                 bright: 1.0, young: [0.3, 0.25, 0.19, 1.0], old: [0.3, 0.25, 0.19, 1.0], fades: [0.01, 0.2] },
         ]
+        // Once, before a gun: it burns for a few pictures and leaves a wisp of pale smoke that the shot drags along. `usual` is the width of the flame.
+        .Flash => [
+            DustLayer { look: .Glow, rate: 1.0, usual: 0.1, life: [0.05, 0.0], from: .Point, above: 0.9, size: [0.45, 0.0], scales: 1.0, lasts: 0.004, bright: 0.9, young: [1.0, 0.6, 0.25, 1.0], old: [1.0, 0.4, 0.1, 1.0], fades: [0.0, 0.8] },
+            DustLayer { look: .Tongue, rate: 1.0, usual: 0.1, life: [0.05, 0.0], from: .Point, size: [0.1, 0.0], larger: 1.25, scales: 1.0, lasts: 0.004, bright: 24.0, fades: [0.0, 0.7] },
+            DustLayer { look: .Puff, bounce: 0.0, rate: 6.0, usual: 0.1, life: [0.75, 0.5], from: .Ball, place: [0.4, 1.0, 0.0], speed: [2.6, 0.8], side: 0.35, size: [0.05, 0.5], larger: 3.6, scales: 1.0, starts: 0.015, lasts: 0.05, drag: 7.5, rises: 0.25,
+                swirl: [0.5, 0.25, 0.5, 0.3], turns: 0.9, young: [0.5, 0.49, 0.48, 0.26], old: [0.55, 0.55, 0.55, 0.0], fades: [0.15, 0.75] },
+            DustLayer { look: .Spark, rate: 7.0, usual: 0.1, life: [0.13, 0.7], from: .Point, speed: [9.0, 0.7], side: 0.4, size: [0.0022, 0.6], streak: 0.014, lasts: 0.01, falls: 9.81, drag: 6.0, heat: [2300.0, 1300.0], bright: 16.0, fades: [0.0, 0.5], uneven: 3.0 },
+        ]
         // From a grinding wheel or a burning wire. The large ones live long and bounce, the fine ones burn away in the air.
         .Sparks => [
             DustLayer { look: .Spark, rate: 340.0, life: [1.35, 0.75], from: .Ball, place: [0.03, 0.03, 0.0], speed: [8.5, 0.6], side: 0.42, takes: 1.0, size: [0.0042, 0.6], streak: 0.022,
@@ -282,13 +294,14 @@ priv fn Dust.layers(x: Dust) -> Vec<DustLayer> {
             .Ring => (.Disc, [1.0, 0.0, 0.96])
             .Line => (.Line, [1.0, 0.0, 0.0])
             .Cone => (.Cone, [1.0, 0.0, 0.0])
+            .Surface => (.Surface, [1.0, 0.0, 0.0])
             _ => (.Disc, [1.0, 0.0, 0.0])
         }
         l.from = from
         l.place = place
         if l.from is .Cone { l.side = if l.side > 0.0 { l.side.min(1.45) } else { (0.4 * x.spread).min(1.45) } }
     }
-    if x.model.n > 0 || x.print > 0 { all = [x.shown_as(all)] }
+    if x.model.n > 0 || x.print > 0 || x.look.n > 0 { all = [x.shown_as(all)] }
     for i in 0..all.len() { all[i].of = i.to_u32() }
     if x.trail > 0.0 { x.leave_trails(mut all) }
     all
@@ -363,7 +376,7 @@ priv fn Dust.leave_trails(x: Dust, mut all: Vec<DustLayer>) {
 /// As the classes in dust.h: smoke, flames, solid things, and what is so small that it needs no order.
 priv fn DustLook.drawn(l: DustLook) -> u32 { match l { .Puff => 0, .Flame => 1, .Leaf | .Paper | .Print | .Card | .Piece => 2, _ => 3 } }
 /// What happens once begins again after so many seconds, unless something in the game begins it. 0 goes on without an end.
-priv fn DustKind.every(k: DustKind) -> f64 { match k { .Explosion => 5.0, .Burst => 1.8, _ => 0.0 } }
+priv fn DustKind.every(k: DustKind) -> f64 { match k { .Explosion => 5.0, .Burst => 1.8, .Flash => 1.4, _ => 0.0 } }
 /// Steps in a second, as in dust.c.
 const DUST_STEPS: f64 = 60.0
 /// How far on one of those is in a single picture, which is taken at 0.
@@ -399,6 +412,7 @@ priv fn Dust.flash(x: Dust) -> Option<Lamp> {
         // Blinding for a moment, then as the gas cools.
         .Explosion => (x.size * x.size * (420.0 * std.f32.exp(-now * 16.0) + 80.0 * std.f32.exp(-now * 3.6)), [1.0f32, 0.42, 0.12], 45.0f32)
         .Burst => (x.size * 7.0 * std.f32.exp(-now * 8.0), [1.0, 0.62, 0.22], 9.0)
+        .Flash => (x.size * 60.0 * (1.0 - now / 0.06).max(0.0), [1.0, 0.6, 0.25], 20.0)
         .Electric => {
             let beat = chance(mixed(own ^ std.f64.floor(t * 24.0).to_u32()), 3)
             (x.size * 9.0 * (0.15 + beat * beat * 1.4), [0.4, 0.56, 1.0], 12.0)
@@ -407,16 +421,36 @@ priv fn Dust.flash(x: Dust) -> Option<Lamp> {
         // Many small lights are one: it jumps a little from moment to moment.
         .Sparks | .Embers => {
             let beat = chance(mixed(own ^ std.f64.floor(t * 20.0).to_u32()), 3)
-            let bright: f32 = if x.kind is .Sparks { 1.3 } else { x.size * 0.9 }
+            // Each of them also lights what is next to it, see `shines`. This is for what is farther away.
+            let bright: f32 = if x.kind is .Sparks { 0.7 } else { x.size * 0.5 }
             (bright * x.life * (0.75 + 0.5 * beat), [1.0, 0.5, 0.18], 6.0)
         }
         _ => return .None
     }
     // Not before there is something to see.
-    strong *= if x.kind.every() > 0.0 { (now * 40.0).min(1.0) } else { 1.0 }
+    strong *= if x.kind.every() > 0.0 && !(x.kind is .Flash) { (now * 40.0).min(1.0) } else { 1.0 }
     if strong * x.amount < 0.02 { return .None }
     let s = strong * std.f32.sqrt(x.amount) * x.light
-    .Some(Lamp { kind: .Point, position: at, color: [s * tint[0] * c[0], s * tint[1] * c[1], s * tint[2] * c[2]], range: far * std.f32.sqrt(x.size.max(0.1)).min(2.0), size: x.size * 0.3, shadows: !(x.kind is .Magic || x.kind is .Sparks || x.kind is .Embers) })
+    .Some(Lamp { kind: .Point, position: at, color: [s * tint[0] * c[0], s * tint[1] * c[1], s * tint[2] * c[2]], range: far * std.f32.sqrt(x.size.max(0.1)).min(2.0), size: x.size * 0.3, shadows: !(x.kind is .Magic || x.kind is .Flash || x.kind is .Sparks || x.kind is .Embers) })
+}
+
+/// How much light each speck throws on what is near it, for what it glows and how large it is, see dust_shine in dust.metal. 0 where the lamp says it all, as for a fire.
+fn Dust.shines(x: Dust, l: DustLayer) -> f32 {
+    if l.look is .Flame && x.from is .Surface { return 0.16 * x.light }
+    if l.link > 0 || x.kind is .Fire || x.kind is .Electric { return 0.0 }
+    match l.look {
+        .Spark => 5.0 * x.light
+        .Ember => 2.0 * x.light
+        // Their glow is wider than they are.
+        .Glow => if l.lasts > 0.0 && l.lasts < 0.1 { 0.0 } else { 0.4 * x.light }
+        _ => 0.0
+    }
+}
+
+/// How much larger or smaller its puffs and flames are than usual. The smaller a fire, the higher it burns for its width: a torch is no small camp fire.
+fn Dust.grown(x: Dust, l: DustLayer) -> f32 {
+    let large = x.size.max(0.01) / l.usual
+    std.f32.pow(large, if x.kind is .Fire && large < 1.0 { l.scales * 0.67 } else { l.scales })
 }
 
 /// The light of a fire for the things around it: as bright as the flames are that burn at this moment, which are worked out here as the card does it, and
@@ -451,7 +485,9 @@ pub fn Dust.lamp(x: Dust) -> Option<Lamp> {
     // Its tongues are quicker than that.
     let t = (time - std.f64.floor(time / 1000.0) * 1000.0).to_f32() + chance(own, 1) * 100.0
     let beat = std.f32.sin(t * 9.7 + 2.0 * std.f32.sin(t * 2.3)) * 0.5 + std.f32.sin(t * 15.1 + 1.7 * std.f32.sin(t * 3.9)) * 0.3 + std.f32.sin(t * 23.9) * 0.2
-    let strong = most * (1.0 + 0.13 * beat) * std.f32.pow(x.size / l.usual, 1.5) * std.f32.sqrt(x.amount) * 7.0 * x.light * x.scale
+    // What burns all over would stand in the way of a lamp in its middle: that one has no shadow, and near it the flames give light themselves, see `shines`.
+    let all_over = x.from is .Surface
+    let strong = (if all_over { 0.5f32 } else { 1.0 }) * most * (1.0 + 0.13 * beat) * std.f32.pow(x.size / l.usual, 1.5) * std.f32.sqrt(x.amount) * 7.0 * x.light * x.scale
     let c = x.color
     let sway = x.size * 0.12
     let place = x.world.transform_point3(math.Vec3.new(0.0, x.size * (0.5 + 0.08 * beat), 0.0))
@@ -461,12 +497,12 @@ pub fn Dust.lamp(x: Dust) -> Option<Lamp> {
         color: [strong * c[0], strong * 0.41 * c[1], strong * 0.1 * c[2]]
         range: (std.f32.sqrt(strong) * 5.0).clamp(3.0, 60.0)
         size: x.size * 0.3
-        shadows: true
+        shadows: !all_over
     })
 }
 
 /// So many small things a picture shows as they are. Of more, those that are thinner than a pixel stand for others.
-const DUST_CROWD: f32 = 40000.0
+const DUST_CROWD: f32 = 25000.0
 
 /// Which share of them there is at least, with so many alive.
 priv fn crowd_share(all: Vec<Dust>) -> f32 {
@@ -476,13 +512,32 @@ priv fn crowd_share(all: Vec<Dust>) -> f32 {
 }
 
 /// The numbers of all layers of a picture, as `DustIs` in dust.h.
-fn Plan.dusts(mut p: Plan, f: Frame) {
+/// The thing on whose surface something begins: where it is, its mesh, and roughly how many square metres it has. 0 for no mesh.
+priv struct Ground { mesh: u32 = 0, world: math.Mat4, area: f32 = 0.0 }
+
+fn Plan.ground(p: Plan, f: Frame, models: Vec<Option<Held>>, x: Dust) -> Ground {
+    let none = Ground { world: x.world }
+    if x.from != .Surface { return none }
+    let .Some(i) = f.items.find_index({ i => i.tag == x.on }) else { return none }
+    let q = f.items[i]
+    let n = (if q.bent != 0 { p.bent_as(q) } else { p.dressed_as(q) }).to_u64()
+    if n == 0 || n > models.len() { return none }
+    let .Some(h) = models[n - 1] else { return none }
+    // One that walks or bends is where its corners are now, and its box is around them in the world.
+    if q.bent != 0 { return Ground { mesh: h.mesh, world: q.world, area: 4.0 * (h.half.x * h.half.y + h.half.y * h.half.z + h.half.z * h.half.x) } }
+    let w = q.world
+    let (a, b, c) = (w.x_axis.truncate().length() * h.half.x * 2.0, w.y_axis.truncate().length() * h.half.y * 2.0, w.z_axis.truncate().length() * h.half.z * 2.0)
+    Ground { mesh: h.mesh, world: q.world, area: 2.0 * (a * b + b * c + c * a) }
+}
+
+fn Plan.dusts(mut p: Plan, f: Frame, models: Vec<Option<Held>>) {
     p.dust.clear()
     let least = crowd_share(f.dust)
     let crowds: u32 = 0
     for x in f.dust {
         if !x.world.is_finite() || !x.way.is_finite() || !(x.amount > 0.0) || !(x.size >= 0.0) || !(x.speed >= 0.0) || x.time < 0.0 { continue }
         let which: u32 = 0
+        let ground = p.ground(f, models, x)
         for l in x.layers() {
             let tag = if l.link == 0 { x.tag * 256 + x.part * 8 + which } else { mixed(mixed(x.tag * 256 + x.part * 8 + l.of + 1) + l.link) }
             which += 1
@@ -499,6 +554,8 @@ fn Plan.dusts(mut p: Plan, f: Frame) {
             // The renderer keeps the places of 64 swarms, and birds and fish need some too.
             if pieces { if crowds == MOST_CROWDS { continue }; crowds += 1 }
             let count = if pieces { x.rate(l).min(if once { DUST_PIECES } else { DUST_PIECES / life.max(0.01) }) } else { x.rate(l) }
+            // Something large burns with more flames, not with larger ones.
+            if l.look is .Flame && ground.mesh > 0 { count *= (ground.area * 1.1 / (x.size * x.size).max(0.01)).clamp(1.0, 16.0) }
             let rate = if once { count / l.lasts } else { count }
             if once && time > (l.lasts + life).to_f64() + 0.1 { continue }
             if x.ends > 0.0 && x.time > (x.ends + life + l.behind).to_f64() { continue }
@@ -514,10 +571,10 @@ fn Plan.dusts(mut p: Plan, f: Frame) {
             }
             let at = time * DUST_STEPS + 1.0e-6
             let steps = std.f64.floor(at)
-            p.dust.append_copy([tag, own, l.look.number(), l.look.drawn() | (if x.print > 0 { x.print - 1 } else { 0 }) << 8, steps.to_u32()])
+            p.dust.append_copy([tag, own, l.look.number(), l.look.drawn() | (if x.print > 0 { x.print - 1 } else { 31 }) << 8 | (if x.model.n > 0 { 0 } else { x.look.n & 0xffff }) << 16, steps.to_u32()])
             for q in [std.num.max((at - steps - 1.0e-6).to_f32(), 0.0), rate] { p.dust.push(q.to_bits()) }
             p.dust.push(most)
-            let w = if sky { f.around_eye(l.place[0]) } else { x.world }
+            let w = if sky { f.around_eye(l.place[0]) } else if l.from is .Surface { ground.world } else { x.world }
             let drift = if sky { x.wind.add(math.Vec3.new(0.45, 0.0, 0.2)) } else { x.wind }
             let c = x.color
             // A small explosion is slower as well, or it would fly to pieces.
@@ -525,25 +582,25 @@ fn Plan.dusts(mut p: Plan, f: Frame) {
             let numbers: Vec<f32> = [
                 life, std.f32.from_bits(members), std.f32.from_bits(swarm), x.time.to_f32(),
                 w.x_axis.x, w.y_axis.x, w.z_axis.x, w.w_axis.x, w.x_axis.y, w.y_axis.y, w.z_axis.y, w.w_axis.y, w.x_axis.z, w.y_axis.z, w.z_axis.z, w.w_axis.z,
-                x.way.x, x.way.y, x.way.z, 0.0,
+                x.way.x, x.way.y, x.way.z, std.f32.from_bits(ground.mesh),
                 l.from.number(), if sky { l.place[0] } else { l.place[0] * x.size * if l.from is .Box || l.from is .Line { 1.0f32 } else { 0.5 } }, if sky { l.place[1] } else { l.place[1] * x.size }, l.place[2],
                 l.speed[0] * push, l.speed[1], l.side, l.takes,
                 life, l.life[1], l.fades[0], l.fades[1],
-                l.size[0] * std.f32.pow(x.size.max(0.01) / l.usual, l.scales), l.size[1], l.larger, l.streak,
+                l.size[0] * x.grown(l), l.size[1], l.larger, l.streak,
                 l.falls, l.drag, l.rises * push, l.turns,
                 l.swirl[0] * push, l.swirl[1], l.swirl[2] * push, l.swirl[3],
-                drift.x, drift.y, drift.z, 0.0,
+                drift.x, drift.y, drift.z, x.shines(l),
                 l.bounce, l.rubs, if l.lies { 1.0f32 } else { 0.0 }, l.shows,
                 l.young[0] * c[0], l.young[1] * c[1], l.young[2] * c[2], l.young[3],
                 l.old[0] * c[0], l.old[1] * c[1], l.old[2] * c[2], l.old[3],
                 l.heat[0], l.heat[1], l.bright, l.flickers,
-                l.uneven, l.bursts[0], l.bursts[1] * 0.5, l.above * if l.look is .Puff { l.usual * std.f32.pow(x.size.max(0.01) / l.usual, l.scales) * x.scale } else { x.size }, l.whirls * push, l.tints.number(), l.cools, least,
+                l.uneven, l.bursts[0], l.bursts[1] * 0.5, l.above * if l.look is .Puff { l.usual * x.grown(l) * x.scale } else { x.size }, l.whirls * push, l.tints.number(), l.cools, least,
             ]
             for q in numbers { p.dust.push(q.to_bits()) }
         }
     }
 }
 
-priv fn DustLook.number(l: DustLook) -> u32 { match l { .Spark => 0, .Ember => 1, .Mote => 2, .Puff => 3, .Flame => 4, .Drop => 5, .Flake => 6, .Leaf => 7, .Paper => 8, .Bubble => 9, .Arc => 10, .Glow => 11, .Print => 12, .Card => 13, .Piece => 14 } }
-priv fn DustFrom.number(f: DustFrom) -> f32 { match f { .Point => 0.0, .Ball => 1.0, .Box => 2.0, .Disc => 3.0, .Line => 4.0, .Sky => 5.0, .Cone => 6.0 } }
+priv fn DustLook.number(l: DustLook) -> u32 { match l { .Spark => 0, .Ember => 1, .Mote => 2, .Puff => 3, .Flame => 4, .Drop => 5, .Flake => 6, .Leaf => 7, .Paper => 8, .Bubble => 9, .Arc => 10, .Glow => 11, .Print => 12, .Card => 13, .Piece => 14, .Tongue => 15 } }
+priv fn DustFrom.number(f: DustFrom) -> f32 { match f { .Point => 0.0, .Ball => 1.0, .Box => 2.0, .Disc => 3.0, .Line => 4.0, .Sky => 5.0, .Cone => 6.0, .Surface => 7.0 } }
 priv fn DustTints.number(t: DustTints) -> f32 { match t { .Age => 0.0, .Between => 1.0, .Any => 2.0 } }

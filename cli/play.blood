@@ -2,7 +2,7 @@
 namespace terminal
 
 const HELP_PLAY: str = """
-    engine play [scene=NAME] [WHAT TO DO ...] [then WHAT TO DO ...] [picture=FILE.png] [watch=NAME,NAME]
+    engine play [scene=NAME] [WHAT TO DO ...] [then WHAT TO DO ...] [picture=FILE.png] [film=FILE.mp4] [watch=NAME,NAME]
     engine play steps=FILE.json
 
     Plays a scene from its beginning, without opening a window, and says what happened. The project is not changed, and the
@@ -14,19 +14,25 @@ const HELP_PLAY: str = """
       engine play go_to=Coin then go_to=Flag expect.state=won expect.points=1
       engine play seconds=4 watch=Crate picture=crate.png
       engine play go_to=Door picture=a.png then go_to=Coin picture=true     the second picture is a-2.png
+      engine play forward=1 seconds=8 film=walk.mp4                         a film of everything the player sees
       engine play go_to=Plate then wait_for.still=Gate then go_to=Flag      waits until the gate has come to rest
       engine play wait_for.name=Ferry wait_for.near=Pier within=30          waits until the ferry is at the pier
 
     press="Go on" presses a button by its words, on the screen, or on a Panel in the scene that is in reach. click=Chest clicks on a thing, and key=e seconds=2 holds a letter: what asks for a key is listed at the end.
-    use=true presses a Switch, turns the page of a Sign, picks up or throws what is Holdable, and gets into a Vehicle and out again. In it
+    use=true presses a Switch, turns the page of a Sign, picks up or throws what is Holdable, and gets into a Vehicle, or a car of a City, and out again. In it
     forward and right drive, jump=true brakes, and go_to drives there. wait_for also takes signal, touched, gone, moved,
     and scene after a Passage: the names in the steps after it are those of the new scene.
+
+    A film has 30 pictures a second and 1280x720 pixels. frames=60 (or 10, 12, 15, 20) and size=1920x1080 change that. It is smooth
+    however slowly it is made, has no sound, and lasts 60 seconds at most. The pictures are kept beside it while it is made, and macOS
+    turns them into the .mp4. film=walk.mov keeps them as they are: much larger, for cutting and for other programs. Eight seconds
+    of a large scene take about half a minute.
 
     With expect. it is a test: the exit code is 1 when something is not as expected. There is expect.state (playing, won, lost),
     expect.scene, expect.points, expect.health, expect.lives, expect.near, and with names expect.gone, expect.there, expect.moved, expect.still
     and expect.signals.
     A file holds a list of steps, as [{"go_to": "Coin"}, {"seconds": 2, "forward": 1, "picture": true, "expect": {"points": 1}}],
-    or {"scene": "", "steps": [..], "watch": [..]}.
+    or {"scene": "", "steps": [..], "watch": [..], "film": "walk.mp4", "frames": 30, "size": "1280x720"}.
 
     These components make a scene playable. engine help Player explains one of them:
       who plays and who hunts    Player, Creature, Chaser, Follow, Health
@@ -36,12 +42,13 @@ const HELP_PLAY: str = """
       what moves                 Body, Joint, Mover, Swing, Spin, Path, LookAt
       what comes new             Spawner, Countdown, Daytime
       other ways                 Ladder, Launcher, Portal, Zone, Vehicle
+      what lives                 City (a town with people and cars), Crowd
       to another scene           Passage, or `next` of a Goal
     A Switch sends a signal, a word of your choice, and what has the same word in `signal` waits for it.
     """
 
 const PLAY_EXAMPLE: str = "engine play go_to=Coin then forward=1 seconds=2"
-const PLAY_WORDS: [str; 24] = ["press", "scene", "steps", "picture", "watch", "size", "look_at", "turn", "tilt", "go_to", "wait_for", "within", "seconds", "forward", "right", "jump", "run", "use", "click", "key", "shoot", "expect", "then", "help"]
+const PLAY_WORDS: [str; 26] = ["film", "frames", "press", "scene", "steps", "picture", "watch", "size", "look_at", "turn", "tilt", "go_to", "wait_for", "within", "seconds", "forward", "right", "jump", "run", "use", "click", "key", "shoot", "expect", "then", "help"]
 
 fn play_scene(line: Line, rest: Vec<str>) -> u8 needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { words.Misuse, Quiet } {
     let (args, file) = played_words(rest)?
@@ -89,6 +96,8 @@ fn played_words(rest: Vec<str>) -> (play.PlayArgs, str) needs { std.sys.Host } f
                     step = words.put(step, ["picture"], 0, std.json.Value.parse("true") ?? .Null)?
                     empty = false
                 }
+                "film" => { args.film = value.clone() }
+                "frames" => { args.frames = (try std.num.parse_u32(value)).ok() ?? 0 }
                 "steps" => { args = steps_file(value, args)? }
                 _ => {
                     let first = std.text.split(key, ".")[0].clone()
@@ -129,6 +138,9 @@ fn steps_file(path: str, old: play.PlayArgs) -> play.PlayArgs needs { std.sys.Ho
     }
     if old.scene.len() > 0 { a.scene = old.scene.clone() }
     if old.watch.len() > 0 { a.watch = old.watch.clone() }
+    if old.size.len() > 0 { a.size = old.size.clone() }
+    if old.film.len() > 0 { a.film = old.film.clone() }
+    if old.frames != (play.PlayArgs {}).frames { a.frames = old.frames }
     a
 }
 
@@ -187,6 +199,11 @@ fn say_played(mut p: words.Page, o: play.Played, files: Vec<str>) {
     p.gap()
     if files.len() > 0 { p.line("${if files.len() == 1 { "The picture is in" } else { "The pictures are in" }} ${p.bold(std.text.join(files, ", "))}") }
     if o.no_picture.len() > 0 { p.line(p.paint("33", "${o.no_picture}.")) }
+    if o.film is .Some(f) {
+        p.line("The film is in ${p.bold(f.file)}: ${play.number(f.seconds)} s, ${f.size}, ${f.frames} pictures a second, ${play.number(f.megabytes)} MB. Making it took ${play.number(f.took)} s")
+        if f.note.len() > 0 { p.line(p.paint("33", "${f.note}.")) }
+    }
+    if o.no_film.len() > 0 { p.line(p.paint("33", "${o.no_film}${if o.no_film.ends_with(".") { "" } else { "." }}")) }
     if o.problems.len() > 0 { p.line("Something is not right in this scene:"); p.problems(o.problems, []) }
 }
 

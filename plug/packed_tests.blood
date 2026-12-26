@@ -1,0 +1,56 @@
+/// A zip file from somebody else can hold any name and any kind of entry. What would leave the folder of the plugin is refused, and then nothing
+/// of the file is written.
+namespace plug
+
+fn packed(files: Vec<(str, str)>) -> zip.Archive { let a = zip.Archive.new(); for (path, text) in files { let _ = try a.put(path, std.bytes.of_str(text), .Deflated) }; a }
+
+fn tried(root: str, n: u64, a: zip.Archive) -> str needs { std.sys.Fs } fails { std.sys.IoError } {
+    let file = "${root}/${n}.zip"
+    let to = "${root}/out${n}"
+    std.sys.Fs.write(file, zip.Archive.to_bytes(a))?
+    let none: Vec<core.Problem> = []
+    match try unpack(file, to) {
+        .Ok(_) => std.text.join(files_of(to, mut none), " ")
+        .Err(e) => "${if e.problems[0].at == file { "FILE" } else { e.problems[0].at.clone() }} ${e.problems[0].reason}${if std.sys.Fs.exists(to) ?? false { ", and something was written" } else { "" }}"
+    }
+}
+
+const GOOD: str = "{\"name\":\"talk\",\"version\":\"1\"}"
+
+test "a zip file brings only plain files into the folder of the plugin" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("plug")?
+        let root = dir.path().clone()
+        let got: Vec<str> = []
+        let done = try {
+            got.push(tried(root, 0, packed([("plugin.json", GOOD), ("prefabs/a.prefab.json", "{}"), ("assets/", ""), ("assets/.DS_Store", "x")]))?)
+            got.push(tried(root, 1, packed([("talk/plugin.json", GOOD), ("talk/src/a.blood", "x"), ("__MACOSX/talk/._plugin.json", "x")]))?)
+            got.push(tried(root, 2, packed([("plugin.json", GOOD), ("a/../../../out.txt", "x")]))?)
+            got.push(tried(root, 3, packed([("plugin.json", GOOD), ("/etc/out.txt", "x")]))?)
+            got.push(tried(root, 4, packed([("talk/plugin.json", GOOD), ("other/a.txt", "x")]))?)
+            got.push(tried(root, 5, packed([("plugin.json", GOOD), ("assets/A.glb", "x"), ("assets/a.glb", "y")]))?)
+            let link = packed([("plugin.json", GOOD)])
+            let _ = try link.put_entry(zip.Entry { path: "assets/hosts.wav", method: .Stored, crc32: std.hash.crc32(std.bytes.of_str("/etc/hosts")), uncompressed_size: 10, raw_compressed: std.bytes.of_str("/etc/hosts"), version_made_by: 0x0314, external_attrs: 0xA1FF0000 })
+            got.push(tried(root, 6, link)?)
+            let many: Vec<(str, str)> = [("plugin.json", GOOD)]
+            for i in 0..MOST_FILES { many.push(("assets/${i}.txt", "")) }
+            got.push(tried(root, 7, packed(many))?)
+            // A small file that says it is a huge one, and one with a mistake in it.
+            let bomb = packed([("plugin.json", GOOD)])
+            let _ = try bomb.put_entry(zip.Entry { path: "assets/a.bin", method: .Deflated, crc32: 0, uncompressed_size: MOST_BYTES, raw_compressed: Vec.filled<u8>(530_000, 0) })
+            got.push(tried(root, 8, bomb)?)
+            let broken = packed([("plugin.json", GOOD)])
+            let _ = try broken.put_entry(zip.Entry { path: "assets/a.txt", method: .Stored, crc32: 1, uncompressed_size: 1, raw_compressed: [65] })
+            got.push(tried(root, 9, broken)?)
+        }
+        std.test.TempDir.close_quiet(move dir)
+        if done is .Err(e) { got.push("${e.kind} ${e.path}") }
+        let want: Vec<str> = [
+            "plugin.json prefabs/a.prefab.json", "plugin.json src/a.blood", "a/../../../out.txt leads out of the plugin's folder", "/etc/out.txt is an absolute path, and a plugin stays in its own folder"
+            "other/a.txt is beside the folder of the plugin", "assets/a.glb is in this zip file twice", "assets/hosts.wav is a link or something else that is not a plain file, and it could lead out of the plugin"
+            "plugin.json has more than 2000 files, which is more than a plugin may have", "FILE is larger than 512 MB when unpacked, which is more than a plugin may be", "assets/a.txt is damaged in the zip file"
+        ]
+        for i in 0..std.num.min(got.len(), want.len()) { if got[i] != want[i] { std.sys.Stdio.eprintln("${i}: `${got[i]}` and not `${want[i]}`") } }
+        assert got == want
+    }
+}

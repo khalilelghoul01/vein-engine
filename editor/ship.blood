@@ -1,0 +1,70 @@
+/// "Make an app" in the window. A program beside it does the work, `engine ship`, so that the window goes on meanwhile.
+namespace editor
+
+/// What the panels know of it. The program belongs to the loop.
+pub struct Apps {
+    wants: bool = false
+    shows: bool = false
+    pub busy: bool = false
+    /// The one that was made last, as a whole path.
+    pub done: str = ""
+}
+
+/// The part of the answer of `engine ship` that is of use here.
+@derive(std.Json)
+struct MadeApp { app: str, name: str, megabytes: f32, left_out: Vec<str>, problems: Vec<core.Problem> = [] }
+
+fn Editor.make_app(mut e: Editor) {
+    e.palette.open = false
+    if e.apps.busy { e.say("The app is still being made", false); return }
+    e.apps.wants = true
+}
+
+/// Once per picture. `work` is the program that makes one now.
+fn Editor.mind_apps(mut e: Editor, mut work: Option<std.sys.IoChild>) needs { std.sys.Host } {
+    if std.mem.replace(mut e.apps.shows, false) { e.show_app() }
+    match move work {
+        .None => { work = if std.mem.replace(mut e.apps.wants, false) { e.begin_app() } else { .None } }
+        .Some(c) => {
+            let over = match try c.try_wait() { .Ok(x) => x is .Some(_), .Err(_) => true }
+            if over { e.end_app(move c); work = .None } else { work = .Some(move c) }
+        }
+    }
+}
+
+fn Editor.begin_app(mut e: Editor) -> Option<std.sys.IoChild> needs { std.sys.Host } {
+    match try start_app(e.root) {
+        .Ok(c) => { e.apps.busy = true; e.say("Making an app of the game. You can go on working", false); .Some(move c) }
+        .Err(_) => { e.say("The app cannot be made: this program does not start a second time", true); .None }
+    }
+}
+
+fn Editor.end_app(mut e: Editor, move c: std.sys.IoChild) needs { std.sys.Host } {
+    e.apps.busy = false
+    let text = match try std.sys.IoChild.close(move c) { .Ok(o) => std.text.from_utf8_lossy(o.stdout), .Err(_) => "" }
+    if (try std.json.decode<MadeApp>(text)).ok() is .Some(a) {
+        e.apps.done = a.app.clone()
+        e.say("${a.name} is ready in the folder build, ${a.megabytes} MB", false)
+        e.tell(.Note, "${a.app} is ready, ${a.megabytes} MB${if a.left_out.len() > 0 { ". Nothing in the game leads to ${a.left_out.len()} files, so they are not in it" } else { "" }}", "")
+        for p in a.problems { e.tell(.Warning, "${p.at} ${p.reason}", "") }
+        return
+    }
+    let why = (try std.json.decode<Vec<core.Problem>>(text)).ok() ?? []
+    if why.len() == 0 { e.say("The app could not be made", true) } else { e.say("No app was made. ${why[0].at}: ${why[0].reason}${if why[0].fix.len() > 0 { ". ${why[0].fix}" } else { "" }}", true) }
+}
+
+fn start_app(root: str) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["ship", "--project=${root}", "--json"]
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+/// In the Finder. A script opens nothing.
+fn Editor.show_app(mut e: Editor) needs { std.sys.Host } {
+    if e.apps.done.len() == 0 { return }
+    if e.script_on { e.tell(.Note, "Shows ${e.apps.done}", ""); return }
+    let cmd = std.sys.command("/usr/bin/open")
+    cmd.args = ["-R", e.apps.done.clone()]
+    cmd.timeout_ns = 5_000_000_000
+    if !((try std.sys.Process.run_status(cmd)) is .Ok) { e.say("The Finder does not open", true) }
+}

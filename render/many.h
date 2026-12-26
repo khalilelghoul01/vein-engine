@@ -55,6 +55,7 @@ bool many_find(Many *m, SDL_GPUCommandBuffer *c, const ManyFor *f);
 
 /* In a render pass. `mesh`: the model of a draw record, 0 for dots. `first` and `count` as in the record. */
 void many_bind(Many *m, SDL_GPURenderPass *r);
+void many_bind_pixels(Many *m, SDL_GPURenderPass *r);        /* what the pixels of grass look up */
 void many_draw(Many *m, SDL_GPURenderPass *r, uint32_t mesh, uint32_t first, uint32_t count);
 
 /* For the pass that looks back at the last picture: the members seen, or NULL, and how many fit. */
@@ -74,6 +75,9 @@ bool many_told(Many *m, uint32_t at);
 
 /* gpu.c has these. */
 uint32_t render_refuse(const char *what);
+/* What the processor sends for a picture goes together and ahead of it, see gpu.c. */
+SDL_GPUCopyPass *render_sends(SDL_GPUCommandBuffer *c);
+void render_sent(SDL_GPUCopyPass *p);
 /* Waits until all that swarms need is made. */
 bool render_many_ready(uint64_t gpu);
 /* Makes a kernel, or has it made on another thread, see ready.c. Then `to` is filled before the first picture. */

@@ -1,0 +1,177 @@
+/// The ground of a town: asphalt with lines on it, kerbs, pavements, yards and parks. In tiles of a few blocks, so that only those in sight are drawn.
+namespace town
+
+/// Blocks along one side of a tile.
+pub const TILE: i64 = 3
+
+/// Whether a place is within four corners that go around clockwise as seen from above.
+pub fn inside(q: [math.Vec3; 4], p: math.Vec3) -> bool {
+    for k in 0..4u64 { if cross2(q[(k + 1) % 4].sub(q[k]), p.sub(q[k])) < 0.0 { return false } }
+    true
+}
+
+/// The block that a place is on, with its pavement.
+pub fn Town.block_at(t: Town, p: math.Vec3) -> Option<u64> {
+    let n = t.spec.count()
+    let step = std.num.max(t.spec.streets, 30.0)
+    let (i, j) = ((p.x / step).floor().to_i64(), (p.z / step).floor().to_i64())
+    for (di, dj) in [(0i64, 0i64), (-1, 0), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+        let (a, b) = (i + di, j + dj)
+        if a < -n || b < -n || a >= n || b >= n { continue }
+        let k = ((b + n) * 2 * n + a + n).to_u64()
+        if inside(t.blocks[k].kerb, p) { return .Some(k) }
+    }
+    .None
+}
+
+/// Metres above the street.
+pub fn Town.height(t: Town, p: math.Vec3) -> f32 { if t.block_at(p) is .Some(_) { KERB } else { 0.0 } }
+
+/// A block as something to stand on: three numbers a point, three points a triangle.
+pub fn Block.solid(b: Block) -> (Vec<f32>, Vec<u32>) {
+    let rim = rounded(b.kerb, ROUND, 4)
+    let mid = b.kerb[0].add(b.kerb[2]).scale(0.5)
+    let points: Vec<f32> = [mid.x, KERB, mid.z].to_vec()
+    for p in rim { points.append_copy([p.x, KERB, p.z, p.x, -0.4, p.z]) }
+    let corners: Vec<u32> = []
+    let n = rim.len().to_u32()
+    for k in 0..n { let (a, c) = (1 + k * 2, 1 + ((k + 1) % n) * 2); corners.append_copy([0, c, a, a, c, c + 1, a, c + 1, a + 1]) }
+    (points, corners)
+}
+
+/// How many tiles there are along one side.
+pub fn Town.tiles(t: Town) -> i64 { (t.spec.count() * 2 + TILE - 1) / TILE }
+
+/// Four corners with an arc at each, as many corners in a row.
+fn rounded(q: [math.Vec3; 4], r: f32, steps: u32) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    for k in 0..4u64 {
+        let (d0, d1) = (q[k].sub(q[(k + 3) % 4]).normalize_or_zero(), q[(k + 1) % 4].sub(q[k]).normalize_or_zero())
+        // The middle of the arc is as far from both sides.
+        let mid = meet(q[k].add(right(d0).scale(r)), d0, q[k].add(right(d1).scale(r)), d1)
+        let (a, b) = (right(d0).neg(), right(d1).neg())
+        for n in 0..steps + 1 {
+            let u = n.to_f32() / steps.to_f32()
+            out.push(mid.add(a.lerp(b, u).normalize_or_zero().scale(r)))
+        }
+    }
+    out
+}
+
+fn up(p: math.Vec3, y: f32) -> math.Vec3 { v(p.x, y, p.z) }
+
+/// A flat piece of ground with corners that go around clockwise as seen from above.
+fn Mold.floor(mut m: Mold, of: u32, q: Vec<math.Vec3>, y: f32, s: f32) {
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    for p in q { m.vertices.append_copy([p.x, y, p.z, 0.0, 1.0, 0.0, p.x * s, p.z * s, 1.0, 0.0, 0.0, 1.0]) }
+    for k in 1..q.len().to_u32() - 1 { m.lists[of.to_u64()].append_copy([first, first + k + 1, first + k]) }
+}
+
+/// A line of paint from `a` to `b`.
+fn Mold.stripe(mut m: Mold, of: u32, a: math.Vec3, b: math.Vec3, wide: f32, y: f32) {
+    let d = right(b.sub(a).normalize_or_zero()).scale(wide * 0.5)
+    m.floor(of, [a.sub(d), b.sub(d), b.add(d), a.add(d)], y, 0.0)
+}
+
+const PAINT: f32 = 0.007
+
+/// Tile `x`, `z`, counted from the corner to the left and away. Its corners are in the measure of the town.
+pub fn Town.tile(t: Town, x: i64, z: i64, mut paints: Paints) -> asset.Model {
+    let m = Mold {}
+    let tar = m.printed("Asphalt", paints.of(.Asphalt), 0.92)
+    let stone = m.printed("Paving", paints.of(.Paving), 0.88)
+    let kerb = m.plain("Kerb", 0xa9a6a0, 0.85, 0.0)
+    let paint = m.plain("Paint", 0xdcdcd6, 0.75, 0.0)
+    let yard = m.printed("Gravel", paints.of(.Gravel), 1.0)
+    let grass = m.printed("Grass", paints.of(.Grass), 0.95)
+    let n = t.spec.count()
+    let side = 2 * n + 1
+    for j in z * TILE - n..std.num.min((z + 1) * TILE - n, n) { for i in x * TILE - n..std.num.min((x + 1) * TILE - n, n) {
+        let b: view Block = t.blocks[((j + n) * 2 * n + i + n).to_u64()]
+        let first = ((j + n) * side + i + n).to_u64()
+        let below = first + side.to_u64()
+        let (p0, p1, p2, p3) = (t.crossings[first].place, t.crossings[first + 1].place, t.crossings[below + 1].place, t.crossings[below].place)
+        m.floor(tar, [p0, p1, p2, p3], 0.0, 0.25)
+        // The edge of the town.
+        if i == -n { m.floor(tar, [p0.sub(v(12.0, 0.0, 0.0)), p0, p3, p3.sub(v(12.0, 0.0, 0.0))], 0.0, 0.25) }
+        if i == n - 1 { m.floor(tar, [p1, p1.add(v(12.0, 0.0, 0.0)), p2.add(v(12.0, 0.0, 0.0)), p2], 0.0, 0.25) }
+        if j == -n { m.floor(tar, [p0.sub(v(0.0, 0.0, 12.0)), p1.sub(v(0.0, 0.0, 12.0)), p1, p0], 0.0, 0.25) }
+        if j == n - 1 { m.floor(tar, [p3, p2, p2.add(v(0.0, 0.0, 12.0)), p3.add(v(0.0, 0.0, 12.0))], 0.0, 0.25) }
+        let (rim, edge) = (rounded(b.kerb, ROUND, 6), rounded(inset(b.kerb, [0.16, 0.16, 0.16, 0.16]), ROUND - 0.16, 6))
+        for k in 0..rim.len() {
+            let l = (k + 1) % rim.len()
+            if rim[k].distance(rim[l]) < 0.001 { continue }
+            m.face(kerb, up(rim[l], -0.05), up(rim[k], -0.05), up(rim[k], KERB), up(rim[l], KERB), 0.5)
+            m.face(kerb, up(rim[l], KERB), up(rim[k], KERB), up(edge[k], KERB), up(edge[l], KERB), 0.5)
+        }
+        m.floor(stone, edge, KERB, 0.5)
+        // A yard begins behind the walls, so that the pavement goes up to them.
+        m.floor(if b.park { grass } else { yard }, if b.park { b.line.to_vec() } else { inset(b.line, [1.2, 1.2, 1.2, 1.2]).to_vec() }, KERB + 0.02, 0.5)
+        if b.park {
+            // Two ways through the green that meet in the middle.
+            let mid = b.line[0].add(b.line[2]).scale(0.5)
+            for k in 0..4u64 { let e = b.line[k].lerp(b.line[(k + 1) % 4], 0.5); m.stripe(yard, e.add(e.sub(mid).normalize_or_zero().scale(0.5)), mid, 2.4, KERB + 0.035) }
+            m.floor(yard, rounded([mid.add(v(-4.0, 0.0, -4.0)), mid.add(v(4.0, 0.0, -4.0)), mid.add(v(4.0, 0.0, 4.0)), mid.add(v(-4.0, 0.0, 4.0))], 3.9, 6), KERB + 0.04, 0.5)
+        }
+        // The streets to the right and towards us belong to it, and at the edge the others too.
+        let mine: Vec<u32> = [b.sides[1], b.sides[2]]
+        if j == -n { mine.push(b.sides[0]) }
+        if i == -n { mine.push(b.sides[3]) }
+        for s in mine { t.lines(mut m, paint, s.to_u64()) }
+    } }
+    m.model()
+}
+
+/// A place `u` metres along a street that begins at `a`, and `w` metres to the right.
+fn Street.at(s: Street, a: math.Vec3, u: f32, w: f32) -> math.Vec3 { a.add(s.way.scale(u)).add(right(s.way).scale(w)) }
+
+/// Paint on a street: dashes in the middle, where cars stop, and stripes where people cross.
+fn Town.lines(t: Town, mut m: Mold, paint: u32, id: u64) {
+    let s = t.streets[id]
+    let a = t.crossings[s.a.to_u64()].place
+    let (from, to) = (s.zebra[0] + ZEBRA + STOP, s.long - s.zebra[1] - ZEBRA - STOP)
+    if to <= from { return }
+    let u = from + 0.6
+    while u < to - 1.0 { m.stripe(paint, s.at(a, u, 0.0), s.at(a, std.num.min(u + (if s.main { 3.0 } else { 1.5 }), to), 0.0), 0.11, PAINT); u += if s.main { 7.0 } else { 5.0 } }
+    if s.main { for w in [-(s.wide * 0.5 - 2.15), s.wide * 0.5 - 2.15] { m.stripe(paint, s.at(a, from + 1.0, w), s.at(a, to - 1.0, w), 0.08, PAINT) } }
+    let edge = s.wide * 0.5
+    for (end, line) in [(0u64, from), (1, to)] {
+        let c: view Crossing = t.crossings[(if end == 0 { s.a } else { s.b }).to_u64()]
+        let arms: u32 = 0
+        for k in 0..4u64 { if c.arms[k] != NONE { arms += 1 } }
+        // On the side of those who come towards the crossing.
+        let q: f32 = if end == 0 { -1.0 } else { 1.0 }
+        if arms > 2 { m.stripe(paint, s.at(a, line, q * 0.15), s.at(a, line, q * (if s.main { edge - 2.15 } else { edge - 0.2 })), 0.32, PAINT) }
+        if t.zebras[id * 2 + end] {
+            let mid = if end == 0 { s.zebra[0] } else { s.long - s.zebra[1] }
+            let n = (s.wide / 0.95).floor()
+            for k in 0..n.to_u32() { let w = (k.to_f32() + 0.5 - n * 0.5) * 0.95; m.stripe(paint, s.at(a, mid - ZEBRA, w), s.at(a, mid + ZEBRA, w), 0.48, PAINT) }
+        }
+    }
+}
+
+const GROUND: str = "town ground "
+
+pub fn Spec.tile_name(s: Spec, x: i64, z: i64) -> str { "${GROUND}${s.reach} ${s.streets} ${s.crooked} ${s.high} ${s.seed} ${x} ${z}" }
+
+fn tile_named(name: str, mut paints: Paints) -> Option<asset.Model> {
+    let n: Vec<f32> = []
+    for w in std.text.split(name, " ") { match try std.num.parse_f32(w) { .Ok(x) => { n.push(x) }, .Err(_) => () } }
+    if n.len() != 7 { return .None }
+    let t = streets_of(Spec { reach: n[0], streets: n[1], crooked: n[2], high: n[3], seed: n[4].to_u32() })
+    .Some(t.tile(n[5].to_i64(), n[6].to_i64(), mut paints))
+}
+
+/// Whether a model is one of a town, and the model itself. The name holds everything it is made from.
+pub fn is_model(name: str) -> bool { std.text.starts_with(name, "town ") }
+/// Whoever makes many of them keeps `paints`, or every model works out its pictures again.
+pub fn model_named(name: str, mut paints: Paints) -> Option<asset.Model> {
+    if std.text.starts_with(name, GROUND) { return tile_named(name, mut paints) }
+    if std.text.starts_with(name, HOUSE) {
+        let .Some(p) = house_named(name) else { return .None }
+        return .Some(if std.text.ends_with(name, LIT) { house_lights(p, mut paints) } else { house_model(p, mut paints) })
+    }
+    thing_named(name)
+}
+/// Behind the name of a house: only the light in its windows.
+pub const LIT: str = " lit"

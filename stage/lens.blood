@@ -1,0 +1,131 @@
+/// What a photographer says about the lens of a camera, turned into the numbers of the renderer.
+namespace stage
+
+/// A ready lens. Length and height of the sensor in millimetres.
+struct Glass { length: f32, sensor: f32, opening: f32, blades: f32, squeeze: f32, wrong: Wrong = Wrong {} }
+/// What it does wrong, see core.Lens.
+@derive(Copy)
+struct Wrong { bend: f32 = 0.0, fringe: f32 = 0.0, corners: f32 = 0.0, flare: f32 = 0.0, breathes: f32 = 0.0 }
+
+fn glass_of(like: core.LensKind) -> Glass {
+    match like {
+        .Own => Glass { length: 0.0, sensor: 24.0, opening: 2.8, blades: 0.0, squeeze: 1.0 }
+        .Wide => Glass { length: 24.0, sensor: 24.0, opening: 2.8, blades: 7.0, squeeze: 1.0, wrong: Wrong { bend: 0.12, corners: 0.2 } }
+        .Portrait => Glass { length: 85.0, sensor: 24.0, opening: 1.8, blades: 9.0, squeeze: 1.0 }
+        .Phone => Glass { length: 6.9, sensor: 7.3, opening: 1.8, blades: 0.0, squeeze: 1.0 }
+        .Cinema => Glass { length: 40.0, sensor: 18.7, opening: 2.0, blades: 11.0, squeeze: 1.8, wrong: Wrong { bend: 0.08, corners: 0.15, flare: 0.4, breathes: 0.6 } }
+        .Old => Glass { length: 58.0, sensor: 24.0, opening: 2.0, blades: 8.0, squeeze: 1.0, wrong: Wrong { bend: 0.1, fringe: 0.35, corners: 0.4, flare: 0.6, breathes: 1.0 } }
+        .Macro => Glass { length: 100.0, sensor: 24.0, opening: 4.0, blades: 9.0, squeeze: 1.0 }
+    }
+}
+
+fn or(said: f32, ready: f32) -> f32 { if said > 0.0 { said } else { ready } }
+
+/// The lens with every number said. Without a `length` it is the one that sees as wide as the camera did, `fov` degrees from the lower to the upper edge.
+fn whole_glass(l: core.Lens, fov: f32) -> Glass {
+    let g = glass_of(l.like)
+    let sensor = std.num.clamp(or(l.sensor, g.sensor), 1.0, 500.0)
+    let length = or(l.length, g.length)
+    Glass {
+        length: std.num.clamp(if length > 0.0 { length } else { sensor * 0.5 / std.f32.tan(std.num.clamp(fov, 1.0, 175.0) * TURN * 0.5) }, 1.0, 5000.0)
+        sensor
+        opening: std.num.clamp(or(l.opening, g.opening), 0.5, 64.0)
+        blades: std.num.clamp(or(l.blades, g.blades).round(), 0.0, 32.0)
+        squeeze: std.num.clamp(or(l.squeeze, g.squeeze), 0.25, 4.0)
+        wrong: Wrong {
+            bend: std.num.clamp(if l.bend != 0.0 { l.bend } else { g.wrong.bend }, -1.0, 1.0)
+            fringe: std.num.min(or(l.fringe, g.wrong.fringe), 1.0)
+            corners: std.num.min(or(l.corners, g.wrong.corners), 1.0)
+            flare: std.num.min(or(l.flare, g.wrong.flare), 1.0)
+            breathes: std.num.min(or(l.breathes, g.wrong.breathes), 1.0)
+        }
+    }
+}
+
+/// Degrees from the lower to the upper edge of the picture that a lens of this length sees.
+fn angle_of(length: f32, sensor: f32) -> f32 { 2.0 * std.f32.atan(sensor * 0.5 / length) / TURN }
+
+/// How many times brighter the picture is than one taken with f/16, 1/100 of a second and iso 100, which shows a sunny day as it is.
+fn let_in(opening: f32, shutter: f32, iso: f32) -> f32 { (16.0 * 16.0) / (opening * opening) * 100.0 / shutter * iso / 100.0 }
+
+/// What a camera of the scene sees, with its Lens when it has one. `where` tells where the thing with a name is, for the focus.
+pub fn camera_through(place: math.Mat4, c: core.Camera, l: Option<core.Lens>, w: f32, h: f32, at: Option<math.Vec3>) -> View {
+    let .Some(k) = l else { return camera_view(place, c, w, h) }
+    // A picture without depth has no lens.
+    if c.flat > 0.0 { return camera_view(place, c, w, h) }
+    let g = whole_glass(k, c.fov)
+    let seen = c.clone()
+    seen.fov = angle_of(g.length, g.sensor)
+    let out = camera_view(place, seen, w, h)
+    let shutter = if k.shutter > 0.0 { std.num.clamp(k.shutter, 1.0, 100000.0) } else { 48.0 }
+    out.film.length = g.length * 0.001
+    out.film.sensor = g.sensor * 0.001
+    out.film.opening = g.opening
+    out.film.blades = g.blades
+    out.film.squeeze = g.squeeze
+    out.film.pull = std.num.max(k.pull, 0.0)
+    out.film.bend = g.wrong.bend
+    out.film.fringe = g.wrong.fringe
+    out.film.corners = g.wrong.corners
+    out.film.flare = g.wrong.flare
+    out.film.breathes = g.wrong.breathes
+    out.film.shutter = 1.0 / shutter
+    out.film.bright = if k.auto { 0.0 } else { let_in(g.opening, shutter, std.num.max(k.iso, 1.0)) }
+    // A lens cannot be nearer to what it shows than its own length.
+    let nearest = out.film.length * 1.5
+    out.film.focus = if at is .Some(p) { std.num.max(p.sub(out.eye).dot(out.forward), nearest) } else if k.distance > 0.0 { std.num.max(k.distance, nearest) } else { 0.0 }
+    out
+}
+
+/// From one number to another so that each step makes it so many times larger, as photographers count.
+fn glide(x: f32, y: f32, part: f32) -> f32 { x * std.f32.pow(y / x, part) }
+
+/// Between two lenses, while one shot of a film glides into the next. Where there was none, everything was sharp.
+pub fn lens_between(fov_a: f32, a: Option<core.Lens>, fov_b: f32, b: Option<core.Lens>, part: f32) -> Option<core.Lens> {
+    if a is .None && b is .None { return .None }
+    let none = core.Lens { opening: 64.0, squeeze: 1.0 }
+    let (p, q) = (whole_glass(a ?? none, fov_a), whole_glass(b ?? none, fov_b))
+    let out = b.clone() ?? (a.clone() ?? none)
+    out.length = glide(p.length, q.length, part)
+    out.sensor = glide(p.sensor, q.sensor, part)
+    out.opening = glide(p.opening, q.opening, part)
+    out.squeeze = glide(p.squeeze, q.squeeze, part)
+    out.blades = if part < 0.5 { p.blades } else { q.blades }
+    out.bend = part_way(p.wrong.bend, q.wrong.bend, part)
+    out.fringe = part_way(p.wrong.fringe, q.wrong.fringe, part)
+    out.corners = part_way(p.wrong.corners, q.wrong.corners, part)
+    out.flare = part_way(p.wrong.flare, q.wrong.flare, part)
+    out.breathes = part_way(p.wrong.breathes, q.wrong.breathes, part)
+    out.shake = part_way(if a is .Some(x) { x.shake } else { 0.0 }, if b is .Some(x) { x.shake } else { 0.0 }, part)
+    .Some(out)
+}
+
+/// Where the thing is on which this lens focuses: the middle of all under it that can be seen. `None` when it names nothing, or nothing that is there.
+pub fn Scene.focus_of(s: Scene, l: Option<core.Lens>, places: Vec<math.Mat4>) -> Option<math.Vec3> {
+    let .Some(k) = l else { return .None }
+    if k.focus.len() == 0 { return .None }
+    let i = s.things.find_index({ t => t.name == k.focus }) ?? (s.find(k.focus) ?? return .None)
+    if i >= places.len() { return .None }
+    let sum = math.Vec3.ZERO
+    let n: f32 = 0.0
+    for x in i..s.end(i) { if s.things[x].parts.mesh is .Some { sum = sum.add(origin(places[x])); n += 1.0 } }
+    .Some(if n > 0.0 { sum.scale(1.0 / n) } else { origin(places[i]) })
+}
+
+fn part_way(x: f32, y: f32, part: f32) -> f32 { x + (y - x) * part }
+
+/// A slow wander that never repeats: waves whose lengths have nothing in common.
+fn wander(t: f32, seed: f32) -> f32 {
+    std.f32.sin(t * 1.07 + seed) * 0.5 + std.f32.sin(t * 2.31 + seed * 2.7) * 0.27 + std.f32.sin(t * 4.73 + seed * 5.1) * 0.13 + std.f32.sin(t * 11.9 + seed * 3.3) * 0.055
+}
+
+/// Where a hand that holds the camera has it at this second, seen from the camera: metres to the side, up and back, and how it is turned.
+pub fn hand(l: Option<core.Lens>, seconds: f32) -> (math.Vec3, math.Quat) {
+    let .Some(k) = l else { return (math.Vec3.ZERO, math.Quat.IDENTITY) }
+    if k.shake <= 0.0 { return (math.Vec3.ZERO, math.Quat.IDENTITY) }
+    let much = std.num.min(k.shake, 4.0)
+    // Who has run is out of breath too: more of it, and faster.
+    let t = seconds * (0.75 + 0.75 * std.num.min(much, 2.0))
+    let by = math.Vec3.new(wander(t, 1.3) * 0.012, wander(t, 7.7) * 0.016, wander(t, 4.1) * 0.006).scale(much)
+    (by, spin(core.Vec3 { x: wander(t, 2.9) * 1.1 * much, y: wander(t, 9.2) * 0.9 * much, z: wander(t, 5.6) * 0.7 * much }))
+}

@@ -1,0 +1,257 @@
+/// Spruces: old ones that stand close together in a wood, bare below, with hanging boughs above, and the young ones between them.
+namespace grow
+
+const SPRUCE_SALT: u32 = 23
+const SAPLING_SALT: u32 = 24
+
+/// It is 30 m high, and the dead twigs on its trunk are as thin as a finger, so its forms begin finer than those of other trees.
+const SPRUCE: [Gross; 6] = [
+    Gross { least: 0.00010, sides: 22, coarse: 0.0004, error: 0.0, fine: true },
+    Gross { least: 0.00030, sides: 13, coarse: 0.0008, error: 0.0003 },
+    Gross { least: 0.0010, sides: 9, coarse: 0.0018, error: 0.0010 },
+    Gross { least: 0.0026, sides: 6, coarse: 0.005, error: 0.0026 },
+    Gross { least: 0.0045, sides: 5, coarse: 0.018, error: 0.008 },
+    Gross { least: 0.0045, sides: 3, coarse: 0.060, error: 0.022 },
+]
+
+/// How far its roots reach below the ground, in metres. They are wide, so on a slope they have to go deep.
+const SPRUCE_ROOT: f32 = 0.9
+
+/// An old spruce from the middle of a wood. The lower half of its trunk is bare: no light comes there, so its boughs died, and thin broken twigs are what is left of
+/// them. Above, the boughs sink, their ends turn up again, and from both sides of them hang twigs like fringes.
+fn spruce(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, SPRUCE_SALT)
+    let w = Wood {}
+    let trunk = w.stem(h, std.f32.clamp(p.crooked, 0.0, 1.0) * 0.40, mut c)
+    w.knots[0].at.y = 0.0 - SPRUCE_ROOT
+    let foot = c.between(0.40, 0.54)
+    let wide = h * c.between(0.100, 0.132)
+    let first = (foot * PIECES.to_f32()).to_u32()
+    let start = c.one() * std.f32.TAU
+    for i in first..PIECES {
+        let t = (i - first).to_f32() / (PIECES - first).to_f32()
+        let many: u32 = if t > 0.85 { 5 } else { 5 + (c.one() * 2.8).to_u32() }
+        start += 0.9 + c.one() * 0.8
+        // Not one whorl is as wide as the next, so that its edge is a saw against the sky.
+        let row = c.between(0.70, 1.10)
+        for k in 0..many {
+            if c.one() < (0.08 + 0.14 * (1.0 - step(0.0, 0.16, t))) * step(1.0, 0.8, t) { continue }
+            let l = (wide * std.f32.pow(1.0 - t, 0.72) * step(-0.12, 0.14, t) * row + h * 0.017) * c.between(0.78, 1.14)
+            let a = start + (k.to_f32() + c.about() * 0.3) * std.f32.TAU / many.to_f32()
+            sunk(mut w, mut c, trunk[i.to_u64()], a, l, t, h * 0.0118)
+        }
+    }
+    // What died: the higher up the younger, so there it is still long and forked. Below, only the stumps of a few are left.
+    let thin: Vec<(u32, f32)> = []
+    for i in 3..first + 3 {
+        let q = i.to_f32() / first.to_f32()
+        start += 1.1 + c.one()
+        for k in 0..(1.6 + 4.6 * q + 2.0 * c.one()).to_u32() {
+            let a = start + (k.to_f32() * 2.1) + c.about() * 0.7
+            let l = h * (0.010 + 0.052 * q) * c.between(0.30, 1.25)
+            snag(mut w, mut c, trunk[i.to_u64()], a, l, h * blend(0.00036, 0.00056, q), h * 0.0075, mut thin)
+        }
+    }
+    w.thicken(h * c.between(0.0102, 0.0142), h * 0.00030, 2.35)
+    for (k, r) in thin {
+        w.knots[k.to_u64()].r = r
+        w.knots[k.to_u64()].bare = true
+    }
+    w.smooth(1)
+    w.loosen(mut c)
+    let out = Cloth {}
+    let much = h / 30.0
+    w.dress(mut out, Dress { ends: 2, every: 0.23 * much, shoot: 0.46 * much, off: 1.0, fall: 1.05, lift: -0.22, twigs: 3, twig: 0.24 * much, twig_off: 0.68, leaves: 2, leaf: 0.27 * much, low: 0.45, top: 0.10, crowd: 0.9,
+        flat: 0.45, droop: 0.30, area: 0.13, dark: 0.985 }, p.leaves, math.Vec3.new(0.0, h * (foot + 0.24), 0.0), mut c)
+    let roots = feet(mut c, 7, 1.35, h * 0.026, 0.10)
+    for g in SPRUCE {
+        w.bark(mut out, g, h, Bark { tile: 0.85, deep: 0.045 }, roots, skin)
+        out.done(h * g.error)
+    }
+    out
+}
+
+/// A bough that sinks by its weight and turns up at its end, with smaller ones on both sides. `stride`: how long a piece of it is.
+fn sunk(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, t: f32, stride: f32) {
+    let (s, k) = std.f32.sin_cos(a)
+    let way = unit(math.Vec3.new(k, blend(-0.16, 0.85, t * t * t) + c.about() * 0.12, s), math.Vec3.X)
+    let n = (l / stride).to_u32() + 2
+    let at = w.knots[from.to_u64()].at
+    let last = from
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        way = unit(way.add(c.way().scale(0.09)).add(math.Vec3.Y.scale(if u < 0.55 { -0.085 * (1.0 - t) } else { 0.12 })), way)
+        at = at.add(way.scale(l / n.to_f32()))
+        last = w.add(at, last)
+        if u < 0.18 || i == n { continue }
+        let across = unit(way.cross(math.Vec3.Y), math.Vec3.X)
+        for side in [1.0f32, -1.0] {
+            if c.one() < 0.16 { continue }
+            let go = unit(way.scale(0.75).add(across.scale(side * c.between(0.65, 1.0))).sub(math.Vec3.Y.scale(c.between(0.02, 0.26))), way)
+            let b = at
+            let on = last
+            for _ in 0..(l * (1.04 - u) * c.between(0.26, 0.46) / stride + 0.55).to_u32() {
+                go = unit(go.add(c.way().scale(0.12)).sub(math.Vec3.Y.scale(0.07)), go)
+                b = b.add(go.scale(stride))
+                on = w.add(b, on)
+            }
+        }
+    }
+}
+
+/// A dead bough on the trunk: thin and grey, without a needle, forked, and broken off at its end. `list` gets its knots and how thick they are.
+fn snag(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, r: f32, stride: f32, mut list: Vec<(u32, f32)>) {
+    let (s, k) = std.f32.sin_cos(a)
+    let way = unit(math.Vec3.new(k, c.between(-0.30, 0.16), s), math.Vec3.X)
+    let n = (l / stride).to_u32() + 2
+    let at = w.knots[from.to_u64()].at
+    let last = from
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        way = unit(way.add(c.way().scale(0.20)).sub(math.Vec3.Y.scale(0.05)), way)
+        at = at.add(way.scale(l / n.to_f32()))
+        last = w.add(at, last)
+        list.push((last, r * (1.0 - 0.62 * u)))
+        if u < 0.35 || i == n || c.one() < 0.42 { continue }
+        let across = unit(way.cross(math.Vec3.Y), math.Vec3.X)
+        let go = unit(way.scale(0.8).add(across.scale(if c.one() < 0.5 { 0.8 } else { -0.8 })).add(c.way().scale(0.3)), way)
+        let b = at
+        let on = last
+        for j in 0..1 + (c.one() * 2.4).to_u32() {
+            go = unit(go.add(c.way().scale(0.25)).sub(math.Vec3.Y.scale(0.10)), go)
+            b = b.add(go.scale(stride * c.between(0.5, 1.0)))
+            on = w.add(b, on)
+            list.push((on, r * (0.40 - 0.10 * j.to_f32())))
+        }
+    }
+}
+
+const SAPLING: [Gross; 6] = [
+    Gross { least: 0.0006, sides: 9, coarse: 0.0010, error: 0.0, fine: true },
+    Gross { least: 0.0016, sides: 6, coarse: 0.0022, error: 0.0008 },
+    Gross { least: 0.0034, sides: 4, coarse: 0.006, error: 0.003 },
+    Gross { least: 0.0055, sides: 3, coarse: 0.014, error: 0.008 },
+    Gross { least: 0.0080, sides: 3, coarse: 0.040, error: 0.018 },
+    Gross { least: 0.0080, sides: 3, coarse: 0.100, error: 0.040 },
+]
+
+/// A young spruce that waits in the shade of the old ones: green from the ground on, in rows, and one side has had more light than the other.
+fn sapling(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, SAPLING_SALT)
+    let w = Wood {}
+    let trunk = w.stem(h, 0.15 + std.f32.clamp(p.crooked, 0.0, 1.0) * 0.6, mut c)
+    let wide = h * c.between(0.25, 0.35)
+    let light = c.one() * std.f32.TAU
+    let start = c.one() * std.f32.TAU
+    let i: u32 = 1
+    while i < PIECES - 1 {
+        let t = i.to_f32() / PIECES.to_f32()
+        let many: u32 = if t > 0.86 { 4 } else { 6 + (c.one() * 2.6).to_u32() }
+        start += 0.8 + c.one()
+        let row = c.between(0.70, 1.12)
+        for k in 0..many {
+            if c.one() < 0.07 { continue }
+            let a = start + (k.to_f32() + c.about() * 0.35) * std.f32.TAU / many.to_f32()
+            let l = (wide * std.f32.pow(1.0 - t, 0.92) * step(-0.10, 0.10, t) * row * (1.0 + 0.20 * std.f32.cos(a - light)) + h * 0.022) * c.between(0.76, 1.16)
+            tier(mut w, mut c, trunk[i.to_u64()], a, l, t, h * 0.027)
+        }
+        i += if t > 0.72 { 2 } else { 3 + (c.one() * 1.5).to_u32() }
+    }
+    w.thicken(h * c.between(0.0095, 0.0125), h * 0.0010, 2.3)
+    w.smooth(1)
+    w.loosen(mut c)
+    let out = Cloth {}
+    let much = std.f32.sqrt(h / 2.6)
+    w.dress(mut out, Dress { ends: 4, every: 0.046 * much, shoot: 0.115 * much, off: 0.62, fall: 0.06, lift: 0.04, twigs: 2, twig: 0.075 * much, twig_off: 0.70, leaves: 6, leaf: 0.068 * much, low: 0.85, top: 0.12, crowd: 0.80,
+        flat: 0.95, droop: 0.04, area: 0.12, dark: 0.985 }, p.leaves, math.Vec3.new(0.0, h * 0.34, 0.0), mut c)
+    // This year's shoots are light, and they are outside, where the light is.
+    for k in 0..out.leaves.len() { out.leaves[k].hue = std.f32.clamp(0.45 * out.leaves[k].hue + 0.85 - 2.1 * out.leaves[k].deep, 0.0, 1.0) }
+    for g in SAPLING {
+        w.bark(mut out, g, h, Bark { tile: 0.12 }, Foot {}, skin)
+        out.done(h * g.error)
+    }
+    out
+}
+
+/// A bough of a young one: nearly level below, steep at the top, flat like a fan.
+fn tier(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, t: f32, stride: f32) {
+    let (s, k) = std.f32.sin_cos(a)
+    let way = unit(math.Vec3.new(k, blend(0.06, 1.0, t * t) + c.about() * 0.10, s), math.Vec3.X)
+    let n = (l / stride).to_u32() + 1
+    let at = w.knots[from.to_u64()].at
+    let last = from
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        way = unit(way.add(c.way().scale(0.11)).add(math.Vec3.Y.scale(if u < 0.5 { -0.04 * (1.0 - t) } else { 0.09 })), way)
+        at = at.add(way.scale(l / n.to_f32()))
+        last = w.add(at, last)
+        if u < 0.16 || i == n { continue }
+        let across = unit(way.cross(math.Vec3.Y), math.Vec3.X)
+        for side in [1.0f32, -1.0] {
+            if c.one() < 0.22 { continue }
+            let go = unit(way.scale(0.85).add(across.scale(side * c.between(0.6, 0.95))).add(math.Vec3.Y.scale(c.between(-0.10, 0.10))), way)
+            let b = at
+            let on = last
+            for _ in 0..(l * (1.04 - u) * c.between(0.28, 0.50) / stride + 0.5).to_u32() {
+                go = unit(go.add(c.way().scale(0.13)).add(math.Vec3.Y.scale(0.03)), go)
+                b = b.add(go.scale(stride))
+                on = w.add(b, on)
+            }
+        }
+    }
+}
+
+/// Of a spruce: grey-brown, with deep furrows between long narrow ridges.
+fn spruce_bark() -> Cover { rind(Rind { salt: 36, across: 12, up: 5, high: 0.40, bend: 1.4, groove: 0.44, dark: 0.24, strong: 6.5, one: [90.0, 93.0, 74.0], two: [116.0, 98.0, 78.0] }) }
+/// Dark, a little blue.
+fn spruce_paint() -> Cover { needles([32.0, 53.0, 38.0], [9.0, 9.0, -4.0]) }
+/// Lighter, and yellower at its ends.
+fn sapling_paint() -> Cover { needles([38.0, 62.0, 38.0], [20.0, 24.0, 2.0]) }
+
+/// The end of a twig as a flat fan: shoots with needles on both sides of a thin one, and the sky between them. Coarser ones have fewer and wider shoots, down to one
+/// that covers as much as all of them.
+fn feathers() -> Vec<asset.LeafShape> {
+    let out: Vec<asset.LeafShape> = []
+    let area: f32 = 0.0
+    for (shoots, four) in [(7u32, true), (6, false), (2, false)] {
+        let wide: f32 = 0.062
+        let s = asset.LeafShape {}
+        // The second time it is as wide as it has to be to cover what the first shape covers.
+        for turn in 0u32..2 {
+            s.points.clear()
+            s.corners.clear()
+            shoot_of(mut s, math.Vec3.ZERO, math.Vec3.new(0.0, 0.98, -0.10), wide, four, 0.03)
+            for i in 0..shoots {
+                let q = (i.to_f32() + 0.5) / shoots.to_f32()
+                let side: f32 = if i % 2 == 0 { 1.0 } else { -1.0 }
+                let l = (0.52 - 0.34 * q) * (if shoots == 2 { 1.15 } else { 1.0 })
+                shoot_of(mut s, math.Vec3.new(0.0, 0.05 + 0.72 * q, -0.07 * q), math.Vec3.new(side * l * 0.72, l * 0.68, -0.16 * l), wide, four, 0.09 + 0.055 * i.to_f32())
+            }
+            if turn == 1 || area == 0.0 { break }
+            wide *= area / skin_of(s).max(0.0001)
+        }
+        if area == 0.0 { area = skin_of(s) }
+        out.push(s)
+    }
+    // Longer than the others, or it would look like the leaf of a bush.
+    let half = area / 1.25
+    out.push(asset.LeafShape { points: [-half, 0.50, 0.0, 0.05, 0.6, 0.0, -0.05, 0.0, 0.1, 0.97, half, 0.50, 0.0, 0.2, 0.6, 0.0, 1.2, 0.0, 0.1, 0.03], corners: [1, 2, 3, 1, 3, 0] })
+    out
+}
+
+/// One shoot from `at` to `at + way`, widest before its middle: two triangles, or one.
+fn shoot_of(mut s: asset.LeafShape, at: math.Vec3, way: math.Vec3, wide: f32, four: bool, u: f32) {
+    let across = unit(math.Vec3.new(way.y, 0.0 - way.x, 0.0), math.Vec3.X).scale(wide * 0.5)
+    let first = (s.points.len() / 5).to_u32()
+    let tip = at.add(way)
+    if four {
+        let b = at.add(way.scale(0.42))
+        s.points.append_copy([at.x, at.y, at.z, u + 0.015, 0.97, b.x - across.x, b.y - across.y, b.z, u, 0.55, b.x + across.x, b.y + across.y, b.z, u + 0.03, 0.55, tip.x, tip.y, tip.z, u + 0.015, 0.03])
+        s.corners.append_copy([first, first + 2, first + 3, first, first + 3, first + 1])
+    } else {
+        s.points.append_copy([at.x - across.x, at.y - across.y, at.z, u, 0.97, at.x + across.x, at.y + across.y, at.z, u + 0.03, 0.97, tip.x, tip.y, tip.z, u + 0.015, 0.03])
+        s.corners.append_copy([first, first + 1, first + 2])
+    }
+}

@@ -1,0 +1,173 @@
+/// Trails lie on a Terrain. The ground under one is level from side to side and runs softly up and down, its banks go out into the land, and nothing that a
+/// Scatter sows grows on it. The name of the ground's model holds its trails, as it does its rivers. Where water lies below, the trail leaves a gap for a bridge.
+namespace stage
+
+/// A trail as its Terrain sees it, in the ground's own metres.
+struct Way { width: f32, ground: core.TrailGround, points: Vec<(f32, f32)> }
+
+/// A water that a trail may have to cross: its middle, half of its width and of its length as directions on the map, and how much it falls along them.
+@derive(Copy)
+struct Pond { x: f32, y: f32, z: f32, across_x: f32, across_z: f32, along_x: f32, along_y: f32, along_z: f32 }
+
+/// A straight piece of a trail. `gap`: there is water, so nothing is changed.
+@derive(Copy)
+struct Stretch { x0: f32, z0: f32, y0: f32, x1: f32, z1: f32, y1: f32, half: f32, ground: core.TrailGround, gap: bool, of: u32 }
+
+/// All trails of a ground, and which pieces are near each square of the map.
+struct Lanes { all: Vec<Stretch> = [], at: Map<u64, Vec<u32>> = Map.new() }
+
+const LANE_SQUARE: f32 = 16.0
+/// Metres beside a trail in which the ground may be changed.
+const BANK: f32 = 14.0
+
+fn lane_key(x: i32, z: i32) -> u64 { (x + 0x1000000).to_u64() * 4294967296 + (z + 0x1000000).to_u64() }
+
+/// `ground`: how high it is without them.
+fn lanes_of(ways: Vec<Way>, ponds: Vec<Pond>, ground: |f32, f32| -> f32) -> Lanes {
+    let out = Lanes {}
+    for n in 0..ways.len() {
+        let w = ways[n]
+        let line = bent_line(w.points, std.num.clamp(w.width, 1.0, 6.0))
+        if line.len() < 2 { continue }
+        let high: Vec<f32> = line.map { p => ground(p.0, p.1) }
+        let gap: Vec<bool> = []
+        for k in 0..line.len() { gap.push(ponds.any({ p => p.covers(line[k].0, line[k].1, high[k]) })) }
+        // As smooth as feet and wheels make it. What lies under water does not count.
+        for _ in 0..24u32 {
+            let was = high.clone()
+            for k in 1..line.len() - 1 { if !gap[k] {
+                let (a, b) = (if gap[k - 1] { was[k] } else { was[k - 1] }, if gap[k + 1] { was[k] } else { was[k + 1] })
+                high[k] = was[k] * 0.5 + (a + b) * 0.25
+            } }
+        }
+        for k in 0..line.len() - 1 {
+            let s = Stretch { x0: line[k].0, z0: line[k].1, y0: high[k], x1: line[k + 1].0, z1: line[k + 1].1, y1: high[k + 1], half: w.width * 0.5, ground: w.ground, gap: gap[k] || gap[k + 1], of: n.to_u32() }
+            let i = out.all.len().to_u32()
+            out.all.push(s)
+            let far = s.half + BANK
+            let (i0, i1) = (((std.num.min(s.x0, s.x1) - far) / LANE_SQUARE).floor().to_i32(), ((std.num.max(s.x0, s.x1) + far) / LANE_SQUARE).floor().to_i32())
+            let (j0, j1) = (((std.num.min(s.z0, s.z1) - far) / LANE_SQUARE).floor().to_i32(), ((std.num.max(s.z0, s.z1) + far) / LANE_SQUARE).floor().to_i32())
+            for z in j0..j1 + 1 { for x in i0..i1 + 1 {
+                let list = out.at.remove(lane_key(x, z)) ?? []
+                list.push(i)
+                out.at.insert(lane_key(x, z), move list)
+            } }
+        }
+    }
+    out
+}
+
+fn Pond.covers(p: Pond, x: f32, z: f32, ground: f32) -> bool {
+    let area = p.across_x * p.along_z - p.along_x * p.across_z
+    if area.abs() < 1.0e-6 { return false }
+    let (dx, dz) = (x - p.x, z - p.z)
+    let (u, v) = ((dx * p.along_z - p.along_x * dz) / area, (p.across_x * dz - dx * p.across_z) / area)
+    u.abs() <= 1.0 && v.abs() <= 1.0 && ground < p.y + v * p.along_y + 0.1
+}
+
+/// Soft bends through all points, in pieces of about `each` metres.
+fn bent_line(p: Vec<(f32, f32)>, each: f32) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    if p.len() == 0 { return out }
+    for k in 0..p.len() - 1 {
+        let (a, b, c, d) = (p[if k > 0 { k - 1 } else { k }], p[k], p[k + 1], p[std.num.min(k + 2, p.len() - 1)])
+        let long = ((c.0 - b.0) * (c.0 - b.0) + (c.1 - b.1) * (c.1 - b.1)).sqrt()
+        let many = std.num.clamp((long / each).ceil(), 1.0, 2000.0).to_u32()
+        // A long piece beside a short one would swing out, so each end leaves as slowly as its shorter side asks for.
+        let (u, v) = (leaving(a, b, c), leaving(b, c, d))
+        for i in 0..many {
+            let t = i.to_f32() / many.to_f32()
+            let (t2, t3) = (t * t, t * t * t)
+            let (h0, h1, h2, h3) = (2.0 * t3 - 3.0 * t2 + 1.0, t3 - 2.0 * t2 + t, 3.0 * t2 - 2.0 * t3, t3 - t2)
+            out.push((h0 * b.0 + h1 * u.0 + h2 * c.0 + h3 * v.0, h0 * b.1 + h1 * u.1 + h2 * c.1 + h3 * v.1))
+        }
+    }
+    out.push(p[p.len() - 1])
+    out
+}
+/// Which way and how fast a line goes through `b`.
+fn leaving(a: (f32, f32), b: (f32, f32), c: (f32, f32)) -> (f32, f32) {
+    let (x, z) = (c.0 - a.0, c.1 - a.1)
+    let l = (x * x + z * z).sqrt()
+    if l < 1.0e-4 { return (0.0, 0.0) }
+    let (p, q) = (((b.0 - a.0) * (b.0 - a.0) + (b.1 - a.1) * (b.1 - a.1)).sqrt(), ((c.0 - b.0) * (c.0 - b.0) + (c.1 - b.1) * (c.1 - b.1)).sqrt())
+    let s = (if p < 1.0e-4 { q } else if q < 1.0e-4 { p } else { std.num.min(p, q) }) / l
+    (x * s, z * s)
+}
+
+/// The trails at one place: how far it is from the edge of the nearest one, below 0 on it, how high they are there, and of what the nearest is made.
+@derive(Copy)
+struct Lane { off: f32, y: f32, ground: core.TrailGround }
+
+fn Lanes.near(l: Lanes, x: f32, z: f32) -> Option<Lane> {
+    let list = l.at.get_view(lane_key((x / LANE_SQUARE).floor().to_i32(), (z / LANE_SQUARE).floor().to_i32()))?
+    let best: Option<Lane> = .None
+    // The nearest piece of each trail. Where two meet, both have a say in how high it is.
+    let (of, off, y, much, sum): (u32, f32, f32, f32, f32) = (NONE, 1.0e9, 0.0, 0.0, 0.0)
+    for n in 0..list.len() {
+        let i = list[n]
+        let s = l.all[i.to_u64()]
+        if s.gap { continue }
+        if s.of != of { if of != NONE { let w = 1.0 / (0.05 + std.num.max(off, 0.0) * std.num.max(off, 0.0)); much += w; sum += w * y }; of = s.of; off = 1.0e9 }
+        let (dx, dz) = (s.x1 - s.x0, s.z1 - s.z0)
+        let t = std.num.clamp(((x - s.x0) * dx + (z - s.z0) * dz) / std.num.max(dx * dx + dz * dz, 1.0e-6), 0.0, 1.0)
+        let (px, pz) = (x - s.x0 - dx * t, z - s.z0 - dz * t)
+        let far = (px * px + pz * pz).sqrt() - s.half
+        if far < off { off = far; y = s.y0 + (s.y1 - s.y0) * t }
+        if best is .Some(b) { if far >= b.off { continue } }
+        best = .Some(Lane { off: far, y: 0.0, ground: s.ground })
+    }
+    if of == NONE { return .None }
+    let w = 1.0 / (0.05 + std.num.max(off, 0.0) * std.num.max(off, 0.0))
+    let b = best?
+    .Some(Lane { off: b.off, y: (sum + w * y) / (much + w), ground: b.ground })
+}
+
+/// How high the ground is with the trails on it. `y`: how high it was.
+fn Lanes.trodden(l: Lanes, x: f32, z: f32, y: f32) -> f32 {
+    if l.all.len() == 0 { return y }
+    let .Some(w) = l.near(x, z) else { return y }
+    // Feet and wheels wear it down a little.
+    let floor = w.y - 0.04
+    let bank = std.num.min(0.5 + (y - floor).abs() * 1.4, BANK)
+    if w.off >= bank { return y }
+    floor + (y - floor) * smooth(0.0, bank, w.off)
+}
+
+/// Lays the pictures of the trails into the model that is drawn. Their edges are not straight, so they go right through the triangles there.
+fn lay_trails(mut m: asset.Model, l: Lanes, stone: core.Vec3) {
+    if l.all.len() == 0 || m.parts.len() == 0 { return }
+    for kind in [core.TrailGround.Earth, core.TrailGround.Gravel, core.TrailGround.Stones] {
+        if !l.all.any({ s => s.ground == kind && !s.gap }) { continue }
+        let count = m.vertices.len() / asset.STRIDE
+        let inside: Vec<f32> = Vec.with_capacity(count)
+        for k in 0..count {
+            let (x, z) = (m.vertices[k * asset.STRIDE], m.vertices[k * asset.STRIDE + 2])
+            let far: f32 = -1.0e6
+            if l.near(x, z) is .Some(w) { if w.ground == kind { far = 0.16 * waves(x / 1.7, z / 1.7, 0x3d1).0 + 0.10 * waves(x / 0.8, z / 0.8, 0x3d2).0 - w.off } }
+            inside.push(far)
+        }
+        let cover = match kind { .Earth => grow.floor(true), _ => grow.gravel() }
+        let color = match kind { .Earth => core.Vec3 { x: 0.40, y: 0.35, z: 0.28 }, .Gravel => core.Vec3 { x: 0.52, y: 0.48, z: 0.42 }, .Stones => stone }
+        lay_over(mut m, inside, cover, color, match kind { .Earth => "earth", .Gravel => "trail gravel", .Stones => "stones" })
+    }
+}
+
+/// The trails on a ground whose squares are fine enough to hold them.
+fn Hills.lanes(h: Hills, g: Soil) -> Lanes {
+    if g.trails.len() == 0 { return Lanes {} }
+    let half = (h.across - 1).to_f32() * 0.5
+    let most = (h.across - 1).to_f32() - 0.001
+    lanes_of(g.trails, g.ponds, { x: f32, z: f32 =>
+        let (u, v) = (std.num.clamp(x / h.square + half, 0.0, most), std.num.clamp(z / h.square + half, 0.0, most))
+        let (i, j) = (u.to_u64(), v.to_u64())
+        let (p, q, k) = (u - i.to_f32(), v - j.to_f32(), j * h.across + i)
+        (h.high[k] * (1.0 - p) + h.high[k + 1] * p) * (1.0 - q) + (h.high[k + h.across] * (1.0 - p) + h.high[k + h.across + 1] * p) * q
+    })
+}
+
+fn Hills.tread(mut h: Hills, l: Lanes) {
+    let n = h.across
+    let half = (n - 1).to_f32() * 0.5
+    for j in 0..n { for i in 0..n { let k = j * n + i; h.high[k] = l.trodden((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square, h.high[k]) } }
+}

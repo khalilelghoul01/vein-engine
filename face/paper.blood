@@ -1,0 +1,166 @@
+/// The map as ink on torn paper. The land is drawn once, from high above and with north at the top, onto a sheet that reaches farther than the map does, and again only when the map comes
+/// to its edge. So a land of a million triangles costs nothing while the player walks. Paper and ink are made out of that sheet, see draw.metal.
+namespace face
+
+/// So much of the paper is land, the rest is its edge.
+const INKED: f32 = 0.84
+/// The sheet reaches so many times as far as what is seen of it, the small map's and the large one's.
+const BEYOND: f32 = 1.75
+const BEYOND_LARGE: f32 = 1.35
+/// Dots of the brush from the middle of a small map to its edge. The drawing runs out so many of them before it must.
+const DOTS: f32 = 130.0
+const FADES: f32 = 24.0
+/// Metres over and under the zero of the world that are drawn.
+const HEIGHT: f32 = 3000.0
+/// Of built-in shapes only the largest are drawn.
+const MOST_ON_PAPER: u64 = 1000
+/// Seconds until it is seen that the land is not the same any more. A thing that never rests would have it drawn anew all the time.
+const STALE: f32 = 1.0
+const INK: core.Vec3 = core.Vec3 { x: 0.1, y: 0.09, z: 0.11 }
+const SHEET: core.Vec3 = core.Vec3 { x: 0.93, y: 0.885, z: 0.79 }
+
+/// What was drawn last: around which place, how many metres to its edge, how many pixels wide.
+struct Land {
+    scene: str = ""
+    x: f32 = 0.0
+    z: f32 = 0.0
+    half: f32 = 0.0
+    side: f32 = 0.0
+    /// Dots of the brush from its middle to its edge, and metres between two lines of the same height.
+    dots: f32 = 0.0
+    line: f32 = 1.0
+    age: f32 = 0.0
+    chart: Vec<Chart> = []
+}
+
+fn Land.holds(q: Land, o: Sought) -> bool { (o.x - q.x).abs() + o.far <= q.half && (o.z - q.z).abs() + o.far <= q.half }
+
+/// What a map wants to show: a place, how far it is seen from there, and how many pixels a metre has.
+@derive(Copy)
+struct Sought { x: f32, z: f32, far: f32, sharp: f32 }
+
+fn sought(g: Ground, a: Area, round: f32, dot: f32) -> Sought {
+    let (r, w) = (g.reach, g.reach * g.wide)
+    let sharp = a.h * 0.5 / r
+    let far = if round > std.num.min(a.w, a.h) * 0.49 { r } else { std.num.max(g.uz.abs() * w + g.ux.abs() * r, g.ux.abs() * w + g.uz.abs() * r) }
+    Sought { x: g.feet.x, z: g.feet.z, far: far + FADES * dot / sharp, sharp }
+}
+
+/// Metres between two lines of the same height, for a map that shows so many from its middle to its edge.
+fn line_for(reach: f32) -> f32 {
+    for (most, step) in [(16.0f32, 1.0f32), (45.0, 2.0), (95.0, 5.0), (230.0, 10.0), (450.0, 25.0), (1000.0, 50.0), (3000.0, 100.0)] { if reach < most { return step } }
+    250.0
+}
+
+/// Whether it moves about, and so is no part of the land.
+fn stirs(p: stage.Parts) -> bool {
+    p.player is .Some || p.pickup is .Some || p.mover is .Some || p.spin is .Some || p.swing is .Some || p.chaser is .Some || p.creature is .Some || p.follow is .Some || p.look_at is .Some
+        || p.path is .Some || p.vehicle is .Some || p.animated is .Some || p.animation is .Some || p.holdable is .Some || p.worn is .Some || p.soft is .Some || p.swarm is .Some
+        || p.joint is .Some || (if p.body is .Some(b) { b.kind == .Falling } else { false })
+}
+
+/// Whether it stands on the land, like a house or a wall, and is not the land itself.
+fn stands_on(model: str, m: math.Mat4) -> bool {
+    if model.contains(".") || stage.is_terrain(model) || model == "plane" { return false }
+    let high = m.x_axis.y.abs() + m.y_axis.y.abs() + m.z_axis.y.abs()
+    let wide = std.num.max(m.x_axis.x.abs() + m.y_axis.x.abs() + m.z_axis.x.abs(), m.x_axis.z.abs() + m.y_axis.z.abs() + m.z_axis.z.abs())
+    high >= 1.5 && high > wide * 0.15
+}
+
+/// The land for a sheet around `x`, `z` that is `half` metres from its middle to its edge.
+fn land_of(s: stage.Scene, all: Vec<math.Mat4>, gone: Vec<bool>, x: f32, z: f32, half: f32) -> Vec<Chart> {
+    let sea: f32 = -1.0e9
+    for i in 0..s.things.len() { if s.things[i].parts.water is .Some(w) { if w.kind == .Sea { sea = std.num.max(sea, all[i].w_axis.y) } } }
+    let out: Vec<Chart> = []
+    let shapes: Vec<(f32, Chart)> = []
+    let e = 1.0 / half
+    let tall = HEIGHT * 2.0
+    let i: u64 = 0
+    while i < s.things.len() {
+        let n = i
+        let p: view stage.Parts = s.things[n].parts
+        // Neither what moves, nor what it carries.
+        let still = !(n < gone.len() && gone[n]) && !stirs(p)
+        i = if still { n + 1 } else { std.num.max(s.end(n), n + 1) }
+        if !still { continue }
+        let m = all[n]
+        let way = if p.marker is .Some(k) { k.symbol == WAY } else { false }
+        let (model, what): (str, f32) = if p.water is .Some(w) {
+            // The sea is where the land lies lower than it, see draw.metal. Other water has its own size.
+            if w.kind == .Sea { continue }
+            m = m.mul(math.Mat4.from_scale(math.Vec3.new(w.width, 0.02, w.length)))
+            ("cube", 1.0)
+        } else if p.mesh is .Some(k) {
+            if !k.visible && !way { continue }
+            (k.model.clone(), if way { 2.0 } else if stands_on(k.model, m) { 3.0 } else { 0.0 })
+        } else { continue }
+        // How large a model is, only the painter knows.
+        let shape = !model.contains(".") && !stage.is_terrain(model)
+        let size: f32 = 0.0
+        if shape {
+            size = std.num.max(std.num.max(long(m.x_axis), long(m.y_axis)), long(m.z_axis))
+            let (dx, dz) = (m.w_axis.x - x, m.w_axis.z - z)
+            if size < half * 0.008 || std.f32.sqrt(dx * dx + dz * dz) > half * 1.42 + size { continue }
+        }
+        let rows: Vec<f32> = []
+        rows.append_copy(row(m, e, 0.0, 0.0, -x * e))
+        rows.append_copy(row(m, 0.0, 0.0, -e, z * e))
+        rows.append_copy(row(m, 0.0, -1.0 / tall, 0.0, 0.5))
+        rows.append_copy([what, sea, 0.0, tall * e])
+        if shape { shapes.push((size, Chart { model, rows })) } else { out.push(Chart { model, rows }) }
+    }
+    if shapes.len() > MOST_ON_PAPER { shapes.sort_by { (x: (f32, Chart), y: (f32, Chart)) -> Ordering => y.0.cmp(x.0) }; shapes.truncate(MOST_ON_PAPER) }
+    for (_, c) in move shapes { out.push(move c) }
+    out
+}
+
+/// Sees to it that the drawn land is there for what `to` wants and for what is seen `now`, and puts it into the list.
+fn Face.survey(mut f: Face, s: stage.Scene, to: Sought, now: Sought, all: Vec<math.Mat4>, gone: Vec<bool>, large: bool, mut l: List) {
+    let half = to.far * if large { BEYOND_LARGE } else { BEYOND }
+    let side = std.num.clamp((to.sharp * half * 2.4).round(), 64.0, 4096.0)
+    let sharp = if f.land.half > 0.0 { f.land.side / f.land.half * half / side } else { 0.0 }
+    if f.land.scene != s.doc || sharp < 0.8 || sharp > 1.9 || !f.land.holds(to) || !f.land.holds(now) {
+        f.land = Land { scene: s.doc.clone(), x: to.x, z: to.z, half, side, dots: half * to.sharp, line: line_for(to.far * INKED), age: f.age, chart: land_of(s, all, gone, to.x, to.z, half) }
+    } else if f.bare || (f.age - f.land.age).abs() > STALE {
+        f.land.chart = land_of(s, all, gone, f.land.x, f.land.z, f.land.half)
+        f.land.age = f.age
+    }
+    let q: view Land = f.land
+    for c in q.chart { l.chart.push(Chart { model: c.model.clone(), rows: c.rows.clone() }) }
+    // It is no part of the picture itself. Below 0 stands for paper, and the last one is how thick a line is.
+    l.pieces.push(Piece { kind: .Chart, x: -9.0, y: -9.0, color: [0.0, 0.0, 0.0, 0.0], more: [0.0, HEIGHT, HEIGHT * 2.0, -q.line], other: [q.side, q.side, 2.6, 0.0] })
+}
+
+/// The paper itself with what `g` shows. `dot` is one of the brush, in pixels.
+fn Face.sheet_of(f: Face, g: Ground, a: Area, round: f32, dot: f32, mut l: List) {
+    let q: view Land = f.land
+    if q.half <= 0.0 { return }
+    // From the middle of the map to its right and to its lower edge, on the sheet.
+    let (w, r) = (g.reach * g.wide / q.half * 0.5, g.reach / q.half * 0.5)
+    l.pieces.push(Piece { kind: .Paper, x: a.x, y: a.y, w: a.w, h: a.h, color: [q.half, q.x, q.z, 1.0], more: [round, dot, 0.5 + (g.feet.x - q.x) / q.half * 0.5, 0.5 + (g.feet.z - q.z) / q.half * 0.5]
+        other: [-g.uz * w, -g.ux * r, g.ux * w, -g.uz * r], about_x: q.dots / dot })
+}
+
+/// A place at the rim of the paper, `inset` pixels from it, where a direction of the world points to.
+fn rim(g: Ground, a: Area, round: bool, inset: f32, x: f32, z: f32) -> (f32, f32) {
+    let (dx, dy) = ((z * g.ux - x * g.uz), -(x * g.ux + z * g.uz))
+    let (hx, hy) = (a.w * 0.5 - inset, a.h * 0.5 - inset)
+    let by = if round { std.num.min(hx, hy) } else { std.num.min(hx / std.num.max(dx.abs(), 0.0001), hy / std.num.max(dy.abs(), 0.0001)) }
+    (a.x + a.w * 0.5 + dx * by, a.y + a.h * 0.5 + dy * by)
+}
+
+/// Where north is.
+fn List.north(mut l: List, g: Ground, a: Area, round: bool, dot: f32) needs { Native } {
+    let line = lay_words("N", dot * 11.4, MEDIUM, 0.0, 0.0)
+    let (x, y) = rim(g, a, round, dot * 16.0, 0.0, -1.0)
+    l.put(line, x - line.w * 0.5, y - line.h * 0.5, Ink { color: INK, alpha: 0.95, shade: 0.0 })
+}
+
+/// A colour as ink: dark enough to be seen on paper.
+fn inked(c: core.Vec3) -> core.Vec3 { let k = std.num.min(1.0, 0.36 / std.num.max(bright(c), 0.01)); core.Vec3 { x: c.x * k, y: c.y * k, z: c.z * k } }
+
+/// A sign, drawn on the paper with a little of it left bare around.
+fn List.sign_inked(mut l: List, name: str, x: f32, y: f32, r: f32, c: core.Vec3, solid: f32) {
+    if solid <= 0.002 { return }
+    l.pieces.push(Piece { kind: .Sign, x: x - r, y: y - r, w: r * 2.0, h: r * 2.0, color: tint(inked(c), solid), more: [symbol(name).to_f32(), std.num.max(r * 0.13, 1.0), 0.0, 0.0], other: tint(SHEET, 0.75 * solid) })
+}

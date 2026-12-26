@@ -1,0 +1,382 @@
+/// A City in the picture: its ground, houses, lamps, trees and parked cars. Which there are and where, the package `town` says. Here each kind of house
+/// becomes one model that is shown many times.
+namespace stage
+
+/// Everything of one City that stands still.
+pub struct Laid {
+    pub town: town.Town
+    /// The models it is made of, and for each the one with only its lights, which is shown at night.
+    names: Vec<str> = []
+    still: Vec<Fixed> = []
+    /// Places in `still` that are lamps, for the light they give.
+    lamps: Vec<u32> = []
+    trees: Vec<Row> = []
+}
+
+/// One thing that stands there. `of` and `lit` are places in `Laid.names`.
+@derive(Copy)
+struct Fixed {
+    of: u32
+    lit: u32 = town.NONE
+    /// Shows its light in place of the model, not over it.
+    instead: bool = false
+    world: math.Mat4
+    color: [f32; 3] = [1.0, 1.0, 1.0]
+    /// Further away than this it is not shown.
+    far: f32
+    /// The number of the car at the kerb among the posts.
+    post: u32 = town.NONE
+    /// Of a traffic light: its crossing and its street's group.
+    at: u32 = town.NONE
+    group: u32 = 0
+}
+
+/// Metres around the eye within which things are shown.
+const NEAR_THINGS: f32 = 170.0
+const HOUSES_FAR: f32 = 1400.0
+/// So many lamps give light at the same time.
+const LIT_LAMPS: u64 = 28
+
+pub fn city_spec(k: core.City) -> town.Spec {
+    town.Spec { reach: std.num.clamp(k.reach, 40.0, 4000.0), streets: std.num.clamp(k.streets, 30.0, 400.0), crooked: std.num.clamp(k.crooked, 0.0, 1.0), high: std.num.clamp(k.high, 7.5, 200.0), seed: seed_of(k.seed) }
+}
+
+fn town_key(k: core.City) -> str { let s = city_spec(k); "${s.reach} ${s.streets} ${s.crooked} ${s.high} ${s.seed} ${std.text.join(k.houses, "|")}" }
+
+/// The town of a City, which is laid once.
+pub fn Models.town_of(m: Models, k: core.City) -> Option<view Laid> { m.towns.get_view(town_key(k)) }
+
+/// Lays every City that is new, and reads the models that it is made of.
+fn Models.lay_towns(mut m: Models, s: Scene) needs { std.sys.Host } {
+    for t in s.things {
+        let .Some(k) = t.parts.city else { continue }
+        let key = town_key(k)
+        if !m.towns.contains(key) {
+            let l = m.lay(k)
+            m.towns.insert(key.clone(), move l)
+            m.paints = town.Paints {}
+        }
+        let id = "${t.id} trees"
+        if m.sown.contains("${id} 0") { continue }
+        for name in TREES { m.bring(name) }
+        if m.towns.get_view(key) is .Some(l) {
+            for k in 0..2u64 {
+                let rows: Vec<Row> = Vec.from_fn(2, { n => Row { model: l.trees[k * 2 + n].model.clone(), members: l.trees[k * 2 + n].members.clone() } })
+                m.sown.insert("${id} ${k}", Sown { place: math.Vec3.ZERO, scene: s.doc.clone(), key: 0, rows })
+            }
+        }
+    }
+}
+
+/// Two that leave room for people and lorries under them, and two for parks.
+const TREES: [str; 4] = ["street-tree 1", "street-tree 2", "maple 2", "oak 3"]
+
+/// Paint of cars, as in a picture file, the usual ones more often.
+const PAINTS: [u32; 14] = [0xd9dadb, 0xe9e8e4, 0x1b1d20, 0x1f2226, 0x6f7478, 0x8b9196, 0x54595d, 0xaeb3b6, 0x1d3557, 0x243b2f, 0x8e1b1b, 0x2f5d8a, 0xb9a98a, 0xc7651d]
+pub fn car_paint(own: u32) -> [f32; 3] {
+    let c = PAINTS[(own % 14).to_u64()]
+    [town.tone(c, 16), town.tone(c, 8), town.tone(c, 0)]
+}
+
+/// The same as a Mesh has it.
+pub fn car_color(own: u32) -> core.Vec3 {
+    let c = PAINTS[(own % 14).to_u64()]
+    core.Vec3 { x: (c >> 16 & 255).to_f32() / 255.0, y: (c >> 8 & 255).to_f32() / 255.0, z: (c & 255).to_f32() / 255.0 }
+}
+
+/// Walls are not all of one colour.
+fn wall_paint(h: town.House) -> [f32; 3] {
+    let u = town.share(h.own, 31)
+    let tone = 0.86 + 0.16 * town.share(h.own, 32)
+    let c: [f32; 3] = match h.kind {
+        .Old => if u < 0.3 { [1.0, 0.94, 0.80] } else if u < 0.5 { [1.0, 0.86, 0.68] } else if u < 0.65 { [0.96, 0.80, 0.72] } else if u < 0.8 { [0.86, 0.92, 0.90] } else { [1.0, 0.98, 0.94] }
+        .Plain => if u < 0.4 { [0.97, 0.97, 0.96] } else if u < 0.6 { [0.90, 0.86, 0.78] } else if u < 0.8 { [0.80, 0.84, 0.88] } else { [0.92, 0.78, 0.66] }
+        .Brick => if u < 0.5 { [1.0, 1.0, 1.0] } else if u < 0.75 { [1.0, 0.88, 0.74] } else { [0.82, 0.80, 0.82] }
+        .Glass => [1.0, 1.0, 1.0]
+    }
+    [c[0] * tone, c[1] * tone, c[2] * tone]
+}
+
+/// The place of a model in `names`, 0 for one that is not needed.
+fn Laid.number(l: Laid, name: str) -> u64 { l.names.find_index { x => x == name } ?? 0 }
+
+fn Laid.name(mut l: Laid, name: str) -> u32 {
+    if l.names.find_index({ x => x == name }) is .Some(n) { return n.to_u32() }
+    l.names.push(name.clone())
+    (l.names.len() - 1).to_u32()
+}
+
+fn Models.lay(mut m: Models, k: core.City) -> Laid needs { std.sys.Host } {
+    let spec = city_spec(k)
+    let l = Laid { town: town.town(spec) }
+    let tiles = l.town.tiles()
+    for z in 0i64..tiles { for x in 0i64..tiles { let n = l.name(spec.tile_name(x, z)); l.still.push(Fixed { of: n, world: math.Mat4.IDENTITY, far: 1.0e9 }) } }
+    // Models of the project in place of the built-in ones, as wide as the place for a house.
+    for name in k.houses { m.know(name) }
+    for i in 0..l.town.houses.len() {
+        let h = l.town.houses[i]
+        if k.houses.len() > 0 {
+            let name = k.houses[(h.own >> 8).to_u64() % k.houses.len()].clone()
+            let b = m.box(name)
+            let size = h.wide() / std.num.max(b.max.x - b.min.x, 0.01)
+            let at = math.Mat4.from_scale_rotation_translation(math.Vec3.new(size, size, size), math.Quat.from_rotation_y(h.turn), h.place)
+            let world = at.mul(math.Mat4.from_translation(math.Vec3.new(-(b.min.x + b.max.x) * 0.5, -b.min.y, -b.max.z)))
+            let n = l.name(name)
+            l.still.push(Fixed { of: n, world, far: HOUSES_FAR })
+            continue
+        }
+        let p = h.plan()
+        let n = l.name(p.name())
+        let lit = l.name("${p.name()}${town.LIT}")
+        l.still.push(Fixed { of: n, lit, world: math.Mat4.from_scale_rotation_translation(math.Vec3.new(h.stretch, 1.0, 1.0), math.Quat.from_rotation_y(h.turn), h.place), color: wall_paint(h), far: HOUSES_FAR })
+    }
+    for name in TREES { l.trees.push(Row { model: name.clone() }) }
+    let trees: u32 = 0
+    for i in 0..l.town.posts.len() {
+        let q = l.town.posts[i]
+        let world = math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(q.turn), q.place)
+        match q.kind {
+            .Lamp => { let (n, lit) = (l.name("town lamp"), l.name("town lamp lit")); l.lamps.push(l.still.len().to_u32()); l.still.push(Fixed { of: n, lit, instead: true, world, far: NEAR_THINGS * 1.6 }) }
+            .Light => { let n = l.name("town light red"); l.name("town light amber"); l.name("town light green"); l.still.push(Fixed { of: n, world, far: NEAR_THINGS, at: q.at, group: q.group }) }
+            .Bench => { let n = l.name("town bench"); l.still.push(Fixed { of: n, world, far: NEAR_THINGS * 0.6 }) }
+            .Bin => { let n = l.name("town bin"); l.still.push(Fixed { of: n, world, far: NEAR_THINGS * 0.5 }) }
+            .Parked => { let n = l.name("town car ${q.own % town.CAR_KINDS} whole"); l.still.push(Fixed { of: n, world, color: car_paint(q.own >> 5), far: NEAR_THINGS * 1.3, post: i.to_u32() }) }
+            .Tree => { trees += 1; l.trees[(q.group * 2 + q.own % 2).to_u64()].members.push(render.Planted { place: q.place, number: trees }) }
+        }
+    }
+    for name in l.names { m.know(name) }
+    l
+}
+
+/// Reads a model that no Mesh asks for.
+fn Models.know(mut m: Models, name: str) needs { std.sys.Host } {
+    if m.known.contains(name) { return }
+    let f = if town.model_named(name, mut m.paints) is .Some(model) { form_of(model, .None, .None) } else { form(m.root, name) }
+    m.known.insert(name.clone(), move f)
+}
+
+/// Whether windows and lamps are lit: by the hour, or without a Daytime when no sun shines.
+fn night_in(s: Scene) -> bool {
+    let sun = false
+    for t in s.things {
+        if t.parts.daytime is .Some(k) { return k.hour < 6.4 || k.hour > 17.6 }
+        if t.parts.light is .Some(l) { if l.kind == .Sun && l.intensity > 0.25 { sun = true } }
+    }
+    !sun
+}
+
+/// The prefab of a kind of car, for whoever gets into one.
+pub fn car_kit(kind: u32) -> str { "~town car ${kind}" }
+
+/// A car of a town as a Vehicle with its four wheels.
+fn car_things(kind: u32) -> Vec<Thing> {
+    let van = kind == 3
+    let body = Parts { transform: .Some(core.Transform {}), mesh: .Some(core.Mesh { model: "town car ${kind}" }), body: .Some(core.Body { kind: .Falling, mass: if van { 1700.0 } else { 1250.0 } })
+        vehicle: .Some(core.Vehicle { fast: [135.0f32, 170.0, 150.0, 120.0][kind.to_u64()], pull: [9.5f32, 7.0, 8.0, 11.0][kind.to_u64()], grip: 0.75, hard: if van { 0.5 } else { 0.4 } }) }
+    let out: Vec<Thing> = [Thing { id: "car", name: "Car", local: local_of(body), parts: body, parent: NONE, end: 5 }]
+    for k in 0u32..4 {
+        let place = core.Vec3 { x: town.car_track(kind) * (if k % 2 == 0 { -1.0 } else { 1.0 }), y: town.TYRE, z: town.car_axle(kind) * (if k < 2 { -1.0 } else { 1.0 }) }
+        let p = Parts { transform: .Some(core.Transform { position: place }), mesh: .Some(core.Mesh { model: "town wheel" }) }
+        out.push(Thing { id: "wheel${k}", name: ["Front Left Wheel", "Front Right Wheel", "Back Left Wheel", "Back Right Wheel"][k.to_u64()].clone(), local: local_of(p), parts: p, parent: 0, end: k + 2 })
+    }
+    out
+}
+
+/// Puts what can be seen of a City into the picture.
+fn Models.show_town(m: Models, s: Scene, id: str, k: core.City, at: math.Vec3, tag: u32, mark: u32, v: View, who: math.Vec4, tall: f32, mut f: render.Frame) {
+    let .Some(l) = m.town_of(k) else { return }
+    let night = night_in(s)
+    let ids: Vec<render.ModelId> = Vec.from_fn(l.names.len(), { n => if m.known.get_view(l.names[n]) is .Some(q) { q.id } else { render.ModelId {} } })
+    let e = v.eye.sub(at)
+    let moved = at != math.Vec3.ZERO
+    let (red, amber, green) = (l.number("town light red"), l.number("town light amber"), l.number("town light green"))
+    for q in l.still {
+        let (x, z) = (q.world.w_axis.x - e.x, q.world.w_axis.z - e.z)
+        let d = x * x + z * z
+        if d > q.far * q.far || (q.post != town.NONE && s.towed.len() > 0 && s.towed.contains((tag - 1, q.post))) { continue }
+        let world = q.world
+        if moved { world.w_axis = math.Vec4.new(world.w_axis.x + at.x, world.w_axis.y + at.y, world.w_axis.z + at.z, 1.0) }
+        let of = q.of.to_u64()
+        if q.at != town.NONE {
+            of = match l.town.crossings[q.at.to_u64()].light(q.group, v.seconds) { .Green => green, .Amber => amber, .Red => red }
+        }
+        let lit = night && q.lit != town.NONE
+        if lit && q.instead { of = q.lit.to_u64() }
+        f.items.push(render.Item { model: ids[of], world, color: q.color, tag, mark })
+        // The light of a window far away is still seen, a hair in front of the glass no longer.
+        if lit && !q.instead && ids[q.lit.to_u64()].n != 0 { f.items.push(render.Item { model: ids[q.lit.to_u64()], world, tag, mark }) }
+    }
+    if night { l.light_up(e, at, mut f) }
+    m.show_sown(s, "${id} trees 0", core.Scatter { model: "street-tree", scale: 0.95, differs: 0.12, seed: k.seed }, at, tag, v.seconds, who, tall, mut f)
+    m.show_sown(s, "${id} trees 1", core.Scatter { model: "maple", scale: 0.8, differs: 0.25, seed: k.seed }, at, tag, v.seconds, who, tall, mut f)
+}
+
+/// The nearest lamps throw their light on the street.
+fn Laid.light_up(l: Laid, e: math.Vec3, at: math.Vec3, mut f: render.Frame) {
+    let near: Vec<(f32, u32)> = []
+    for n in l.lamps {
+        let p = l.still[n.to_u64()].world.w_axis
+        let d = (p.x - e.x) * (p.x - e.x) + (p.z - e.z) * (p.z - e.z)
+        if d < 95.0 * 95.0 { near.push((d, n)) }
+    }
+    near.sort()
+    for i in 0..std.num.min(near.len(), LIT_LAMPS) {
+        let place = l.still[near[i].1.to_u64()].world.transform_point3(town.LAMP_HEAD).add(at)
+        // They come up softly where the last ones are, so that none jumps on.
+        let much = std.num.clamp((95.0 - near[i].0.sqrt()) / 20.0, 0.0, 1.0)
+        f.lamps.push(render.Lamp { kind: .Spot, position: place, direction: math.Vec3.new(0.0, -1.0, 0.0), color: [34.0 * much, 24.0 * much, 13.5 * much], range: 17.0, angle: 2.5, shadows: i < 4, size: 0.3 })
+    }
+}
+
+/// The kinds of people of a Crowd, one after another, as the renderer knows them. Whoever shows a City or a Crowd for the first time makes them.
+struct Kinds { later: Vec<str> = [], sent: bool = false, made: Vec<town.Folk> = [], ids: Vec<render.ModelId> = [], wears: Vec<town.Wears> = [] }
+
+/// Models of the people of a City, and of a Crowd that names none. Without any they are those of the package `town`.
+const PASSERS_BY: Vec<str> = ["man-5", "woman-2", "man-10", "woman-11"]
+
+/// What a Crowd is called among the kinds: its models, and nothing for the built-in people.
+fn kinds_of(s: Scene, of: u64) -> str { if s.things[of].parts.crowd is .Some(k) { std.text.join(k.models, "|") } else { "" } }
+
+/// Makes the people of a town when a scene has any, and the parts of its cars.
+fn Models.ask_for_life(mut m: Models, s: Scene) needs { std.sys.Host } {
+    let city = false
+    for i in 0..s.things.len() {
+        let t: view Thing = s.things[i]
+        if t.parts.city is .Some { city = true } else if t.parts.crowd is .None { continue }
+        let key = kinds_of(s, i)
+        if m.kinds.contains(key) { continue }
+        let k = Kinds {}
+        let names: Vec<str> = if t.parts.crowd is .Some(c) { c.models.clone() } else { [] }
+        if names.len() == 0 { for x in PASSERS_BY { names.push(x.clone()) } }
+        for n in 0..names.len() {
+            // Built-in people take a while to make, so whoever shows no picture never makes them.
+            if asset.is_body(names[n]) || bone.person_of(names[n]) is .Some { k.later.push(names[n].clone()); continue }
+            if town.folk_from((try asset.load(m.root, names[n])).ok() ?? asset.Model {}) is .Some(f) { k.made.push(f) }
+        }
+        m.kinds.insert(key, move k)
+    }
+    if !city { return }
+    for k in 0..town.CAR_KINDS { for part in CAR_PARTS { m.know("town car ${k}${part}") } }
+    m.know("town wheel")
+}
+const CAR_PARTS: [str; 4] = ["", " whole", " lamps", " brakes"]
+
+/// Gives them to the renderer.
+fn Models.send_life(mut m: Models, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    let keys: Vec<str> = []
+    for key in m.kinds.keys() { keys.push(key.clone()) }
+    for key in keys {
+        let .Some(k) = m.kinds.remove(key) else { continue }
+        if !k.sent {
+            k.sent = true
+            for name in std.mem.take(mut k.later) { if town.folk_from(asset.shape(name) ?? asset.Model {}) is .Some(f) { k.made.push(f) } }
+            if k.made.len() == 0 { for n in 0..town.FOLK { k.made.push(town.folk(n)) } }
+        }
+        for f in std.mem.take(mut k.made) {
+            k.wears.push(f.wears)
+            let id = r.put(f.model)?
+            let forms: Vec<render.FolkForm> = []
+            for x in f.forms { forms.push(render.FolkForm { vertices: x.vertices.clone(), corners: x.corners.clone(), parts: x.parts.clone(), on: x.on.clone(), by: x.by.clone(), error: x.error }) }
+            r.folk(id, forms, f.holds, f.poses)?
+            k.ids.push(id)
+        }
+        m.kinds.insert(key.clone(), move k)
+    }
+}
+
+/// One part of the way from `a` to `b`, the short way round.
+fn turned_to(a: f32, b: f32, u: f32) -> f32 {
+    let by = b - a
+    if by > std.f32.PI { by -= std.f32.TAU } else if by < -std.f32.PI { by += std.f32.TAU }
+    a + by * u
+}
+
+/// Between which poses somebody is, `seconds` after the game began.
+fn stance_of(a: town.Person, seconds: f64, between: f32) -> (f32, f32, f32) {
+    if a.mood == .Lies {
+        let since = (seconds - a.since.to_f64() / town.STEPS.to_f64()).to_f32()
+        let left = if a.until > a.since { (a.until.to_f64() / town.STEPS.to_f64() - seconds).to_f32() } else { 9.0 }
+        let q = std.num.clamp(std.num.min(since / 0.85, left / 1.3), 0.0, 1.0)
+        return (town.FALL.to_f32() + q * town.LONG_FALL.to_f32(), 0.0, 0.0)
+    }
+    let speed = std.f32.sqrt(a.vx * a.vx + a.vz * a.vz)
+    let at = a.step - town.pace(speed) * (1.0 - between) / town.STEPS
+    if at < 0.0 { at += 1.0 }
+    let step = std.num.min(at, 1.0) * town.ROUND_WALK.to_f32()
+    if speed > 0.75 { return (town.WALK.to_f32() + step, town.RUN.to_f32() + step, std.num.clamp((speed - 1.8) / 1.9, 0.0, 1.0)) }
+    // Everybody has their own place in the same round of ten seconds. Some of those who stop have somebody on the phone.
+    let round = (((seconds / 10.08 + (a.own % 97).to_f64() / 97.0) % 1.0)).to_f32() * town.ROUND_STAND.to_f32()
+    let stand = if a.own % 5 == 0 { town.TALK } else { town.STAND }
+    (stand.to_f32() + round, town.WALK.to_f32() + step, std.num.clamp(speed / 0.7, 0.0, 1.0))
+}
+
+/// Metres to where a car has its own wheels, and to where one sees them turn.
+const WHEELS_FAR: f32 = 38.0
+
+/// People and cars of a City or a Crowd in the picture. `between`: 0 is the step before the last one, 1 the last one. `seconds` is the game's own time there.
+pub fn Models.show_life(m: Models, s: Scene, of: u64, people: town.People, cars: town.Cars, at: math.Vec3, between: f32, seconds: f64, mut f: render.Frame) {
+    let tag = of.to_u32() + 1
+    if m.kinds.get_view(kinds_of(s, of)) is .Some(k) { if k.ids.len() > 0 {
+        let lists: Vec<render.Folk> = k.ids.map { id => render.Folk { model: id, members: [] } }
+        for a in people.all {
+            let (x, z) = (a.x - a.vx * (1.0 - between) / town.STEPS, a.z - a.vz * (1.0 - between) / town.STEPS)
+            let (p, q, mix) = stance_of(a, seconds, between)
+            let kind = (a.own % k.ids.len().to_u32()).to_u64()
+            lists[kind].members.push(render.Person { key: a.key, place: math.Vec3.new(at.x + x, at.y + a.y, at.z + z), turn: turned_to(a.turned, a.turn, between)
+                size: k.wears[kind].size(a.own), a: p, b: q, mix, colors: k.wears[kind].colors(a.own), tag })
+        }
+        for l in lists { if l.members.len() > 0 && f.folks.len() < render.MOST_FOLKS { f.folks.push(render.Folk { model: l.model, members: l.members.clone() }) } }
+    } }
+    if cars.all.len() == 0 { return }
+    let night = night_in(s)
+    let known: Vec<render.ModelId> = []
+    for k in 0..town.CAR_KINDS { for part in CAR_PARTS { known.push(if m.known.get_view("town car ${k}${part}") is .Some(q) { q.id } else { render.ModelId {} }) } }
+    let wheel = if m.known.get_view("town wheel") is .Some(q) { q.id } else { render.ModelId {} }
+    let beams: Vec<(f32, math.Mat4, f32)> = []
+    for a in cars.all {
+        let kind = a.own % town.CAR_KINDS
+        let turn = turned_to(a.old_turn, a.turn, between)
+        let place = at.add(math.Vec3.new(a.old_x + (a.x - a.old_x) * between, 0.0, a.old_z + (a.z - a.old_z) * between))
+        // It dips when it brakes and leans out of a bend, as far as its springs let it.
+        let dip = std.num.clamp(a.a * 0.0045, -0.03, 0.02)
+        let lean = std.num.clamp(a.steer * a.v * a.v * 0.0016, -0.035, 0.035)
+        let world = math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(turn), place)
+        let body = world.mul(math.Mat4.from_quat(math.Quat.from_rotation_x(dip).mul(math.Quat.from_rotation_z(lean))))
+        let far = place.sub(f.eye).length()
+        let of = (kind * 4).to_u64()
+        let color = car_paint(a.own >> 5)
+        let near = far < WHEELS_FAR && wheel.n != 0
+        f.items.push(render.Item { model: known[if near { of } else { of + 1 }], world: body, color, tag })
+        if near {
+            let gone = a.gone - a.v * (1.0 - between) / town.STEPS
+            let (axle, track, spin) = (town.car_axle(kind), town.car_track(kind), math.Quat.from_rotation_x(-(gone / town.TYRE) % std.f32.TAU))
+            for (x, z) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+                let q = math.Quat.from_rotation_y(if z < 0.0 { a.steer } else { 0.0 }).mul(spin)
+                f.items.push(render.Item { model: wheel, world: world.mul(math.Mat4.from_rotation_translation(q, math.Vec3.new(x * track, town.TYRE, z * axle))), tag })
+            }
+        }
+        if night {
+            f.items.push(render.Item { model: known[of + 2], world: body, tag })
+            if far < 70.0 { beams.push((far, world, town.car_half(kind))) }
+        }
+        if a.a < -0.5 || a.v < 0.15 { f.items.push(render.Item { model: known[of + 3], world: body, tag }) }
+    }
+    beams.sort_by { p, q => if p.0 < q.0 { .Less } else if p.0 > q.0 { .Greater } else { .Equal } }
+    for i in 0..std.num.min(beams.len(), 6) { headlight(beams[i].1, beams[i].2, std.num.clamp((70.0 - beams[i].0) / 20.0, 0.0, 1.0), i < 2, mut f) }
+}
+
+/// The lights of a car of a town that somebody drives as a Vehicle. `world`: where it is.
+pub fn Models.show_lights(m: Models, s: Scene, model: str, world: math.Mat4, brakes: bool, tag: u32, mut f: render.Frame) {
+    let kind = std.num.parse_u32(model.strip_prefix("town car ") ?? "") ?? town.CAR_KINDS
+    if kind >= town.CAR_KINDS { return }
+    if brakes { if m.known.get_view("${model} brakes") is .Some(q) { f.items.push(render.Item { model: q.id, world, tag }) } }
+    if !night_in(s) { return }
+    if m.known.get_view("${model} lamps") is .Some(q) { f.items.push(render.Item { model: q.id, world, tag }) }
+    headlight(world, town.car_half(kind), 1.6, true, mut f)
+}
+
+/// Both lamps of a car as one light: apart they cannot be told a few metres ahead.
+fn headlight(world: math.Mat4, half: f32, much: f32, shadows: bool, mut f: render.Frame) {
+    f.lamps.push(render.Lamp { kind: .Spot, position: world.transform_point3(math.Vec3.new(0.0, 0.68, -half - 0.05)), direction: world.transform_vector3(math.Vec3.new(0.0, -0.13, -1.0)).normalize_or_zero(),
+        color: [60.0 * much, 56.0 * much, 48.0 * much], range: 26.0 * std.num.max(much, 1.0), angle: 0.95, shadows, size: 0.15 })
+}

@@ -165,7 +165,7 @@ fragment float4 fs_flat(Card i [[stage_in]], float4 under [[color(0)]], constant
     if (c.a <= 0.0005) return under;
     const bool lit = f.what.x & FLAT_LIT;
     if (lit) {
-        c.rgb *= flat_light(g, lamps, shadows, masks, t, i.at.xy, i.world, i.normal) + i.soft + f.more.x;
+        c.rgb *= (flat_light(g, lamps, shadows, masks, t, i.at.xy, i.world, i.normal) + i.soft) * water_day(g, i.world).left + f.more.x;
         float3 one = min(c.rgb / c.a, 500);
         one = air_before(g, air, shadows, t.sun, t.air, t.air_sunny, one / (1 + max3(one)), i.at.xyz);
         c.rgb = one / max(1 - max3(one), 0.002) * c.a;

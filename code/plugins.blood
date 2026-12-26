@@ -1,0 +1,129 @@
+/// The code of plugins. In the workshop each one is a package of its own, so names in two of them never get into each other's way, and the
+/// game's own code reaches what is `pub` in a plugin by the plugin's name, as in `dialogue.begin(..)`.
+///
+/// It goes through the same agreement as the code of a project, one plugin at a time, and for exactly the text that the person could read:
+/// a changed file asks again.
+namespace code
+
+/// The plugins that are switched on and whose folder is there.
+fn plugins_on(root: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for p in doc.plugins_in(read_quiet("${root}/project.json")) { if p.on && (std.sys.Fs.exists("${root}/${doc.PLUGINS}${p.name}") ?? false) { out.push(p.name.clone()) } }
+    out
+}
+
+/// The files of a plugin's code, by their paths in the project, in order.
+fn files_of_plugin(root: str, name: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    walk(root, "${doc.PLUGINS}${name}/src", ".blood", 0, mut out)
+    code_only(mut out)
+    out
+}
+
+fn sources_of_plugin(root: str, name: str) -> Vec<Source> needs { std.sys.Host } {
+    files_of_plugin(root, name).map { path => Source { path: path.clone(), text: read_quiet("${root}/${path}") } }
+}
+
+/// What an agreement to this code is remembered by.
+fn mark_of_code(name: str, sources: Vec<Source>) -> str {
+    let h = std.hash.Blake3.new()
+    for s in sources { let line: str = "${s.path} ${s.text.len()}\n"; h.update(line); h.update(s.text) }
+    let out = "plugin ${name}"
+    for b in h.finish() { out.push(" ${b}") }
+    out
+}
+
+/// A plugin whose code waits for somebody to agree. `mark` stands for exactly the code that was there when it was looked at.
+@derive(Eq, Show)
+pub struct Waiting { pub name: str, pub mark: str }
+
+/// The code of the plugins that may run now, and those whose code nobody has agreed to as it is.
+fn plugin_sources(root: str) -> (Vec<Source>, Vec<Waiting>) needs { std.sys.Host } {
+    let known = agreements()
+    let out: Vec<Source> = []
+    let waits: Vec<Waiting> = []
+    for name in plugins_on(root) {
+        let mine = sources_of_plugin(root, name)
+        if mine.len() == 0 { continue }
+        let mark = mark_of_code(name, mine)
+        if known.contains(mark) { out.append_move(mine) } else { waits.push(Waiting { name: name.clone(), mark }) }
+    }
+    (out, waits)
+}
+
+/// Plugins that are switched on and whose code does not run, because it is new or was changed.
+pub fn waiting(root: str) -> Vec<str> needs { std.sys.Host } { plugin_sources(root).1.map { w => w.name.clone() } }
+
+/// A change can bring a plugin back, an undo for one, after its components were forgotten. If the person agreed to its code, it is built, so that
+/// they are known again. Costs a few files to read when nothing is missing.
+pub fn catch_up(root: str) needs { std.sys.Host } {
+    let (theirs, _) = plugin_sources(root)
+    if theirs.len() == 0 || !may_run(root) { return }
+    let all = std.json.Value.parse(read_quiet("${root}/schema.json")) ?? .Null
+    let known = if all.get_view("components") is .Some(c) { core.members(c) ?? [] } else { [] }
+    for c in scan(theirs).components { if !known.any({ k => k.0 == c.title }) { let _ = check(root); return } }
+}
+
+/// The person agreed to the code of this plugin. Answers its files. `seen` is the mark of what they were asked about, so that nothing is
+/// agreed to that changed while they were reading; empty stands for the code as it is now.
+pub fn agree_plugin(root: str, name: str, seen: str) -> Vec<str> needs { std.sys.Host } fails { core.Refused } {
+    let on = plugins_on(root)
+    if !on.contains(name) { fail core.Refused.one(name, "is not a plugin of this project that is switched on", if on.len() > 0 { core.suggest(name, on) } else { "engine plugin list shows them" }) }
+    let mine = sources_of_plugin(root, name)
+    if mine.len() == 0 { fail core.Refused.one(name, "brings no code, so there is nothing to agree to", "") }
+    let mark = mark_of_code(name, mine)
+    if seen.len() > 0 && seen != mark { fail core.Refused.one(name, "has other code now than a moment ago", "Look at it again") }
+    remember(mark)?
+    mine.map { s => s.path.clone() }
+}
+
+fn waits_note(waits: Vec<str>) -> str {
+    if waits.len() == 0 { return "" }
+    let one = waits.len() == 1
+    "Nobody has agreed yet to run the code of the plugin${if one { "" } else { "s" }} ${std.text.join(waits, ", ")}, so ${if one { "its" } else { "their" }} components do nothing. Whoever sits at this Mac can, after a look through plugins/${waits[0]}/src: engine plugin agree ${waits[0]}"
+}
+
+/// `plugins/dialogue/src/talk.blood` is `plugins/dialogue/talk.blood` in the workshop.
+fn shop_place(path: str) -> str {
+    let name = doc.plugin_of(path)
+    if name.len() == 0 { return "code/${path[4..path.len()]}" }
+    let folder = "${doc.PLUGINS}${name}/"
+    "${folder}${path[folder.len() + 4..path.len()]}"
+}
+
+/// And back again.
+fn project_place(at: str) -> str {
+    if at.starts_with("code/") { return "src/${at[5..at.len()]}" }
+    let name = doc.plugin_of(at)
+    if name.len() == 0 { return at.clone() }
+    let folder = "${doc.PLUGINS}${name}/"
+    "${folder}src/${at[folder.len()..at.len()]}"
+}
+
+/// Names of the plugins these files belong to.
+fn plugins_among(sources: Vec<Source>) -> Vec<str> {
+    let out: Vec<str> = []
+    for s in sources { let name = doc.plugin_of(s.path); if name.len() > 0 && !out.contains(name) { out.push(name) } }
+    out
+}
+
+/// The files around the code of plugins: a package for each.
+fn plugin_packages(names: Vec<str>) -> Vec<(str, str)> {
+    names.map { n => ("${doc.PLUGINS}${n}/package.blood", "Package { name: \"${n}\", deps: [Dep { name: \"game\" }] }\n") }
+}
+
+/// The game's own code may use a plugin that does not run now. The compiler only says that there is no such name; this says what to do.
+fn with_reasons(root: str, problems: Vec<core.Problem>) -> Vec<core.Problem> needs { std.sys.Host } {
+    let waits = waiting(root)
+    let all = doc.plugins_in(read_quiet("${root}/project.json"))
+    problems.map { p =>
+        let out = p.clone()
+        for one in all {
+            if one.on && !waits.contains(one.name) { continue }
+            if !p.reason.starts_with("${one.name} is not") && !std.text.contains(p.reason, "`${one.name}`") && !std.text.contains(p.reason, "`${one.name}.") { continue }
+            out.reason = "needs the plugin ${one.name}, ${if one.on { "whose code nobody has agreed to as it is now" } else { "which is switched off" }}"
+            out.fix = if one.on { "engine plugin agree ${one.name}" } else { "engine plugin on ${one.name}" }
+        }
+        out
+    }
+}

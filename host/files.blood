@@ -41,12 +41,12 @@ const LATEST: u64 = 4
 const FLUSH_AFTER: u64 = 50_000_000
 const RETRY_AFTER: u64 = 1_000_000_000
 
-pub fn Host.full(h: Host, path: str) -> str { "${h.root}/${path}" }
+pub fn Host.full(h: Host, path: str) -> str { h.place_of(path) }
 fn Host.base_path(h: Host, path: str) -> str { "${h.root}/.engine/base/${path}" }
 fn Host.note_path(h: Host, path: str) -> str { "${h.root}/.engine/base/${path}.next" }
 fn Host.swap_path(h: Host, path: str) -> str {
     let p = split_path(path)
-    if p.0.len() == 0 { "${h.root}/.${p.1}.engine-tmp" } else { "${h.root}/${p.0}/.${p.1}.engine-tmp" }
+    if p.0.len() == 0 { "${h.root}/.${p.1}.engine-tmp" } else { h.full("${p.0}/.${p.1}.engine-tmp") }
 }
 
 /// The entry for a file, made if there is none.
@@ -137,6 +137,7 @@ fn Host.scan(h: Host) -> (std.Map<str, Stamp>, Vec<core.Problem>) needs { std.sy
     let paths: Vec<str> = ["project.json", "schema.json"]
     walk(h.root, "scenes", mut paths)?
     walk(h.root, "prefabs", mut paths)?
+    for p in h.project.tree.plugins() { h.plugin_files(p.name, mut paths)? }
     let found: std.Map<str, Stamp> = std.Map.new()
     let odd: Vec<core.Problem> = []
     for p in paths {
@@ -148,7 +149,7 @@ fn Host.scan(h: Host) -> (std.Map<str, Stamp>, Vec<core.Problem>) needs { std.sy
             }
             continue
         }
-        if stamp_at("${h.root}/${p}")? is .Some(st) { found.insert(p.clone(), st) }
+        if stamp_at(h.full(p))? is .Some(st) { found.insert(p.clone(), st) }
     }
     (found, odd)
 }
@@ -166,6 +167,7 @@ pub fn Host.look(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
         }
     }
     let found = scanned.0
+    h.look_at_plugins()
     let patience: u64 = 3
     let schema = h.file("schema.json")
     let retry_all = h.look_at_schema(schema, found.lookup("schema.json"))
@@ -173,6 +175,8 @@ pub fn Host.look(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
     let fresh: Vec<Fresh> = []
     for i in 0..h.files.len() {
         if h.files[i].doc.len() == 0 { continue }
+        // Without its folder a plugin says nothing about its files. They are not deleted.
+        if h.absent.len() > 0 && h.absent.contains(doc.plugin_of(h.files[i].path)) { continue }
         let st: Option<Stamp> = found.lookup(h.files[i].path)
         if !retry_all && st is .Some && h.files[i].seen == st { continue }
         if retry_all && h.files[i].problems.len() > 0 { h.files[i].bad = .None }
@@ -553,6 +557,7 @@ pub fn Host.load_bases(mut h: Host) needs { std.sys.Fs, std.sys.Clock } fails { 
     remove_quiet(h.swap_path("project.json"))
     let left: Vec<str> = []
     for dir in ["scenes", "prefabs"] { let _ = try walk(h.root, dir, mut left) }
+    for p in h.project.tree.plugins() { let _ = try h.plugin_files(p.name, mut left) }
     for path in left {
         let p = split_path(path)
         if !std.text.starts_with(p.1, ".") || !std.text.ends_with(p.1, ".engine-tmp") { continue }
@@ -580,6 +585,7 @@ pub fn Host.file_problems(h: Host) -> Vec<core.Problem> {
         if f.stuck.len() > 0 { out.push(core.Problem { at: f.path.clone(), reason: f.stuck.clone() }) }
     }
     for p in h.odd { out.push(p.clone()) }
+    out.append_move(h.plugin_troubles())
     for p in h.kept { out.push(p.clone()) }
     out
 }

@@ -634,9 +634,9 @@ bool many_step(Many *m, SDL_GPUCommandBuffer *c) {
     for (uint32_t k = 0; k < m->swarms_n; k++) remember(m, k);
     memcpy(at, m->swarms, bytes);
     SDL_UnmapGPUTransferBuffer(m->device, m->send);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+    SDL_GPUCopyPass *p = render_sends(c);
     SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->send, 0 }, &(SDL_GPUBufferRegion){ m->buffers[SWARMS], 0, bytes }, true);
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
     for (uint32_t k = 0; k < n; k++) {
         SDL_PushGPUComputeUniformData(c, 0, &go[k], sizeof go[k]);
         SDL_GPUComputePass *q = SDL_BeginGPUComputePass(c, NULL, 0, (SDL_GPUStorageBufferReadWriteBinding[3]){ { .buffer = m->buffers[KEPT] }, { .buffer = m->buffers[CHASERS] }, { .buffer = m->buffers[TOUCHED] } }, 3);
@@ -769,10 +769,10 @@ bool many_find(Many *m, SDL_GPUCommandBuffer *c, const ManyFor *f) {
     if (leaf_lists) many_leaves_args(m, (uint32_t *)(at + sizes[3] + sizes[4] + sizes[5] + sizes[6]));
     SDL_UnmapGPUTransferBuffer(m->device, m->upload);
     SDL_stack_free(views);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+    SDL_GPUCopyPass *p = render_sends(c);
     for (uint32_t k = 0, from = 0; k < 8; from += sizes[k++]) if (sizes[k])
         SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->upload, from }, &(SDL_GPUBufferRegion){ m->buffers[into[k]], 0, sizes[k] }, true);
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
 
     if (f->last && suns && !lit(m, c, f, suns)) return false;
     m->ready = step(m, c, &(Step){ K_LOOK, { COUNTERS, SEEN, ENTRIES, LISTS, CROWNS }, 5, { SWARMS, VIEWS, PYRAMID, LIT, LAND, KEPT, CHASERS, PLANTED }, 8, 0 }, groups)
@@ -791,6 +791,11 @@ void many_bind(Many *m, SDL_GPURenderPass *r) {
     SDL_GPUBuffer *b[3] = { m->buffers[ORDER], m->buffers[SEEN], m->buffers[SWARMS] };
     SDL_BindGPUVertexStorageBuffers(r, MANY_SLOT, b, 3);
     m->leafy = false;
+}
+
+/* Blades of grass look up in the pixel what is the same for a whole tuft. */
+void many_bind_pixels(Many *m, SDL_GPURenderPass *r) {
+    if (m->ready) SDL_BindGPUFragmentStorageBuffers(r, 0, (SDL_GPUBuffer *[2]){ m->buffers[SEEN], m->buffers[SWARMS] }, 2);
 }
 
 void many_draw(Many *m, SDL_GPURenderPass *r, uint32_t mesh, uint32_t first, uint32_t count) {

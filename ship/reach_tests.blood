@@ -1,0 +1,46 @@
+namespace ship
+
+priv fn one(id: str, parts: str) -> str { "\"${id}\": {\"name\": \"A\", \"components\": {${parts}}}" }
+priv fn page(all: Vec<str>) -> str { "{\"format\": 1, \"entities\": {${std.text.join(all, ", ")}}}" }
+
+test "a game gets everything its scenes lead to, and nothing else" {
+    provide { std.sys.Host } {
+        let root = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/ship-test-${std.sys.Clock.now()}"
+        defer { let _ = try std.sys.Fs.remove_tree(root) }
+        for d in ["scenes", "prefabs", "materials", "assets", "shaders", "plugins/gems/assets", "plugins/gems/src", "plugins/old.off/assets"] { std.sys.Fs.make_dir_all("${root}/${d}")? }
+        for (path, text) in [
+            ("project.json", "{\"format\": 1, \"name\": \"T\", \"plugins\": {\"gems\": {\"id\": \"31c5fdn58h\", \"on\": true}, \"old\": {\"id\": \"5dn8marrha\", \"on\": false}}}")
+            ("scenes/a.scene.json", page([one("31c5fdn58h", "\"Passage\": {\"scene\": \"scenes/b\"}"), one("5dn8marrha", "\"Spawner\": {\"prefab\": \"prefabs/star\"}"), one("6x1qrzxzhp", "\"Mesh\": {\"model\": \"assets/gone.glb\"}")]))
+            // Two that lead to each other.
+            ("scenes/b.scene.json", page([one("31c5fdn58h", "\"Goal\": {\"next\": \"scenes/a\"}"), one("5dn8marrha", "\"Sound\": {\"sound\": \"assets/bell.wav\"}")]))
+            ("scenes/old.scene.json", page([one("31c5fdn58h", "\"Mesh\": {\"model\": \"assets/old.glb\"}")]))
+            ("prefabs/star.prefab.json", page([one("31c5fdn58h", "\"Mesh\": {\"model\": \"sphere\", \"material\": \"materials/gold.material.json\"}")]))
+            ("prefabs/made.prefab.json", page([one("31c5fdn58h", "\"Mesh\": {\"model\": \"sphere\", \"picture\": \"assets/bricks.png\"}")]))
+            ("materials/gold.material.json", "{\"shader\": \"shaders/shine.shader\"}")
+            ("shaders/shine.shader", "x"), ("assets/bell.wav", "x"), ("assets/old.glb", "x"), ("assets/bricks.png", "x"), ("assets/sketch.png", "x")
+            ("plugins/gems/plugin.json", "{}"), ("plugins/gems/src/gems.blood", "x"), ("plugins/gems/assets/ruby.glb", "x"), ("plugins/old.off/assets/coal.glb", "x")
+        ] { std.sys.write_text("${root}/${path}", text)? }
+        let m = mirror.from_folder(root)?
+        let there = project_files(m, root)
+        assert there.filter({ f => f.starts_with("plugins/") }) == ["plugins/gems/assets/ruby.glb"]
+        let r = reach(m, root, "scenes/a", there, [])?
+        assert r.docs == ["prefabs/star", "scenes/a", "scenes/b"]
+        assert r.files == ["assets/bell.wav", "materials/gold.material.json", "shaders/shine.shader"]
+        assert r.missing.len() == 1 && r.missing[0].at == "assets/gone.glb"
+        // What the code names comes along, with what that needs.
+        assert reach(m, root, "scenes/a", there, ["prefabs/made"])?.files.contains("assets/bricks.png")
+        assert reach(m, root, "scenes/a", there, ["prefabs/"])?.docs.contains("prefabs/made")
+    }
+}
+
+test "what a scene reads is read with `pack`, or a finished game would lack it without a word" {
+    provide { std.sys.Host } {
+        for dir in ["stage", "face", "sound", "shade"] {
+            for e in std.sys.Fs.list(dir)? {
+                if !e.name.ends_with(".blood") || e.name.ends_with("_tests.blood") { continue }
+                let text = std.sys.Fs.read_text("${dir}/${e.name}")?
+                if std.text.contains(text, "Fs.read(") || std.text.contains(text, "Fs.read_text(") { std.sys.Stdio.eprintln("${dir}/${e.name} reads a file itself. Use `pack.read` or `pack.read_text`"); assert false }
+            }
+        }
+    }
+}

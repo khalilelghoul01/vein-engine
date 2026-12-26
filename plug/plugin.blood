@@ -1,0 +1,136 @@
+/// What a plugin is. A folder that is laid out like a project: `src`, `prefabs`, `scenes`, `shaders`, `materials`, `effects` and `assets`, with a
+/// `plugin.json` that says its name, its version, one sentence about it and who made it. What it brings is seen in its folders, so it
+/// cannot claim something else.
+namespace plug
+
+/// The file that makes a folder a plugin.
+pub const SHEET: str = "plugin.json"
+priv const LONGEST_ABOUT: u64 = 200
+
+@derive(std.Json)
+pub struct Plugin {
+    pub name: str = ""
+    pub version: str = ""
+    /// One sentence.
+    pub about: str = ""
+    pub author: str = ""
+    /// Whether the project uses it now. For a folder that is not in a project yet this says nothing.
+    pub on: bool = false
+    /// Somebody put the folder into `plugins`, and the project does not know it yet.
+    pub loose: bool = false
+    /// Names of components in its code.
+    @std.Json(omit_empty: true) pub components: Vec<str> = []
+    /// The rest by its path in the project, such as `plugins/dialogue/prefabs/trader`.
+    @std.Json(omit_empty: true) pub prefabs: Vec<str> = []
+    @std.Json(omit_empty: true) pub scenes: Vec<str> = []
+    @std.Json(omit_empty: true) pub shaders: Vec<str> = []
+    @std.Json(omit_empty: true) pub materials: Vec<str> = []
+    @std.Json(omit_empty: true) pub effects: Vec<str> = []
+    @std.Json(omit_empty: true) pub models: Vec<str> = []
+    @std.Json(omit_empty: true) pub sounds: Vec<str> = []
+    @std.Json(omit_empty: true) pub pictures: Vec<str> = []
+    /// Files of code. Empty when it brings none, and then there is nothing to agree to.
+    @std.Json(omit_empty: true) pub code: Vec<str> = []
+    /// What it adds to the palette and for agents. Run one with the engine's command `plugin.run`.
+    @std.Json(omit_empty: true) pub commands: Vec<Deed> = []
+    @std.Json(omit_empty: true) pub panels: Vec<Panel> = []
+    /// Whether the person at this Mac agreed to its code as it is now. Filled in by the package `code`.
+    pub agreed: bool = false
+    @std.Json(omit_empty: true) pub problems: Vec<core.Problem> = []
+}
+
+/// Reads a folder. `root` is the folder itself, wherever it is. Everything that is wrong with it is in `problems`.
+pub fn read(root: str) -> Plugin needs { std.sys.Fs } {
+    let p = Plugin {}
+    let files = files_of(root, mut p.problems)
+    let text = std.sys.Fs.read_text("${root}/${SHEET}") catch {
+        std.sys.IoError { kind, .. } => {
+            p.problems = [core.Problem { at: root.clone(), reason: if kind is .NotFound | .NotDir { "is not a plugin: there is no plugin.json in it" } else { "cannot be read: ${kind}" }, fix: "A plugin is a folder with a plugin.json and with prefabs, assets or code in it" }]
+            return p
+        }
+        std.Malformed { .. } => { p.problems.push(core.Problem { at: SHEET.clone(), reason: "is not a text file" }); return p }
+    }
+    if (try read_sheet(text, mut p)) is .Err(e) { p.problems.append_move(e.problems.clone()); return p }
+    for f in files {
+        let path = "${doc.PLUGINS}${p.name}/${f}"
+        let ending = std.text.lower(f)
+        if f.starts_with("src/") && f.ends_with(".blood") {
+            p.code.push(path)
+            for c in components_in(text_of("${root}/${f}")) { if !p.components.contains(c) { p.components.push(c.clone()) } }
+        }
+        else if doc.doc_of(path) is .Some(d) { if doc.is_scene(d) { p.scenes.push(d) } else { p.prefabs.push(d) } }
+        else if f.starts_with("shaders/") && f.ends_with(".shader") { p.shaders.push(path) }
+        else if f.starts_with("materials/") && f.ends_with(".material.json") { p.materials.push(path) }
+        else if f.starts_with("effects/") && f.ends_with(".effect.json") { p.effects.push(path) }
+        else if f.starts_with("assets/") {
+            if ends(ending, [".glb", ".gltf"]) { p.models.push(path) }
+            else if ends(ending, [".wav", ".mp3", ".m4a", ".aac", ".aif", ".aiff", ".caf", ".flac"]) { p.sounds.push(path) }
+            else if ends(ending, [".png", ".jpg", ".jpeg", ".heic", ".tif", ".tiff", ".hdr", ".exr"]) { p.pictures.push(path) }
+        }
+    }
+    for f in files { if f.ends_with(".json") { check_places(root, f, mut p.problems) } }
+    p
+}
+
+fn text_of(path: str) -> str needs { std.sys.Fs } { std.sys.Fs.read_text(path) ?? "" }
+
+fn ends(name: str, all: Vec<str>) -> bool { all.any { e => name.ends_with(e) } }
+
+/// `plugin.json`.
+fn read_sheet(text: str, mut p: Plugin) fails { core.Refused } {
+    let .Some(fields) = core.members(core.parse(text, SHEET)?) else { fail core.Refused.one(SHEET, "should be an object", "Such as {\"name\": \"dialogue\", \"version\": \"1.0\", \"about\": \"Talks with choices.\", \"author\": \"Ann\"}") }
+    let known: Vec<str> = ["name", "version", "about", "author", "commands", "panels"]
+    let wrong: Vec<core.Problem> = []
+    for (name, v) in fields {
+        let said = std.text.trim(v.as_str() ?? "").clone()
+        match name {
+            "name" => p.name = said
+            "version" => p.version = said
+            "about" => p.about = said
+            "author" => p.author = said
+            // The panels name the commands, which may stand after them.
+            "commands" => read_deeds(v, mut p, mut wrong)
+            "panels" => ()
+            _ => wrong.push(core.Problem { at: "${SHEET}: ${name}", reason: "is not something a plugin says about itself", fix: core.suggest(name, known) })
+        }
+    }
+    for (name, v) in fields { if name == "panels" { read_panels(v, mut p, mut wrong) } }
+    for (name, value) in [("name", p.name.clone()), ("version", p.version.clone()), ("about", p.about.clone()), ("author", p.author.clone())] {
+        if value.len() == 0 { wrong.push(core.Problem { at: "${SHEET}: ${name}", reason: "is missing", fix: "A plugin says its name, its version, one sentence about it, and who made it" }) }
+        else if value.len() > LONGEST_ABOUT || std.text.contains(value, "\n") { wrong.push(core.Problem { at: "${SHEET}: ${name}", reason: "is too long", fix: "One line, at most ${LONGEST_ABOUT} letters" }) }
+    }
+    if p.name.len() > 0 && !doc.is_plugin_name(p.name) { wrong.push(core.Problem { at: "${SHEET}: name", reason: "`${p.name}` cannot be the name of a plugin", fix: "Small letters, digits and `_`, a letter first, such as street_lamps. std, game, code, core, test and plugins are taken" }) }
+    if wrong.len() > 0 { fail core.Refused { problems: wrong } }
+}
+
+/// The components in a file of code: the struct below `@derive(game.Component)`.
+pub fn components_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let waits = false
+    for l in std.text.lines(text) {
+        let t = std.text.trim(l)
+        if t.starts_with("@derive(") && std.text.contains(t, "game.Component") { waits = true; continue }
+        if !waits || t.len() == 0 || t.starts_with("@") || t.starts_with("//") { continue }
+        waits = false
+        let words = std.text.split(t, " ").filter { w => w.len() > 0 && w != "pub" && w != "priv" }
+        if words.len() < 2 || words[0] != "struct" { continue }
+        let end: u64 = 0
+        while end < words[1].len() && is_letter(words[1].byte(end)) { end += 1 }
+        if end > 0 { out.push(words[1][0..end].clone()) }
+    }
+    out
+}
+
+fn is_letter(b: u8) -> bool { (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' }
+
+/// Everything a folder brings, for one line: `2 components, 1 prefab, code`.
+pub fn Plugin.brings(p: Plugin) -> str {
+    let out: Vec<str> = []
+    for (n, one, more) in [
+        (p.components.len(), "component", "components"), (p.prefabs.len(), "prefab", "prefabs"), (p.scenes.len(), "scene", "scenes"), (p.models.len(), "model", "models")
+        (p.materials.len(), "material", "materials"), (p.shaders.len(), "shader", "shaders"), (p.effects.len(), "effect", "effects"), (p.sounds.len(), "sound", "sounds"), (p.pictures.len(), "picture", "pictures")
+        (p.commands.len(), "command", "commands"), (p.panels.len(), "panel", "panels")
+    ] { if n > 0 { out.push("${n} ${if n == 1 { one } else { more }}") } }
+    if out.len() == 0 && p.code.len() > 0 { out.push("code") }
+    if out.len() == 0 { "nothing" } else { std.text.join(out, ", ") }
+}

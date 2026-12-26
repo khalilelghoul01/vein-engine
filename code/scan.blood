@@ -13,6 +13,8 @@ struct Found {
     /// With its namespace, as in `code.Guard`. Empty for the functions of the whole game.
     name: str
     title: str = ""
+    /// The file it is in.
+    path: str = ""
     start: Option<Vec<Take>> = .None
     step: Option<Vec<Take>> = .None
 }
@@ -31,6 +33,8 @@ struct Scan {
     problems: Vec<core.Problem> = []
     /// Every `s.log(..)`, `s.warn(..)` and `s.error(..)`.
     calls: Vec<Call> = []
+    /// Components of plugins, with the plugin of each.
+    origins: Vec<(str, str)> = []
 }
 
 /// A line that the code writes into the console. In the workshop it reads `s.log_at(7, ..)`, so that the program can say where it is.
@@ -42,8 +46,13 @@ fn scan(sources: Vec<Source>) -> Scan {
     for f in sources {
         let bare = without_words(f.text)
         let space = namespace_of(bare)
-        if space != "code" && !space.starts_with("code.") {
-            out.problems.push(core.Problem { at: "${f.path}:1:1", reason: if space.len() == 0 { "does not say which namespace it belongs to" } else { "belongs to the namespace `${space}`, and a game's code belongs to `code`" }, fix: "Write `namespace code` above everything else in it" })
+        let home = home_of(f)
+        if !is_at_home(space, home) {
+            out.problems.push(core.Problem {
+                at: "${f.path}:1:1"
+                reason: if space.len() == 0 { "does not say which namespace it belongs to" } else { "belongs to the namespace `${space}`, and ${if home == "code" { "a game's code" } else { "the code of this plugin" }} belongs to `${home}`" }
+                fix: "Write `namespace ${home}` as the first line that is no comment"
+            })
             continue
         }
         for (at, line) in lines_of(bare) { read_line(f, bare, at, line, space, types, mut out) }
@@ -55,10 +64,14 @@ fn scan(sources: Vec<Source>) -> Scan {
     for f in sources {
         let bare = without_words(f.text)
         let space = namespace_of(bare)
-        if space == "code" || space.starts_with("code.") { find_functions(f, bare, space, mut out) }
+        if is_at_home(space, home_of(f)) { find_functions(f, bare, space, mut out) }
     }
     out
 }
+
+/// The namespace that a file has to belong to: `code`, or the name of its plugin.
+fn home_of(f: Source) -> str { let name = doc.plugin_of(f.path); if name.len() > 0 { name } else { "code" } }
+fn is_at_home(space: str, home: str) -> bool { space == home || (space.starts_with("${home}.") && space != "${home}.engine_run") }
 
 /// The text with comments and the insides of strings blanked, so that places stay the same. Code inside a string, as in `"${a + b}"`, stays.
 fn without_words(text: str) -> str {
@@ -157,7 +170,8 @@ fn spot_of(f: Source, at: u64) -> str {
 /// A `@derive(game.Component)` with the struct below it.
 fn read_line(f: Source, bare: str, at: u64, line: str, space: str, types: core.Types, mut out: Scan) {
     let t = std.text.trim(line)
-    if t.starts_with("test ") { out.tests += 1; return }
+    // The tests of a plugin are for whoever makes it.
+    if t.starts_with("test ") { if doc.plugin_of(f.path).len() == 0 { out.tests += 1 }; return }
     if !t.starts_with("@derive(") || !std.text.contains(t, "game.Component") { return }
     let i = at + (line.len() - std.text.trim_start(line).len())
     // Over this and other attributes, to the struct.
@@ -177,11 +191,13 @@ fn read_line(f: Source, bare: str, at: u64, line: str, space: str, types: core.T
         out.problems.push(core.Problem { at: spot_of(f, i), reason: "the engine has a component called `${name}` already", fix: "Give yours another name" })
         return
     }
-    if out.components.any({ c => c.title == name }) {
-        out.problems.push(core.Problem { at: spot_of(f, i), reason: "there are two components called `${name}`", fix: "Give one of them another name" })
+    if out.components.find_index({ c => c.title == name }) is .Some(k) {
+        let other = out.components[k].path.clone()
+        out.problems.push(core.Problem { at: spot_of(f, i), reason: "there are two components called `${name}`, the other one is in ${other}", fix: if doc.plugin_of(f.path) != doc.plugin_of(other) { "Give one of them another name, or switch the plugin off" } else { "Give one of them another name" } })
         return
     }
-    out.components.push(Found { name: "${space}.${name}", title: name })
+    if doc.plugin_of(f.path).len() > 0 { out.origins.push((name.clone(), doc.plugin_of(f.path))) }
+    out.components.push(Found { name: "${space}.${name}", title: name, path: f.path.clone() })
 }
 
 /// Functions named `start` and `step`, of a component or of the whole game.

@@ -58,7 +58,7 @@ static float4 drawn_on(thread const Point &p, uint k, uint2 at, float3 seen, con
         if (!known) { const ProbeMaps m = { t.soft, t.sharp, t.far, t.clamp }; c = probe_light(g, m, p.world, p.flat_n, n, n, true); }
         soft = mix(soft, c.soft.rgb, c.soft.a);
     }
-    float3 all = p.color * light + mix(dark, p.color, most) * soft + spark * 0.6;
+    float3 all = (p.color * light + mix(dark, p.color, most) * soft + spark * 0.6) * water_day(g, p.world).left;
     const float wide = float(k >> 26) / 8;
     if (wide > 0) all *= 1 - 0.96 * drawn_line(g, int2(at), wide, seen, p.flat_n, k & 0xfffffu, near, ways, what);
     all = min(max(mix(all, haze_color(g, -v), fogged(g, distance(g.eye.xyz, p.world))), 0), 500);

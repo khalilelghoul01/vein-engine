@@ -25,7 +25,7 @@ struct Out {
     uint kind [[flat]];
 };
 
-enum { BOX = 0, LETTER = 1, COLORED = 2, IMAGE = 3, HEART = 4, BAR = 5, COIN = 6, COVER = 7, ARROW = 8, DIM = 9, CHART = 10, RING = 11, SHADE = 12, STAR = 13, VIEW = 14, SIGN = 15, VEIL = 16 };
+enum { BOX = 0, LETTER = 1, COLORED = 2, IMAGE = 3, HEART = 4, BAR = 5, COIN = 6, COVER = 7, ARROW = 8, DIM = 9, CHART = 10, RING = 11, SHADE = 12, STAR = 13, VIEW = 14, SIGN = 15, VEIL = 16, PAPER = 17, STROKE = 18 };
 
 static float3 light(float3 c) { return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
 
@@ -41,7 +41,7 @@ vertex Out face_vertex(uint v [[vertex_id]], uint i [[instance_id]], constant On
     Out r;
     r.at = float4(at.x / page.size.x * 2.0 - 1.0, 1.0 - at.y / page.size.y * 2.0, 0.0, 1.0);
     r.p = p;
-    r.uv = mix(o.uv.xy, o.uv.zw, corner);
+    r.uv = o.kind == PAPER ? o.about : mix(o.uv.xy, o.uv.zw, corner);
     r.half_size = half_size;
     r.color = o.color;
     r.more = o.more;
@@ -125,10 +125,33 @@ static float symbol(float2 p, int which, thread float &cut) {
         float2 q = p - float2(0, 0.24); q.y = max(q.y, 0.0);
         return min(flat_box(p - float2(0, -0.34), float2(0.5, 0.36)) - 0.12, max(abs(length(q) - 0.36) - 0.1, -p.y - 0.1));
     }
+    case 10: {                                  // gate: two leaning posts, two beams, the upper one bent up at its ends
+        float x = abs(p.x), lean = 0.46 - 0.09 * p.y;
+        float post = max(abs(x - lean) - 0.085, abs(p.y + 0.12) - 0.7);
+        float bent = p.y - 0.6 - 0.17 * p.x * p.x;
+        return min(min(post, flat_box(p - float2(0.0, 0.24), float2(0.66, 0.05)) - 0.02), max(abs(bent) - 0.1, x - 0.94 - bent * 0.4)) - 0.02;
+    }
     default: return length(p) - 0.62;
     }
 }
 static float dice(float2 p) { p = fract(p * float2(123.34, 456.21)); p += dot(p, p + 45.32); return fract(p.x * p.y); }
+// Soft spots as large as 1, from 0 to 1, and the same with smaller ones in them.
+static float spots(float2 p) {
+    float2 n = floor(p), f = p - n; f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(dice(n + 0.37), dice(n + float2(1.37, 0.37)), f.x), mix(dice(n + float2(0.37, 1.37)), dice(n + 1.37), f.x), f.y);
+}
+static float clouds(float2 p) { return spots(p) * 0.55 + spots(p * 2.13 + 7.7) * 0.29 + spots(p * 4.31 + 3.1) * 0.16; }
+// How far a place is beyond the torn edge of a sheet of paper. `u` is a dot of a brush on it, in pixels.
+static float torn_off(float2 p, float2 h, float round, float u) {
+    return round_box(p, h - 9.0 * u, max(round - 9.0 * u, 10.0 * u)) + (clouds(p / (17.0 * u)) - 0.5) * 11.0 * u + (spots(p / (2.6 * u)) - 0.5) * 2.0 * u;
+}
+// The paper: long fibres, old and darker towards its edge, and white where it is torn.
+static float3 paper(float2 p, float torn, float u) {
+    float2 along = float2(p.x * 0.94 + p.y * 0.34, p.y * 0.94 - p.x * 0.34) / u;
+    float3 c = float3(0.915, 0.868, 0.765) * (0.93 + 0.1 * clouds(p / (44.0 * u) + 3.0) + 0.035 * (spots(along * float2(0.07, 0.9)) - 0.5) + 0.03 * (spots(along.yx * float2(0.11, 1.3) + 9.0) - 0.5));
+    c = mix(c, float3(0.76, 0.65, 0.48), 0.55 * smoothstep(-40.0 * u, 0.0, torn + (clouds(p / (26.0 * u) + 20.0) - 0.5) * 22.0 * u));
+    return mix(c, float3(0.965, 0.94, 0.88), smoothstep(-3.4 * u, -1.6 * u, torn + (spots(p / (1.7 * u) + 5.0) - 0.5) * 3.0 * u));
+}
 // Hides the steps between two almost equal shades.
 static float grain(float2 at) { return (fract(52.9829189 * fract(dot(floor(at), float2(0.06711056, 0.00583715)))) - 0.5) / 255.0; }
 
@@ -264,12 +287,92 @@ fragment float4 face_fragment(Out o [[stage_in]], texture2d<float> letters [[tex
         float4 top = give(mix(c * 0.93, min(c * 1.05 + 0.02, 1.0), smoothstep(r, -r, p.y)), a * edge(max(d, -cut * r)));
         return top + under * (1.0 - top.a);
     }
-    case VEIL: {                                // dark where nobody has been. more: rounding; the rest of it, other and color: a matrix from here to the picture of what is known
+    case VEIL: {                                // dark where nobody has been, or with other.w, a dot of the brush, bare paper. more: rounding; the rest of it, other and color: a matrix from here to the
+                                                // picture of what is known
         float3 q = float3(p / h, 1.0);
         float3 at = float3(dot(o.more.yzw, q), dot(o.other.xyz, q), dot(o.color.xyz, q));
         constexpr sampler dark_beyond(filter::linear, address::clamp_to_zero);
         float known = at.z > 0.0 ? smoothstep(0.12, 0.82, image.sample(dark_beyond, at.xy / at.z).r) : 0.0;
+        if (o.other.w > 0.0) {
+            float u = o.other.w, torn = torn_off(p, h, o.more.x, u);
+            return give(paper(p, torn, u) + grain(o.at.xy), a * smoothstep(0.25, 0.75, 1.0 - known + (clouds(p / (9.0 * u) + 30.0) - 0.5) * 0.7 * min(1.0, 4.0 * known * (1.0 - known))) * edge(torn));
+        }
         return give(float3(0.078, 0.088, 0.112) + grain(o.at.xy), a * (1.0 - known) * edge(round_box(p, h, o.more.x)));
+    }
+    case PAPER: {                               // the map as ink on torn paper, out of a drawn one. more: rounding, a dot of the brush in pixels, and what is added. other: two rows from here to
+                                                // that one. color: how many metres that one is from its middle to its edge, and where the middle is. uv: so many dots that is
+        float u = o.more.y;
+        float2 q = p / h;
+        float torn = torn_off(p, h, o.more.x, u);
+        float3 sheet = paper(p, torn, u);
+        // What the drawn one says here, and all around: how dark a slope is, lines of the same height, ways, and whether there is land, or water over it.
+        float2 at = float2(dot(q, o.other.xy), dot(q, o.other.zw)) + o.more.zw;
+        float2 dx = float2(o.other.x, o.other.z) / h.x * u, dy = float2(o.other.y, o.other.w) / h.y * u;
+        constexpr sampler none_beyond(filter::linear, address::clamp_to_zero);
+        float4 here = chart.sample(none_beyond, at), near = here * 2.0;
+        float there = 0.0;
+        for (int i = 0; i < 6; i++) {
+            float t = float(i) * 1.0472;
+            near += chart.sample(none_beyond, at + (dx * cos(t) + dy * sin(t)) * 2.2) * 1.2 + chart.sample(none_beyond, at + (dx * cos(t + 0.52) + dy * sin(t + 0.52)) * 4.6) * 0.7;
+            there += saturate(chart.sample(none_beyond, at + (dx * cos(t) + dy * sin(t)) * 22.0).a * 2.0) + saturate(chart.sample(none_beyond, at + (dx * cos(t + 0.52) + dy * sin(t + 0.52)) * 12.0).a * 2.0);
+        }
+        near /= 2.0 + 6.0 * 1.9;
+        // Ink lies on the land and not on the paper: it goes along when the map does.
+        float2 place = ((at - 0.5) * 2.0 + o.color.yz / o.color.x) * o.uv.x;
+        float wet = clouds(place / 23.0), dry = spots(place / 5.0 + 11.0);
+        // Where the land ends nobody knows more, and the drawing runs out.
+        float runs_out = (1.0 - smoothstep(-24.0 * u, -8.0 * u, torn + (clouds(p / (12.0 * u) + 60.0) - 0.5) * 20.0 * u)) * smoothstep(0.56, 1.0, there / 12.0 + (wet - 0.5) * 0.3);
+        float water = saturate(here.a * 2.0 - 1.0), around = saturate(near.a * 2.0 - 1.0);
+        float land = 1.0 - smoothstep(0.1, 0.6, around);
+        // Slopes in the shade are washes over each other, the dark ones with strokes in which the paper shows.
+        float dark = near.r * (0.8 + 0.45 * wet), grain_of = spots(place * float2(0.42, 0.1) + 30.0) * 0.6 + spots(place * float2(0.9, 0.22) + 50.0) * 0.4;
+        float ink = 0.6 * pow(saturate(dark), 1.15) + 0.13 * smoothstep(0.3, 0.42, dark + (wet - 0.5) * 0.3) + 0.3 * smoothstep(0.35, 0.9, dark) * smoothstep(0.42, 0.62, grain_of);
+        float thin = 0.42 + 0.4 * clouds(place / 15.0 + 40.0);
+        ink = max(ink, smoothstep(thin, thin + 0.3, here.g) * (0.3 + 0.35 * wet)) * land;
+        // A way is one long stroke in brown, with bare paper beside it.
+        float way = smoothstep(0.1, 0.34, near.b) * (0.55 + 0.45 * smoothstep(0.25, 0.5, clouds(place / 7.0 + 90.0)));
+        ink *= 1.0 - 0.85 * smoothstep(0.015, 0.12, near.b);
+        // Water is one pale wash with a dark edge where the brush set down.
+        float shore = water * (1.0 - smoothstep(0.5, 0.95, around));
+        float3 done = mix(sheet, sheet * float3(0.56, 0.68, 0.74), water * (0.62 + 0.3 * wet) * runs_out);
+        done = mix(done, float3(0.12, 0.15, 0.19), shore * 0.55 * runs_out);
+        done = mix(done, float3(0.12, 0.11, 0.125), saturate(ink) * runs_out);
+        done = mix(done, float3(0.44, 0.24, 0.13), way * 0.85 * runs_out);
+        float4 top = give(done + grain(o.at.xy), a * edge(torn));
+        float shadow = 1.0 - smoothstep(-6.0 * u, 7.0 * u, round_box(p - float2(0.0, 3.0 * u), h - 9.0 * u, max(o.more.x - 9.0 * u, 10.0 * u)));
+        return top + give(float3(0.05, 0.03, 0.03), a * 0.42 * shadow) * (1.0 - top.a);
+    }
+    case STROKE: {                              // one stroke of a dry brush. more: how full, how full a moment ago
+        float r = h.y, x = (p.x + h.x) / r, w = h.x * 2.0 / r;               // in halves of its height, along and across
+        float y = p.y / r + 0.05 * (spots(float2(x * 0.5, 2.0)) - 0.5);
+        // Hairs of the brush. Each begins and ends where it wants, and stays where it is when the stroke gets shorter.
+        float hair = spots(float2(y * 9.0, 4.0)) * 0.6 + spots(float2(y * 23.0, 9.0)) * 0.4;
+        float from = 0.05 + 0.75 * spots(float2(y * 6.0, 31.0)) * abs(y) + 0.45 * hair * hair;
+        float thick = 0.64 + 0.12 * (spots(float2(x * 0.55, 17.0)) - 0.5) - 0.13 * x / w;
+        float side = abs(y + 0.05 * sin(x * 0.45)) - thick * smoothstep(-0.25, 0.55, x) + 0.07 * (spots(float2(x * 1.3, 3.0 + sign(y) * 5.0)) - 0.5) + 0.09 * (spots(float2(x * 7.0, 8.0 + sign(y) * 5.0)) - 0.5);
+        float px = 1.0 / r;
+        float body = smoothstep(px, -px, side) * smoothstep(-px, px, x - from);
+        float2 ends = float2(o.more.x, max(o.more.y, o.more.x)) * w;
+        float loose = 0.2 + 2.1 * hair * hair;
+        float2 kept = float2(0.0);              // the stroke, and what was just lost
+        for (int i = 0; i < 2; i++) {
+            float to = i == 0 ? ends.x : ends.y;
+            if (to <= 0.01) continue;
+            float left = to - loose * min(1.0, to * 0.4) - x;
+            // The brush runs dry towards the end.
+            float thirst = smoothstep(0.35, 1.0, x / to);
+            float streak = spots(float2(y * 15.0, x * 0.42 + 50.0)) * 0.65 + spots(float2(y * 34.0, x * 0.9 + 70.0)) * 0.35;
+            kept[i] = body * smoothstep(-px, px, left) * smoothstep(-0.06, 0.06, streak - thirst * 0.5 - 0.1 * smoothstep(0.1, 0.9, spots(float2(x * 0.8, 90.0))) + 0.13);
+        }
+        float3 full = mix(c * 0.62, min(c * 1.1 + float3(0.05, 0.03, 0.02), 1.0), saturate(0.5 - y * 0.3 + (hair - 0.5) * 1.3 + (clouds(float2(x * 0.5, y * 2.2) + 80.0) - 0.5) * 1.1));
+        // A thin dark one under all of it, so that one sees how long it was.
+        float thin = (0.19 - 0.05 * x / w + 0.05 * (spots(float2(x * 0.7, 120.0)) - 0.5)) * smoothstep(-0.35, 0.6, x) * (1.0 - smoothstep(w - 1.1, w, x + hair * 0.5));
+        float under = smoothstep(px, -px, abs(y + 0.05 * sin(x * 0.45)) - thin + 0.05 * (spots(float2(x * 6.0, 140.0 + sign(y) * 5.0)) - 0.5)) * smoothstep(0.02, 0.05, thin);
+        float4 r0 = give(o.other.rgb, o.other.a * under * (0.78 + 0.22 * smoothstep(0.3, 0.6, spots(float2(y * 30.0, x * 0.6 + 160.0)))));
+        r0 = mix(r0, give(float3(0.97, 0.84, 0.72), a * 0.75), saturate(kept.y - kept.x) * 0.85);
+        r0 = mix(r0, give(full, a), kept.x);
+        float dim = (1.0 - smoothstep(0.1, 1.0, abs(p.y / r))) * smoothstep(0.0, 1.8, x) * (1.0 - smoothstep(w - 1.8, w, x));
+        return r0 + give(float3(0.05, 0.03, 0.03), a * 0.34 * dim) * (1.0 - r0.a);
     }
     case CHART: {                               // the small map. more: rounding
         float4 s = chart.sample(smooth, o.uv);
@@ -306,6 +409,22 @@ fragment float4 shade_fragment(Cast s [[stage_in]]) { if (s.high < 0.3) discard_
 fragment Cap chart_fragment(Seen s [[stage_in]], bool front [[front_facing]], constant float4 &cut [[buffer(0)]]) {
     // Where the scene is cut open, the inner side of a thing can be seen: that is a wall, a trunk, a cupboard, and it is filled evenly and light.
     // It lies where the cut is, so nothing that is lower hides it.
+    // Below 0: for a map on paper, one line for so many metres. Red is how dark a slope is, green the lines, blue a way, and alpha land, or with 1 water. s.color: what it is, and how high the sea is.
+    if (cut.z < 0.0) {
+        float height = cut.x - s.at.z * cut.y;
+        if (s.color.r > 2.5) return { float4(0.6, 0.0, 0.0, 0.5), s.at.z };                     // built, and standing on the land
+        if (s.color.r > 1.5) return { float4(0.0, 0.0, 1.0, 0.5), s.at.z - 3.0 / cut.y };       // a way, over what it lies on
+        // The land itself says where the sea is. So there is none where nobody knows the ground.
+        if (s.color.r > 0.5 || height < s.color.g) return { float4(0.0, 0.0, 0.0, 1.0), s.at.z };
+        float3 n = normalize(cross(dfdx(s.where), dfdy(s.where)) + float3(0.0, 0.0, 1e-9));
+        float2 rise = n.xy / (abs(n.z) < 0.02 ? 0.02 : abs(n.z)) * sign(n.z);
+        float steep = length(rise), high = height / -cut.z, by = max(fwidth(high), 1e-5);
+        // The light of a map comes from the upper left.
+        float lit = dot(normalize(float3(-rise * 1.35, 1.0)), float3(-0.53, 0.53, 0.66));
+        float dark = saturate((0.66 - lit) / 0.8) + 0.16 * smoothstep(0.35, 1.4, steep);
+        float line = saturate(1.0 - abs(fract(high + 0.5) - 0.5) / by / 2.6) * smoothstep(0.05, 0.16, steep);
+        return { float4(saturate(dark), line, 0.0, 0.5), s.at.z };
+    }
     if (front) return { float4(light(mix(s.color, float3(0.86, 0.88, 0.91), 0.72)), 1.0), s.cut > 0.5 ? 0.0 : s.at.z };
     float3 n = normalize(cross(dfdx(s.where), dfdy(s.where)) + float3(0.0, 0.0, 1e-9));
     float level = abs(n.z);

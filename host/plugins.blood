@@ -1,0 +1,242 @@
+/// Keeps the folders of plugins where the project says they are.
+///
+///   on             plugins/NAME
+///   switched off   plugins/NAME.off, so that nothing of it is found by anybody, while it stays in the project and in Git
+///   not here       .engine/plugins/NAME-ID, where undo finds it again
+///
+/// `.engine/plugins/NAME.at` holds the id of the copy that is in place. Every step can be cut off by a crash and is made again at the next start,
+/// because only what stands in the project counts.
+namespace host
+
+const STORE: str = ".engine/plugins"
+
+/// A plugin that this host has looked at.
+struct Looked { name: str, stamp: u64, bundle: command.Bundle, brings: plug.Plugin }
+
+/// The real place of a path: that of a plugin which is switched off stands beside its usual one.
+fn Host.place_of(h: Host, path: str) -> str {
+    let name = doc.plugin_of(path)
+    if name.len() == 0 { return "${h.root}/${path}" }
+    "${h.folder_of(name)}${path[doc.PLUGINS.len() + name.len()..path.len()]}"
+}
+
+/// Where the folder of a plugin stands as long as the project says what it says now.
+fn Host.folder_of(h: Host, name: str) -> str {
+    if h.project.tree.plugin(name) is .Some(p) { if !p.on { return "${h.root}/${off_folder(name)}" } }
+    "${h.root}/${on_folder(name)}"
+}
+
+fn on_folder(name: str) -> str { "${doc.PLUGINS}${name}" }
+fn off_folder(name: str) -> str { "${doc.PLUGINS}${name}.off" }
+
+fn is_there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) ?? false }
+
+/// Moves the folders to where the project wants them. After every change that touched a plugin, and once at the start.
+fn Host.fit_plugins(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
+    let names: Vec<str> = h.project.tree.plugins().map { p => p.name.clone() }
+    for e in std.sys.Fs.list(h.full(STORE)) ?? [] {
+        if !e.name.ends_with(".at") { continue }
+        let name = e.name[0..e.name.len() - 3].clone()
+        if !names.contains(name) { names.push(name) }
+    }
+    h.astray = []
+    for name in names { if (try h.fit_plugin(name)) is .Err(e) { h.astray.push(core.Problem { at: "plugin ${name}", reason: "its folder cannot be put in place: ${e.path}: ${e.kind}" }) } }
+}
+
+fn Host.fit_plugin(mut h: Host, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let note = h.full("${STORE}/${name}.at")
+    let at = std.text.trim(text_at(note) ?? "").clone()
+    let on = "${h.root}/${on_folder(name)}"
+    let off = "${h.root}/${off_folder(name)}"
+    let here = if is_there(on) { on.clone() } else if is_there(off) { off.clone() } else { "" }
+    let want = h.project.tree.plugin(name)
+    let id = if want is .Some(w) { w.id.clone() } else { "" }
+    if here.len() > 0 && at.len() > 0 && at != id {
+        // Kept, and not deleted: undo brings it back as it was.
+        std.sys.Fs.make_dir_all(h.full(STORE))?
+        std.sys.Fs.rename(here, h.free_place(name, at))?
+        here = ""
+    }
+    let .Some(w) = want else { remove_quiet(note); return }
+    let there = if w.on { on.clone() } else { off.clone() }
+    if at != w.id { std.sys.Fs.make_dir_all(h.full(STORE))?; put_file(note, "${w.id}\n", 0)? }
+    if here.len() == 0 {
+        let kept = h.full("${STORE}/${name}-${w.id}")
+        if !is_there(kept) { return }
+        make_room(there)?
+        std.sys.Fs.rename(kept, there)?
+        h.catch_up(name)?
+    } else if here != there {
+        if is_there(there) { h.astray.push(core.Problem { at: "plugin ${name}", reason: "is there twice, as ${on_folder(name)} and as ${off_folder(name)}", fix: "Delete the one that is not wanted" }); return }
+        std.sys.Fs.rename(here, there)?
+    }
+}
+
+fn Host.free_place(h: Host, name: str, id: str) -> str needs { std.sys.Fs } {
+    let first = h.full("${STORE}/${name}-${id}")
+    if !is_there(first) { return first }
+    let n: u64 = 2
+    while is_there("${first}-${n}") { n += 1 }
+    "${first}-${n}"
+}
+
+/// A folder that came back holds its scenes and prefabs as they were when it went. What the project says now is right.
+fn Host.catch_up(mut h: Host, name: str) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let paths: Vec<str> = []
+    h.plugin_files(name, mut paths)?
+    for path in paths {
+        if doc.doc_of(path) is .None { continue }
+        let i = h.file(path)
+        if text_at(h.full(path)) is .Some(t) { h.set_base(i, .Some(t)) }
+    }
+    for d in h.project.tree.own_docs("${on_folder(name)}/") { let _ = h.file(doc.file_of(d)) }
+    for i in 0..h.files.len() {
+        if doc.plugin_of(h.files[i].path) != name { continue }
+        let dirty = h.differs(i)
+        h.mark(i, dirty)
+    }
+}
+
+/// The scenes and prefabs of a plugin, by the paths that the project knows them by.
+fn Host.plugin_files(h: Host, name: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let root = h.folder_of(name)
+    let found: Vec<str> = []
+    for dir in ["scenes", "prefabs"] { walk(root, dir, mut found)? }
+    for f in found { out.push("${on_folder(name)}/${f}") }
+}
+
+/// Reads again what plugins bring when their files have changed, and notices when a folder is gone.
+fn Host.look_at_plugins(mut h: Host) needs { std.sys.Fs } {
+    let known = h.project.tree.plugins()
+    if known.len() == 0 && h.looked.len() == 0 { return }
+    h.absent = known.filter({ p => !is_there(h.folder_of(p.name)) }).map { p => p.name.clone() }
+    let now: Vec<Looked> = []
+    for p in known {
+        if h.absent.contains(p.name) { continue }
+        let root = h.folder_of(p.name)
+        let stamp = stamp_all(root, p.id)
+        if h.looked.find_index({ l => l.name == p.name && l.stamp == stamp }) is .Some(i) { now.push(h.looked[i].clone()); continue }
+        let brings = plug.read(root)
+        now.push(Looked { name: p.name.clone(), stamp, bundle: bundle_of(p.name, brings), brings })
+    }
+    h.looked = now
+    h.project.bundles = h.looked.map { l => l.bundle.clone() }
+}
+
+fn bundle_of(name: str, p: plug.Plugin) -> command.Bundle { command.Bundle { name: name.clone(), version: p.version.clone(), components: p.components.clone(), deeds: p.commands.map { d => deed_of(d) } } }
+
+fn deed_of(d: plug.Deed) -> command.Deed {
+    let steps = std.json.Value.parse(d.does) ?? .Null
+    let does: Vec<std.json.Value> = []
+    for i in 0..steps.len() { if steps.at_view(i) is .Some(one) { does.push(one.to_owned()) } }
+    command.Deed { name: d.name.clone(), takes: d.takes.map { t => (t.name.clone(), if t.usual.len() > 0 { std.json.Value.parse(t.usual) ?? .Null } else { std.json.Value.Null }) }, does }
+}
+
+/// Another number when any file of the plugin is another one.
+fn stamp_all(root: str, id: str) -> u64 needs { std.sys.Fs } {
+    let sum = std.hash.fnv1a(id)
+    let all: Vec<str> = []
+    if (try walk(root, ".", mut all)) is .Err(_) { return 0 }
+    for f in all { if (try std.sys.Fs.stat("${root}/${f}")) is .Ok(st) { let line: str = "${f} ${st.len} ${st.modified.ns} ${st.changed.ns}"; sum = std.hash.fnv1a_from(sum, line) } }
+    sum
+}
+
+/// Before a request runs: looks at the folders it wants to add, and copies them into the store. Answers what was copied, to be thrown away
+/// when nothing comes of the request.
+fn Host.bring(mut h: Host, commands: Vec<std.json.Value>) -> Vec<str> needs { std.sys.Fs } fails { core.Refused } {
+    let out: Vec<str> = []
+    for i in 0..commands.len() {
+        let what = text_of_member(commands[i], "do")
+        try {
+            if what == "plugin.add" { h.bring_one(text_of_member(commands[i], "from"), mut out)? }
+            if what == "plugin.on" { h.adopt(text_of_member(commands[i], "plugin"))? }
+        } catch { core.Refused { problems } => { throw_away(out); fail core.Refused { problems: problems.map { q => core.Problem { command: .Some(i), ..q.clone() } } } } }
+    }
+    out
+}
+
+fn text_of_member(v: std.json.Value, name: str) -> str { if v.get_view(name) is .Some(x) { x.as_str() ?? "" } else { "" } }
+
+fn Host.bring_one(mut h: Host, from: str, mut out: Vec<str>) needs { std.sys.Fs } fails { core.Refused } {
+    if from.len() == 0 || h.project.bundles.any({ b => b.from == from }) { return }
+    let source = if from.starts_with("/") { from.clone() } else { h.full(from) }
+    let fresh = h.full("${STORE}/new-${h.looked.len()}-${out.len()}")
+    let _ = try std.sys.Fs.remove_tree(fresh)
+    out.push(fresh.clone())
+    if std.text.lower(source).ends_with(".zip") { plug.unpack(source, fresh)? } else { plug.copy(source, fresh)? }
+    let p = plug.read(fresh)
+    if p.problems.len() > 0 { fail core.Refused { problems: p.problems } }
+    // The same content may be here already, in the store or in place, with something changed in it since.
+    let id = plug.mark(fresh)
+    if h.project.tree.plugin(p.name) is .Some(now) { if now.id == id { id = "${id}-1" } }
+    let place = h.free_place(p.name, id)
+    id = place[h.full("${STORE}/${p.name}-").len()..place.len()].clone()
+    if (try std.sys.Fs.rename(fresh, place)) is .Err(e) { fail core.Refused.one(e.path, "cannot be written: ${e.kind}", "") }
+    out[out.len() - 1] = place.clone()
+    h.project.bundles.push(command.Bundle { from: from.clone(), id, keys: keys_in(place, p)?, ..bundle_of(p.name, p) })
+}
+
+/// A folder that somebody put into `plugins` by hand is taken as it is.
+fn Host.adopt(mut h: Host, name: str) needs { std.sys.Fs } fails { core.Refused } {
+    if !doc.is_plugin_name(name) || h.project.tree.plugin(name) is .Some(_) || h.project.bundles.any({ b => b.name == name }) { return }
+    let root = h.folder_of(name)
+    if !is_there(root) { return }
+    let p = plug.read(root)
+    if p.problems.len() > 0 { fail core.Refused { problems: p.problems } }
+    if p.name != name { fail core.Refused.one(on_folder(name), "holds a plugin called ${p.name}, and its files name each other by that name", "Rename the folder to plugins/${p.name}") }
+    h.project.bundles.push(command.Bundle { id: plug.mark(root), keys: keys_in(root, p)?, ..bundle_of(name, p) })
+}
+
+/// The scenes and prefabs of a plugin as keys. Components that nobody knows yet are fine: they come with its code.
+fn keys_in(root: str, p: plug.Plugin) -> Vec<(str, str)> needs { std.sys.Fs } fails { core.Refused } {
+    let out: Vec<(str, str)> = []
+    let docs = p.scenes.clone()
+    docs.append_move(p.prefabs.clone())
+    for d in docs {
+        let file = doc.file_of(d)
+        let text = text_at("${root}${file[on_folder(p.name).len()..file.len()]}") ?? ""
+        out.append_move(doc.read(d, text, core.Types.engine())?)
+    }
+    out
+}
+
+fn throw_away(folders: Vec<str>) needs { std.sys.Fs } { for f in folders { let _ = try std.sys.Fs.remove_tree(f) } }
+
+/// After a request: copies that did not become part of the project go.
+fn Host.unbring(mut h: Host, folders: Vec<str>) needs { std.sys.Fs } {
+    let wanted = h.project.tree.plugins().map { p => h.full("${STORE}/${p.name}-${p.id}") }
+    throw_away(folders.filter { f => !wanted.contains(f) })
+    h.project.bundles = h.looked.map { l => l.bundle.clone() }
+}
+
+/// Every plugin of the project with what it brings, and the folders in `plugins` that the project does not know.
+fn Host.list_plugins(h: Host) -> str needs { std.sys.Fs } {
+    let out: Vec<plug.Plugin> = []
+    for p in h.project.tree.plugins() {
+        let one = if h.looked.find_index({ l => l.name == p.name }) is .Some(i) { h.looked[i].brings.clone() } else { plug.Plugin {} }
+        one.name = p.name.clone()
+        one.on = p.on
+        if h.absent.contains(p.name) { one.problems = [h.gone(p.name)] }
+        out.push(one)
+    }
+    for e in std.sys.Fs.list("${h.root}/plugins") ?? [] {
+        if !(e.kind is .Dir) || !doc.is_plugin_name(e.name) || h.project.tree.plugin(e.name) is .Some(_) { continue }
+        let one = plug.read("${h.root}/${on_folder(e.name)}")
+        one.name = e.name.clone()
+        one.loose = true
+        out.push(one)
+    }
+    std.json.encode(out)
+}
+
+fn Host.gone(_h: Host, name: str) -> core.Problem {
+    core.Problem { at: "plugin ${name}", reason: "its folder ${on_folder(name)} is not there. Its scenes and prefabs are kept as they were", fix: "Put the folder back, or take the plugin out: engine plugin remove ${name}" }
+}
+
+/// What is wrong with the plugins, for the list of problems about files.
+fn Host.plugin_troubles(h: Host) -> Vec<core.Problem> {
+    let out = h.astray.clone()
+    for name in h.absent { out.push(h.gone(name)) }
+    for l in h.looked { for p in l.brings.problems { out.push(core.Problem { at: "plugins/${l.name}: ${p.at}", reason: p.reason.clone(), fix: p.fix.clone() }) } }
+    out
+}

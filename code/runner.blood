@@ -66,6 +66,8 @@ pub struct Runner {
     pub news: Vec<play.News> = []
     /// Somebody else wrote the code, and nobody on this Mac has agreed to run it. The game can be played without it.
     pub asks: bool = false
+    /// Plugins whose code does not run, because nobody has agreed to it as it is now. Everything else goes on without them.
+    pub waits: Vec<Waiting> = []
     /// The files of the code, with the components in each. Empty: this project has no code.
     pub files: Vec<File> = []
     /// The rays that the code asked for in the latest step: `Free` up to what was met, `Met` for what lies behind it.
@@ -111,6 +113,8 @@ pub struct Runner {
     back: Option<State> = .None
     cards: Vec<keep.Card> = []
     cards_new: bool = false
+    /// The finished program of a game that was made an app, see shipped.blood. There is nothing to build then and nothing to watch.
+    finished: Option<Built> = .None
 }
 
 /// Builds the code of a project and starts it. Without code there is a runner that does nothing. Refused with what is wrong in the code.
@@ -143,10 +147,17 @@ fn Runner.awaited(r: Runner) -> bool { r.seat.len() > 0 && r.seat[0].since > 0 }
 
 /// Builds the code, if there is any and it may run.
 fn Runner.begin(mut r: Runner) needs { std.sys.Host } {
+    if r.finished is .Some(b) { let b = b.clone(); r.invite(b); return }
     // The question was no mistake that is mended now.
     if r.asks { r.asks = false; r.problems = [] }
     r.files = files(r.root)
-    if r.files.len() == 0 { r.leave(); r.fallen = false; r.problems = []; return }
+    let (theirs, waits) = plugin_sources(r.root)
+    r.waits = waits
+    if r.files.len() == 0 || (own_files(r.root).len() == 0 && theirs.len() == 0) {
+        r.leave(); r.fallen = false; r.problems = []
+        if r.waits.len() == 0 { forget_components(r.root) }
+        return
+    }
     match try must_be_agreed(r.root) {
         .Ok(_) => { r.set_to_work() }
         .Err(e) => { r.asks = true; r.leave(); r.fallen = false; r.problems = e.problems.clone() }
@@ -208,7 +219,7 @@ pub fn Runner.look(mut r: Runner) -> bool needs { std.sys.Host } {
         r.invite(built)
         return false
     }
-    if now < r.look_at { return false }
+    if now < r.look_at || r.finished is .Some { return false }
     r.look_at = now + LOOK_NS
     let s = stamp(r.root)
     if s != r.stamp || (r.asks && agreed(r.root)) { r.stamp = s; r.begin() }
@@ -224,6 +235,8 @@ pub fn Runner.renew(mut r: Runner) needs { std.sys.Host } {
 
 fn Runner.set_to_work(mut r: Runner) needs { std.sys.Host } {
     r.began = std.sys.Clock.now()
+    // Somebody may have agreed since, or a file changed that was agreed to.
+    r.waits = plugin_sources(r.root).1
     match try build(r.root) {
         .Ok(b) => r.work.push(move b)
         .Err(e) => { r.wrong(e.problems) }
@@ -250,7 +263,7 @@ fn Runner.seat_guest(mut r: Runner) -> bool needs { std.sys.Host } {
     let .Ok(s) = try r.guest.pop() else { return false }
     let good = if heard is .Some(m) { (try s.presented(m)) is .Ok(_) } else { false }
     if !good { r.wrong([s.fell()]); return false }
-    if (try write_schema(r.root, s.about)) is .Err(e) { r.wrong(e.problems); s.end(); return false }
+    if r.finished is .None { if (try write_schema(r.root, s.about, s.known.origins)) is .Err(e) { r.wrong(e.problems); s.end(); return false } }
     let other = r.seat.len() > 0 || r.fallen
     let mended = r.problems.len() > 0
     r.leave()

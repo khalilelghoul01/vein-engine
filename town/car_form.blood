@@ -1,0 +1,334 @@
+/// The cars of a town: a body with arches, a cabin of glass and paint, lamps, plates and lines between the panels, all worked out from a few measures.
+/// The front looks along negative z, the ground is y = 0. The paint is white, so that whoever shows it can give it any colour.
+namespace town
+
+/// Half its length and width, half the way between the axles, how high the roof is, where the glass begins and ends below and above, how high the
+/// edge below the windows is at the front, in the middle and at the back, and how steep the ends are.
+struct CarPlan { long: f32, wide: f32, axle: f32, roof: f32, low0: f32, low1: f32, top0: f32, top1: f32, belt: f32, nose: f32, tail: f32, posts: u32 }
+
+pub const TYRE: f32 = 0.33
+const TRACK: f32 = 0.755
+const ARCH: f32 = 0.395
+/// How many kinds there are.
+pub const CAR_KINDS: u32 = 4
+
+fn car_plan(kind: u32) -> CarPlan {
+    match kind {
+        // A small one, a saloon, a high one, and a van.
+        0 => CarPlan { long: 2.02, wide: 0.875, axle: 1.27, roof: 1.44, low0: -1.02, low1: 1.74, top0: -0.22, top1: 1.30, belt: 0.9, nose: 0.70, tail: 0.90, posts: 2 }
+        1 => CarPlan { long: 2.32, wide: 0.90, axle: 1.40, roof: 1.43, low0: -0.95, low1: 1.62, top0: -0.12, top1: 0.86, belt: 0.92, nose: 0.70, tail: 0.94, posts: 2 }
+        2 => CarPlan { long: 2.22, wide: 0.93, axle: 1.33, roof: 1.68, low0: -1.12, low1: 2.0, top0: -0.40, top1: 1.72, belt: 1.05, nose: 0.88, tail: 1.03, posts: 3 }
+        _ => CarPlan { long: 2.45, wide: 0.97, axle: 1.52, roof: 2.05, low0: -1.95, low1: 2.33, top0: -1.15, top1: 2.24, belt: 1.12, nose: 0.92, tail: 1.10, posts: 1 }
+    }
+}
+/// Half its length and half the way between its axles.
+pub fn car_half(kind: u32) -> f32 { car_plan(kind).long }
+pub fn car_axle(kind: u32) -> f32 { car_plan(kind).axle }
+pub fn car_track(kind: u32) -> f32 { TRACK * car_plan(kind).wide / 0.875 }
+
+fn over(a: f32, b: f32, x: f32) -> f32 { let t = std.num.clamp((x - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+fn pow_of(x: f32, n: f32) -> f32 { x.signum() * std.f32.pow(x.abs(), n) }
+/// Around something with round corners, seen from above. 0 is its right side, a quarter turn its back.
+fn round_off(a: f32, corner: f32) -> (f32, f32) { let (s, c) = std.f32.sin_cos(a); (pow_of(c, corner), pow_of(s, corner)) }
+
+const FINE: u64 = 1600
+
+/// Angles that give points at even distances along such an outline, the first one again at the end.
+fn even_ring(n: u64, wide: f32, long: f32, corner: f32) -> Vec<f32> {
+    let far: Vec<f32> = [0.0]
+    let last = round_off(0.0, corner)
+    for k in 1..FINE + 1 {
+        let p = round_off(k.to_f32() * std.f32.TAU / FINE.to_f32(), corner)
+        let (x, z) = ((p.0 - last.0) * wide, (p.1 - last.1) * long)
+        far.push(far[k - 1] + std.f32.sqrt(x * x + z * z))
+        last = p
+    }
+    let out: Vec<f32> = []
+    let k: u64 = 0
+    for i in 0..n {
+        let want = far[FINE] * i.to_f32() / n.to_f32()
+        while far[k + 1] < want { k += 1 }
+        out.push((k.to_f32() + (want - far[k]) / std.num.max(far[k + 1] - far[k], 1.0e-6)) * std.f32.TAU / FINE.to_f32())
+    }
+    out.push(std.f32.TAU)
+    out
+}
+
+fn CarPlan.shoulder(c: CarPlan, z: f32) -> f32 {
+    let u = z / c.long
+    c.nose + (c.belt + 0.01 - c.nose) * over(-1.0, c.low0 / c.long + 0.06, u) + (c.tail - c.belt) * over(0.3, 0.8, u) - 0.05 * over(0.78, 0.96, u)
+}
+
+/// A place on the lower body: `q` goes from the sill, 0, up to the edge below the windows, 1.
+fn CarPlan.body(c: CarPlan, a: f32, q: f32) -> math.Vec3 {
+    let (x, z) = round_off(a, 0.36)
+    let (r, e) = (over(0.72, 1.0, q), over(0.55, 1.0, q))
+    let side = 1.0 - 0.07 * (1.0 - q) * (1.0 - q) * (1.0 - q) - 0.055 * r * r
+    let end = 1.0 - 0.05 * (1.0 - q) * (1.0 - q) - 0.075 * std.f32.pow(e, 1.5)
+    let slim = 1.0 - 0.07 * over(0.35, 1.0, z.abs()) - 0.03 * over(0.5, 1.0, -z)
+    let t = (q - 0.70) / 0.06
+    let crease = 0.011 * std.f32.exp(-t * t) * over(0.2, 0.6, x.abs())
+    let pz = z * c.long * end
+    let low = 0.20 + 0.05 * over(0.75, 1.0, z.abs())
+    v(x * c.wide * side * slim + x.signum() * crease, low + q * (c.shoulder(pz) - low), pz)
+}
+
+fn CarPlan.cabin(c: CarPlan, a: f32, q: f32) -> math.Vec3 {
+    let (x, z) = round_off(a, 0.42)
+    let wide = c.wide * (0.885 - 0.19 * q - 0.022 * q * q)
+    let z0 = c.low0 + (c.top0 - c.low0) * q - 0.10 * q * (1.0 - q)
+    let z1 = c.low1 + (c.top1 - c.low1) * q + 0.10 * q * (1.0 - q)
+    v(x * wide, c.belt + (c.roof - 0.045 - c.belt) * std.f32.pow(std.f32.sin(q * std.f32.PI * 0.5), 0.92), (z0 + z1) * 0.5 + z * (z1 - z0) * 0.5)
+}
+
+/// Points in rows as a smooth skin. `pick` says for each square which material it has, `NONE` for a hole. `middle`: outwards is away from there.
+struct Skin { rows: Vec<Vec<math.Vec3>>, normals: Vec<Vec<math.Vec3>> }
+
+fn skin_of(rows: Vec<Vec<math.Vec3>>, closed: bool, middle: math.Vec3) -> Skin {
+    let normals: Vec<Vec<math.Vec3>> = []
+    for i in 0..rows.len() {
+        let n = rows[i].len()
+        let line: Vec<math.Vec3> = []
+        for j in 0..n {
+            let (a, b) = (rows[if i > 0 { i - 1 } else { 0 }][j], rows[std.num.min(i + 1, rows.len() - 1)][j])
+            let around = n - 1
+            let (c, d) = if closed { (rows[i][(j + around - 1) % around], rows[i][(j + 1) % around]) } else { (rows[i][if j > 0 { j - 1 } else { 0 }], rows[i][std.num.min(j + 1, n - 1)]) }
+            let q = d.sub(c).cross(b.sub(a)).normalize_or_zero()
+            line.push(if q.dot(rows[i][j].sub(middle)) < 0.0 { q.neg() } else { q })
+        }
+        normals.push(line)
+    }
+    Skin { rows: rows.clone(), normals }
+}
+
+fn Mold.quad(mut m: Mold, of: u32, s: Skin, i: u64, j: u64, sunk: f32) {
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    let (p, q, r) = (s.rows[i][j], s.rows[i][j + 1], s.rows[i + 1][j + 1])
+    for (a, b) in [(i, j), (i, j + 1), (i + 1, j + 1), (i + 1, j)] {
+        let (x, n) = (s.rows[a][b].sub(s.normals[a][b].scale(sunk)), s.normals[a][b])
+        let t = (if n.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }).cross(n).normalize_or_zero()
+        m.vertices.append_copy([x.x, x.y, x.z, n.x, n.y, n.z, 0.0, 0.0, t.x, t.y, t.z, 1.0])
+    }
+    // The side that is seen is the one its normals look to.
+    let out = q.sub(p).cross(r.sub(p)).dot(s.normals[i][j].add(s.normals[i + 1][j + 1])) >= 0.0
+    m.lists[of.to_u64()].append_copy(if out { [first, first + 1, first + 2, first, first + 2, first + 3] } else { [first, first + 2, first + 1, first, first + 3, first + 2] })
+}
+
+/// Where the front, `end` -1, or the back, 1, of the body is at this place, seen from there.
+fn CarPlan.end_at(c: CarPlan, x: f32, y: f32, end: f32) -> f32 {
+    let z = end * c.long * 0.95
+    for _ in 0..8u32 {
+        let low = 0.20 + 0.05 * over(0.75, 1.0, z.abs() / c.long)
+        let q = std.num.clamp((y - low) / (c.shoulder(z) - low), 0.0, 1.0)
+        let (a, b): (f32, f32) = (0.0, end * std.f32.PI)
+        for _ in 0..24u32 { let mid = (a + b) * 0.5; if c.body(mid, q).x > x { a = mid } else { b = mid } }
+        z = c.body((a + b) * 0.5, q).z
+    }
+    z
+}
+
+/// The axle whose arch a place is in, 0 outside of both.
+fn CarPlan.gap(c: CarPlan, p: math.Vec3) -> f32 {
+    if p.x.abs() < 0.62 { return 0.0 }
+    for z in [c.axle, -c.axle] { if (p.z - z) * (p.z - z) + (p.y - TYRE) * (p.y - TYRE) < ARCH * ARCH { return z } }
+    0.0
+}
+fn arch_at(a: f32, z: f32, x: f32) -> math.Vec3 { v(x, TYRE + std.f32.sin(a) * ARCH, z + std.f32.cos(a) * ARCH) }
+
+/// How far out the right side is at this place.
+fn side_at(rows: Vec<Vec<math.Vec3>>, y: f32, z: f32) -> f32 {
+    let best: (f32, f32) = (1.0e9, 0.8)
+    for row in rows { for p in row { if p.x > 0.4 { let far = (p.z - z) * (p.z - z) + (p.y - y) * (p.y - y); if far < best.0 { best = (far, p.x) } } } }
+    best.1
+}
+
+/// Something with round corners that lies on the front or the back: a lamp, a grille, a plate.
+fn Mold.patch(mut m: Mold, of: u32, c: CarPlan, x0: f32, x1: f32, y0: f32, y1: f32, end: f32, out: f32, nx: u32, ny: u32, r: f32) {
+    let (cx, cy, hx, hy) = ((x0 + x1) * 0.5, (y0 + y1) * 0.5, (x1 - x0) * 0.5, (y1 - y0) * 0.5)
+    let rows: Vec<Vec<math.Vec3>> = []
+    for i in 0..ny + 1 {
+        let w = -1.0 + 2.0 * i.to_f32() / ny.to_f32()
+        let row: Vec<math.Vec3> = []
+        for j in 0..nx + 1 {
+            let u = -1.0 + 2.0 * j.to_f32() / nx.to_f32()
+            let (x, y) = (cx + hx * u * std.f32.sqrt(1.0 - r * w * w * 0.5), cy + hy * w * std.f32.sqrt(1.0 - r * u * u * 0.5))
+            let far = std.num.max(u.abs(), w.abs())
+            row.push(v(x, y, c.end_at(x, y, end) + end * (out * 0.55 + out * 0.45 * (1.0 - std.f32.pow(far, 6.0)))))
+        }
+        rows.push(row)
+    }
+    let s = skin_of(rows, false, v(cx, cy, 0.0))
+    for i in 0..ny.to_u64() { for j in 0..nx.to_u64() { m.quad(of, s, i, j, 0.0) } }
+}
+
+/// The body without wheels, or with them when `whole`, for further away.
+pub fn car_model(kind: u32, whole: bool) -> asset.Model {
+    let c = car_plan(kind)
+    let m = Mold {}
+    let paint = m.plain("Paint", 0xffffff, 0.24, 0.0)
+    let glass = m.plain("Glass", 0x101519, 0.04, 0.0)
+    let black = m.plain("Plastic", 0x17181a, 0.62, 0.0)
+    let dark = m.plain("Dark", 0x050506, 0.95, 0.0)
+    let chrome = m.plain("Chrome", 0xc9ccd0, 0.16, 1.0)
+    let lamp = m.plain("Lamp", 0xb9c2ca, 0.08, 0.5)
+    let red = m.plain("Tail lamp", 0x7a0a0a, 0.1, 0.0)
+    let plate = m.plain("Plate", 0xe8e8e2, 0.4, 0.0)
+    let (around, high): (u64, u64) = (112, 14)
+    let ring = even_ring(around, c.wide, c.long, 0.36)
+    let rows: Vec<Vec<math.Vec3>> = Vec.from_fn(high + 1, { i => Vec.from_fn(around + 1, { j => c.body(ring[j], i.to_f32() / high.to_f32()) }) })
+    let skin = skin_of(rows, true, v(0.0, 0.5, 0.0))
+    // A corner that would lie in an arch goes to its edge.
+    for i in 0..high + 1 { for j in 0..around + 1 {
+        let p = rows[i][j]
+        let z = c.gap(p)
+        if z == 0.0 { continue }
+        let (dz, dy) = (p.z - z, p.y - TYRE)
+        let k = ARCH / std.num.max(std.f32.sqrt(dz * dz + dy * dy), 1.0e-4)
+        skin.rows[i][j] = v(p.x, TYRE + dy * k, z + dz * k)
+    } }
+    for i in 0..high { for j in 0..around {
+        if c.gap(rows[i][j]) != 0.0 && c.gap(rows[i][j + 1]) != 0.0 && c.gap(rows[i + 1][j]) != 0.0 && c.gap(rows[i + 1][j + 1]) != 0.0 { continue }
+        m.quad(if i.to_f32() / high.to_f32() < 0.17 { black } else { paint }, skin, i, j, 0.0)
+    } }
+    // Bonnet and boot: rows across, from edge to edge.
+    let lid: Vec<Vec<math.Vec3>> = []
+    for j in 0..around / 2 + 1 {
+        // From the front along both sides to the back.
+        let (l, r) = (rows[high][(around * 3 / 4 + around - j) % around], rows[high][(around * 3 / 4 + j) % around])
+        let line: Vec<math.Vec3> = []
+        for k in 0..13u32 {
+            let u = k.to_f32() / 12.0
+            let w = (u * 2.0 - 1.0).abs()
+            let p = l.lerp(r, u)
+            let ends = 1.0 - over(0.6, 0.93, (p.z / c.long).abs())
+            let t = (p.x.abs() - 0.5) / 0.07
+            line.push(v(p.x, p.y + (0.045 * (1.0 - std.f32.pow(w, 2.4)) + 0.012 * std.f32.exp(-t * t) * over(0.4, 0.6, -p.z / c.long) * (1.0 - w * w * w * w)) * ends, p.z))
+        }
+        lid.push(line)
+    }
+    let top = skin_of(lid, false, v(0.0, -4.0, 0.0))
+    for i in 0..lid.len() - 1 { for j in 0..12u64 { m.quad(paint, top, i, j, 0.0) } }
+    // The cabin.
+    let (count, up): (u64, u64) = (96, 12)
+    let turn = even_ring(count, 1.0, 1.6, 0.42)
+    let walls: Vec<Vec<math.Vec3>> = Vec.from_fn(up + 1, { i => Vec.from_fn(count + 1, { j => c.cabin(turn[j], i.to_f32() / up.to_f32()) }) })
+    let cabin = skin_of(walls, true, v(0.0, 1.0, (c.low0 + c.low1) * 0.5))
+    for i in 0..up { for j in 0..count {
+        let (x, z) = round_off((turn[j] + turn[j + 1]) * 0.5, 0.42)
+        let q = (i.to_f32() + 0.5) / up.to_f32()
+        let of = if q > 0.86 { paint } else if x.abs() > 0.93 {
+            if c.posts == 1 { if z < -0.42 { glass } else { paint } }
+            else if z > -0.05 && z < 0.03 { black } else if z > -0.88 && z < 0.70 { glass } else if c.posts == 3 && z > 0.74 && z < 0.9 { glass } else { paint }
+        } else if x.abs() < 0.9 && z < 0.0 { glass } else if x.abs() < 0.84 && z > 0.0 { if q > 0.14 && c.posts > 1 { glass } else { paint } } else { paint }
+        m.quad(of, cabin, i, j, if of == glass { 0.006 } else { 0.0 })
+        m.quad(dark, cabin, i, j, 0.02)
+    } }
+    let last: view Vec<math.Vec3> = walls[up]
+    let mid = v(0.0, last[0].y, (c.top0 + c.top1) * 0.5)
+    let lids: Vec<Vec<math.Vec3>> = Vec.from_fn(6, { i => Vec.from_fn(count + 1, { j => let k = 1.0 - i.to_f32() / 5.0; let p = last[j]; v(p.x * k, p.y + 0.045 * (1.0 - std.f32.pow(k, 2.2)), mid.z + (p.z - mid.z) * k) }) })
+    let roof = skin_of(lids, true, v(0.0, -6.0, mid.z))
+    for j in 0..roof.normals[5].len() { roof.normals[5][j] = math.Vec3.Y }
+    for i in 0..5u64 { for j in 0..count { m.quad(paint, roof, i, j, 0.0) } }
+    // Lines between the panels, handles, mirrors, edges of the arches and the wells behind the wheels.
+    for s in [-1.0f32, 1.0] {
+        let doors: Vec<f32> = if c.posts == 1 { [c.low0 + 0.55, c.low0 + 1.65] } else { [c.low0 + 0.30, (c.low0 + c.low1) * 0.5 - 0.06, c.low1 - 0.75] }
+        for z in doors {
+            let before = v(s * (side_at(rows, 0.30, z) + 0.001), 0.30, z)
+            for k in 1..9u32 { let y = 0.30 + (c.belt - 0.33) * k.to_f32() / 8.0; let p = v(s * (side_at(rows, y, z) + 0.001), y, z); m.bar(dark, before, p, 0.0038, 0.0038, 5, false); before = p }
+        }
+        for z in [c.low0 + 1.15, c.low1 - 0.95] { let y = c.belt - 0.115; let x = side_at(rows, y, z); m.box(black, v(std.num.min(s * x, s * (x + 0.03)), y - 0.012, z - 0.075), v(std.num.max(s * x, s * (x + 0.03)), y + 0.012, z + 0.075), ALL, 0.5) }
+        let (mx, my, mz) = (s * (c.wide + 0.045), c.belt + 0.05, c.low0 + 0.34)
+        m.bar(paint, v(mx - 0.085, my, mz), v(mx + 0.085, my, mz), 0.06, 0.05, 12, true)
+        m.bar(paint, v(mx + 0.085, my, mz), v(mx - 0.085, my, mz), 0.05, 0.06, 12, true)
+        m.bar(black, v(s * (c.wide - 0.12), my - 0.03, mz), v(mx, my - 0.03, mz), 0.018, 0.018, 6, false)
+        for z in [-c.axle, c.axle] {
+            for k in 0..18u32 {
+                let (a, b) = (std.f32.PI * (-0.08 + 1.16 * k.to_f32() / 18.0), std.f32.PI * (-0.08 + 1.16 * (k + 1).to_f32() / 18.0))
+                let (p, q) = (arch_at(a, z, 0.0), arch_at(b, z, 0.0))
+                m.bar(black, v(s * (side_at(rows, p.y, p.z) - 0.004), p.y, p.z), v(s * (side_at(rows, q.y, q.z) - 0.004), q.y, q.z), 0.018, 0.018, 6, false)
+                let (e, f) = (s * 0.46, s * (c.wide - 0.05))
+                let (p0, p1, p2, p3) = (arch_at(a, z, e), arch_at(b, z, e), arch_at(b, z, f), arch_at(a, z, f))
+                if s > 0.0 { m.face(dark, p0, p3, p2, p1, 0.0) } else { m.face(dark, p3, p0, p1, p2, 0.0) }
+                let hub = v(e, TYRE, z)
+                if s > 0.0 { m.face(dark, hub, p1, p0, hub, 0.0) } else { m.face(dark, hub, p0, p1, hub, 0.0) }
+            }
+        }
+    }
+    m.box(dark, v(-0.5, 0.17, -c.long + 0.25), v(0.5, 0.23, c.long - 0.25), ALL, 0.0)
+    m.box(dark, v(-c.wide + 0.1, 0.17, -c.axle + 0.42), v(c.wide - 0.1, 0.23, c.axle - 0.42), ALL, 0.0)
+    // The face.
+    let (y, w) = (c.nose - 0.13, c.wide / 0.875)
+    for s in [-1.0f32, 1.0] {
+        let (a, b) = if s < 0.0 { (-0.74 * w, -0.42 * w) } else { (0.42 * w, 0.74 * w) }
+        m.patch(black, c, a - 0.02, b + 0.02, y - 0.015, y + 0.115, -1.0, 0.010, 10, 4, 0.35)
+        m.patch(lamp, c, a, b, y, y + 0.1, -1.0, 0.026, 10, 4, 0.35)
+        let (p, q) = if s < 0.0 { (-0.715 * w, -0.5 * w) } else { (0.5 * w, 0.715 * w) }
+        m.patch(black, c, p - 0.015, q + 0.015, c.tail - 0.275, c.tail - 0.075, 1.0, 0.012, 8, 6, 0.35)
+        m.patch(red, c, p, q, c.tail - 0.26, c.tail - 0.09, 1.0, 0.026, 8, 6, 0.35)
+    }
+    m.patch(black, c, -0.36 * w, 0.36 * w, y - 0.005, y + 0.09, -1.0, 0.012, 14, 4, 0.35)
+    for k in 0..3u32 { let q = y + 0.012 + k.to_f32() * 0.028; let z = c.end_at(0.0, q, -1.0) - 0.014; m.box(chrome, v(-0.33 * w, q, z - 0.006), v(0.33 * w, q + 0.007, z + 0.03), ALL, 0.0) }
+    m.patch(black, c, -0.52 * w, 0.52 * w, 0.30, 0.42, -1.0, 0.012, 14, 4, 0.35)
+    m.patch(plate, c, -0.24, 0.24, 0.45, 0.55, -1.0, 0.02, 4, 2, 0.05)
+    m.patch(plate, c, -0.24, 0.24, 0.45, 0.55, 1.0, 0.02, 4, 2, 0.05)
+    m.patch(black, c, -0.55 * w, 0.55 * w, 0.28, 0.37, 1.0, 0.012, 14, 4, 0.35)
+    if whole { for x in [-TRACK, TRACK] { for z in [-c.axle, c.axle] { m.wheel(v(x * c.wide / 0.875, TYRE, z), 14) } } }
+    m.model()
+}
+
+/// A band between two circles around x, seen from outside.
+fn Mold.ring(mut m: Mold, at: math.Vec3, n: u32, of: u32, x0: f32, r0: f32, x1: f32, r1: f32) {
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    let (nx, nr) = (-(r1 - r0), x1 - x0)
+    let l = std.num.max(std.f32.sqrt(nx * nx + nr * nr), 1.0e-5)
+    for i in 0..n + 1 {
+        let (s, c) = std.f32.sin_cos((i % n).to_f32() * std.f32.TAU / n.to_f32())
+        for (x, r) in [(x0, r0), (x1, r1)] { m.vertices.append_copy([at.x + x, at.y + s * r, at.z + c * r, nx / l, s * nr / l, c * nr / l, 0.0, 0.0, 0.0, c, -s, 1.0]) }
+    }
+    for i in 0..n { let a = first + i * 2; m.lists[of.to_u64()].append_copy([a, a + 1, a + 3, a, a + 3, a + 2]) }
+}
+
+/// Turns around x. Both sides look the same, so one wheel fits left and right.
+fn Mold.wheel(mut m: Mold, at: math.Vec3, n: u32) {
+    let rubber = m.plain("Rubber", 0x141416, 0.88, 0.0)
+    let alloy = m.plain("Alloy", 0xb9bdc2, 0.3, 0.9)
+    let dark = m.plain("Brake", 0x0a0a0b, 0.8, 0.0)
+    let w: f32 = 0.098
+    m.ring(at, n, rubber, -w, 0.24, -w * 0.96, 0.305)
+    m.ring(at, n, rubber, -w * 0.96, 0.305, -w * 0.7, TYRE)
+    m.ring(at, n, rubber, -w * 0.7, TYRE, w * 0.7, TYRE)
+    m.ring(at, n, rubber, w * 0.7, TYRE, w * 0.96, 0.305)
+    m.ring(at, n, rubber, w * 0.96, 0.305, w, 0.24)
+    m.ring(at, n, alloy, -w * 0.9, 0.2, -w, 0.24)
+    m.ring(at, n, alloy, w, 0.24, w * 0.9, 0.2)
+    m.ring(at, n, dark, -0.03, 0.0, -0.03, 0.21)
+    m.ring(at, n, dark, 0.03, 0.21, 0.03, 0.0)
+    m.ring(at, n, alloy, -w * 0.82, 0.0, -w * 0.8, 0.05)
+    m.ring(at, n, alloy, -w * 0.8, 0.05, -0.03, 0.06)
+    m.ring(at, n, alloy, w * 0.8, 0.05, w * 0.82, 0.0)
+    m.ring(at, n, alloy, 0.03, 0.06, w * 0.8, 0.05)
+    for k in 0..5u32 { for q in [-1.0f32, 1.0] { for lean in [-0.16f32, 0.16] {
+        let (s, c) = std.f32.sin_cos(k.to_f32() * std.f32.TAU / 5.0 + lean)
+        let x = at.x + q * w * 0.72
+        m.bar(alloy, v(x, at.y + s * 0.03, at.z + c * 0.03), v(x + q * 0.012, at.y + s * 0.212, at.z + c * 0.212), 0.019, 0.013, 6, false)
+    } } }
+}
+
+pub fn wheel_model() -> asset.Model { let m = Mold {}; m.wheel(math.Vec3.ZERO, 36); m.model() }
+
+/// Only what shines: its lamps at night, `front` and back, or the back ones alone when it brakes.
+pub fn car_lights(kind: u32, brakes: bool) -> asset.Model {
+    let c = car_plan(kind)
+    let m = Mold {}
+    let white = m.plain("Light", 0xffffff, 0.3, 0.0)
+    let red = m.plain("Light", 0xff2010, 0.3, 0.0)
+    m.materials[0].glow = [14.0, 12.5, 10.0]
+    m.materials[1].glow = if brakes { [9.0, 0.5, 0.25] } else { [2.2, 0.12, 0.06] }
+    let (y, w) = (c.nose - 0.13, c.wide / 0.875)
+    for s in [-1.0f32, 1.0] {
+        if !brakes { for x in [0.51 * w, 0.63 * w] { m.patch(white, c, s * x - 0.036, s * x + 0.036, y + 0.014, y + 0.086, -1.0, 0.034, 6, 6, 1.0) } }
+        let (p, q) = if s < 0.0 { (-0.705 * w, -0.51 * w) } else { (0.51 * w, 0.705 * w) }
+        m.patch(red, c, p, q, c.tail - (if brakes { 0.18 } else { 0.25 }), c.tail - 0.1, 1.0, 0.032, 6, 4, 0.35)
+    }
+    m.model()
+}

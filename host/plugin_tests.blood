@@ -1,0 +1,127 @@
+/// A plugin added, switched off and on, taken out, with undo in between: its folder is always where the project says, and nothing is lost.
+namespace host
+
+const TRADER: str = "{\n  \"format\": 1,\n  \"entities\": {\n    \"body\": {\n      \"name\": \"Trader\",\n      \"components\": {\"Mesh\": {\"model\": \"plugins/dialogue/assets/trader.glb\"}, \"Talker\": {\"lines\": 3}, \"Transform\": {}}\n    }\n  }\n}\n"
+
+/// A command with a gap inside of a text, and one that is a number.
+const LAMP: str = r#"{"name":"lamp","takes":{"called":{"about":"Its name"},"high":{"usual":2}},"does":[{"do":"entity.create","scene":"scenes/a","name":"Lamp ${called}","components":{"Transform":{"position":[0,"${high}",0]}}}]}"#
+
+fn make_plugin(at: str, name: str, component: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put(at, "plugin.json", "{\"name\": \"${name}\", \"version\": \"1.0\", \"about\": \"Talks.\", \"author\": \"Ann\", \"commands\": [${LAMP}]}")?
+    put(at, "src/talk.blood", "namespace ${name}\n\n@derive(game.Component)\nstruct ${component} { lines: i32 = 1 }\n")?
+    put(at, "prefabs/trader.prefab.json", std.text.replace(TRADER, "dialogue", name))?
+    put(at, "assets/hello.wav", "sound")?
+    put(at, ".DS_Store", "x")?
+}
+
+/// The answer, or why not.
+fn ask_for(mut h: Host, text: str) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let list = std.json.Value.parse("[${text}]") ?? .Null
+    let commands: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { commands.push(v.to_owned()) } }
+    let base = h.project.revision()
+    let said = match try h.run(commands, command.Who { name: "ann", kind: "human" }, "", base, false) { .Ok(_) => "", .Err(e) => std.text.replace(e.text(), "command 0: ", "") }
+    settled(mut h)
+    said
+}
+
+fn back(mut h: Host) -> str needs { std.sys.Fs, std.sys.Clock } {
+    let who = command.Who { name: "ann", kind: "human" }
+    let n = h.project.last_own(who) ?? 0
+    let c = try { h.project.plan_undo(n, who)? } catch { core.Refused { problems } => return (core.Refused { problems }).text() }
+    let said = match try h.conclude(move c, false) { .Ok(_) => "", .Err(e) => std.text.replace(e.text(), "command 0: ", "") }
+    settled(mut h)
+    said
+}
+
+fn settled(mut h: Host) needs { std.sys.Fs, std.sys.Clock } { for _ in 0..5 { h.look(); h.flush() } }
+
+/// Which of the folders are there: `on`, `off`, and how many in the store.
+fn where_it_is(root: str) -> str needs { std.sys.Fs } {
+    let kept = (std.sys.Fs.list("${root}/${STORE}") ?? []).filter({ e => e.kind is .Dir }).len()
+    "${if is_there("${root}/plugins/dialogue/plugin.json") { "on " } else { "" }}${if is_there("${root}/plugins/dialogue.off/plugin.json") { "off " } else { "" }}${kept}"
+}
+
+fn story(root: str, away: str, mut out: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let source = "${away}/dialogue"
+    make_plugin(source, "dialogue", "Talker")?
+    make_plugin("${away}/chatter", "chatter", "Talker")?
+    std.sys.Fs.make_dir_all("${root}/.engine")?
+    put(root, "project.json", "{\"format\": 1, \"name\": \"T\"}")?
+    put(root, FILE, scene(1, 1))?
+    let h = open(root)
+    out.push("add ${ask_for(mut h, "{\"do\":\"plugin.add\",\"from\":\"${source}\"}")}${where_it_is(root)}")
+    out.push("hidden ${is_there("${root}/plugins/dialogue/.DS_Store")}, sheet ${std.text.contains(text_at("${root}/project.json") ?? "", "\"dialogue\"")}, revisions ${h.project.revision()}")
+    out.push("copy ${ask_for(mut h, "{\"do\":\"entity.create\",\"scene\":\"scenes/a\",\"name\":\"Guard\",\"prefab\":\"plugins/dialogue/prefabs/trader\"}")}")
+    let _ = ask_for(mut h, "{\"do\":\"entity.rename\",\"entity\":\"Trader\",\"name\":\"Merchant\"}")
+    out.push("half a command: ${ask_for(mut h, r#"{"do":"plugin.run","plugin":"dialogue","command":"lamp"}"#)}")
+    out.push("run ${ask_for(mut h, r#"{"do":"plugin.run","plugin":"dialogue","command":"lamp","with":{"called":"A","high":3}}"#)}${std.text.contains(h.project.tree.write_doc("scenes/a"), "\"Lamp A\"")} ${std.text.contains(h.project.tree.write_doc("scenes/a"), "[0, 3, 0]")}, ${back(mut h)}${std.text.contains(h.project.tree.write_doc("scenes/a"), "Lamp A")}")
+    out.push("same name: ${ask_for(mut h, "{\"do\":\"plugin.add\",\"from\":\"${away}/chatter\"}")} ${where_it_is(root)}")
+    out.push("off ${ask_for(mut h, "{\"do\":\"plugin.off\",\"plugin\":\"dialogue\"}")}${where_it_is(root)}")
+    out.push("troubles ${h.plugin_troubles().len()}, version ${if h.looked.find_index({ l => l.name == "dialogue" }) is .Some(i) { h.looked[i].bundle.version.clone() } else { "" }}")
+    out.push("in the list: ${std.text.join(h.project.problems().filter({ p => std.text.contains(p.at, "plugin") }).map { p => p.reason.clone() }, " | ")}")
+    out.push("another copy: ${ask_for(mut h, "{\"do\":\"entity.create\",\"scene\":\"scenes/a\",\"prefab\":\"plugins/dialogue/prefabs/trader\"}")}")
+    // Changed while it is off, and opened again.
+    let _ = ask_for(mut h, "{\"do\":\"entity.rename\",\"entity\":\"Merchant\",\"name\":\"Smith\"}")
+    out.push("written ${std.text.contains(text_at("${root}/plugins/dialogue.off/prefabs/trader.prefab.json") ?? "", "Smith")}")
+    leave(move h)
+    let h = open(root)
+    settled(mut h)
+    out.push("again r${h.project.revision()} ${where_it_is(root)}")
+    out.push("on ${ask_for(mut h, "{\"do\":\"plugin.on\",\"plugin\":\"dialogue\"}")}${where_it_is(root)}")
+    out.push("remove: ${ask_for(mut h, "{\"do\":\"plugin.remove\",\"plugin\":\"dialogue\"}")}")
+    let _ = ask_for(mut h, "{\"do\":\"entity.delete\",\"entity\":\"Guard\"}")
+    out.push("remove ${ask_for(mut h, "{\"do\":\"plugin.remove\",\"plugin\":\"dialogue\"}")}${where_it_is(root)} ${h.project.tree.docs_in("prefabs/").len()}")
+    let gone = h.project.revision()
+    // The power went before the folder was moved.
+    std.sys.Fs.make_dir_all("${root}/plugins")?
+    for e in std.sys.Fs.list("${root}/${STORE}")? { if e.kind is .Dir { std.sys.Fs.rename("${root}/${STORE}/${e.name}", "${root}/plugins/dialogue")?; put(root, "${STORE}/dialogue.at", e.name["dialogue-".len()..e.name.len()].clone())? } }
+    leave(move h)
+    let h = open(root)
+    settled(mut h)
+    out.push("after a crash ${where_it_is(root)} ${h.project.revision() - gone}")
+    out.push("undo ${back(mut h)}${where_it_is(root)} ${text_at("${root}/plugins/dialogue/assets/hello.wav") ?? "-"} ${std.text.contains(text_at("${root}/plugins/dialogue/prefabs/trader.prefab.json") ?? "", "Smith")} r${h.project.revision() - gone}")
+    // Somebody deletes the folder by hand: nothing is taken for deleted.
+    std.sys.Fs.rename("${root}/plugins/dialogue", "${away}/taken")?
+    settled(mut h)
+    out.push("gone by hand ${h.project.tree.docs_in("prefabs/").len()} ${h.file_problems().len()} r${h.project.revision() - gone}")
+    std.sys.Fs.rename("${away}/taken", "${root}/plugins/dialogue")?
+    settled(mut h)
+    out.push("and back ${h.file_problems().len()} r${h.project.revision() - gone}")
+    // Nothing that leads out of its folder comes in, and nothing of it stays.
+    std.sys.Fs.symlink("/etc/hosts", "${source}/assets/hosts.wav")?
+    out.push("a link: ${ask_for(mut h, "{\"do\":\"plugin.add\",\"from\":\"${source}\",\"replace\":true}")}")
+    std.sys.Fs.remove("${source}/assets/hosts.wav")?
+    put(source, "prefabs/trader.prefab.json", std.text.replace(TRADER, "plugins/dialogue/assets", "plugins/dialogue/../../../secret"))?
+    out.push("a way out: ${ask_for(mut h, "{\"do\":\"plugin.add\",\"from\":\"${source}\",\"replace\":true}")} ${where_it_is(root)}")
+    leave(move h)
+}
+
+test "a plugin comes, goes and comes back, and nothing is lost" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("host")?
+        let path = dir.path().clone()
+        let got: Vec<str> = []
+        let done = try { let at = std.sys.Fs.resolve(path)?; std.sys.Fs.make_dir_all("${at}/game")?; story("${at}/game", "${at}/away", mut got)? }
+        if done is .Err(e) { got.push("${e.kind} ${e.path}") }
+        std.test.TempDir.close_quiet(move dir)
+        let want: Vec<str> = [
+            "add on 0", "hidden false, sheet true, revisions 2", "copy "
+            "half a command: with.called: is missing", "run true true, false"
+            "same name: Talker: the plugins chatter and dialogue both bring a component of this name. Switch one of them off, such as: engine plugin off dialogue. Or rename it in the code of one of them on 0"
+            "off off 0"
+            "troubles 0, version 1.0", "in the list: is switched off. What was made with it stays as it is and does nothing: Guard"
+            "another copy: plugins/dialogue/prefabs/trader: comes from the plugin dialogue, which is switched off. Switch it on first: engine plugin on dialogue"
+            "written true", "again r8 off 0", "on on 0"
+            "remove: dialogue: cannot be taken out while Guard"
+            "remove 1 0", "after a crash 1 0", "undo on 0 sound true r1", "gone by hand 1 1 r1", "and back 0 r1"
+            "a link: assets/hosts.wav: is a link", "a way out: prefabs/trader.prefab.json: names `plugins/dialogue/../../../secret/trader.glb`, which is outside of the plugin"
+        ]
+        for i in 0..std.num.max(want.len(), got.len()) {
+            let (a, b) = (if i < got.len() { got[i].clone() } else { "" }, if i < want.len() { want[i].clone() } else { "" })
+            if !(a.starts_with(b) && b.len() > 0) { let _ = dbg((b.clone(), a.clone())) }
+            assert a.starts_with(b) && b.len() > 0
+        }
+        assert got[got.len() - 1].ends_with(" on 0")
+    }
+}

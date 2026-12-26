@@ -1,0 +1,80 @@
+/// `engine plugin`: what was made elsewhere, brought into this project.
+namespace terminal
+
+const HELP_PLUGIN: str = """
+    engine plugin                       the plugins of this project, and what they bring
+    engine plugin add FOLDER            copies a plugin into the project and switches it on. FOLDER has a plugin.json in it, or is a .zip file
+    engine plugin add FOLDER replace=true   the same for a new version of one that is here
+    engine plugin off NAME              switches it off. What was made with it stays and does nothing
+    engine plugin on NAME               switches it on again, and everything works as before
+    engine plugin remove NAME           takes it out, with its prefabs and scenes
+    engine plugin run NAME COMMAND WHAT=VALUE   does one of the things that the plugin offers. The list shows them
+    engine plugin agree NAME            lets its code run on this Mac. Needed again when the code changes
+
+    A plugin is a folder that is laid out like a project: prefabs, scenes, shaders, materials, effects, assets, and code in src. Everything in it is
+    named from the project, such as plugins/dialogue/prefabs/trader. All of these are changes like any other: engine undo takes them back.
+
+      engine plugin add ~/Downloads/dialogue
+      engine do entity.create name=Trader prefab=plugins/dialogue/prefabs/trader
+    """
+
+fn plugin_of(line: Line, rest: Vec<str>) -> u8 needs { std.sys.Host } fails { words.Misuse, Quiet } {
+    if rest.len() > 0 && rest[0] == "agree" { return plugin_agree(line, rest)? }
+    let given = rest.clone()
+    // The host works in another folder than the person who types.
+    if given.len() > 1 && given[0] == "add" { given[1] = std.sys.Fs.resolve(given[1]) catch { std.sys.IoError { .. } => fail words.Misuse { text: "There is no folder ${given[1]}." } } }
+    let (method, params, commands) = words.request("plugin", given, line.label, line.dry_run)?
+    let c = client.Connection.new(find(line)?, author(line), "human")
+    defer c.close()
+    let reply = c.ask(method, params)
+    if method != "plugins" { code_again(line, find(line)?, reply) }
+    if !reply.ok || line.json || line.dry_run || method == "plugins" { return answer(line, "plugin", reply, commands)? }
+    let page = words.Page { color: wants_color(1) }
+    let name = plugin_in(reply.result)
+    if words.count_in(std.json.Value.parse(reply.result) ?? .Null, "revision") == 0 || name.len() == 0 { return answer(line, "plugin", reply, commands)? }
+    // Not everything that is in its folder, only what became of it. `engine show` has the rest.
+    if words.text_in(std.json.Value.parse(reply.result) ?? .Null, "label").len() == 0 { print(words.told("plugin", reply.result, false, wants_color(1)))? }
+    else { page.line("${words.text_in(std.json.Value.parse(reply.result) ?? .Null, "label")}  ${page.dim("revision ${words.count_in(std.json.Value.parse(reply.result) ?? .Null, "revision")}")}") }
+    let all = c.ask("plugins", "{}")
+    if given[0] == "add" || given[0] == "on" {
+        for p in words.plugins_of(all.result) { if p.name == name { page.plugin(p) } }
+        if code.waiting(find(line)?).contains(name) {
+            page.gap()
+            page.line("  ${page.paint("33", "Its code does not run yet.")} When you have looked through it: engine plugin agree ${name}")
+        }
+    }
+    print(page.text)?
+    0
+}
+
+/// The person says that the code of this plugin may run. Agents are told to leave this to the person.
+fn plugin_agree(line: Line, rest: Vec<str>) -> u8 needs { std.sys.Host } fails { words.Misuse, Quiet } {
+    words.need(rest, 2, 2, "engine plugin agree NAME")?
+    let root = find(line)?
+    let page = words.Page { color: wants_color(1) }
+    try {
+        let files = code.agree_plugin(root, rest[1], "")?
+        page.line("The code of ${page.bold(rest[1])} runs on this Mac from now on: ${std.text.join(files, ", ")}")
+        page.line(page.dim("  When a file of it changes, this is asked again."))
+        let c = code.check(root)
+        if line.json { print("${std.json.encode(c)}\n")?; return if c.ok { 0 } else { 1 } }
+        if !c.ok { print(page.text)?; return refused(line, c.problems, [])? }
+        say_checked(mut page, c)
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code: n } => fail Quiet { code: n }
+    }
+}
+
+/// After a change that was about a plugin.
+fn code_again(line: Line, root: str, reply: wire.Reply) needs { std.sys.Host } {
+    if reply.ok && !line.dry_run && std.text.contains(reply.result, "lugin") { code.catch_up(root) }
+}
+
+/// The plugin that a change was about, as in `Plugin dialogue switched off`. The list of what changed may be cut before it names the plugin.
+fn plugin_in(result: str) -> str {
+    let said = std.text.split(words.text_in(std.json.Value.parse(result) ?? .Null, "label"), " ")
+    if said.len() > 2 && said[0] == "Plugin" { said[1].clone() } else { "" }
+}

@@ -1,0 +1,104 @@
+namespace film
+
+/// What a player reads: the atoms of this name in `bytes`, one in the other.
+fn inside(bytes: Vec<u8>, way: Vec<str>) -> Vec<u8> {
+    let now = bytes.clone()
+    for name in way {
+        let at: u64 = 0
+        let found: Option<(u64, u64)> = .None
+        while at + 8 <= now.len() {
+            let size = number(now, at, 4)
+            let skip: u64 = 8
+            if size == 1 { size = number(now, at + 8, 8); skip = 16 }
+            if size < skip || at + size > now.len() { break }
+            if now.slice(at + 4, at + 8).clone() == text(name) { found = .Some((at + skip, at + size)) }
+            at += size
+        }
+        let .Some((from, to)) = found else { return [] }
+        now = now.slice(from, to).clone()
+    }
+    now
+}
+
+fn number(b: Vec<u8>, at: u64, n: u64) -> u64 { let out: u64 = 0; for i in at..at + n { out = out << 8 | b[i].to_u64() }; out }
+
+fn table_of(all: Vec<u8>, name: str) -> Vec<u8> { inside(all, ["moov", "trak", "mdia", "minf", "stbl", name.clone()]) }
+
+/// Each picture is of one colour, brighter than the one before.
+fn picture(n: u32, w: u32, h: u32) -> image.Image {
+    let pixels: Vec<u8> = []
+    for _ in 0..w * h { pixels.push((20 + n * 40).to_u8()); pixels.push(90); pixels.push(200); pixels.push(255) }
+    image.Image { w, h, pixels }
+}
+
+/// A film of `count` pictures in a folder of its own, and what lies there then: the file with its name, and the pictures it was made of. Empty is not there.
+struct Left { made: Made, named: Vec<u8>, pictures: Vec<u8> }
+
+fn there(path: str) -> Vec<u8> needs { std.sys.Host } { (try std.sys.Fs.read(path)).ok() ?? [] }
+
+fn make(name: str, w: u32, h: u32, rate: u32, count: u32, converter: str) -> Left needs { std.sys.Host } fails { core.Refused } {
+    let folder = "/tmp/film-${std.sys.Clock.now()}-${name}"
+    let done = try {
+        let f = begin("${folder}/new/${name}", w, h, rate, 1.0)?
+        f.converter = converter.clone()
+        for n in 0..count { f.add(picture(n, w, h))? }
+        let made = f.done()?
+        Left { made, named: there("${folder}/new/${name}"), pictures: there("${folder}/new/${name[0..name.len() - 4]}.pictures.mov") }
+    }
+    let _ = try std.sys.Fs.remove_tree(folder)
+    done?
+}
+
+test "six pictures come back from where the list says, in their order" {
+    provide { std.sys.Host } {
+        let Left { made, named: all, pictures } = make("six.mov", 64, 48, 30, 6, CONVERTER)?
+        assert made.pictures == 6 && made.note == "" && made.bytes == all.len() && (made.seconds - 0.2).abs() < 1.0e-6 && pictures.len() == 0
+        let (sizes, places) = (table_of(all, "stsz"), table_of(all, "co64"))
+        assert number(sizes, 8, 4) == 6 && number(places, 4, 4) == 6
+        let sum: u64 = 0
+        for n in 0u64..6 {
+            let (size, at) = (number(sizes, 12 + n * 4, 4), number(places, 8 + n * 8, 8))
+            sum += size
+            let back = image.decode(all.slice(at, at + size), image.Caps { max_pixels: 10000 })?
+            assert back.w == 64 && back.h == 48
+            assert (back.pixels[0].to_i32() - (20 + n.to_i32() * 40)).abs() <= 3 && (back.pixels[2].to_i32() - 200).abs() <= 3
+        }
+        assert inside(all, ["mdat"]).len() == sum
+        // 100 parts for each picture, 3000 to a second.
+        let clock = inside(all, ["moov", "mvhd"])
+        assert number(clock, 12, 4) == 3000 && number(clock, 16, 4) == 600
+    }
+}
+
+test "without the converter the .mov stays and says why" {
+    provide { std.sys.Host } {
+        let left = make("a.mp4", 64, 48, 10, 1, "/usr/bin/not-there")?
+        assert left.made.file.ends_with("/a.pictures.mov") && left.pictures.len() == left.made.bytes && left.named.len() == 0
+        assert std.text.contains(left.made.note, "stays a .mov")
+    }
+}
+
+test "macOS makes a small film of it and the large one goes" {
+    provide { std.sys.Host } {
+        if !(std.sys.Fs.exists(CONVERTER)?) { return }
+        let Left { made, named: all, pictures } = make("a.mp4", 320, 180, 30, 6, CONVERTER)?
+        assert made.note == ""
+        assert made.file.ends_with("/a.mp4") && pictures.len() == 0 && all.len() == made.bytes
+        let kind = table_of(all, "stsd")
+        assert kind.len() > 16 && kind.slice(12, 16).clone() == text("avc1")
+        assert number(table_of(all, "stsz"), 8, 4) == 6
+        // After what the picture is, there are atoms again, and one of them says how bright a number is.
+        assert number(inside(kind.slice(94, kind.len()).clone(), ["colr"]), 6, 2) == 13
+    }
+}
+
+test "what cannot be a film is refused before the game begins" {
+    provide { std.sys.Host } {
+        for (path, w, h, rate, seconds, word) in [("a.gif", 64u32, 48u32, 30u32, 1.0f32, "ends in .mp4"), ("a.mp4", 64, 48, 25, 1.0, "Take 30"), ("a.mp4", 63, 48, 30, 1.0, "1280x720"), ("a.mp4", 64, 48, 30, 61.0, "two films"), ("a.mp4", 4096, 400_000, 60, 60.0, "not enough room")] {
+            match try begin(path, w, h, rate, seconds) {
+                .Ok(f) => { f.forget(); assert false }
+                .Err(e) => { assert std.text.contains(e.text(), word) }
+            }
+        }
+    }
+}

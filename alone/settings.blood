@@ -1,0 +1,193 @@
+/// What the player can set, and the menu for it. Kept in a file of the player's own, one for each game, so that a new version of the game finds it.
+namespace alone
+
+/// Whatever is missing in the file, because it is from an older version, has the value from here.
+@derive(std.Json, Eq)
+struct Settings {
+    full: bool = true
+    /// The window, in points. 0: nobody has chosen a size yet.
+    w: f32 = 0.0
+    h: f32 = 0.0
+    /// 0 quick, 1 balanced, 2 best.
+    quality: u64 = 1
+    /// These go from 0 to 1. In the middle the picture is as it was made, and the mouse as fast as usual.
+    bright: f32 = 0.5
+    music: f32 = 1.0
+    sounds: f32 = 1.0
+    mouse: f32 = 0.5
+    stick: f32 = 0.5
+    /// Up looks down, as in an aeroplane.
+    turned: bool = false
+    /// Places on the keyboard, see `pad.USUAL`. Empty is as usual.
+    keys: Vec<u32> = []
+}
+
+const DEEDS: [str; 7] = ["Forward", "Backward", "Left", "Right", "Jump", "Use", "Run"]
+
+/// Which page of the menu is open while the game holds still.
+@derive(Copy, Eq)
+enum Page { Rest, Settings, Keys }
+
+/// What a row of the menu is for.
+@derive(Copy, Eq)
+enum Does { GoOn, Settings, LastSave, Quit, Full, Quality, Bright, Music, Sounds, Mouse, Gamepad, Stick, Turned, Keys, Key { n: u64 }, UsualKeys, Back }
+
+/// So much as the slider says: in the middle 1, at the ends `most` times more and less.
+fn times(at: f32, most: f32) -> f32 { std.f32.pow(most, at * 2.0 - 1.0) }
+fn percent(x: f32) -> str { "${std.f32.round(x * 100.0).to_i64()}" }
+
+fn Settings.read(home: str) -> Settings needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text("${home}/settings.json")? } catch { _ => return Settings {} }
+    let s = std.json.decode<Settings>(text) ?? Settings {}
+    if s.keys.len() != 7 { s.keys = [] }
+    s.quality = std.num.min(s.quality, 2)
+    s
+}
+
+/// Failing to write is no trouble for a game: it asks again the next time.
+fn Settings.write(s: Settings, home: str) needs { std.sys.Host } {
+    let _ = try std.sys.Fs.make_dir_all(home)
+    let _ = try std.sys.Fs.write_atomic("${home}/settings.json", std.bytes.of_str(std.json.encode(s)))
+}
+
+/// The time the graphics card may take for a picture, in microseconds, and how large the picture is that it makes: the window shows it larger.
+fn Settings.pace(s: Settings) -> u32 { match s.quality { 0 => 4500, 1 => 6000, _ => 13000 } }
+fn Settings.size(s: Settings) -> f32 { if s.quality == 0 { 0.67 } else { 1.0 } }
+
+/// Leaves out what costs time and is no part of the game.
+fn Settings.simpler(s: Settings, mut f: render.Film) {
+    if s.quality > 0 { return }
+    f.edges = .Fast
+    f.shutter = 0.0
+    f.length = 0.0
+}
+
+/// The game holds still, and its menu is open.
+fn App.rest(mut a: App) { a.paused = true; a.open_page(.Rest, .GoOn) }
+
+fn App.go_on(mut a: App) { a.paused = false; a.menu.close() }
+
+/// `from`: the row that is meant first, which is the one that somebody comes back to.
+fn App.open_page(mut a: App, page: Page, from: Does) {
+    a.page = page
+    let rows = a.fill()
+    a.menu.page(match page { .Rest => a.name.clone(), .Settings => "Settings", .Keys => "Keys" }, move rows, a.does.find_index({ d => d == from }) ?? 0)
+}
+
+/// The rows of the page as they are now, and what each is for.
+fn App.fill(mut a: App) -> Vec<face.Row> {
+    let s = a.set.clone()
+    let all: Vec<(Does, face.Row)> = match a.page {
+        .Rest => {
+            let some: Vec<(Does, face.Row)> = [(.GoOn, .Go { word: "Go on" }), (.Settings, .Go { word: "Settings" })]
+            if a.face.kept { some.push((.LastSave, .Go { word: "Last save" })) }
+            some.push((.Quit, .Go { word: "Quit" }))
+            some
+        }
+        .Settings => {
+            let some: Vec<(Does, face.Row)> = [
+                (.Full, .One { word: "Full screen", of: ["Off", "On"], at: if a.look.full { 1 } else { 0 } })
+                (.Quality, .One { word: "Picture", of: ["Quick", "Balanced", "Best"], at: s.quality })
+                (.Bright, .Much { word: "Brightness", at: s.bright, shown: percent(times(s.bright, 1.7)) })
+                (.Music, .Much { word: "Music", at: s.music, shown: percent(s.music) })
+                (.Sounds, .Much { word: "Sounds", at: s.sounds, shown: percent(s.sounds) })
+                (.Mouse, .Much { word: "Mouse speed", at: s.mouse, shown: percent(times(s.mouse, 4.0)) })
+                (.Turned, .One { word: "Look up and down", of: ["As usual", "Turned round"], at: if s.turned { 1 } else { 0 } })
+            ]
+            if a.hands.plugged { some.push((.Stick, .Much { word: "Gamepad speed", at: s.stick, shown: percent(times(s.stick, 2.0)) })) } else { some.push((.Gamepad, .Tell { word: "Gamepad", text: "None" })) }
+            some.push((.Keys, .Go { word: "Keys" }))
+            some.push((.Back, .Go { word: "Back" }))
+            some
+        }
+        .Keys => {
+            let some: Vec<(Does, face.Row)> = []
+            for n in 0..7u64 { some.push((.Key { n }, .Key { word: DEEDS[n].clone(), key: a.hands.named_keys[n].clone() })) }
+            some.push((.UsualKeys, .Go { word: "Usual keys" }))
+            some.push((.Back, .Go { word: "Back" }))
+            some
+        }
+    }
+    a.does = []
+    let rows: Vec<face.Row> = []
+    for (d, r) in all { a.does.push(d); rows.push(r.clone()) }
+    rows
+}
+
+/// One step back in the menu, and out of it from its first page.
+fn App.menu_back(mut a: App) needs { pad.Native } {
+    if a.menu.waits is .Some { a.menu.waits = .None; pad.catch_next(false); return }
+    match a.page { .Rest => a.go_on(), .Settings => a.open_page(.Rest, .Settings), .Keys => a.open_page(.Settings, .Keys) }
+}
+
+/// Once per picture while the menu is open. Whatever is set counts at once, so that it can be seen and heard.
+fn App.in_menu(mut a: App, dt: f32, hands: face.Hands, caught: Option<u32>, mut r: render.Renderer) needs { std.sys.Host, render.Native, pad.Native } {
+    let before = a.set.clone()
+    if a.menu.waits is .Some(row) {
+        // Escape means none.
+        if caught is .Some(code) { a.menu.waits = .None; if code != 53 && a.does[row] is .Key { n } { a.give_key(n, code) } }
+    }
+    let page = a.page
+    for t in a.menu.pass(dt, hands) {
+        let row = match t { .Press { row } | .Choose { row, .. } | .Move { row, .. } => row }
+        match (a.does[row], t) {
+            (.Full, .Choose { at, .. }) => { a.set.full = at == 1; r.full_screen(at == 1) }
+            (.Quality, .Choose { at, .. }) => a.set.quality = at
+            (.Turned, .Choose { at, .. }) => a.set.turned = at == 1
+            (.Bright, .Move { to, .. }) => a.set.bright = to
+            (.Music, .Move { to, .. }) => a.set.music = to
+            (.Sounds, .Move { to, .. }) => a.set.sounds = to
+            (.Mouse, .Move { to, .. }) => a.set.mouse = to
+            (.Stick, .Move { to, .. }) => a.set.stick = to
+            (.Key { .. }, _) => { a.menu.waits = .Some(row); pad.catch_next(true) }
+            (.UsualKeys, _) => { a.set.keys = []; a.learn_keys() }
+            (.GoOn, _) => a.go_on()
+            (.Settings, _) => a.open_page(.Settings, .Full)
+            (.Keys, _) => a.open_page(.Keys, .Key { n: 0 })
+            (.Back, _) => a.menu_back()
+            (.LastSave, _) => { a.go_on(); a.wishes.push(.Load { slot: "" }) }
+            (.Quit, _) => a.quits = true
+            _ => ()
+        }
+        // The rows are others now.
+        if a.page != page || !a.paused { break }
+    }
+    if a.set != before {
+        a.set.write(a.home)
+        a.apply(mut r)
+        if a.set.keys != before.keys { a.face.hint(a.key_hints(), 4.0) }
+    }
+    if a.lift { a.press = false; a.lift = false }
+    if !a.paused { return }
+    let rows = a.fill()
+    // Somebody plugged in a gamepad, or pulled it out.
+    if rows.len() != a.menu.rows.len() { a.open_page(page, .Back) } else { a.menu.rows = rows }
+    // Whoever sets how the picture looks has to see it.
+    a.menu.clear = if a.menu.at() < a.does.len() { a.does[a.menu.at()] == .Bright || a.does[a.menu.at()] == .Quality } else { false }
+}
+
+/// A key does one thing: whatever did it before gets the key that this had.
+fn App.give_key(mut a: App, row: u64, code: u32) needs { pad.Native } {
+    let all: Vec<u32> = if a.set.keys.len() == 7 { a.set.keys.clone() } else { pad.USUAL.to_vec() }
+    if all.find_index({ c => c == code }) is .Some(other) { all[other] = all[row] }
+    all[row] = code
+    a.set.keys = if all == pad.USUAL.to_vec() { [] } else { all }
+    a.learn_keys()
+}
+
+/// Which keys do what, for the hands and for what stands on the screen.
+fn App.learn_keys(mut a: App) needs { pad.Native } {
+    pad.keys(a.set.keys)
+    a.hands.learn(a.set.keys)
+    if a.hands.named.len() == 0 { a.face.use_key = a.hands.named_keys[5].clone(); a.face.letters = a.hands.letters.clone() }
+}
+
+/// What the renderer has to know of it.
+fn App.apply(a: App, mut r: render.Renderer) needs { render.Native } { r.pace(a.set.pace()) }
+
+/// The size of the window, for the next time.
+fn App.mind_window(mut a: App, r: render.Renderer) needs { std.sys.Host, render.Native } {
+    let before = a.set.clone()
+    a.set.full = a.look.full
+    if !a.look.full { if r.window_points() is .Some((w, h)) { a.set.w = w; a.set.h = h } }
+    if a.set != before { a.set.write(a.home) }
+}

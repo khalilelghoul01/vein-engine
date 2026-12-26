@@ -1,0 +1,273 @@
+/// What makes a wide meadow glow when the sun is low behind it: poppies and pampas grass.
+namespace grow
+
+const POPPY_SALT: u32 = 18
+const PAMPAS_SALT: u32 = 20
+
+/// What is at the end of a poppy's stalk: a flower, one that is still closed and hangs its head, or the box with its seeds.
+@derive(Copy, Eq)
+enum Head { Open, Bud, Seeds }
+
+/// One poppy. `high`: how far its petals stand up, in radians.
+struct Bloom { stalk: Arc, head: Head, way: math.Vec3, side: math.Vec3, long: f32, high: f32, phase: f32, leaf: f32 }
+
+/// A few poppies that stand apart, one large flower on every stalk. `leaves` says how many.
+fn poppy(p: core.Plant) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, POPPY_SALT)
+    let blooms: Vec<Bloom> = []
+    let count = std.num.max(((4.0 + c.one() * 3.0) * std.f32.clamp(p.leaves / 0.8, 0.2, 1.4)).to_u32(), 1)
+    for i in 0..count {
+        let (s, k) = std.f32.sin_cos(i.to_f32() * GOLDEN + c.about() * 0.6)
+        let r = h * 0.62 * std.f32.sqrt((i.to_f32() + 0.3) / count.to_f32()) * c.between(0.7, 1.15)
+        let x = c.one()
+        let head: Head = if i == 0 || x > 0.24 { .Open } else if x > 0.09 { .Bud } else { .Seeds }
+        let l = h * (0.12 + (if head == .Bud { c.between(0.55, 0.80) } else { c.between(0.70, 0.98) }))
+        let out = c.between(0.0, 0.20)
+        let a = arc(math.Vec3.new(k * r, -0.12 * h, s * r), unit(math.Vec3.new(k * out, 1.0, s * out).add(c.way().scale(0.10)), math.Vec3.Y), l, 8, c.between(-0.2, 0.35))
+        a.bend(l * c.between(0.02, 0.05), c.one() * 6.28, c.way())
+        if head == .Bud { a.hook(h * 0.045, 4, 0.62) }
+        let (_, up) = a.on(1.0)
+        // No two look the same way.
+        let way = if head == .Open { unit(up.add(c.way().scale(0.45)), up) } else { up }
+        let (sn, cs) = std.f32.sin_cos(c.one() * 6.28)
+        let side = aside(way)
+        blooms.push(Bloom { stalk: a, head, way, side: side.scale(cs).add(way.cross(side).scale(sn)), long: h * c.between(0.100, 0.128), high: c.between(0.30, 0.95), phase: c.one(), leaf: c.one() * 6.28 })
+    }
+    let out = Cloth {}
+    let green = meadow_leaf()
+    let thread = strap_far(0.05, 0.7, 0.10, 0.88, 0.10)
+    for form in 0u64..4 {
+        for b in blooms {
+            if form < 3 { out.stalk(b.stalk, h * 0.0042, if form == 0 { 6 } else { 3 }, if form == 0 { 1 } else { 4 }, 0.9, b.phase, GREEN) }
+            let (at, _) = b.stalk.on(1.0)
+            let up = b.way.cross(b.side)
+            match b.head {
+                .Bud => {
+                    // Closed, with a little red between its two green halves.
+                    let r = h * 0.017
+                    let sides: u32 = [10u32, 5, 3, 3][form]
+                    out.dome(at.add(b.way.scale(r * 0.6)), b.way, r, 0.30, sides, 0.9, b.phase)
+                    if form < 3 { out.dome(at.add(b.way.scale(r * 0.6)), b.way.scale(-1.0), r * 0.98, 0.30, sides, 0.9, b.phase) }
+                    if form < 2 { for i in 0u32..2 { out.petal(at.add(b.way.scale(r * 1.1)), b.way, b.side.scale(if i == 0 { 1.0 } else { -1.0 }), r * 1.35, 1.35, 0.5, (2, 3), b.phase, i) } }
+                }
+                .Seeds => {
+                    let r = h * 0.014
+                    let sides: u32 = [12u32, 6, 3, 3][form]
+                    out.dome(at.add(b.way.scale(r * 1.3)), b.way.scale(-1.0), r * 1.35, 0.42, sides, 0.9, b.phase)
+                    if form < 3 { out.dome(at.add(b.way.scale(r * 1.3)), b.way, r * 0.45, 0.05, sides, 0.9, b.phase) }
+                }
+                .Open => {
+                    if form < 2 {
+                        out.dome(at.sub(b.way.scale(h * 0.003)), b.way, b.long * 0.13, 0.12, [10u32, 5][form], 0.9, b.phase)
+                        // Its black threads stand in a ring around the middle.
+                        let threads: u32 = [30u32, 9][form]
+                        for i in 0..threads {
+                            let (s, k) = std.f32.sin_cos(i.to_f32() * GOLDEN + b.phase * 6.0)
+                            let radial = b.side.scale(k).add(up.scale(s))
+                            let l = b.long * (0.27 + 0.10 * std.f32.sin(i.to_f32() * 2.3))
+                            out.set(thread, Set { at: at.add(radial.scale(b.long * 0.07)), way: unit(radial.scale(0.75).add(b.way), b.way), front: radial, long: l, wide: if form == 0 { 1.0 } else { 3.0 }, u: 0.0, bough: 0.9, phase: b.phase }, true)
+                        }
+                    }
+                    // Four petals, two above the others. From afar three wider ones look the same.
+                    let n: u32 = if form == 3 { 3 } else { 4 }
+                    for i in 0..n {
+                        let (s, k) = std.f32.sin_cos((i.to_f32() + 0.16 * std.f32.sin(b.phase * 40.0 + i.to_f32() * 5.0)) * std.f32.TAU / n.to_f32())
+                        let radial = b.side.scale(k).add(up.scale(s))
+                        let inner = (i % 2).to_f32()
+                        out.petal(at.add(b.way.scale(b.long * 0.02 * inner)), b.way, radial, b.long * (1.0 - 0.07 * inner), b.high + 0.16 * inner, if form == 3 { 1.12 } else { 0.90 }, [(5u32, 8u32), (2, 4), (1, 2), (1, 1)][form], b.phase, i)
+                    }
+                }
+            }
+            // Leaves only at the foot, where the grass hides them.
+            let (foot, way) = b.stalk.on(0.16)
+            for i in 0..[5u32, 5, 3, 1][form] {
+                let (s, k) = std.f32.sin_cos(b.leaf + i.to_f32() * GOLDEN)
+                let radial = math.Vec3.new(k, 0.0, s)
+                let l = h * (0.20 + 0.10 * std.f32.sin(b.leaf * 3.0 + i.to_f32() * 2.0))
+                out.set(green[std.num.min(form, 2)], Set { at: foot, way: unit(radial.add(way.scale(0.9)), way), front: way, long: l, wide: if form == 3 { 1.8 } else { 1.0 }, u: 0.0, bough: 0.15, phase: b.phase }, true)
+            }
+        }
+        out.done(h * [0.0f32, 0.005, 0.016, 0.06][form])
+    }
+    out
+}
+
+/// Goes on in a bow that turns down: `n` pieces of the length `l`, each `turn` radians further than the last.
+fn Arc.hook(mut a: Arc, l: f32, n: u32, turn: f32) {
+    let last = a.at.len() - 1
+    let (at, way) = (a.at[last], a.way[last])
+    let to = unit(math.Vec3.new(way.x, 0.0, way.z), math.Vec3.X)
+    for i in 0..n {
+        let (s, k) = std.f32.sin_cos(turn * (i.to_f32() + 1.0))
+        way = unit(math.Vec3.Y.scale(k).add(to.scale(s)), way)
+        at = at.add(way.scale(l))
+        a.at.push(at)
+        a.way.push(way)
+    }
+}
+
+/// A place on a petal. `s` from -1 to 1 is across, `t` from 0 to 1 is out from its foot. It is a piece of a bowl, and its edge is as uneven as
+/// thin paper that was folded.
+fn petal_at(way: math.Vec3, out: math.Vec3, long: f32, high: f32, half: f32, wave: f32, s: f32, t: f32) -> math.Vec3 {
+    let (sn, cs) = std.f32.sin_cos(s * half)
+    let r = long * t * (1.0 - 0.13 * s * s * s * s) * (1.0 + 0.05 * t * std.f32.sin(s * 6.0 + wave * 3.0))
+    let rise = high * (0.35 + 0.85 * t) + 0.13 * t * t * std.f32.sin(s * 10.0 + wave * 5.0)
+    let (up, flat) = std.f32.sin_cos(rise)
+    out.scale(cs).add(way.cross(out).scale(sn)).scale(r * flat).add(way.scale(r * up))
+}
+
+/// A petal that starts at `at` and goes to `out`, around the middle of a flower that looks to `way`. `half`: half the angle that it spans.
+fn Cloth.petal(mut c: Cloth, at: math.Vec3, way: math.Vec3, out: math.Vec3, long: f32, high: f32, half: f32, pieces: (u32, u32), phase: f32, which: u32) {
+    let (rows, across) = pieces
+    let wave = phase * 6.28 + which.to_f32() * 1.7
+    let u: f32 = if which % 2 == 0 { 0.25 } else { 0.75 }
+    let first = c.next()
+    c.corner(at, unit(way.sub(out.scale(high * 0.35)), way), u, 0.98, way.cross(out), 0.9, phase)
+    for i in 1..rows + 1 {
+        for k in 0..across + 1 {
+            let t = i.to_f32() / rows.to_f32()
+            let s = k.to_f32() / across.to_f32() * 2.0 - 1.0
+            let q = petal_at(way, out, long, high, half, wave, s, t)
+            // How it goes on from here to both sides says where it looks.
+            let right = petal_at(way, out, long, high, half, wave, s + 0.02, t).sub(petal_at(way, out, long, high, half, wave, s - 0.02, t))
+            let on = petal_at(way, out, long, high, half, wave, s, t + 0.02).sub(petal_at(way, out, long, high, half, wave, s, t - 0.02))
+            let n = unit(on.cross(right), way)
+            c.corner(at.add(q), if n.dot(way.sub(out.scale(0.5))) < 0.0 { n.scale(-1.0) } else { n }, u + 0.235 * s, 0.98 - 0.96 * t, unit(right, way.cross(out)), 0.9, phase)
+        }
+    }
+    for k in 0..across { c.leaf.append_copy([first, first + 1 + k, first + 2 + k]) }
+    for i in 1..rows {
+        for k in 0..across {
+            let a = first + 1 + (i - 1) * (across + 1) + k
+            let b = a + across + 1
+            c.leaf.append_copy([a, b, b + 1, a, b + 1, a + 1])
+        }
+    }
+}
+
+/// Two petals side by side, their feet at the bottom: red like glowing coal, nearly black at the foot, with fine rays out of it.
+fn poppy_paint() -> Cover {
+    let w: u32 = 256
+    let ray = clouds(w, w, 64, 4, 0.7, 321)
+    let big = clouds(w, w, 8, 8, 0.6, 322)
+    let high: Vec<f32> = Vec.with_capacity((w * w).to_u64())
+    let through: Vec<u8> = Vec.with_capacity((w * w).to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity((w * w * 4).to_u64())
+    for y in 0..w {
+        let t = 1.0 - y.to_f32() / (w - 1).to_f32()
+        for x in 0..w {
+            let i = (y * w + x).to_u64()
+            let foot = 1.0 - step(0.10, if x < 128 { 0.20 } else { 0.30 }, t + ray[i] * 0.05)
+            let edge = step(0.60, 1.0, t + big[i] * 0.12)
+            let light = 1.0 + ray[i] * 0.10 + big[i] * 0.06
+            rgba.append_copy([byte(blend(blend(196.0, 230.0, edge), 24.0, foot) * light), byte(blend(blend(12.0, 40.0, edge), 6.0, foot) * light), byte(blend(blend(9.0, 16.0, edge), 14.0, foot) * light), 255])
+            high.push(0.5 + ray[i] * 0.16)
+            through.push(byte((222.0 + ray[i] * 22.0) * (1.0 - foot * 0.8)))
+        }
+    }
+    let relief = relief_of(high, w, w, 1.6)
+    for i in 0..through.len() { relief.rgba[i * 4 + 3] = through[i] }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief }
+}
+
+/// Tall reeds out of one root: long blades that hang over, and above them stalks with pale plumes that light shines through. All plumes hang to the
+/// same side, where the wind blew them.
+fn pampas(p: core.Plant) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, PAMPAS_SALT)
+    let blades: Vec<(Arc, f32, f32)> = []
+    let count = (84.0 * std.f32.clamp(p.leaves / 0.8, 0.2, 1.3)).to_u32()
+    for i in 0..count {
+        let (s, k) = std.f32.sin_cos(i.to_f32() * GOLDEN)
+        let r = h * 0.06 * std.f32.sqrt((i.to_f32() + 0.5) / count.to_f32())
+        let lean = c.between(0.08, 0.60)
+        let way = unit(math.Vec3.new(k * lean, 1.0, s * lean).add(c.way().scale(0.14)), math.Vec3.Y)
+        blades.push((arc(math.Vec3.new(k * r, -0.04 * h, s * r), way, h * c.between(0.45, 0.88), 9, c.between(0.8, 2.3)), c.one(), h * c.between(0.0020, 0.0036)))
+    }
+    let lee = c.way()
+    let reeds: Vec<(Arc, f32, f32)> = []
+    for i in 0..5 + (c.one() * 6.0).to_u32() {
+        let (s, k) = std.f32.sin_cos(i.to_f32() * GOLDEN + c.about())
+        let r = h * 0.05 * std.f32.sqrt(c.one())
+        let lean = c.between(0.04, 0.24)
+        let way = unit(math.Vec3.new(k * lean + lee.x * 0.05, 1.0, s * lean + lee.z * 0.05), math.Vec3.Y)
+        let a = arc(math.Vec3.new(k * r, -0.04 * h, s * r), way, h * c.between(0.84, 1.06), 10, c.between(0.05, 0.30))
+        a.bend(h * c.between(0.04, 0.10), c.one() * 6.28, lee)
+        reeds.push((a, c.one(), c.between(0.85, 1.15)))
+    }
+    let out = Cloth {}
+    let hair = [hair_of(2, 0.022), hair_of(1, 0.050), hair_of(1, 0.095), hair_of(1, 0.16)]
+    for form in 0u64..4 {
+        let every: u64 = [1u64, 2, 4, 9][form]
+        let skip: u64 = [1u64, 1, 2, 5][form]
+        let wider: f32 = [1.0f32, 1.0, 1.9, 4.4][form]
+        for i in 0..blades.len() {
+            if i % skip != 0 { continue }
+            let (a, phase, wide) = blades[i].clone()
+            out.ribbon(a, every, wide * wider, 0.03 + 0.44 * phase, phase)
+        }
+        for (a, phase, much) in reeds {
+            if form < 3 { out.stalk(a, h * 0.0026, if form == 0 { 5 } else { 3 }, if form == 0 { 1 } else { 5 }, 0.95, phase, GREEN) }
+            // From afar two wide ones are the whole plume.
+            let hairs: u32 = [96u32, 34, 11, 2][form]
+            for i in 0..hairs {
+                let t = if form == 3 { 0.72 } else { 0.70 + 0.30 * (i.to_f32() + 0.5) / hairs.to_f32() }
+                let (at, way) = a.on(t)
+                let side = aside(way)
+                let (s, k) = std.f32.sin_cos(if form == 3 { i.to_f32() * 1.5708 } else { i.to_f32() * GOLDEN + phase * 6.0 })
+                let d = side.scale(k).add(way.cross(side).scale(s))
+                let q = (t - 0.70) / 0.30
+                // Longest below the middle, so that the plume is a spindle.
+                let l = h * much * (if form == 3 { 0.36 } else { 0.070 + 0.125 * std.f32.sin((0.18 + 0.72 * q) * 3.1416) })
+                let go = unit(way.add(d.scale(if form == 3 { 0.05 } else { 0.62 - 0.28 * q })).add(math.Vec3.new(lee.x, -0.2, lee.z).scale(0.26)), way)
+                let u: f32 = if i % 2 == 0 { 0.50 } else { 0.75 }
+                out.set(hair[form], Set { at, way: go, front: d, long: l, wide: 1.0, u, bough: 0.95, phase }, false)
+            }
+        }
+        out.done(h * [0.0f32, 0.0025, 0.009, 0.034][form])
+    }
+    out
+}
+
+/// A tuft of silk out of a plume, in the third quarter of the reeds' picture. It hangs at its end.
+fn hair_of(rows: u32, wide: f32) -> asset.LeafShape {
+    let s = asset.LeafShape { points: [0.0, 0.0, 0.0, 0.125, 0.98] }
+    for i in 0..rows {
+        let t = 0.25 + 0.5 * (i.to_f32() + 0.5) / rows.to_f32()
+        for x in [-1.0f32, 1.0] { s.points.append_copy([x * wide, t, -0.30 * t * t, 0.125 + 0.11 * x, 0.98 - 0.96 * t]) }
+    }
+    s.points.append_copy([0.0, 0.94, -0.30, 0.125, 0.02])
+    s.corners.append_copy([0, 2, 1])
+    for i in 0..rows {
+        let a = 1 + i * 2
+        if i + 1 < rows { s.corners.append_copy([a, a + 1, a + 3, a, a + 3, a + 2]) } else { s.corners.append_copy([a, a + 1, a + 2]) }
+    }
+    s
+}
+
+/// A blade of grass along an arc, folded along its middle: it shines on one side and is dark on the other. `half`: half of how wide it is.
+fn Cloth.ribbon(mut c: Cloth, a: Arc, every: u64, half: f32, u: f32, phase: f32) {
+    let (s, k) = std.f32.sin_cos(phase * 40.0)
+    let side = math.Vec3.new(k, 0.0, s)
+    let first = c.next()
+    let last = a.at.len() - 1
+    let i: u64 = 0
+    let n: u32 = 0
+    while true {
+        let t = i.to_f32() / last.to_f32()
+        let q = unit(side.sub(a.way[i].scale(side.dot(a.way[i]))), side)
+        let front = unit(q.cross(a.way[i]), math.Vec3.Z)
+        let wide = half * (if t > 0.98 { 0.0 } else { (1.0 - t * t * 0.7) })
+        for x in [-1.0f32, 1.0] { c.corner(a.at[i].add(q.scale(wide * x)), unit(front.add(q.scale(x * 0.45)), front), u + 0.02 * x, 0.97 - 0.94 * t, q, t * t, phase) }
+        n += 1
+        if i == last { break }
+        i = if i + every < last { i + every } else { last }
+    }
+    for j in 0..n - 1 { let r = first + j * 2; c.leaf.append_copy([r, r + 1, r + 3, r, r + 3, r + 2]) }
+}
+
+/// Blades of reed, green and half dry, and the silk of the plumes.
+fn reed_paint() -> Cover {
+    columns(256, 256, [[70.0, 88.0, 38.0], [92.0, 100.0, 46.0], [204.0, 182.0, 142.0], [194.0, 168.0, 128.0]], [[160.0, 152.0, 82.0], [184.0, 166.0, 100.0], [246.0, 234.0, 210.0], [240.0, 224.0, 196.0]], 1.0, 205.0, 331)
+}

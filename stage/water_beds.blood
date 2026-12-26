@@ -8,13 +8,23 @@ namespace stage
 struct Dug { x: f32, y: f32, z: f32, across_x: f32, across_z: f32, along_x: f32, along_y: f32, along_z: f32, width: f32, length: f32, deep: f32 }
 const DUG_NUMBERS: u64 = 11
 
-/// Says in the names of all grounds which rivers lie in them. To be called when a scene was read or changed.
+/// Says in the names of all grounds which rivers and trails lie in them. To be called when a scene was read or changed.
 fn Scene.dig_beds(mut s: Scene) {
     if !s.things.any({ t => t.parts.terrain is .Some }) { return }
-    let places: Vec<math.Mat4> = if s.things.any({ t => runs_here(t.parts) }) { s.places([]) } else { [] }
+    // Mountains come to meet other Terrains, see meeting.blood.
+    let (lands, high): (u32, bool) = (0, false)
+    for t in s.things { if t.parts.terrain is .Some(x) { lands += 1; if is_high(x) { high = true } } }
+    let meets = high && lands > 1
+    let places: Vec<math.Mat4> = if meets || s.things.any({ t => runs_here(t.parts) || snows_here(t.parts) || t.parts.trail is .Some }) { s.places([]) } else { [] }
+    let names: Vec<str> = Vec.filled(s.things.len(), "")
     for i in 0..s.things.len() {
-        let .Some(t) = s.things[i].parts.terrain else { continue }
+        let .Some(own) = s.things[i].parts.terrain.clone() else { continue }
+        let t = own
+        // Snow lies above a height in the scene, wherever the ground itself is.
+        if t.snow != 0.0 && places.len() > 0 { t.snow = (t.snow - origin(places[i]).y) / std.num.max(places[i].y_axis.length(), 0.001) }
         let name = terrain_name(t)
+        // The rivers of a high land have a word before them, as other numbers stand there too.
+        let river = if is_high(t) { " river" } else { "" }
         if places.len() > 0 { if places[i].try_inverse() is .Some(back) {
             for k in 0..places.len() {
                 if !runs_here(s.things[k].parts) || !places[k].is_finite() { continue }
@@ -23,21 +33,60 @@ fn Scene.dig_beds(mut s: Scene) {
                 let (at, a, b) = (origin(m), m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Z))
                 let far = t.size * 0.5 + (w.width * a.length() + w.length * b.length()) * 0.5
                 if at.x.abs() > far || at.z.abs() > far || w.width < 0.5 || w.length < 2.0 { continue }
+                name = "${name}${river}"
                 for x in [at.x, at.y, at.z, a.x, a.z, b.x, b.y, b.z, w.width, w.length, std.num.clamp(w.deep, 0.1, 30.0)] { name = "${name} ${x}" }
             }
+            name.push(s.trails_on(places, back, t.size))
         } }
+        names[i] = move name
+    }
+    for i in 0..names.len() {
+        if names[i].len() == 0 { continue }
+        let name = names[i].clone()
+        if meets { if s.things[i].parts.terrain is .Some(t) { if is_high(t) { if places[i].try_inverse() is .Some(back) { name.push(s.meetings_of(places, names, i, back)) } } } }
         let new: Option<core.Mesh> = s.things[i].parts.mesh.clone()
         if move new is .Some(m) { if m.model != name { m.model = name; s.things[i].parts.mesh = .Some(move m) } }
     }
 }
+fn snows_here(p: Parts) -> bool { if p.terrain is .Some(t) { t.snow != 0.0 } else { false } }
 fn runs_here(p: Parts) -> bool { if p.water is .Some(w) { w.kind == .River } else { false } }
 
+/// What the name of a ground says about the trails on it, and about the waters that these may meet.
+fn Scene.trails_on(s: Scene, places: Vec<math.Mat4>, back: math.Mat4, size: f32) -> str {
+    let out = ""
+    for k in 0..places.len() {
+        let .Some(w) = s.things[k].parts.trail else { continue }
+        if !places[k].is_finite() || w.points.len() < 2 || w.width <= 0.0 { continue }
+        let m = back.mul(places[k])
+        let row = " trail ${w.width * m.x_axis.length()} ${match w.ground { .Earth => 0u32, .Gravel => 1, .Stones => 2 }}"
+        let near = false
+        for p in w.points {
+            let q = m.transform_point3(math.Vec3.new(p.x, p.y, p.z))
+            if q.x.abs() < size * 0.5 && q.z.abs() < size * 0.5 { near = true }
+            row = "${row} ${q.x} ${q.z}"
+        }
+        if near { out.push(row) }
+    }
+    if out.len() == 0 { return out }
+    for k in 0..places.len() {
+        let .Some(w) = s.things[k].parts.water else { continue }
+        if !places[k].is_finite() { continue }
+        let m = back.mul(places[k])
+        let (at, a, b) = (origin(m), m.transform_vector3(math.Vec3.X).scale(w.width * 0.5), m.transform_vector3(math.Vec3.Z).scale(w.length * 0.5))
+        if at.x.abs() - a.x.abs() - b.x.abs() > size * 0.5 || at.z.abs() - a.z.abs() - b.z.abs() > size * 0.5 { continue }
+        out.push(" pond")
+        for x in [at.x, at.y, at.z, a.x, a.z, b.x, b.y, b.z] { out = "${out} ${x}" }
+    }
+    out
+}
+
 /// The rivers in the name of a ground.
-fn dug_in(name: str) -> Vec<Dug> {
-    let n: Vec<f32> = []
-    for w in std.text.split(name, " ") { match try std.num.parse_f32(w) { .Ok(x) => { n.push(x) }, .Err(_) => () } }
+fn dug_in(name: str) -> Vec<Dug> { if ground_named(name) is .Some(g) { g.rivers } else { [] } }
+
+/// The rivers in a row of numbers, from the one at `k` on.
+fn dug_of(n: Vec<f32>, from: u64) -> Vec<Dug> {
     let out: Vec<Dug> = []
-    let k = TERRAIN_NUMBERS
+    let k = from
     while k + DUG_NUMBERS <= n.len() {
         out.push(Dug { x: n[k], y: n[k + 1], z: n[k + 2], across_x: n[k + 3], across_z: n[k + 4], along_x: n[k + 5], along_y: n[k + 6], along_z: n[k + 7], width: n[k + 8], length: n[k + 9], deep: n[k + 10] })
         k += DUG_NUMBERS
@@ -85,43 +134,42 @@ fn Hills.dig(mut h: Hills, beds: Vec<Dug>) {
     let n = h.across
     let half = (n - 1).to_f32() * 0.5
     for d in beds {
-        let l = d.length * 0.5
-        let sides = std.num.min(d.width * 0.06 + 0.4, 3.0)
         for j in 0..n { for i in 0..n {
-            let (px, pz) = ((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square)
-            let .Some(q) = d.winds(px, pz) else { continue }
-            let (across, along, within, middle, wide, seed) = (q.across, q.along, q.within, q.middle, q.wide, q.seed)
-            // The steps run crooked through it, as it is rock that makes them.
-            let crooked = d.width * 0.55 * waves(across / (d.width * 0.45), within / (d.width * 2.0), seed ^ 0x51f1).0
-            let rest = d.surface(std.num.clamp(within + crooked, -l, l))
-            let hollow = d.deep * (0.68 + 0.32 * waves(within / (d.width * 0.8), 5.9, seed).0)
-            let off = (across - middle).abs()
             let k = j * n + i
-            let y = h.high[k]
-            let over = along - l
-            if over > 0.0 {
-                // Behind its spring there is a bank.
-                if off < wide + sides { h.high[k] = std.num.max(y, rest + 0.3 + std.num.min(over * 0.4, 1.0)) }
-                continue
-            }
-            let after = -l - along
-            if off < wide {
-                let t = off / wide
-                let rough = std.num.min(d.deep * 0.3, 0.3) * waves(px / 1.9, pz / 1.9, seed ^ 0x77).0 * (1.0 - t * t)
-                let bed = rest - hollow * (1.0 - t * t * std.f32.sqrt(t)) - 0.03 + rough
-                // Below its end the ground comes up again slowly.
-                h.high[k] = if after > 0.0 { std.num.min(y, bed + after * 0.4) } else { bed }
-            } else {
-                let e = off - wide
-                // The bank is as high as the water stands above the next step, and higher where the water could leave its rectangle.
-                let above = d.surface(std.num.clamp(within + d.width * 0.45, -l, l))
-                let brim = std.num.max(rest, above) + smooth(d.width * 0.40, d.width * 0.5, across.abs()) * 0.35
-                let least = std.num.max(rest + std.num.min(e * 0.5, 0.2), brim + 0.30 + d.deep * 0.25 - std.num.max(1.0 - e / std.num.max(sides, 0.8), 0.0) * 1.1) - std.num.max(e - sides - 2.0, 0.0) * 0.6
-                let most = brim + 0.12 + e * 0.55 + e * e * 0.03 + std.num.max(after, 0.0) * 0.4
-                h.high[k] = std.num.min(if after > 0.0 { y } else { std.num.max(y, least) }, std.num.max(most, least))
-            }
+            h.high[k] = d.bed_at((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square, h.high[k])
         } }
     }
+}
+
+/// How high the ground is at a place with this river in it. `y`: how high it was.
+fn Dug.bed_at(d: Dug, px: f32, pz: f32, y: f32) -> f32 {
+    let .Some(q) = d.winds(px, pz) else { return y }
+    let l = d.length * 0.5
+    let sides = std.num.min(d.width * 0.06 + 0.4, 3.0)
+    let (across, along, within, middle, wide, seed) = (q.across, q.along, q.within, q.middle, q.wide, q.seed)
+    // The steps run crooked through it, as it is rock that makes them.
+    let crooked = d.width * 0.55 * waves(across / (d.width * 0.45), within / (d.width * 2.0), seed ^ 0x51f1).0
+    let rest = d.surface(std.num.clamp(within + crooked, -l, l))
+    let hollow = d.deep * (0.68 + 0.32 * waves(within / (d.width * 0.8), 5.9, seed).0)
+    let off = (across - middle).abs()
+    let over = along - l
+    // Behind its spring there is a bank.
+    if over > 0.0 { return if off < wide + sides { std.num.max(y, rest + 0.3 + std.num.min(over * 0.4, 1.0)) } else { y } }
+    let after = -l - along
+    if off < wide {
+        let t = off / wide
+        let rough = std.num.min(d.deep * 0.3, 0.3) * waves(px / 1.9, pz / 1.9, seed ^ 0x77).0 * (1.0 - t * t)
+        let bed = rest - hollow * (1.0 - t * t * std.f32.sqrt(t)) - 0.03 + rough
+        // Below its end the ground comes up again slowly.
+        return if after > 0.0 { std.num.min(y, bed + after * 0.4) } else { bed }
+    }
+    let e = off - wide
+    // The bank is as high as the water stands above the next step, and higher where the water could leave its rectangle.
+    let above = d.surface(std.num.clamp(within + d.width * 0.45, -l, l))
+    let brim = std.num.max(rest, above) + smooth(d.width * 0.40, d.width * 0.5, across.abs()) * 0.35
+    let least = std.num.max(rest + std.num.min(e * 0.5, 0.2), brim + 0.30 + d.deep * 0.25 - std.num.max(1.0 - e / std.num.max(sides, 0.8), 0.0) * 1.1) - std.num.max(e - sides - 2.0, 0.0) * 0.6
+    let most = brim + 0.12 + e * 0.55 + e * e * 0.03 + std.num.max(after, 0.0) * 0.4
+    std.num.min(if after > 0.0 { y } else { std.num.max(y, least) }, std.num.max(most, least))
 }
 
 /// Lays gravel into the beds and a little way up the banks, in the model that is drawn. The line where it ends winds as well, so it goes right through the
@@ -142,6 +190,11 @@ fn lay_gravel(mut m: asset.Model, beds: Vec<Dug>, stone: core.Vec3) {
         }
         inside.push(best)
     }
+    lay_over(mut m, inside, grow.gravel(), stone, "gravel")
+}
+
+/// Takes what lies inside of a line out of the first part of a land and gives it a ground of its own. `inside`: for each point how far, in metres.
+fn lay_over(mut m: asset.Model, inside: Vec<f32>, move cover: grow.Cover, color: core.Vec3, name: str) {
     let ground = m.parts[0]
     let (lawn, bed): (Vec<u32>, Vec<u32>) = ([], [])
     let cuts: Map<u64, u32> = Map.new()
@@ -180,11 +233,11 @@ fn lay_gravel(mut m: asset.Model, beds: Vec<Dug>, stone: core.Vec3) {
     all.append_copy(bed)
     m.indices = all
     m.parts = parts
-    let cover = grow.gravel()
     let n = m.pictures.len().to_u32()
-    m.materials.push(asset.Material { name: "gravel", color: toned(stone, cover.color), roughness: 0.85, color_map: .Some(n), normal_map: .Some(n + 1) })
-    m.pictures.push(cover.color)
-    m.pictures.push(cover.relief)
+    m.materials.push(asset.Material { name: name.clone(), color: toned(color, cover.color), roughness: 0.85, color_map: .Some(n), normal_map: .Some(n + 1) })
+    let grow.Cover { color: picture, relief } = move cover
+    m.pictures.push(move picture)
+    m.pictures.push(move relief)
 }
 
 /// The point between two others where the gravel ends. The triangle on the other side gets the same one.

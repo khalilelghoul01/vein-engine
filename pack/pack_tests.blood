@@ -1,0 +1,32 @@
+namespace pack
+
+test "what goes in comes out, and a cut or changed file is found" {
+    provide { std.sys.Host } {
+        let dir = "${std.sys.Env.var("TMPDIR") ?? "/tmp"}/pack-test-${std.sys.Clock.now()}"
+        std.sys.Fs.make_dir_all(dir)?
+        defer { let _ = try std.sys.Fs.remove_tree(dir) }
+        let file = "${dir}/game.bloodpack"
+        let long: Vec<u8> = []
+        for i in 0..100_000u64 { long.push((i / 50 % 7).to_u8()) }
+        let _ = write(file, [Part { name: "scenes/b", bytes: ['t', 'w', 'o'] }, Part { name: "assets/a.glb", bytes: long.clone() }, Part { name: "scenes/a", bytes: [] }, Part { name: "scenes/deep/c", bytes: [1, 2, 3], squeeze: false }])?
+        assert read("${file}/assets/a.glb")? == long && read_text("${file}/scenes/b")? == "two" && read("${file}/scenes/a")?.len() == 0
+        assert std.sys.Fs.stat(file)?.len < 20_000
+        assert (try read("${file}/scenes/c")) is .Err(_) && stamp("${file}/scenes/c") is .None && stamp("${file}/assets/a.glb") == Option.Some((100_000u64, 0i64))
+        assert names(file, "scenes") == ["a", "b"] && all(file)?.len() == 4
+        let c = check(file)
+        while !c.over { c.go_on(1000) }
+        assert c.ok
+        // One bit anywhere, or one byte less, and it is not taken.
+        let good = std.sys.Fs.read(file)?
+        for at in [3u64, 9, 45, 210, good.len() - 1] {
+            let other = good.clone()
+            other[at] ^= 4
+            std.sys.Fs.write(file, other)?
+            let c = check(file)
+            while !c.over { c.go_on(1_000_000) }
+            assert !c.ok
+        }
+        std.sys.Fs.write(file, good[0..good.len() - 1].to_vec())?
+        assert !check(file).ok && (try read("${file}/scenes/b")) is .Err(_)
+    }
+}

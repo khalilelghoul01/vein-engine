@@ -80,8 +80,21 @@ static float3 lit_by(thread const Shaded &s, float3 l, float widen) {
     float nh = saturate(dot(s.n, h)), vh = saturate(dot(s.v, h));
     float a = min(s.a + widen, 1.0), a2 = a * a, d = nh * nh * (a2 - 1) + 1;
     float vis = 0.5 / (nl * sqrt(s.nv * s.nv * (1 - a2) + a2) + s.nv * sqrt(nl * nl * (1 - a2) + a2) + 1e-5);
-    float3 f = s.f0 + (saturate(50 * s.f0.g) - s.f0) * pow(1 - vh, 5.0);
+    // At a flat angle everything smooth is a mirror. A rough surface is not: seen closely it has no flat angles, and grass against a low sun would look like metal.
+    float3 f = s.f0 + (max(s.f0, saturate(50 * s.f0.g) * (1 - sqrt(s.a))) - s.f0) * pow(1 - vh, 5.0);
     return ((1 - f) * s.diffuse + f * min(a2 / (d * d) * vis, 200.0) * s.more) * nl;
+}
+
+// The same for a leaf or a blade of grass. As a crown or a field it is lit softly, by the way that this faces as a whole. But each one mirrors by itself, the way
+// it lies: so some of them glint, and not a whole crown at once, and with the sun behind them none does. As it is never quite flat, a glint is wide and weak,
+// unless it is wet.
+static float dry_leaf(float rough) { return smoothstep(0.2, 0.5, rough); }
+static float3 leaf_by(thread const Shaded &s, float3 flat_n, float3 l) {
+    const float dry = dry_leaf(sqrt(s.a));
+    Shaded own = s;
+    own.n = flat_n; own.nv = clamp(dot(flat_n, s.v), 1e-3, 1.0); own.diffuse = 0; own.a = max(s.a, 0.5 * dry);
+    // A little light goes from leaf to leaf and comes out on all sides, so a crown against the sun is dark green and not black.
+    return s.diffuse * ((1 - s.f0) * max(dot(s.n, l) * 0.91 + 0.09, 0.09)) + lit_by(own, l, 0.004) * mix(1.0, 0.3, dry);
 }
 
 // The pictures that light comes from, wherever they are bound.
@@ -96,8 +109,8 @@ static float3 lobe(float3 r, float3 n, float a) { return normalize(mix(r, n, a *
 // `mirror`: what a ray found in the reflection, and how much it counts.
 // How much sun comes out of a leaf on the side away from it: a little to everywhere, much to where one looks through the leaf at the sun.
 static float through_leaf(float3 n, float3 v, float3 to) {
-    const float behind = saturate(0.1 - 1.1 * dot(n, to)), ahead = saturate(-dot(v, to)), near = ahead * ahead * ahead * ahead;
-    return behind * (0.55 + 1.6 * near * near);
+    const float behind = saturate(0.1 - 1.1 * dot(n, to)), ahead = saturate(-dot(v, to)), near = ahead * ahead;
+    return behind * (0.6 + 1.8 * near * near);
 }
 
 static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g, constant Lamp *lamps, constant Shadow *shadows, constant uint *masks,
@@ -112,14 +125,17 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
     float2 ab = t.brdf.sample(t.clamp, table_at(g, t.brdf, float2(s.nv, rough)), level(0)).xy;
     s.more = 1 + s.f0 * (1 / max(ab.x + ab.y, 0.05) - 1);
     float deep = -(g.view * float4(p.world, 1)).z, open = shaded ? shades[7] : 1;
+    const Daylight day = water_day(g, p.world);
 
     float3 light = 0;
     for (uint k = 0; k < g.counts.x; k++) {
         float lit = 1;
         float3 to = -lamps[k].dir.xyz;
         if (lamps[k].extra.y >= 0 && (p.leaf || dot(n, to) > 0)) lit = shaded ? shades[0] : sun_shadow(g, shadows, t.sun, t.compare, p.world, p.flat_n);
-        light += lit_by(s, to, 0.004) * lamps[k].color.rgb * lit;
-        if (p.leaf) light += p.through * lamps[k].color.rgb * (through_leaf(p.flat_n, v, to) * lit);
+        float3 sun = p.leaf && !p.cloth ? leaf_by(s, p.flat_n, to) * lit : lit_by(s, to, 0.004) * lit;
+        if (day.straight < 1) sun = mix(s.diffuse * ((0.5 + 0.5 * n.y) * max(to.y, 0.0)), sun, day.straight) * day.left;
+        light += sun * lamps[k].color.rgb;
+        if (p.leaf) light += p.through * lamps[k].color.rgb * day.left * (through_leaf(p.flat_n, v, to) * lit);
     }
     if (g.counts.y > 0) {
         uint2 tile = min(uint2(pixel * g.size.zw * float2(g.tiles.xy)), g.tiles.xy - 1);
@@ -135,7 +151,7 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
                 if (fade <= 0 || dot(n, to) <= 0) continue;
                 if (l.extra.z > 0.5 && shaded) fade *= shades[int(l.extra.z)];
                 else if (l.extra.y >= 0) fade *= lamp_shadow(shadows, t.lamps, t.compare, l, p.world, p.flat_n, to, d);
-                light += lit_by(s, to, 0.002) * l.color.rgb * fade;
+                light += (p.leaf && !p.cloth ? leaf_by(s, p.flat_n, to) : lit_by(s, to, 0.002)) * l.color.rgb * water_lamp(g, d) * fade;
             }
         }
     }
@@ -162,13 +178,14 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
     }
     mirror = mix(mirror, mirrored.rgb, mirrored.a);
     float gap = saturate(pow(s.nv + open, exp2(-16 * a - 1)) - 1 + open) * saturate(1 + 1.2 * dot(reflect(-v, n), p.flat_n));
+    if (p.leaf && !p.cloth) gap *= mix(1.0, 0.25, dry_leaf(rough));       // a leaf mirrors other leaves, hardly ever the sky
     // Light that bounces between coloured surfaces keeps the dark places from turning grey.
     float3 bounce = max(float3(open), ((open * (2.0404 * s.diffuse - 0.3324) + (-4.7951 * s.diffuse + 0.6417)) * open + (2.7552 * s.diffuse + 0.6903)) * open);
-    light += soft * s.diffuse * (1 - (s.f0 * ab.x + ab.y)) * bounce + mirror * (s.f0 * ab.x + ab.y) * s.more * gap;
+    light += (soft * s.diffuse * (1 - (s.f0 * ab.x + ab.y)) * bounce + mirror * (s.f0 * ab.x + ab.y) * s.more * gap) * day.left;
 
-    if (p.leaf) light += behind * p.through * open;
+    if (p.leaf) light += behind * p.through * open * day.left;
 
-    light += p.glow;
+    light += p.glow * glow_by(g);
     if (g.horizon.w > 0) light = mix(light, haze_color(g, -v), fogged(g, distance(g.eye.xyz, p.world)));
     light = min(max(light, 0), 500);
     return light / (1 + max3(light));                        // squeezed, so that edges stay smooth next to bright light
@@ -213,7 +230,7 @@ static Point point_at(constant Globals &g, texture2d<float> ways, texture2d<floa
     p.world = world_at(g, seen);
     p.n = unfold(w.xy); p.flat_n = unfold(w.zw);
     p.color = b.rgb * b.rgb; p.rough = rough_at(g, ways, base, int2(at));
-    p.cloth = (k >> 20 & 63) == CLOTH; p.leaf = (k >> 20 & 63) == LEAF || p.cloth;
+    p.cloth = (k >> 20 & 63) == CLOTH; p.leaf = (k >> 20 & 63) == LEAF || (k >> 20 & 63) == IN_CROWN || p.cloth;
     p.metal = p.leaf ? 0 : float(k >> 20 & 63) / 63; p.open = float(k >> 26) / 63;
     p.glow = glow.read(at).rgb; p.through = 0;
     if (p.leaf) { p.through = p.glow; p.glow = 0; }
@@ -692,8 +709,7 @@ static float4 many_moved(device const uint *raw, uint item, uint4 many);      //
 
 // Where each pixel was one picture before. xy: from here to there, as a part of the picture, without the shift. z: how many metres in front of the camera it
 // was then, 0 for the sky. w: 0 when it was behind the camera, else how much its past may count, 1 for what is stiff. It takes everything for stiff. What bends (water, bones) draws over it afterwards.
-fragment float4 fs_move(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Settle &k [[buffer(1)]], constant Move *moves [[buffer(2)]], device const uint *members [[buffer(3)]],
-                        depth2d<float> near [[texture(0)]], texture2d<uint> what [[texture(1)]]) {
+static float4 moved(Full i, constant Globals &g, constant Settle &k, constant Move *moves, device const uint *members, depth2d<float> near, texture2d<uint> what) {
     const uint2 at = uint2(i.at.xy);
     const float2 ndc = i.at.xy * g.size.zw * float2(2, -2) + float2(-1, 1);
     const float z = near.read(at);
@@ -707,4 +723,6 @@ fragment float4 fs_move(Full i [[stage_in]], constant Globals &g [[buffer(0)]], 
     if (l.w <= 0) return 0;
     return float4((l.xy / max(l.w, 1e-6) - ndc + g.shift.xy) * float2(0.5, -0.5), z < 1 ? clamp(metres(k.last_rows, l.z / l.w), 1e-3, 6e4) : 0, trust);
 }
+fragment float4 fs_move(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Settle &k [[buffer(1)]], constant Move *moves [[buffer(2)]], device const uint *members [[buffer(3)]],
+                        depth2d<float> near [[texture(0)]], texture2d<uint> what [[texture(1)]]) { return moved(i, g, k, moves, members, near, what); }
 #endif

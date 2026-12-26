@@ -33,7 +33,7 @@ pub fn moment_of(a: core.Animation, long: f32, after: f32) -> f32 {
 }
 
 /// One moment of a cut scene.
-pub struct Moment { pub place: math.Mat4, pub kind: core.Camera, pub says: str = "", pub who: str = "" }
+pub struct Moment { pub place: math.Mat4, pub kind: core.Camera, pub glass: Option<core.Lens> = .None, pub says: str = "", pub who: str = "" }
 
 /// The Animations that run with the Cutscene at `i`, and when each begins: with the same signal, or with one that a shot sends.
 pub fn with_film(s: stage.Scene, i: u64) -> Vec<(u64, f32)> {
@@ -67,16 +67,16 @@ pub fn film_at(mut s: stage.Scene, m: stage.Models, i: u64, t: f32) -> Option<Mo
     let sets: Vec<Set> = []
     for n in from..k + 1 {
         let set = Set {}
-        if all[n].camera is .Some(of) { set.pose = .Some(pose_of(places[of])); set.kind = s.things[of].parts.camera.clone() ?? core.Camera {} }
+        if all[n].camera is .Some(of) { set.pose = .Some(pose_of(places[of])); set.kind = s.things[of].parts.camera.clone() ?? core.Camera {}; set.glass = s.things[of].parts.lens.clone() }
         if all[n].looks is .Some(at) { set.middle = .Some(middle_in(s, m, places, at)) }
         sets.push(move set)
     }
     // Nobody is there yet from whose eyes the first shot could glide.
     let .Some(first) = sets.find_index { x => x.pose is .Some } else { return .None }
-    let own = Lens { place: (sets[first].pose ?? Pose {}).place, turn: (sets[first].pose ?? Pose {}).turn, kind: sets[first].kind.clone() }
+    let own = Lens { place: (sets[first].pose ?? Pose {}).place, turn: (sets[first].pose ?? Pose {}).turn, kind: sets[first].kind.clone(), glass: sets[first].glass.clone() }
     let l = shot_at(all, sets, from, k, t, own)
     let x: view core.Shot = c.shots[all[k].n]
-    .Some(Moment { place: math.Mat4.from_rotation_translation(l.turn, l.place), kind: l.kind.clone(), says: x.says.clone(), who: x.who.clone() })
+    .Some(Moment { place: math.Mat4.from_rotation_translation(l.turn, l.place), kind: l.kind.clone(), glass: l.glass.clone(), says: x.says.clone(), who: x.who.clone() })
 }
 
 /// The middle of what is seen of `i` and what is under it. Without anything to see, its place.
@@ -117,7 +117,7 @@ priv fn still_of(mut s: stage.Scene, m: stage.Models, view: str, second: f32, w:
         let says = if x.who.len() > 0 && x.says.len() > 0 { "${x.who}: ${x.says}" } else { x.says.clone() }
         // Looked at from somewhere else, everything still stands as it does in the film.
         if view.len() > 0 && of is .None { return stage.Still { says } }
-        return stage.Still { view: .Some(stage.camera_view(x.place, x.kind, w, h)), name: "${s.things[i].name} at ${hundredth(second)} s", says }
+        return stage.Still { view: .Some(stage.camera_through(x.place, x.kind, x.glass, w, h, s.focus_of(x.glass, s.places([])))), name: "${s.things[i].name} at ${hundredth(second)} s", says }
     }
     let moved = false
     for i in 0..s.things.len() {

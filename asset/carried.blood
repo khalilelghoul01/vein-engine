@@ -1,0 +1,63 @@
+/// Models as a finished game carries them: as in the cache, with their coarser forms, so that nothing has to be read or made on the player's computer.
+/// Pictures lie there without having been compressed, and what makes a photo small is that a point is nearly the one above it. So every long list is
+/// stored as the differences between its rows, column by column, which the pack then makes as small as PNG would.
+namespace asset
+
+/// A long list in the bytes of a model: rows of `row` bytes, and each is written as what is different from the one `back` rows before.
+@derive(Copy)
+priv struct Span { at: u64, size: u64, row: u64, back: u64 }
+
+/// The model `model` of a project for the pack of its game.
+pub fn carry(root: str, model: str) -> Vec<u8> needs { std.sys.Host } fails { core.Refused } {
+    let spans: Vec<Span> = []
+    let plain = laid_out(load(root, model)?, mut spans)
+    let out: Vec<u8> = []
+    out.push_u64_le(spans.len())
+    for s in spans { for n in [s.at, s.size, s.row, s.back] { out.push_u64_le(n) } }
+    let head = out.len()
+    out.push_bytes(plain)
+    let to: [u8] = out.view_of_mut()
+    for s in spans {
+        let rows = s.size / s.row
+        let next = head + s.at
+        for c in 0..s.row {
+            for i in 0..rows {
+                let a = s.at + i * s.row + c
+                to[next] = if i < s.back { plain[a] } else { plain[a].wrapping_sub(plain[a - s.back * s.row]) }
+                next += 1
+            }
+        }
+    }
+    out
+}
+
+/// The same back from the pack.
+priv fn carried(root: str, model: str) -> Model needs { std.sys.Host } fails { core.Refused } {
+    let bytes = pack.read("${root}/${model}") catch { std.sys.IoError { .. } => fail wrong(model, "is not in this game") }
+    let .Some(m) = put_back(bytes) else { fail wrong(model, "is from another version of the engine") }
+    m
+}
+
+priv fn put_back(bytes: Vec<u8>) -> Option<Model> {
+    if bytes.len() < 8 { return .None }
+    let count = std.bytes.load_u64_le(bytes, 0)
+    let head = 8 + count * 32
+    if count > 65536 || head > bytes.len() { return .None }
+    let plain = bytes.view_of()[head..bytes.len()].to_vec()
+    for k in 0..count {
+        let n: [u64; 4] = [std.bytes.load_u64_le(bytes, 8 + k * 32), std.bytes.load_u64_le(bytes, 16 + k * 32), std.bytes.load_u64_le(bytes, 24 + k * 32), std.bytes.load_u64_le(bytes, 32 + k * 32)]
+        let (at, size, row, back) = (n[0], n[1], n[2], n[3])
+        if row == 0 || row > 4096 || back == 0 || back > 1_048_576 || at > plain.len() || size > plain.len() - at { return .None }
+        let rows = size / row
+        // Row by row, so that the memory of a large picture is gone through once.
+        let whole = head + at
+        for i in 0..rows {
+            let a = at + i * row
+            for c in 0..row {
+                let d = bytes[whole + c * rows + i]
+                plain[a + c] = if i < back { d } else { d.wrapping_add(plain[a + c - back * row]) }
+            }
+        }
+    }
+    unpack(plain)
+}

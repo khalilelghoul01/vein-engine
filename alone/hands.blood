@@ -1,0 +1,117 @@
+/// Keys, mouse and gamepads of whoever plays. Whoever takes a gamepad in the hands sees its buttons on the screen from then on, and the keys again
+/// after the next key.
+namespace alone
+
+/// Degrees a second with the right stick at its edge.
+const PAD_TURNS: f32 = 210.0
+const PAD_TILTS: f32 = 130.0
+/// Degrees the view turns per point the mouse moves.
+const TURNS: f32 = 0.12
+/// Behind the 26 letters.
+const NO_LETTER: u32 = 0x8000_0000
+/// What stands for letters: the first of them for the first thing that is asked, and so on.
+const FOR_LETTERS: [u32; 4] = [pad.X, pad.Y, pad.RIGHT_SHOULDER, pad.LEFT_SHOULDER]
+
+/// What was held before this picture, and what is printed on it.
+struct Hands {
+    now: pad.Held = pad.Held {}
+    /// The gamepad that was used last, until somebody touches a key.
+    gamepad: Option<pad.Gamepad> = .None
+    walk_keys: str = "W A S D"
+    letters: Vec<str> = []
+    /// What is printed on the keys for forward, back, left, right, jump, use and run.
+    named_keys: Vec<str> = ["W", "S", "A", "D", "Space", "E", "Shift"]
+    /// A gamepad is there, used or not.
+    plugged: bool = false
+    /// The buttons of a gamepad for the menu and for back were down in the last picture.
+    menued: bool = false
+    backed: bool = false
+    /// The letters that stand on the screen as buttons of a gamepad, and whether that was in a car.
+    named: Vec<u32> = []
+    driven: bool = false
+    /// For each of the buttons that stand for letters, the one it was pressed for.
+    meant: Vec<u32> = [0, 0, 0, 0]
+}
+
+/// Again when the window comes to the front: the person may have changed the keyboard. `codes` are the places of the keys, or none for the usual ones.
+fn Hands.learn(mut h: Hands, codes: Vec<u32>) needs { pad.Native } {
+    h.letters = pad.letters()
+    h.named_keys = []
+    for c in if codes.len() == 7 { codes.clone() } else { pad.USUAL.to_vec() } { h.named_keys.push(pad.key_name(c)) }
+    let k = h.named_keys
+    h.walk_keys = "${k[0]} ${k[2]} ${k[1]} ${k[3]}"
+}
+
+/// Keys, mouse and both gamepads together, as one pair of hands. A script never listens to the real ones.
+fn Hands.look(mut h: Hands, mut s: Script) needs { pad.Native } {
+    let now = if s.on { s.hands } else { pad.read() }
+    if s.on { s.hands = pad.Held { x: 0.0, y: 0.0, ..s.hands } }
+    if now.letters != 0 || now.forward || now.back || now.left || now.right || now.jump || now.shoot || now.x.abs() + now.y.abs() > 3.0 { h.gamepad = .None }
+    h.plugged = false
+    for n in 0..2u32 {
+        let g = if s.on { if n == 0 { s.gamepad } else { pad.Gamepad {} } } else { pad.gamepad(n) }
+        if !g.there { continue }
+        h.plugged = true
+        if g.used() { h.gamepad = .Some(g) }
+        now = now.with(g)
+    }
+    h.now = now
+}
+
+/// The letters that the buttons stand for now. A button that is down keeps the one it was pressed for: when that is answered, the next thing
+/// that asks would get the same press otherwise.
+fn Hands.letters_for(mut h: Hands, wanted: Vec<u32>, buttons: u32) -> u32 {
+    let out: u32 = 0
+    for n in 0..4u64 {
+        if buttons & FOR_LETTERS[n] == 0 { h.meant[n] = 0; continue }
+        if h.meant[n] == 0 { h.meant[n] = if n < wanted.len() { wanted[n] } else { NO_LETTER } }
+        out |= h.meant[n]
+    }
+    out & ~NO_LETTER
+}
+
+/// Writes on the screen what is printed on the buttons in the person's hands.
+fn App.name_buttons(mut a: App, wanted: Vec<u32>) {
+    let .Some(g) = a.hands.gamepad else {
+        if a.hands.named.len() > 0 { a.hands.named = []; a.face.use_key = a.hands.named_keys[5].clone(); a.face.letters = a.hands.letters.clone(); a.face.hint(a.key_hints(), 4.0) }
+        return
+    }
+    let drives = a.game.drives()
+    if a.hands.named.len() == 0 || drives != a.hands.driven { a.face.hint(a.stick_hints(g), 6.0) }
+    a.hands.driven = drives
+    if a.hands.named == wanted { return }
+    let all: Vec<str> = []
+    for n in 0..26u32 {
+        let at = wanted.find_index { b => b == 1u32 << n }
+        all.push(if at is .Some(i) { g.sign(FOR_LETTERS[std.num.min(i, 3)]) } else { str.from_utf8([65u8 + n.to_u8()]) ?? "" })
+    }
+    a.face.letters = all
+    a.face.use_key = g.sign(pad.X)
+    a.hands.named = wanted.clone()
+}
+
+/// What is shown for a while at the beginning.
+fn App.key_hints(a: App) -> Vec<(str, str)> {
+    if a.game.visitor { return [] }
+    let mouse = turned_by_mouse(a.game.scene())
+    let keys: Vec<(str, str)> = [(a.hands.walk_keys.clone(), "Walk")]
+    if mouse { keys.push(("Mouse", "Look around")) }
+    keys.push((a.hands.named_keys[4].clone(), "Jump"))
+    if a.game.armed() { keys.push((if mouse { "Click" } else { "F" }, "Shoot")) }
+    keys
+}
+
+fn App.stick_hints(a: App, g: pad.Gamepad) -> Vec<(str, str)> {
+    if a.game.drives() { return [("Right trigger", "Gas"), ("Left trigger", "Back"), (g.sign(pad.A), "Brake")] }
+    let keys: Vec<(str, str)> = [("Left stick", "Walk")]
+    if turned_by_mouse(a.game.scene()) { keys.push(("Right stick", "Look around")) }
+    keys.push((g.sign(pad.A), "Jump"))
+    if a.game.armed() { keys.push(("Right trigger", "Shoot")) }
+    keys
+}
+
+/// Whether the mouse turns the view, as in the first person and from behind.
+fn turned_by_mouse(s: stage.Scene) -> bool {
+    for t in s.things { if t.parts.player is .Some(p) { return p.view is .First || p.view is .Behind } }
+    true
+}

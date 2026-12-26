@@ -17,19 +17,28 @@ static uint8_t typed[256];                                                      
 static uint64_t typed_count;
 static UInt32 dead_key;
 
+// Which places on the keyboard do what: forward, back, left, right, jump, use, run. A person can change them. The arrows and Enter stay.
+enum { DEEDS = 7, SHIFT_KEY = 56 };
+static const uint32_t deeds[DEEDS] = { FORWARD, BACK, LEFT, RIGHT, JUMP, UP, RUN };
+static uint32_t mine[DEEDS] = { 13, 1, 0, 2, 49, 14, SHIFT_KEY };
+static int catching;                                                            // the next key is for `pad_caught` and nobody else
+static uint32_t caught;
+
 static uint32_t bit_of(unsigned short code) {
+    for (int i = 0; i < DEEDS; i++) if (mine[i] == code) return deeds[i];
     switch (code) {
-        case 13: case 126: return FORWARD;
-        case 1: case 125: return BACK;
-        case 0: case 123: return LEFT;
-        case 2: case 124: return RIGHT;
-        case 49: return JUMP;
-        case 14: return UP;
+        case 126: return FORWARD;
+        case 125: return BACK;
+        case 123: return LEFT;
+        case 124: return RIGHT;
         case 12: return DOWN;
         case 36: case 76: return OK;                                             // Return and Enter
         default: return 0;
     }
 }
+// Shift, Control and Option tell only that something about them changed: the left and the right one are the same key here.
+static uint32_t with_of(unsigned short code) { return code == 60 ? SHIFT_KEY : code == 62 ? 59 : code == 61 ? 58 : code; }
+static NSEventModifierFlags flag_of(uint32_t code) { return code == SHIFT_KEY ? NSEventModifierFlagShift : code == 59 ? NSEventModifierFlagControl : code == 58 ? NSEventModifierFlagOption : 0; }
 
 // The places of A to Z.
 static const unsigned char places[26] = { 0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6 };
@@ -68,6 +77,8 @@ void pad_open(void) {
             case NSEventTypeKeyDown: {
                 uint32_t bit = bit_of(e.keyCode);
                 if (e.modifierFlags & NSEventModifierFlagCommand) return e;      // Cmd and a key is for the window
+                if (e.modifierFlags & NSEventModifierFlagOption && (e.keyCode == 36 || e.keyCode == 76)) return e;   // so is Enter with Option: full screen
+                if (catching) { if (!e.isARepeat) { caught = e.keyCode + 1u; catching = 0; } return nil; }
                 if (typing && e.keyCode != 53) { write_key(e); return nil; }
                 held |= bit;
                 letters |= letter_of(e.keyCode);
@@ -75,7 +86,8 @@ void pad_open(void) {
             }
             case NSEventTypeKeyUp: held &= ~bit_of(e.keyCode); letters &= ~letter_of(e.keyCode); return e;
             case NSEventTypeFlagsChanged:
-                if (e.modifierFlags & NSEventModifierFlagShift) held |= RUN; else held &= ~(uint32_t)RUN;
+                if (catching && e.modifierFlags & flag_of(with_of(e.keyCode))) { caught = with_of(e.keyCode) + 1u; catching = 0; return e; }
+                for (int i = 0; i < DEEDS; i++) if (flag_of(mine[i])) { if (e.modifierFlags & flag_of(mine[i])) held |= deeds[i]; else held &= ~deeds[i]; }
                 if (e.modifierFlags & NSEventModifierFlagCommand) { held &= RUN; letters = 0; }   // the system keeps back the letting go of keys pressed with Cmd
                 return e;
             case NSEventTypeLeftMouseDown: held |= SHOOT; return e;
@@ -97,6 +109,17 @@ void pad_mode(uint32_t eat, uint32_t hold) {
     if (want) [NSCursor hide]; else [NSCursor unhide];
     moved_x = moved_y = 0;
 }
+
+// The places of the keys for forward, back, left, right, jump, use and run.
+void pad_keys(const uint32_t *codes, uint64_t count) {
+    if (count != DEEDS) return;
+    memcpy(mine, codes, sizeof mine);
+    held = letters = 0;
+}
+
+// on: the next key that is pressed counts for nothing and is kept for pad_caught. Answers with the one that was, plus one, or 0.
+void pad_catch(uint32_t on) { catching = on != 0; caught = 0; }
+uint32_t pad_caught(void) { uint32_t k = caught; caught = 0; return k; }
 
 // on: keys write text for a field of the game, and are down for nobody.
 void pad_typing(uint32_t on) {

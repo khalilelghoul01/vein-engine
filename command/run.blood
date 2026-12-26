@@ -79,6 +79,11 @@ fn Project.run(mut p: Project, mut plan: Plan, c: Command) fails { core.Refused 
             let d = p.find_doc(prefab, "prefabs/")?
             p.drop_doc(mut plan, d)?
         }
+        .PluginAdd { from, replace } => p.plugin_add(mut plan, from, replace)?
+        .PluginOn { plugin } => p.plugin_switch(mut plan, plugin, true)?
+        .PluginOff { plugin } => p.plugin_switch(mut plan, plugin, false)?
+        .PluginRemove { plugin } => p.plugin_remove(mut plan, plugin)?
+        .PluginRun { plugin, command, with } => p.plugin_run(mut plan, plugin, command, with)?
     }
 }
 
@@ -101,7 +106,10 @@ fn Project.project_set(mut p: Project, mut plan: Plan, set: str) fails { core.Re
 }
 
 /// `level-1` and `scenes/level-1` both name the same scene.
-fn full_path(name: str, folder: str) -> str { if std.text.starts_with(name, folder) { name.clone() } else { "${folder}${name}" } }
+fn full_path(name: str, folder: str) -> str {
+    let there = if folder == "prefabs/" { doc.is_prefab(name) } else { doc.is_scene(name) }
+    if there { name.clone() } else { "${folder}${name}" }
+}
 
 fn Project.new_doc(p: Project, name: str, folder: str) -> str fails { core.Refused } {
     let d = full_path(name, folder)
@@ -175,6 +183,8 @@ fn Project.set_fields(mut p: Project, mut plan: Plan, r: Ref, kind: str, set: st
     let .Some(fields) = core.members(core.parse(set, "set")?) else { fail refuse("set", "should be an object with fields, not ${set}", "") }
     if !adding { for i in 0..fields.len() { if fields[i].1.is_object() { fields[i].1 = p.merged(mut plan, r, kind, fields[i].0, fields[i].1)? } } }
     let problems: Vec<core.Problem> = []
+    if p.types.find(kind) is .Some(t) { if adding && t.from.len() > 0 { p.must_be_on(kind, t.from)? } }
+    else if p.unbuilt(kind) is .Some(name) { fail refuse(kind, "comes from the plugin ${name}, whose code has not been built here yet", build_first(name)) }
     p.types.check_fields(kind, fields, mut problems)
     if problems.len() > 0 { fail core.Refused { problems } }
     if fields.len() == 0 && !adding { return }
@@ -241,6 +251,7 @@ fn Project.entity_create(mut p: Project, mut plan: Plan, name: str, scene: str, 
     }
     if prefab.len() > 0 {
         let source = p.find_doc(prefab, "prefabs/")?
+        if doc.plugin_of(source).len() > 0 { p.must_be_on(source, doc.plugin_of(source))? }
         p.put(mut plan, doc.attr_key(d, id, "prefab"), .Some(core.quoted(source)))?
     } else if name.len() == 0 { fail refuse("name", "missing", "Give the entity a name") }
     if name.len() > 0 { p.put(mut plan, doc.attr_key(d, id, "name"), .Some(core.quoted(name)))? }
@@ -254,7 +265,7 @@ fn Project.entity_create(mut p: Project, mut plan: Plan, name: str, scene: str, 
 fn Project.home(p: Project, scene: str, parent: Option<Ref>) -> str fails { core.Refused } {
     if scene.len() > 0 { return p.find_doc(scene, "scenes/")? }
     if parent is .Some(r) { return r.doc.clone() }
-    let scenes = p.tree.docs_in("scenes/")
+    let scenes = p.tree.own_docs("scenes/")
     if scenes.len() == 1 { return scenes[0].clone() }
     if p.tree.get("project@main_scene") is .Some(m) { if core.unquoted(m) is .Some(d) { if p.tree.live(d) { return d } } }
     if scenes.len() == 0 { fail refuse("scene", "this project has no scene yet", "Send scene.create first") }

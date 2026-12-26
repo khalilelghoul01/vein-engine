@@ -1,0 +1,73 @@
+/// The code of a finished game. Its program was built where the game was made, and goes along in the app: the player has no compiler and needs none, and
+/// there is nobody to ask, because whoever made the app agreed to run it before.
+namespace code
+
+/// What has to be known about the program besides the program itself. It lies in the pack of the game.
+@derive(std.Json)
+struct Papers {
+    /// A sum over the program, so that a damaged one is found before it runs.
+    sum: str
+    prefabs: Vec<str> = []
+    any: bool = false
+    used: Vec<str> = []
+    calls: Vec<Papered> = []
+}
+@derive(std.Json)
+struct Papered { path: str, line: u32 }
+
+/// The finished program of a project's code, for an app of its own.
+pub struct Finished {
+    /// Where it lies.
+    pub program: str
+    papers: Papers
+    /// The prefabs that it may ask for.
+    pub prefabs: Vec<str>
+    /// Texts in the code that may be the names of something in the project.
+    pub words: Vec<str>
+}
+
+/// Builds the code, if it is not built, the game's own and that of its plugins. Refused when it has mistakes, and when nobody on this Mac agreed to run it.
+pub fn finish(root: str) -> Finished needs { std.sys.Host } fails { core.Refused } {
+    must_be_agreed(root)?
+    let asks: Vec<core.Problem> = []
+    for name in waiting(root) { asks.push(core.Problem { at: "${doc.PLUGINS}${name}", reason: "this plugin brings code, and nobody on this Mac has agreed to run it as it is now", fix: "Whoever sits at this Mac decides that, not an agent. Look through its src, then: engine plugin agree ${name}. Or switch it off: engine plugin off ${name}" }) }
+    if asks.len() > 0 { fail core.Refused { problems: asks } }
+    let b = build(root)?.end()
+    if b.problems.len() > 0 { fail core.Refused { problems: b.problems.clone() } }
+    let papers = Papers { sum: "", prefabs: b.prefabs.clone(), any: b.any, used: b.used.clone(), calls: b.calls.map { c => Papered { path: c.path.clone(), line: c.line } } }
+    let words: Vec<str> = []
+    for s in read_sources(root)? { for w in texts_in(s.text) { if !words.contains(w) { words.push(w.clone()) } } }
+    if b.any { words.push("prefabs/"); for name in plugins_on(root) { words.push("${doc.PLUGINS}${name}/prefabs/") } }
+    Finished { program: b.program.clone(), papers, prefabs: b.prefabs.clone(), words }
+}
+
+/// What `open_finished` has to know of the program, once it lies in the app: signing it there changed it.
+pub fn Finished.papers_for(f: Finished, program: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    std.json.encode(Papers { sum: sum_of(program)?, prefabs: f.papers.prefabs.clone(), any: f.papers.any, used: f.papers.used.clone(), calls: f.papers.calls.clone() })
+}
+
+/// The runner of a finished game, with `program` and what `papers_for` gave for it.
+pub fn open_finished(m: mirror.Mirror, program: str, papers: str) -> Runner needs { std.sys.Host } fails { core.Refused } {
+    let p = std.json.decode<Papers>(papers) catch { _ => fail core.Refused.one("code", "belongs to another version of the engine", "") }
+    if sum_of(program)? != p.sum { fail core.Refused.one("code", "is damaged", "") }
+    let known = Built { program: program.clone(), prefabs: p.prefabs.clone(), any: p.any, used: p.used.clone(), calls: p.calls.map { c => Call { path: c.path.clone(), line: c.line, column: 0, at: 0 } } }
+    let r = Runner { root: "", written: std.Map.new(), made: std.Map.new(), finished: .Some(known) }
+    r.read(m)
+    r.begin()
+    r
+}
+
+fn sum_of(program: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    let bytes = std.sys.Fs.read(program) catch { std.sys.IoError { kind, .. } => fail core.Refused.one("code", "cannot be read: ${kind.message()}", "") }
+    "${std.hash.xxh64(bytes, 1)}"
+}
+
+/// What stands between quotes in the code, without the marks of texts that are put together.
+fn texts_in(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.lines(text) {
+        let parts = std.text.split(l, "\"")
+        for i in 0..parts.len() { if i % 2 == 1 && parts[i].len() > 0 { out.push(parts[i].clone()) } }
+    }
+    out
+}

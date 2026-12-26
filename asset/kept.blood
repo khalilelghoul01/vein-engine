@@ -1,0 +1,123 @@
+/// People and animals that were made before, in the project's `.engine/cache/`. Working one out from its numbers takes most of a second on one core, and
+/// reading it again a hundredth of one. Always safe to delete.
+///
+/// There is one file for each name, `body-NAME.body`: `BLDBODY1`, a checksum of all that follows, which program made it, how long the rest is, and that
+/// rest compressed: the name, the model as in the cache of models, then what can be touched and the coarser forms. A program that is newer makes its own
+/// and puts it in the place of the old one. A person takes about 6 MB, so a project keeps no more than `MOST` altogether.
+namespace asset
+
+/// Changes when this file's layout does. What a body looks like is in the date of the program.
+priv const KEPT: u64 = 2
+/// Bodies that no longer fit are made at every start, as all of them were before.
+priv const MOST: u64 = 268_435_456
+
+/// One of the built-in people and animals, from the cache if it is there, or made and kept for the next time. `None` when `name` is no body.
+pub fn kept_body(root: str, name: str) -> Option<Body> needs { std.sys.Fs, std.sys.Process } {
+    if !is_body(name) { return .None }
+    let file = kept_file(root, name)
+    // Without a project there is nowhere to keep it, and a finished game does not write into itself.
+    if pack.is_pack(root) || !is_folder("${root}/.engine") { return body(name) }
+    let by = made_by()
+    if (try std.sys.Fs.read_regular_bounded(file, MAX_CACHED)).ok() is .Some(b) { if body_in(b.into_vec(), name, by) is .Some(x) { return .Some(move x) } }
+    let .Some(x) = body(name) else { return .None }
+    // Failing to write is no trouble: it is made again next time.
+    if by.0 != 0 { if (try std.sys.Fs.make_dir_all("${root}/.engine/cache")) is .Ok(_) {
+        let bytes = body_bytes(x, by)
+        if room_for_body("${root}/.engine/cache", file, bytes.len(), by) { let _ = try std.sys.Fs.write_atomic(file, bytes) }
+    } }
+    .Some(move x)
+}
+
+/// Whether so many bytes more may lie there. When it gets tight, bodies that an older program left go first. Those of this one stay: if they went for each
+/// other, a crowd that does not fit would be written anew at every start.
+priv fn room_for_body(dir: str, file: str, size: u64, by: (u64, u64)) -> bool needs { std.sys.Fs } {
+    let there = std.sys.Fs.list(dir) catch { std.sys.IoError { .. } => return true }
+    let (total, old): (u64, Vec<(str, u64)>) = (size, [])
+    for e in there {
+        let path = "${dir}/${e.name}"
+        if !e.name.starts_with("body-") || path == file { continue }
+        if (try std.sys.Fs.stat(path)).ok() is .Some(st) {
+            total += st.len
+            if st.modified.ns < by.0.to_i64() { old.push((path, st.len)) }
+        }
+    }
+    for (path, len) in old {
+        if total <= MOST { break }
+        if (try std.sys.Fs.remove(path)) is .Ok(_) { total -= len }
+    }
+    total <= MOST
+}
+
+priv fn kept_file(root: str, name: str) -> str { "${root}/.engine/cache/body-${name}.body" }
+
+priv fn is_folder(path: str) -> bool needs { std.sys.Fs } { if (try std.sys.Fs.stat(path)).ok() is .Some(st) { st.kind is .Dir } else { false } }
+
+/// The program that is running: when its file was made, and how long it is. Its code says how people look.
+priv fn made_by() -> (u64, u64) needs { std.sys.Fs, std.sys.Process } {
+    try {
+        let st = std.sys.Fs.stat(std.sys.Process.self_path()?)?
+        (st.modified.ns.to_u64(), st.len)
+    } catch { std.sys.IoError { .. } => (0, 0) }
+}
+
+priv fn body_bytes(b: Body, by: (u64, u64)) -> Vec<u8> {
+    let out: Vec<u8> = []
+    push_name(mut out, b.name)
+    let model = pack(b.model)
+    out.push_u64_le(model.len())
+    out.push_bytes(model)
+    push_floats(mut out, b.points)
+    push_words(mut out, b.corners)
+    out.push_u64_le(b.thin.len())
+    for t in b.thin {
+        push_floats(mut out, t.vertices)
+        push_words(mut out, t.indices)
+        out.push_u64_le(t.parts.len())
+        for p in t.parts { out.push_u32_le(p.0); out.push_u32_le(p.1) }
+        push_words(mut out, t.on)
+        push_words(mut out, t.by)
+        out.push_u64_le(t.skin)
+    }
+    let file: Vec<u8> = []
+    file.push_bytes(b"BLDBODY1")
+    file.push_u64_le(0)
+    for n in [by.0, by.1, out.len()] { file.push_u64_le(n) }
+    file.push_bytes(std.compress.zstd.compress(out))
+    let sum = std.hash.xxh64(file.view_of()[16..file.len()], KEPT)
+    file.put_u64_le(8, sum)
+    file
+}
+
+/// `None` when it is of another program or another body, or when it is damaged: then it is made anew.
+priv fn body_in(bytes: Vec<u8>, name: str, by: (u64, u64)) -> Option<Body> {
+    if bytes.len() < 40 || !bytes.view_of()[0..8].eq(b"BLDBODY1") { return .None }
+    if std.bytes.load_u64_le(bytes, 16) != by.0 || std.bytes.load_u64_le(bytes, 24) != by.1 { return .None }
+    if std.bytes.load_u64_le(bytes, 8) != std.hash.xxh64(bytes.view_of()[16..bytes.len()], KEPT) { return .None }
+    let long = std.bytes.load_u64_le(bytes, 32)
+    if long > MAX_CACHED { return .None }
+    let all = std.compress.zstd.decompress(bytes.view_of()[40..bytes.len()], long) catch { _ => return .None }
+    let r = std.bytes.Reader.new(all)
+    if name_in(mut r)? != name { return .None }
+    let long = r.u64_le()?
+    let model = unpack(r.take(long)?.to_vec())?
+    let (points, corners) = (floats(mut r)?, words(mut r)?)
+    if !all_there(corners, points.len() / 3) { return .None }
+    let thin: Vec<Thin> = []
+    let count = r.u64_le()?
+    if count > 16 { return .None }
+    for _ in 0..count {
+        let t = Thin { vertices: floats(mut r)?, indices: words(mut r)? }
+        let some = r.u64_le()?
+        if some > r.remaining() / 8 { return .None }
+        for _ in 0..some { t.parts.push((r.u32_le()?, r.u32_le()?)) }
+        t.on = words(mut r)?
+        t.by = words(mut r)?
+        t.skin = r.u64_le()?
+        if !all_there(t.indices, t.vertices.len() / STRIDE) || t.parts.any({ p => p.0.to_u64() + p.1.to_u64() > t.indices.len() }) { return .None }
+        thin.push(move t)
+    }
+    if r.remaining() != 0 { return .None }
+    .Some(Body { name: name.clone(), model: move model, points, corners, thin })
+}
+
+priv fn all_there(list: Vec<u32>, count: u64) -> bool { list.all { n => n.to_u64() < count } }

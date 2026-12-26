@@ -1,0 +1,142 @@
+/// Land without a window: `relief_demo map FILE [name=value ..]` draws it from above, lit from the side, and `relief_demo view FILE [name=value ..]` as
+/// somebody sees it who stands in it, through haze. `size= height= peaks= rough= rain= level= seed= across=` and `p1x= p1z= p1h= p1w=` for a mountain with its own place make the land, and the names in `Nature`; `x= z= up= to= turn= sun= far=` the view.
+namespace relief_demo
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    if args.len() < 2 { std.sys.Stdio.eprintln("usage: relief_demo map|view|both FILE [name=value ..]"); return 2 }
+    let places: Vec<relief.Place> = []
+    for k in 1u32..9 { if number(args, "p${k}h", 0.0) > 0.0 { places.push(relief.Place { x: number(args, "p${k}x", 0.0), z: number(args, "p${k}z", 0.0), height: number(args, "p${k}h", 0.0), wide: number(args, "p${k}w", 2000.0) }) } }
+    let l = relief.Land {
+        size: number(args, "size", 6000.0), height: number(args, "height", 700.0), peaks: number(args, "peaks", if places.len() > 0 { 0.0 } else { 1.0 }), rough: number(args, "rough", 0.35)
+        rain: number(args, "rain", 0.4), level: number(args, "level", 0.0), hills: number(args, "hills", 200.0), seed: number(args, "seed", 1.0).to_u32(), places
+    }
+    let across = number(args, "across", 1025.0).to_u64()
+    try {
+        provide { std.tasks.PoolTasks } {
+            let t = std.perf.now_ns()
+            let q = relief.nature_of(l, across)
+            q = relief.Nature {
+                tall: q.tall, wide: number(args, "wide", q.wide), slope: number(args, "slope", q.slope), from: number(args, "from", q.from), foot: number(args, "foot", q.foot), holds: number(args, "holds", q.holds)
+                creep: number(args, "creep", q.creep), time: number(args, "time", q.time), rounds: number(args, "rounds", q.rounds), fewer: number(args, "fewer", q.fewer), low: number(args, "low", q.low)
+                begins: number(args, "begins", q.begins), whole: number(args, "whole", q.whole), bends: number(args, "bends", q.bends), varies: number(args, "varies", q.varies)
+                differs: number(args, "differs", q.differs), rim: number(args, "rim", q.rim), fill: number(args, "fill", q.fill)
+            }
+            let relief.Made { land: s, water } = relief.mountains(l, q, across)
+            let ms = (std.perf.now_ns() - t) / 1000000
+            if args[0] == "time" {
+                let soft = relief.soft_slopes(s)
+                let c = relief.cover(s, water, soft, relief.Dress { grass: [0.09, 0.14, 0.03], rock: [0.09, 0.07, 0.06], woods: 0.6, snow: 1.0e9, rough: l.rough, tall: l.height, seed: 5 })
+                let after = std.perf.now_ns()
+                let n = relief.net_of(s, std.num.clamp(s.cell * 0.08, 0.03, 0.8), [])
+                std.sys.Stdio.write_out("shape ${ms} ms, colours ${(after - t) / 1000000 - ms} ms, mesh ${(std.perf.now_ns() - after) / 1000000} ms, ${n.triangles.len() / 3} triangles, ${c.side} points\n")?
+                return 0
+            }
+            let (low, top): (f32, f32) = (1.0e30, -1.0e30)
+            for h in s.v { low = std.num.min(low, h); top = std.num.max(top, h) }
+            std.sys.Stdio.write_out("${ms} ms, ${low.round()} to ${top.round()} m, ${s.cell} m each, slope ${q.slope} foot ${q.foot} holds ${q.holds} creep ${q.creep}\n")?
+            if args[0] != "view" { std.sys.Fs.write("${args[1]}.map.png", from_above(s, number(args, "sun", 300.0))?)? }
+            if args[0] != "map" { std.sys.Fs.write("${args[1]}.view.png", from_within(s, args)?)? }
+        }
+        0
+    } catch { _ => { std.sys.Stdio.eprintln("file error"); 1 } }
+}
+
+fn number(args: Vec<str>, name: str, other: f32) -> f32 {
+    for a in args {
+        let head = "${name}="
+        if a.starts_with(head) { let rest = a[head.len()..]; return (std.num.parse_f64(rest) ?? other.to_f64()).to_f32() }
+    }
+    other
+}
+
+fn high(s: relief.Sheet, x: f32, z: f32) -> f32 {
+    let most = (s.across - 1).to_f32() - 0.001
+    let (u, v) = (std.num.clamp(x / s.cell + most * 0.5, 0.0, most), std.num.clamp(z / s.cell + most * 0.5, 0.0, most))
+    let (i, j) = (u.to_u64(), v.to_u64())
+    let (p, q) = (u - i.to_f32(), v - j.to_f32())
+    let k = j * s.across + i
+    (s.v[k] * (1.0 - p) + s.v[k + 1] * p) * (1.0 - q) + (s.v[k + s.across] * (1.0 - p) + s.v[k + s.across + 1] * p) * q
+}
+
+fn sun_of(turn: f32, up: f32) -> (f32, f32, f32) { let (a, b) = (turn * 0.0174533, up * 0.0174533); (std.f32.sin(a) * std.f32.cos(b), std.f32.sin(b), 0.0 - std.f32.cos(a) * std.f32.cos(b)) }
+
+fn from_above(s: relief.Sheet, turn: f32) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    let side: u64 = 1024
+    let out: Vec<u8> = Vec.filled(side * side * 4, 255u8)
+    let (lx, ly, lz) = sun_of(turn, 35.0)
+    let span = (s.across - 1).to_f32() * s.cell
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), side * 4, |j: u64, mut row: [u8]| -> () {
+        let e = span / side.to_f32()
+        for i in 0..side {
+            let (x, z) = (((i.to_f32() + 0.5) / side.to_f32() - 0.5) * span, ((j.to_f32() + 0.5) / side.to_f32() - 0.5) * span)
+            let (gx, gz) = ((high(s, x + e, z) - high(s, x - e, z)) / (2.0 * e), (high(s, x, z + e) - high(s, x, z - e)) / (2.0 * e))
+            let k = (ly - gx * lx - gz * lz) / std.f32.sqrt(1.0 + gx * gx + gz * gz)
+            let g = std.num.clamp(28.0 + 210.0 * std.num.max(k, 0.0), 0.0, 255.0).to_u8()
+            for c in 0u64..3 { row[i * 4 + c] = g }
+        }
+    })
+    image.png_encode(image.Image { w: side.to_u32(), h: side.to_u32(), pixels: out })?
+}
+
+/// How far along a line it meets the land, or a very large number.
+fn meets(s: relief.Sheet, x: f32, y: f32, z: f32, dx: f32, dy: f32, dz: f32, begin: f32, top: f32) -> f32 {
+    let half = (s.across - 1).to_f32() * s.cell * 0.5
+    let t = begin
+    let was = begin
+    while t < 20000.0 {
+        let (px, py, pz) = (x + dx * t, y + dy * t, z + dz * t)
+        if py > top && dy >= 0.0 { return 1.0e9 }
+        // Beside the land it is flat.
+        let over = py - if px.abs() > half || pz.abs() > half { 0.0f32 } else { high(s, px, pz) }
+        if over < 0.0 {
+            let (a, b) = (was, t)
+            for _ in 0u32..6 { let c = (a + b) * 0.5; if y + dy * c < high(s, x + dx * c, z + dz * c) { b = c } else { a = c } }
+            return b
+        }
+        was = t
+        t += std.num.max(std.num.max(over * 0.35, t * 0.0012), s.cell * 0.25)
+    }
+    1.0e9
+}
+
+fn from_within(s: relief.Sheet, args: Vec<str>) -> Vec<u8> needs { std.tasks.Tasks } fails { image.Error } {
+    let (w, h): (u64, u64) = (1280, 540)
+    let (x, z) = (number(args, "x", 0.0), number(args, "z", (s.across - 1).to_f32() * s.cell * 0.5 + 1500.0))
+    let y = high(s, x, z) + number(args, "up", 40.0)
+    let (sn, cs) = std.f32.sin_cos(number(args, "turn", 0.0) * 0.0174533)
+    let tilt = number(args, "to", 0.02)
+    let (lx, ly, lz) = sun_of(number(args, "sun", 235.0), number(args, "sunup", 16.0))
+    let far = number(args, "far", 7000.0)
+    let span = number(args, "fov", 50.0)
+    let wide = std.f32.tan(span * 0.5 * 0.0174533)
+    let top: f32 = -1.0e30
+    for q in s.v { top = std.num.max(top, q) }
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255u8)
+    std.tasks.par_for_chunks_mut(mut out.view_of_mut(), w * 4, |j: u64, mut row: [u8]| -> () {
+        for i in 0..w {
+            let u = ((i.to_f32() + 0.5) / w.to_f32() * 2.0 - 1.0) * wide
+            let v = (0.5 - (j.to_f32() + 0.5) / h.to_f32()) * 2.0 * wide * h.to_f32() / w.to_f32() + tilt
+            let l = 1.0 / std.f32.sqrt(1.0 + u * u + v * v)
+            let (dx, dy, dz) = ((cs * u + sn) * l, v * l, (sn * u - cs) * l)
+            let t = meets(s, x, y, z, dx, dy, dz, 1.0, top)
+            let glow = std.num.clamp(1.0 - v * 1.6, 0.0, 1.0)
+            let sky: [f32; 3] = [0.50 + 0.28 * glow, 0.62 + 0.18 * glow, 0.80 + 0.02 * glow]
+            let c = sky
+            if t < 1.0e8 {
+                let (px, py, pz) = (x + dx * t, y + dy * t, z + dz * t)
+                let e = std.num.max(s.cell, t * 0.0008)
+                let (gx, gz) = ((high(s, px + e, pz) - high(s, px - e, pz)) / (2.0 * e), (high(s, px, pz + e) - high(s, px, pz - e)) / (2.0 * e))
+                let size = 1.0 / std.f32.sqrt(1.0 + gx * gx + gz * gz)
+                let k = std.num.max((ly - gx * lx - gz * lz) * size, 0.0)
+                if k > 0.0 && meets(s, px, py + s.cell * 0.3, pz, lx, ly, lz, s.cell, top) < 1.0e8 { k = 0.0 }
+                let rock = 1.0 - std.num.clamp((size - 0.72) * 12.0, 0.0, 1.0)
+                let ground: [f32; 3] = [0.10 + 0.13 * rock, 0.13 + 0.09 * rock, 0.07 + 0.13 * rock]
+                let haze = 1.0 - std.f32.exp((0.0 - t) / far)
+                for a in 0u64..3 { let lit = ground[a] * (0.30 + 0.35 * size + [2.6f32, 2.3, 1.9][a] * k); c[a] = lit + (sky[a] - lit) * haze }
+            }
+            for a in 0u64..3 { row[i * 4 + a] = std.num.clamp(std.f32.sqrt(c[a]) * 255.0, 0.0, 255.0).to_u8() }
+        }
+    })
+    image.png_encode(image.Image { w: w.to_u32(), h: h.to_u32(), pixels: out })?
+}

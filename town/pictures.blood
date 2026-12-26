@@ -1,0 +1,227 @@
+/// The surfaces of a town, worked out from numbers: colour and relief, without a seam where they repeat.
+namespace town
+
+/// Heights and tones of a picture that is being made.
+struct Canvas { w: u64, high: Vec<f32>, tone: Vec<f32> }
+fn Canvas.new(w: u64, tone: f32) -> Canvas { Canvas { w, high: Vec.filled(w * w, 0.0f32), tone: Vec.filled(w * w, tone) } }
+
+fn drop(p: u32, q: u32, n: u32, seed: u32) -> f32 { share(mixed((p % n).wrapping_mul(0x9e3779b1) ^ (q % n).wrapping_mul(0x85ebca77) ^ seed), 0) * 2.0 - 1.0 }
+
+/// Smooth chance from -1 to 1 that repeats after `n` squares.
+fn cloud(x: f32, y: f32, n: u32, seed: u32) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (u, w) = (x - i, y - j)
+    let (a, b) = (u * u * (3.0 - 2.0 * u), w * w * (3.0 - 2.0 * w))
+    let (p, q) = (i.to_u32(), j.to_u32())
+    (drop(p, q, n, seed) * (1.0 - a) + drop(p + 1, q, n, seed) * a) * (1.0 - b) + (drop(p, q + 1, n, seed) * (1.0 - a) + drop(p + 1, q + 1, n, seed) * a) * b
+}
+
+/// Rough in all sizes: `much` for tones and `deep` for heights.
+fn Canvas.weather(mut c: Canvas, n: u32, times: u32, much: f32, deep: f32, seed: u32) {
+    let w = c.w.to_f32()
+    for y in 0..c.w { for x in 0..c.w {
+        let (sum, part, k): (f32, f32, u32) = (0.0, 1.0, n)
+        for t in 0..times { sum += cloud(x.to_f32() / w * k.to_f32(), y.to_f32() / w * k.to_f32(), k, seed + t) * part; part *= 0.6; k *= 2 }
+        c.tone[y * c.w + x] += sum * much
+        c.high[y * c.w + x] += sum * deep
+    } }
+}
+
+/// The finished pictures. `dark` and `light` are the colours of tone 0 and 1, as in a picture file.
+fn Canvas.picture(c: Canvas, dark: u32, light: u32, relief: f32) -> (asset.Picture, asset.Picture) {
+    let w = c.w
+    let color: Vec<u8> = Vec.with_capacity(w * w * 4)
+    let bumps: Vec<u8> = Vec.with_capacity(w * w * 4)
+    for y in 0..w { for x in 0..w {
+        let t = std.num.clamp(c.tone[y * w + x], 0.0, 1.0)
+        for by in [16u32, 8, 0] { color.push((((dark >> by) & 255).to_f32() * (1.0 - t) + ((light >> by) & 255).to_f32() * t).to_u8()) }
+        color.push(255)
+        let dx = (c.high[y * w + (x + w - 1) % w] - c.high[y * w + (x + 1) % w]) * relief
+        let dy = (c.high[(y + 1) % w * w + x] - c.high[(y + w - 1) % w * w + x]) * relief
+        let to = 127.0 / (dx * dx + dy * dy + 1.0).sqrt()
+        bumps.append_copy([(128.0 + dx * to).to_u8(), (128.0 + dy * to).to_u8(), (128.0 + to).to_u8(), 255])
+    } }
+    (asset.Picture { w: w.to_u32(), h: w.to_u32(), rgba: color }, asset.Picture { w: w.to_u32(), h: w.to_u32(), rgba: bumps })
+}
+
+/// Stones in rows, `across` and `rows` of them, every other row half a stone further when `half`. The joints are `joint` of a picture wide.
+fn Canvas.stones(mut c: Canvas, across: u32, rows: u32, half: bool, joint: f32, differs: f32, deep: f32, seed: u32) {
+    let w = c.w.to_f32()
+    for y in 0..c.w { for x in 0..c.w {
+        let v = (y.to_f32() + 0.5) / w * rows.to_f32()
+        let row = v.floor()
+        let u = (x.to_f32() + 0.5) / w * across.to_f32() + if half && row.to_u32() % 2 == 1 { 0.5 } else { 0.0 }
+        let col = u.floor()
+        let (fu, fv) = (u - col, v - row)
+        let near = std.num.min(std.num.min(fu, 1.0 - fu) / across.to_f32(), std.num.min(fv, 1.0 - fv) / rows.to_f32())
+        let own = share(mixed(row.to_u32() * 57 + col.to_u32() % across + seed), 1)
+        let in_joint = std.num.clamp(1.0 - (near - joint * 0.5) * w * 0.6, 0.0, 1.0)
+        let k = y * c.w + x
+        c.tone[k] = (c.tone[k] + (own - 0.5) * differs) * (1.0 - in_joint * 0.55)
+        c.high[k] += (1.0 - in_joint) * deep + (own - 0.5) * deep * 0.25
+    } }
+}
+
+/// One metre of bricks, thirteen rows high.
+fn bricks() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(256, 0.55)
+    c.weather(8, 5, 0.12, 0.25, 11)
+    c.stones(4, 12, true, 0.011, 0.5, 1.0, 5)
+    // The mortar is lighter than the stones.
+    let w = c.w
+    let (color, relief) = c.picture(0x5a3226, 0xb27058, 2.2)
+    let out = color
+    for k in 0..w * w { if c.high[k] < 0.5 { let g = 0.75 + c.tone[k] * 0.6; for (n, x) in [(0u64, 168.0f32), (1, 160.0), (2, 148.0)] { out.rgba[k * 4 + n] = std.num.clamp(x * g, 0.0, 255.0).to_u8() } } }
+    (out, relief)
+}
+
+/// Two metres of a painted wall.
+fn plaster() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(128, 0.8)
+    c.weather(3, 6, 0.09, 0.5, 23)
+    c.picture(0xa9a49a, 0xf2efe8, 0.5)
+}
+
+/// Two metres of slate.
+fn slates() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(256, 0.5)
+    c.weather(6, 4, 0.12, 0.2, 31)
+    c.stones(8, 12, true, 0.006, 0.5, 0.9, 77)
+    // Each lies on the one below, so it is thick at its lower edge.
+    for y in 0..c.w { for x in 0..c.w { let v = y.to_f32() / c.w.to_f32() * 12.0; c.high[y * c.w + x] += (v - v.floor()) * 1.6 } }
+    c.picture(0x23272d, 0x59616b, 1.6)
+}
+
+/// Two metres of a pavement.
+fn paving() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(512, 0.6)
+    c.weather(8, 6, 0.13, 0.5, 41)
+    c.stones(4, 5, true, 0.0055, 0.22, 1.6, 9)
+    c.picture(0x6e6b66, 0xb5b0a7, 1.3)
+}
+
+/// Four metres of asphalt, with darker places where it was mended.
+fn asphalt() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(512, 0.45)
+    c.weather(4, 4, 0.15, 0.0, 51)
+    // Grains as small as the picture can show them. Larger ones look like cobbles.
+    c.weather(250, 1, 0.17, 0.85, 57)
+    c.weather(88, 1, 0.05, 0.0, 58)
+    c.picture(0x26272a, 0x5a5a58, 0.035)
+}
+
+fn gravel() -> (asset.Picture, asset.Picture) {
+    let c = Canvas.new(128, 0.5)
+    c.weather(32, 2, 0.35, 1.0, 61)
+    c.picture(0x55524d, 0x9a958c, 1.5)
+}
+
+/// Light in a picture: how much of red, green and blue comes from each place, from 0 to 1.
+struct Glow { w: u64, h: u64, rgb: Vec<f32> }
+fn Glow.new(w: u64, h: u64) -> Glow { Glow { w, h, rgb: Vec.filled(w * h * 3, 0.0f32) } }
+/// A piece from `x0`, `y0` to `x1`, `y1`, with 0, 0 at the top left and 1, 1 at the bottom right. Its lower edge gets `low` as much light as its upper one.
+fn Glow.box(mut g: Glow, x0: f32, y0: f32, x1: f32, y1: f32, c: [f32; 3], low: f32) {
+    let (w, h) = (g.w.to_f32(), g.h.to_f32())
+    let (a, b) = (std.num.clamp(x0 * w, 0.0, w).to_u64(), std.num.clamp(x1 * w, 0.0, w).to_u64())
+    let (p, q) = (std.num.clamp(y0 * h, 0.0, h).to_u64(), std.num.clamp(y1 * h, 0.0, h).to_u64())
+    for y in p..q {
+        let t = 1.0 + (low - 1.0) * (y - p).to_f32() / std.num.max((q - p).to_f32(), 1.0)
+        for x in a..b { for k in 0..3u64 { g.rgb[(y * g.w + x) * 3 + k] = c[k] * t } }
+    }
+}
+/// Everything brighter around a lamp, and darker far from it.
+fn Glow.lamp(mut g: Glow, x: f32, y: f32, wide: f32, most: f32, least: f32) {
+    for j in 0..g.h { for i in 0..g.w {
+        let (dx, dy) = (i.to_f32() / g.w.to_f32() - x, j.to_f32() / g.h.to_f32() - y)
+        let t = least + (most - least) * std.f32.exp(-(dx * dx + dy * dy) / (wide * wide))
+        for k in 0..3u64 { g.rgb[(j * g.w + i) * 3 + k] *= t }
+    } }
+}
+fn Glow.picture(g: Glow) -> asset.Picture {
+    let rgba: Vec<u8> = Vec.with_capacity(g.w * g.h * 4)
+    for i in 0..g.w * g.h {
+        for k in 0..3u64 { rgba.push((std.f32.pow(std.num.clamp(g.rgb[i * 3 + k], 0.0, 1.0), 1.0 / 2.2) * 255.0).to_u8()) }
+        rgba.push(255)
+    }
+    asset.Picture { w: g.w.to_u32(), h: g.h.to_u32(), rgba }
+}
+
+/// What is behind a shop window in the evening: lamps along the ceiling, shelves full of things on the wall, a counter.
+fn shop_inside() -> asset.Picture {
+    let g = Glow.new(256, 192)
+    g.box(0.0, 0.0, 1.0, 0.17, [0.30, 0.28, 0.25], 0.7)
+    g.box(0.0, 0.17, 1.0, 0.74, [0.36, 0.31, 0.25], 0.62)
+    g.box(0.0, 0.74, 1.0, 1.0, [0.20, 0.155, 0.11], 0.5)
+    for k in 0..5u32 { let x = 0.06 + k.to_f32() * 0.2; g.box(x, 0.075, x + 0.115, 0.1, [1.0, 0.97, 0.9], 1.0) }
+    let colors: [[f32; 3]; 9] = [[0.62, 0.16, 0.10], [0.10, 0.26, 0.45], [0.78, 0.66, 0.42], [0.16, 0.36, 0.20], [0.85, 0.82, 0.76], [0.72, 0.40, 0.10], [0.34, 0.16, 0.30], [0.12, 0.12, 0.14], [0.50, 0.58, 0.60]]
+    for row in 0..4u32 {
+        let y = 0.31 + row.to_f32() * 0.125
+        let x: f32 = 0.03
+        let n: u32 = 0
+        while x < 0.95 {
+            n += 1
+            let own = mixed(row * 97 + n * 13 + 5)
+            let wide = 0.014 + 0.030 * share(own, 1)
+            // Between the shelves there are posts.
+            if (x > 0.33 && x < 0.36) || (x > 0.65 && x < 0.68) { x += 0.03; continue }
+            if share(own, 2) > 0.16 { let c = colors[(share(own, 3) * 8.99).to_u64()]; let much = 0.6 + 0.4 * share(own, 4); g.box(x, y - 0.045 - 0.05 * share(own, 5), x + wide, y, [c[0] * much, c[1] * much, c[2] * much], 0.75) }
+            x += wide + 0.004
+        }
+        g.box(0.02, y, 0.98, y + 0.012, [0.55, 0.42, 0.28], 0.6)
+    }
+    g.box(0.56, 0.62, 0.92, 0.66, [0.80, 0.68, 0.50], 0.9)
+    g.box(0.58, 0.66, 0.90, 0.92, [0.30, 0.17, 0.09], 0.5)
+    g.box(0.70, 0.55, 0.77, 0.62, [0.09, 0.09, 0.10], 1.0)
+    g.box(0.10, 0.70, 0.36, 0.73, [0.62, 0.48, 0.33], 0.8)
+    g.box(0.12, 0.73, 0.14, 0.90, [0.10, 0.08, 0.06], 1.0)
+    g.box(0.32, 0.73, 0.34, 0.90, [0.10, 0.08, 0.06], 1.0)
+    for k in 0..6u32 { let c = colors[((k * 5 + 1) % 9).to_u64()]; let x = 0.115 + k.to_f32() * 0.04; g.box(x, 0.655, x + 0.032, 0.70, c, 0.8) }
+    g.lamp(0.5, 0.22, 0.62, 1.25, 0.45)
+    g.picture()
+}
+
+/// What is behind the window of a flat: curtains, a wall with a picture, and a lamp that stands somewhere.
+fn room_inside() -> asset.Picture {
+    let g = Glow.new(96, 128)
+    g.box(0.0, 0.0, 1.0, 1.0, [0.92, 0.88, 0.82], 0.75)
+    g.box(0.0, 0.0, 1.0, 0.10, [1.0, 0.97, 0.92], 0.9)
+    g.box(0.36, 0.30, 0.56, 0.48, [0.30, 0.22, 0.16], 1.0)
+    g.box(0.385, 0.32, 0.535, 0.46, [0.55, 0.60, 0.58], 0.7)
+    g.box(0.24, 0.80, 0.72, 1.0, [0.24, 0.17, 0.13], 0.6)
+    g.box(0.70, 0.52, 0.73, 1.0, [0.16, 0.12, 0.09], 1.0)
+    g.box(0.63, 0.40, 0.80, 0.54, [1.0, 0.98, 0.9], 1.0)
+    for x in 0..12u32 {
+        let much = if x % 3 == 0 { 0.62 } else if x % 3 == 1 { 0.86 } else { 0.74 }
+        let c: [f32; 3] = [0.80 * much, 0.70 * much, 0.58 * much]
+        let a = x.to_f32() * 0.0145
+        g.box(a, 0.0, a + 0.0160, 1.0, c, 0.8)
+        g.box(1.0 - a - 0.0160, 0.0, 1.0 - a, 1.0, c, 0.8)
+    }
+    g.lamp(0.715, 0.46, 0.55, 1.3, 0.34)
+    g.picture()
+}
+
+/// What covers walls and streets, and what is behind lit windows.
+@derive(Copy, Eq)
+enum Cover { Asphalt, Paving, Gravel, Grass, Plaster, Bricks, Slates, Room, Shop }
+
+/// The pictures that were made already, with their relief. They take longer to make than all the houses that wear them.
+pub struct Paints { made: Vec<(Cover, asset.Picture, asset.Picture)> = [] }
+
+fn Paints.of(mut p: Paints, c: Cover) -> (asset.Picture, asset.Picture) {
+    for (k, color, relief) in p.made { if k == c { return (color.clone(), relief.clone()) } }
+    let none = asset.Picture { w: 0, h: 0, rgba: [] }
+    let (color, relief) = match c {
+        .Asphalt => asphalt()
+        .Paving => paving()
+        .Gravel => gravel()
+        .Grass => asset.turf()
+        .Plaster => plaster()
+        .Bricks => bricks()
+        .Slates => slates()
+        .Room => (room_inside(), none)
+        .Shop => (shop_inside(), none)
+    }
+    p.made.push((c, color.clone(), relief.clone()))
+    (color, relief)
+}

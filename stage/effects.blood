@@ -31,7 +31,7 @@ const OF_FILES: Vec<str> = ["about", "again", "layers"]
 /// Fields of a layer that a Particles does not have.
 const OF_LAYERS: Vec<str> = ["name", "at", "turn", "after", "lasts"]
 
-pub fn is_effect(name: str) -> bool { name.starts_with("effects/") && name.ends_with(".effect.json") && !name.contains("..") }
+pub fn is_effect(name: str) -> bool { core.in_folder(name, "effects/") && name.ends_with(".effect.json") && !name.contains("..") }
 
 /// What the text of an effect file says.
 fn effect_of(name: str, text: str) -> EffectFile fails { core.Refused } {
@@ -109,7 +109,10 @@ fn read_effect(root: str, name: str) -> EffectFile needs { std.sys.Host } {
     let s = EffectFile { name: name.clone(), stamp: stamp_of(root, name) }
     try {
         if !is_effect(name) { fail core.Refused.one(name, "is not an effect file", "They are in the folder effects and end with .effect.json, such as effects/blast.effect.json") }
-        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such file", core.suggest(name, files_in(root, "effects", ".effect.json"))) }
+        let text = pack.read_text("${root}/${name}") catch { _ => match ready_effect(name) {
+            .Some(t) => t
+            .None => { if doc.not_here(root, name) is .Some(p) { fail core.Refused { problems: [p] } }; let all = files_in(root, "effects", ".effect.json"); all.append_move(ready_effects()); fail core.Refused.one(name, "there is no such file", core.suggest(name, all)) }
+        } }
         let r = effect_of(name, text)?
         s.layers = r.layers.clone()
         s.again = r.again
@@ -140,7 +143,7 @@ fn EffectFiles.need_print(mut s: EffectFiles, name: str) needs { std.sys.Host } 
     if name.len() == 0 || s.prints.any({ p => p.name == name }) { return }
     if s.prints.len() >= render.DUST_PRINTS.to_u64() {
         // One place is enough to say so.
-        s.prints[s.prints.len() - 1].problem = .Some(core.Problem { at: name.clone(), reason: "is one picture too many for particles", fix: "At most ${render.DUST_PRINTS - 1} in a project" })
+        s.prints[s.prints.len() - 1].problem = .Some(core.Problem { at: name.clone(), reason: "is one picture too many for particles", fix: "At most ${render.DUST_PRINTS} in a project" })
         return
     }
     let p = read_print(s.root, name)
@@ -151,6 +154,13 @@ fn EffectFiles.need_prints(mut s: EffectFiles) needs { std.sys.Host } {
     let names: Vec<str> = []
     for e in s.all { for l in e.layers { if l.of.picture.len() > 0 { names.push(l.of.picture.clone()) } } }
     for n in names { s.need_print(n) }
+}
+
+/// The shaders that layers wear, with their settings and who wants them.
+fn EffectFiles.shaders(s: EffectFiles) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    for e in s.all { for l in e.layers { if l.of.shader.len() > 0 { out.push((l.of.shader.clone(), l.of.settings.clone(), "${e.name}: settings")) } } }
+    out
 }
 
 /// Its number for the renderer, 0 when there is none or it cannot be read.
@@ -206,8 +216,16 @@ priv fn span(from: f32, wide: f32, all: u32) -> (u32, u32) {
     (a, std.num.min(std.num.max((from + wide).to_u32(), a + 1), all))
 }
 
-/// All that the project has, so that code can begin them too, see `Game.burst`.
-fn EffectFiles.need_all(mut s: EffectFiles) needs { std.sys.Host } { for f in files_in(s.root, "effects", ".effect.json") { s.need(f) } }
+/// One that comes with the engine, as text. A file of the project with the same name goes first.
+pub fn ready_effect(name: str) -> Option<str> { for r in READY_EFFECTS { if r.0 == name { return .Some(r.1.clone()) } }; .None }
+
+pub fn ready_effects() -> Vec<str> { READY_EFFECTS.map { r => r.0.clone() } }
+
+/// All that there are, so that code can begin them too, see `Game.burst`.
+fn EffectFiles.need_all(mut s: EffectFiles) needs { std.sys.Host } {
+    for f in files_in(s.root, "effects", ".effect.json") { s.need(f) }
+    for f in ready_effects() { s.need(f) }
+}
 
 /// Those that can be shown.
 pub fn Models.effect_names(m: Models) -> Vec<str> {
@@ -300,7 +318,8 @@ fn EffectFile.lay(s: EffectFile, m: Models, world: math.Mat4, tag: u32, seconds:
 pub enum Which { All, Lasting, Ending }
 
 /// The effect of `file` that began `seconds` ago in the game. `cut`: seconds after which that ends which would go on for ever, 0 lets it.
-pub fn Models.begun_effect(m: Models, file: str, world: math.Mat4, tag: u32, seconds: f64, which: Which, cut: f32, mut f: render.Frame) {
+/// `on`: the tag of the Item whose surface it may begin on.
+pub fn Models.begun_effect(m: Models, file: str, world: math.Mat4, tag: u32, on: u32, seconds: f64, which: Which, cut: f32, mut f: render.Frame) {
     let .Some(s) = m.effects.of(file) else { return }
     for i in 0..s.layers.len() {
         let l = s.layers[i]
@@ -308,9 +327,41 @@ pub fn Models.begun_effect(m: Models, file: str, world: math.Mat4, tag: u32, sec
         let since = seconds - l.after.to_f64()
         if since < 0.0 { continue }
         let d = l.dust(m, world, tag, i.to_u32(), tag, since, true)
+        d.on = on
         if !l.ends() { d.ends = cut }
         put_dust(d, mut f)
     }
 }
 
 fn EffectFiles.of(s: EffectFiles, name: str) -> Option<view EffectFile> { if (try s.at.get(name)).ok() is .Some(i) { .Some(s.all[i]) } else { .None } }
+
+/// One effect over a dark floor with a little light, for its picture.
+pub fn Scene.effect(name: str) -> Scene {
+    let s = Scene.single("plane")
+    s.things[0].parts.mesh = .Some(core.Mesh { model: "plane", color: core.Vec3 { x: 0.1, y: 0.1, z: 0.11 }, roughness: 0.9 })
+    s.things[0].local = math.Mat4.from_scale(math.Vec3.new(400.0, 1.0, 400.0))
+    let sun = Parts { transform: .Some(core.Transform {}), light: .Some(core.Light { kind: .Sun, intensity: 1.0 }) }
+    s.things.push(Thing { id: "sun", name: "", parts: sun, local: math.Mat4.from_rotation_x(-0.8), parent: NONE, end: 2 })
+    let shows = Parts { transform: .Some(core.Transform {}), particles: .Some(core.Particles { effect: name.clone() }) }
+    s.things.push(Thing { id: "effect", name: "", parts: shows, local: math.Mat4.IDENTITY, parent: NONE, end: 3 })
+    s
+}
+
+/// About how much room an effect takes, or nothing when it cannot be shown. As its layers say it, without looking at a single particle.
+pub fn Models.effect_box(m: Models, name: str) -> Option<math.Aabb> {
+    let i = m.effects.at.get(name) catch { _ => return .None }
+    if m.effects.all[i].layers.len() == 0 { return .None }
+    let out = math.Aabb.EMPTY
+    for l in m.effects.all[i].layers {
+        let at = math.Vec3.new(l.at.x, l.at.y, l.at.z)
+        let wide = l.of.size * if l.of.kind == .Explosion || l.of.kind == .Burst { 1.5f32 } else { 0.7 }
+        out = out.expand(at.sub(math.Vec3.new(wide, 0.0, wide))).expand(at.add(math.Vec3.new(wide, wide * 1.7, wide)))
+    }
+    .Some(out)
+}
+
+/// When it looks like itself: a ball of fire is gone after a second.
+pub fn Models.effect_time(m: Models, name: str) -> f64 {
+    let i = m.effects.at.get(name) catch { _ => return 1.2 }
+    if m.effects.all[i].layers.any({ l => l.of.kind == .Explosion }) { 0.25 } else { 1.2 }
+}

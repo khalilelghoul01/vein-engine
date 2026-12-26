@@ -1,0 +1,338 @@
+/// Cars that keep to their lane, a good way behind the next one, stop at a light, for people, and for each other where streets meet.
+namespace town
+
+@derive(Copy, Eq, std.Json)
+pub struct Car {
+    pub x: f32 = 0.0
+    pub z: f32 = 0.0
+    /// Radians around y. At 0 its front looks along negative z.
+    pub turn: f32 = 0.0
+    /// The same one step earlier, for what is drawn in between.
+    pub old_x: f32 = 0.0
+    pub old_z: f32 = 0.0
+    pub old_turn: f32 = 0.0
+    /// The lane it is on, the one before, the way over the next crossing, and how far its middle is along the lane.
+    pub lane: u32 = 0
+    pub was: u32 = NONE
+    pub next: u32 = NONE
+    pub s: f32 = 0.0
+    /// Metres per second, and per second per second.
+    pub v: f32 = 0.0
+    pub a: f32 = 0.0
+    /// Half its length.
+    pub half: f32 = 2.15
+    pub own: u32 = 0
+    pub hops: u32 = 0
+    pub key: u32 = 0
+    /// The way over a crossing that nobody else who would be in the way gets before it is through.
+    pub holds: u32 = NONE
+    /// Seconds it has stood because of the player, and seconds it has stood at all.
+    pub held_up: f32 = 0.0
+    pub stood: f32 = 0.0
+    /// Metres its wheels have gone, and how far the front ones are turned, in radians.
+    pub gone: f32 = 0.0
+    pub steer: f32 = 0.0
+}
+
+pub struct Cars {
+    pub all: Vec<Car> = []
+    /// How many there are on a metre of lane, near the player.
+    pub thick: f32 = 0.02
+    pub most: u64 = 90
+    pub far: f32 = 140.0
+    pub seed: u32 = 1
+    pub ever: u32 = 0
+    /// What else stands or drives on the streets.
+    pub others: Vec<Eye> = []
+    /// For every crossing for people: a car comes that will not stop, or stands on it.
+    pub rush: Vec<u8> = []
+    marked: Vec<u32> = []
+    near: Near = Near {}
+    /// The cars of a lane are `all[line[lane]]` and those after it, the first on it the furthest along. `NONE` without any.
+    line: Vec<u32> = []
+}
+
+/// Metres per second per second: how it speeds up, and how it likes to brake.
+const PULL: f32 = 2.0
+const BRAKE: f32 = 2.6
+/// Metres between the bumpers of two who stand, and seconds to the next one.
+const GAP: f32 = 2.0
+const HEADWAY: f32 = 1.15
+
+fn Cars.look_around(mut c: Cars, t: Town, e: Eye) {
+    if (c.near.x - e.place.x).abs() + (c.near.z - e.place.z).abs() < 16.0 { return }
+    c.near = Near { x: e.place.x, z: e.place.z }
+    let sum: f32 = 0.0
+    for k in 0..t.lanes.len() {
+        let l: view Lane = t.lanes[k]
+        if l.over { continue }
+        let mid = l.points[0].lerp(l.points[1], 0.5)
+        let (x, z) = (mid.x - e.place.x, mid.z - e.place.z)
+        if x * x + z * z > c.far * c.far { continue }
+        sum += l.long * if l.main { 1.7 } else { 0.5 }
+        c.near.of.push(k.to_u32())
+        c.near.sums.push(sum)
+    }
+}
+
+pub fn Cars.fill(mut c: Cars, t: Town, e: Eye, all: bool) {
+    c.look_around(t, e)
+    let far = c.far + 45.0
+    let n: u64 = 0
+    while n < c.all.len() {
+        let (x, z) = (c.all[n].x - e.place.x, c.all[n].z - e.place.z)
+        // The town ends here for it.
+        let lost = !t.lanes[c.all[n].lane.to_u64()].over && c.all[n].next == NONE && c.all[n].s > t.lanes[c.all[n].lane.to_u64()].long - 12.0
+        // Behind something that nobody drives away again. Those that the player does not look at give up.
+        let stuck = c.all[n].stood > 40.0 && (x * x + z * z > 3600.0 || x * e.way.x + z * e.way.z < -4.0)
+        if x * x + z * z > far * far || lost || stuck { let _ = try c.all.swap_remove(n) } else { n += 1 }
+    }
+    if c.near.of.len() == 0 { return }
+    let goal = std.num.min((c.near.weight() * c.thick).round().to_u64(), c.most)
+    let tries: u64 = if all { goal * 4 } else { 3 }
+    while c.all.len() < goal && tries > 0 {
+        tries -= 1
+        c.ever += 1
+        let own = mixed(c.ever ^ mixed(c.seed ^ 0x3c6ef372))
+        let k = c.near.pick(share(own, 1))
+        let l: view Lane = t.lanes[k.to_u64()]
+        let s = 4.0 + share(own, 2) * (l.long - 12.0)
+        if l.long < 16.0 { continue }
+        let at = l.at(s)
+        let (x, z) = (at.x - e.place.x, at.z - e.place.z)
+        let gap = std.f32.sqrt(x * x + z * z)
+        if !all && (gap < c.far * 0.6 || (gap < c.far * 0.9 && (x * e.way.x + z * e.way.z) > gap * 0.4)) { continue }
+        if all && gap < 9.0 { continue }
+        if c.all.any({ o => (o.x - at.x) * (o.x - at.x) + (o.z - at.z) * (o.z - at.z) < 110.0 }) { continue }
+        let v = l.fast * 0.7
+        let a = Car { x: at.x, z: at.z, lane: k, s, v, own, half: car_half(own % CAR_KINDS), key: 0 }
+        let key = (c.ever) & 1023
+        while c.all.any({ o => o.key == key }) { key = (key + 1) & 1023 }
+        a.key = key
+        a.choose(t)
+        a.stand(t)
+        a.old_x = a.x
+        a.old_z = a.z
+        a.old_turn = a.turn
+        c.all.push(a)
+    }
+}
+
+fn Town.likes(t: Town, k: u32) -> f32 { let g: view Lane = t.lanes[k.to_u64()]; (if g.turn == 0 { 1.7 } else { 0.7 }) * (if t.streets[g.street.to_u64()].main { 1.5 } else { 0.6 }) }
+
+/// Where it goes at the end of its lane. Most go straight on.
+fn Car.choose(mut a: Car, t: Town) {
+    let l: view Lane = t.lanes[a.lane.to_u64()]
+    a.next = NONE
+    if l.next.len() == 0 { return }
+    let sum: f32 = 0.0
+    for k in l.next { sum += t.likes(k) }
+    let goal = share(a.own, 100 + a.hops) * sum
+    for k in l.next { a.next = k; goal -= t.likes(k); if goal <= 0.0 { break } }
+}
+
+/// A place `by` metres before or behind its middle, along the way it goes.
+fn Car.spot(a: Car, t: Town, by: f32) -> math.Vec3 {
+    let s = a.s + by
+    let l: view Lane = t.lanes[a.lane.to_u64()]
+    if s > l.long && (if l.over { true } else { a.next != NONE }) {
+        let g: view Lane = t.lanes[(if l.over { l.next[0] } else { a.next }).to_u64()]
+        return g.at(s - l.long)
+    }
+    if s < 0.0 && a.was != NONE { let g: view Lane = t.lanes[a.was.to_u64()]; return g.at(g.long + s) }
+    l.at(s)
+}
+
+/// Both axles are on the lane, so it goes round a corner as a car does.
+fn Car.stand(mut a: Car, t: Town) {
+    let (f, r) = (a.spot(t, 1.33), a.spot(t, -1.33))
+    a.x = (f.x + r.x) * 0.5
+    a.z = (f.z + r.z) * 0.5
+    let turn = std.f32.atan2(r.x - f.x, r.z - f.z)
+    let g = a.spot(t, 2.2)
+    let by = std.f32.atan2(f.x - g.x, f.z - g.z) - turn
+    if by > std.f32.PI { by -= std.f32.TAU } else if by < -std.f32.PI { by += std.f32.TAU }
+    a.steer += (std.num.clamp(by * 2.0, -0.6, 0.6) - a.steer) * 0.22
+    a.turn = turn
+}
+
+/// What is in front: how far away its back is, and how fast it goes.
+@derive(Copy)
+struct Ahead { gap: f32 = 1.0e9, v: f32 = 0.0 }
+@inline(always)
+fn Ahead.nearer(mut h: Ahead, gap: f32, v: f32) { if gap < h.gap { h.gap = gap; h.v = v } }
+
+pub fn Cars.step(mut c: Cars, t: Town, people: People, now: f64, count: u64, e: Eye) {
+    let dt = 1.0 / STEPS
+    if t.lanes.len() == 0 { return }
+    if c.line.len() != t.lanes.len() { c.line = Vec.filled(t.lanes.len(), NONE) }
+    if c.rush.len() != t.streets.len() * 2 { c.rush = Vec.filled(t.streets.len() * 2, 0u8); c.marked = [] }
+    for a in c.all { c.line[a.lane.to_u64()] = NONE }
+    if count % 12 == 0 { c.fill(t, e, false) }
+    // Nearly in order already.
+    for n in 1..c.all.len() {
+        let a = c.all[n]
+        let k = n
+        while k > 0 && (c.all[k - 1].lane > a.lane || (c.all[k - 1].lane == a.lane && c.all[k - 1].s < a.s)) { c.all[k] = c.all[k - 1]; k -= 1 }
+        c.all[k] = a
+    }
+    for n in 0..c.all.len() { let k = c.all[n].lane.to_u64(); if n == 0 || c.all[n - 1].lane != c.all[n].lane { c.line[k] = n.to_u32() } }
+    for n in 0..c.all.len() { c.drive(t, people, now, e, n, dt) }
+    for z in c.marked { c.rush[z.to_u64()] = 0 }
+    c.marked.clear()
+    for n in 0..c.all.len() {
+        let a = c.all[n]
+        c.line[a.lane.to_u64()] = NONE
+        a.s += a.v * dt
+        a.gone += a.v * dt
+        let l: view Lane = t.lanes[a.lane.to_u64()]
+        if a.s > l.long && (l.over || a.next != NONE) {
+            a.s -= l.long
+            a.was = a.lane
+            if l.over { a.lane = l.next[0]; a.hops += 1; a.choose(t) } else { a.lane = a.next; a.next = NONE }
+        }
+        let on: view Lane = t.lanes[a.lane.to_u64()]
+        if !on.over && a.holds != NONE && a.holds == a.was && a.s - a.half > 0.4 { a.holds = NONE }
+        a.old_x = a.x
+        a.old_z = a.z
+        a.old_turn = a.turn
+        a.stand(t)
+        c.all[n] = a
+        c.warn(t, a)
+    }
+}
+
+fn Cars.mark(mut c: Cars, z: u32) { if z != NONE { c.rush[z.to_u64()] = 1; c.marked.push(z) } }
+
+/// Tells people where it is no good idea to step on the street now.
+fn Cars.warn(mut c: Cars, t: Town, a: Car) {
+    let l: view Lane = t.lanes[a.lane.to_u64()]
+    let front = l.long - a.s - a.half
+    if l.over {
+        // Off the first one when its back is, and on the second one before its front is.
+        if a.s - a.half < ZEBRA * 2.0 + STOP && a.was != NONE { c.mark(t.lanes[a.was.to_u64()].zebra) }
+        if front < l.short + (if a.v > 0.6 { a.v * a.v / 6.0 + 1.0 } else { -0.5 }) { c.mark(l.zebra) }
+    } else {
+        if a.v > 0.6 && front < a.v * a.v / 6.0 + 1.5 { c.mark(l.zebra) } else if front < -0.3 { c.mark(l.zebra) }
+        if a.s - a.half < 0.3 && a.was != NONE { c.mark(t.lanes[a.was.to_u64()].zebra) }
+    }
+}
+
+/// Metres from its bumper to somebody `half` as wide as that who is in its way.
+@inline(always)
+fn Car.before(a: Car, dx: f32, dz: f32, need: f32, x: f32, z: f32, half: f32) -> f32 {
+    let (px, pz) = (x - a.x, z - a.z)
+    let along = px * dx + pz * dz
+    if along > 0.0 && along < need + 14.0 && (px * dz - pz * dx).abs() < half + 1.05 + along * 0.02 { along - a.half - half } else { 1.0e9 }
+}
+
+/// The same for somebody with a nose and a back.
+fn Car.before_all(a: Car, dx: f32, dz: f32, need: f32, e: Eye) -> f32 {
+    let out = a.before(dx, dz, need, e.place.x, e.place.z, e.radius)
+    if e.nose == math.Vec3.ZERO { return out }
+    for s in [-1.0f32, 1.0] { out = std.num.min(out, a.before(dx, dz, need, e.place.x + e.nose.x * s, e.place.z + e.nose.z * s, e.radius)) }
+    out
+}
+
+/// Whether the tail of `o`, which has turned off into lane `k`, is still in the way of those who go on into lane `to`. Both begin at the same place.
+fn Town.tail_blocks(t: Town, k: u32, to: u32, o: Car) -> bool {
+    let s = std.num.max(o.s - o.half, 0.0)
+    let a: view Lane = t.lanes[k.to_u64()]
+    let b: view Lane = t.lanes[to.to_u64()]
+    s < std.num.min(a.long, b.long) && a.at(s).distance(b.at(s)) < 2.2
+}
+
+/// How hard number `n` speeds up or brakes now.
+fn Cars.drive(mut c: Cars, t: Town, people: People, now: f64, e: Eye, n: u64, dt: f32) {
+    let a = c.all[n]
+    let l: view Lane = t.lanes[a.lane.to_u64()]
+    let h = Ahead {}
+    let front = a.s + a.half
+    // How far it needs to stop without a jolt.
+    let need = a.v * a.v / (2.0 * BRAKE)
+    // The next one on the same lane, or the last one on the lanes after it.
+    if n > 0 && c.all[n - 1].lane == a.lane { let o = c.all[n - 1]; h.nearer(o.s - o.half - front, o.v) } else {
+        let (rest, on, hop) = (l.long - front, a.lane, 0u32)
+        while hop < 3 && rest < need + 14.0 {
+            let g: view Lane = t.lanes[on.to_u64()]
+            let to = if g.over { g.next[0] } else if hop == 0 { a.next } else { NONE }
+            if to == NONE { break }
+            let last: Option<Car> = c.last_on(to)
+            // Who has just gone off into another street is still in the way as long as its tail is.
+            if hop == 0 && !g.over { for k in g.next { if k != to { if c.last_on(k) is .Some(o) { if t.tail_blocks(k, to, o) { h.nearer(rest + o.s - o.half, o.v) } } } } }
+            if last is .Some(o) { h.nearer(rest + o.s - o.half, o.v); break }
+            rest += t.lanes[to.to_u64()].long
+            on = to
+            hop += 1
+        }
+    }
+    if l.over && a.was != NONE { for k in t.lanes[a.was.to_u64()].next { if k != a.lane { if c.last_on(k) is .Some(o) { if o.s > a.s && t.tail_blocks(k, a.lane, o) { h.nearer(o.s - o.half - front, o.v) } } } } }
+    let fast = l.fast * (0.88 + 0.22 * share(a.own, 3))
+    let line = l.long - front
+    if l.over {
+        // Out over the crossing for people only when it is free.
+        let stop = line - l.short
+        if stop > -0.5 && stop > need * 0.6 - 0.5 && people.over.len() > 0 && people.over[l.zebra.to_u64()] > 0 { h.nearer(stop + GAP - 0.4, 0.0) }
+    } else if a.next != NONE {
+        let g: view Lane = t.lanes[a.next.to_u64()]
+        // Slower before a bend.
+        if g.fast < fast { fast = std.num.min(fast, std.f32.sqrt(g.fast * g.fast + 3.4 * std.num.max(line, 0.0))) }
+        if line < need + 9.0 {
+            let x: view Crossing = t.crossings[l.crossing.to_u64()]
+            let light: Light = if x.lights { x.light(l.group, now) } else { .Green }
+            let can = line > need * 0.72 - 0.3
+            let halt = (light != .Green && can) || (light == .Red && line > 0.6)
+            if people.over.len() > 0 && !halt && line > need * 0.5 - 0.3 { halt = people.over[l.zebra.to_u64()] > 0 || (!x.lights && can && people.want[l.zebra.to_u64()] > 0 && a.stood < 9.0) }
+            if halt && line > 0.1 { a.holds = NONE } else if a.holds != a.next {
+                if c.free_over(t, n, a, g, x.lights) { a.holds = a.next } else { halt = true }
+            }
+            // Too far already to stop at the line: it stands where it is until the way is free.
+            if halt { h.nearer(std.num.max(line + GAP - 0.3, 0.05), 0.0) }
+        }
+    } else if a.next == NONE && !l.over { h.nearer(line + 60.0, 0.0) }
+    // Whoever is on the street in front of it.
+    let (dx, dz) = (-std.f32.sin(a.turn), -std.f32.cos(a.turn))
+    let me = false
+    if e.radius > 0.0 { let g = a.before_all(dx, dz, need, e); if g < h.gap { me = true; h.nearer(std.num.max(g, 0.05), std.num.max(e.vx * dx + e.vz * dz, 0.0)) } }
+    for o in c.others { let g = a.before_all(dx, dz, need, o); if g < h.gap { me = false; h.nearer(std.num.max(g, 0.05), std.num.max(o.vx * dx + o.vz * dz, 0.0)) } }
+    for k in people.loose { let o = people.all[k.to_u64()]; let g = a.before(dx, dz, need, o.x, o.z, 0.3); if g < h.gap { me = false; h.nearer(std.num.max(g, 0.05), std.num.max(o.vx * dx + o.vz * dz, 0.0)) } }
+    // The usual rule for a driver: towards the wanted speed, and off it the closer and the faster it comes up to the next one.
+    let u = a.v / std.num.max(fast, 0.1)
+    let wish = GAP + std.num.max(a.v * HEADWAY + a.v * (a.v - h.v) / (2.0 * std.f32.sqrt(PULL * BRAKE)), 0.0)
+    let r = wish / std.num.max(h.gap, 0.2)
+    let pull = std.num.clamp(PULL * (1.0 - u * u * u * u - r * r), -8.5, PULL)
+    // A foot does not jump from one pedal to the other.
+    a.a += (pull - a.a) * (if pull < a.a { 0.44 } else { 0.12 })
+    a.v = std.num.max(a.v + a.a * dt, 0.0)
+    if a.v < 0.02 && pull <= 0.05 { a.v = 0.0; a.a = std.num.min(a.a, 0.0) }
+    a.stood = if a.v < 0.3 { a.stood + dt } else { 0.0 }
+    a.held_up = if a.v < 0.3 && me { a.held_up + dt } else { 0.0 }
+    c.all[n] = a
+}
+
+@inline(always)
+fn Cars.last_on(c: Cars, lane: u32) -> Option<Car> {
+    let k = c.line[lane.to_u64()]
+    if k == NONE { return .None }
+    let n = k.to_u64()
+    while n + 1 < c.all.len() && c.all[n + 1].lane == lane { n += 1 }
+    .Some(c.all[n])
+}
+
+/// Whether number `n` may drive over the crossing now: nobody is in the way, whoever comes first has gone, and there is room behind it.
+fn Cars.free_over(c: Cars, t: Town, n: u64, a: Car, g: Lane, lights: bool) -> bool {
+    if c.last_on(g.next[0]) is .Some(o) { if o.s - o.half < a.half * 2.0 + GAP + 0.6 && o.v < 4.0 { return false } }
+    let l: view Lane = t.lanes[a.lane.to_u64()]
+    for k in 0..c.all.len() {
+        if k == n { continue }
+        let o = c.all[k]
+        if o.holds != NONE && o.holds != a.next && g.hits.contains(o.holds) { return false }
+        if a.stood > 14.0 { continue }
+        let m: view Lane = t.lanes[o.lane.to_u64()]
+        // Those who come up to the same crossing on another street.
+        if m.over || m.crossing != l.crossing || o.lane == a.lane || o.next == NONE || !g.hits.contains(o.next) { continue }
+        let first = if m.group == l.group { g.turn == -1 && t.lanes[o.next.to_u64()].turn != -1 } else { !lights && m.main && !l.main }
+        if first && o.v > 1.5 && m.long - o.s - o.half < o.v * 3.2 + 3.0 { return false }
+    }
+    true
+}

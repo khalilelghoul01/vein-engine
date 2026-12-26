@@ -62,13 +62,17 @@ template <bool LENS> static Both settled(Full i, constant Globals &g, constant S
     float4 crisp = 0;                                        // the part of the light that the lens draws as points, and how much of the pixel it is
     const float to_soft = LENS ? 2 * lens->blur.x / max(1 - lens->blur.y * focus, 0.05) : 0;
     float as_file = 0, file_low = 1, file_high = 0;          // how much of it shows as it is in a file, see fs_flat
+    // The weight of a neighbour is one number for its column times one for its row.
+    const float2 mid = (float2(at) + 0.5 - p) * per;
+    const float3 dx = mid.x + float3(-1, 0, 1) * per.x, dy = mid.y + float3(-1, 0, 1) * per.y, ex = exp(-2.29 * dx * dx), ey = exp(-2.29 * dy * dy);
+    const float soft = -1.1 / (per.x * per.x);
+    const float3 sx = exp(soft * dx * dx), sy = exp(soft * dy * dy);
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         int2 q = clamp(at + int2(x, y), int2(0), last);
         const float4 lit = now.read(uint2(q));
         const float3 c = lit.rgb;
         trust = min(trust, lit.a);                           // below 1 where particles fly: the picture before was another one
-        float2 d = (float2(at + int2(x, y)) + 0.5 - p) * per;
-        const float w = exp(-2.29 * dot(d, d)), w_wide = exp(-1.1 * dot(d, d) / (per.x * per.x));
+        const float w = ex[x + 1] * ey[y + 1], w_wide = sx[x + 1] * sy[y + 1];
         sum += float4(c, 1) * (w + 1e-5);
         const float file = saturate(lit.a - 1);
         as_file += file * (w + 1e-5); file_low = min(file_low, file); file_high = max(file_high, file);
@@ -243,77 +247,104 @@ fragment float4 fs_plain(Full i [[stage_in]], constant Globals &g [[buffer(0)]],
 // others, 2014. First the fastest movement in each tile of the picture, then the fastest around each tile, and every pixel looks along that and along its own way for
 // what passed over it, or what it uncovered. What stands still in front keeps its edge, as nothing behind it may cover it.
 
-struct Smear { float4 size; float4 how; };                   // size: of the finished picture. how: x how far things move on each side of now, in parts of the way since the last picture. y side of a tile, also the longest way. z a number that differs between pictures
+struct Smear { float4 size; float4 how; float4 from; };      // from: how far the picture with the movements is moved, in parts of it, and its size. size: of the finished picture. how: x how far things move on each side of now, in parts of the way since the last picture. y side of a tile, also the longest way. z a number that differs between pictures, w side of a tile in the 16 pixels of fs_faster
 static float2 way(float4 move, constant Smear &k) {          // in pixels of the finished picture
     float2 v = move.xy * k.size.xy * k.how.x * (move.w > 0);
     return v * min(1.0, k.how.y / max(length(v), 1e-3));
 }
-fragment float4 fs_fastest(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Smear &k [[buffer(1)]], texture2d<float> move [[texture(0)]]) {
-    const float2 per = g.size.xy * k.size.zw;
-    const int2 from = int2(floor(i.at.xy) * k.how.y * per), to = min(int2(ceil((floor(i.at.xy) + 1) * k.how.y * per)), int2(g.size.xy));
-    float2 most = 0;
-    float far = 0;
-    for (int y = from.y; y < to.y; y++) for (int x = from.x + (y & 1); x < to.x; x += 2) {     // every second one, as on a chess board
-        const float2 v = way(move.read(uint2(x, y)), k);
-        const float d = dot(v, v);
-        if (d > far) { far = d; most = v; }
-    }
-    return float4(most, 0, 0);
-}
-fragment float4 fs_nearby(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Smear &k [[buffer(1)]], texture2d<float> t [[texture(0)]]) {
-    const int2 last = int2(ceil(k.size.xy / k.how.y)) - 1;
-    float2 most = 0;
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
-        const float2 v = t.read(uint2(clamp(int2(i.at.xy) + int2(x, y), int2(0), last))).xy;
+// The fastest movement in 4 by 4 pixels, then in 4 by 4 of those, then in a tile and all around it. In z: how far others in there are from it at most. In one step it
+// would take fifteen times as long, as a graphics card is slow with few pixels that read much.
+fragment float4 fs_fastest(Full i [[stage_in]], constant Smear &k [[buffer(0)]], texture2d<float> move [[texture(0)]]) {
+    const int2 from = int2(i.at.xy) * 4, last = int2(k.from.zw) - 1;
+    float2 most = 0, low = 1e4, high = -1e4;
+    for (int n = 0; n < 8; n++) {                            // every second one, as on a chess board
+        const float2 v = way(move.read(uint2(min(from + int2((n & 1) * 2 + (n >> 1 & 1), n >> 1), last))), k);
         if (dot(v, v) > dot(most, most)) most = v;
+        low = min(low, v); high = max(high, v);
     }
-    return float4(most, 0, 0);
+    return float4(most, length(max(high - most, most - low)), 0);
+}
+template <int MOST> static float4 fastest_of(texture2d<float> t, int2 from, int side, int2 last) {
+    float3 all[MOST];
+    float2 most = 0;
+    const int count = min(side * side, MOST);
+    for (int n = 0; n < count; n++) {
+        all[n] = t.read(uint2(clamp(from + int2(n % side, n / side), int2(0), last))).xyz;
+        if (dot(all[n].xy, all[n].xy) > dot(most, most)) most = all[n].xy;
+    }
+    float apart = 0;
+    for (int n = 0; n < count; n++) apart = max(apart, length(all[n].xy - most) + all[n].z);
+    return float4(most, apart, 0);
+}
+fragment float4 fs_faster(Full i [[stage_in]], constant Smear &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    return fastest_of<16>(t, int2(i.at.xy) * 4, 4, int2(ceil(k.from.zw / 4)) - 1);
+}
+fragment float4 fs_nearby(Full i [[stage_in]], constant Smear &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    const int side = int(k.how.w);                           // of a tile, in those 16 pixels
+    return fastest_of<144>(t, (int2(i.at.xy) - 1) * side, side * 3, int2(ceil(k.from.zw / 16)) - 1);
 }
 static float3 lit(float3 c) { return c / max(1 - max3(c), 1.0 / 64); }        // as it was before it was squeezed. A single hot pixel must not draw a line across all
 static float3 squeezed(float3 c) { return c / (1 + max3(c)); }
 struct Seen { float3 light; float far, way; };
-static Seen look_at(texture2d<float> light, texture2d<float> move, sampler s, float2 at, constant Globals &g, constant Smear &k) {
+static float4 moved(texture2d<float> move, float2 uv, constant Smear &k) { return move.read(uint2(clamp((uv + k.from.xy) * k.from.zw, float2(0), k.from.zw - 1))); }
+static Seen look_at(texture2d<float> light, texture2d<float> move, sampler s, float2 at, constant Smear &k) {
     const float2 uv = clamp(at, float2(0.5), k.size.xy - 0.5) * k.size.zw;
-    const float4 m = move.read(uint2(clamp((uv + g.shift.xy * float2(0.5, -0.5)) * g.size.xy, float2(0), g.size.xy - 1)));
+    const float4 m = moved(move, uv, k);
     return { lit(light.sample(s, uv * k.size.xy / float2(light.get_width(), light.get_height()), level(0)).rgb), m.z > 0 ? m.z : 1e5, length(way(m, k)) };
 }
-fragment float4 fs_smear(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Smear &k [[buffer(1)]], texture2d<float> light [[texture(0)]],
-                         texture2d<float> move [[texture(1)]], texture2d<float> tiles [[texture(2)]], sampler s [[sampler(0)]]) {
-    const float2 at = i.at.xy, two = floor(at / 2), in = floor(at) - two * 2;
-    const float4 here = light.read(uint2(at));
+// The same place, but as far along the way d as the middle of the four pixels is. So the points that the four look at lie evenly between each other, without a comb.
+static float2 together(float2 at, float2 d) { const float2 off = at - floor(at / 2) * 2 - 1; return at - d * (dot(off, d) / max(dot(d, d), 1e-6)); }
+static float3 smeared(float2 at, float3 here, constant Smear &k, texture2d<float> light, texture2d<float> move, texture2d<float> tiles, sampler s) {
+    const float2 two = floor(at / 2), in = floor(at) - two * 2;
     // Four pixels side by side begin at four places evenly apart and are put together in the end.
     const float chance = fract(52.9829189 * fract(dot(two + k.how.z * 5.588238, float2(0.06711056, 0.00583715)))), other = fract(chance * 7.31 + 0.37);
-    const float turn = fract(chance + in.x * 0.5 + in.y * 0.25);
     // Beside the border between two tiles one or the other is asked, by chance, so that it never shows.
-    const float2 wide = tiles.read(uint2(clamp(at / k.how.y + (float2(chance, other) - 0.5) * 0.5, float2(0), ceil(k.size.xy / k.how.y) - 1))).xy;
+    const float3 near = tiles.read(uint2(clamp(at / k.how.y + (float2(chance, other) - 0.5) * 0.5, float2(0), ceil(k.size.xy / k.how.y - 0.01) - 1))).xyz;
+    const float2 wide = near.xy;
     const float most = length(wide);
+    const bool same = near.z < 0.25 * most + 0.5, flat = abs(wide.x) >= abs(wide.y);
     float4 mine = 0;                                         // the light of the way, times how much of this pixel it covers
     if (most >= 0.5) {
-    const float2 uv = at * k.size.zw;
-    const float4 m = move.read(uint2(clamp((uv + g.shift.xy * float2(0.5, -0.5)) * g.size.xy, float2(0), g.size.xy - 1)));
-    const float2 own = way(m, k);
-    const float go = length(own), far = m.z > 0 ? m.z : 1e5;
-    const int pairs = clamp(int(ceil(most * 0.35)), 2, 7);
-    float4 sum = 0;
-    for (int n = 0; n < pairs; n++) {
-        const float t = (n + turn) / pairs;
-        const float2 d = ((n & 1) && go > 0.5 ? own : wide) * t;
-        const float away = length(d);
-        const Seen a = look_at(light, move, s, at + d, g, k), b = look_at(light, move, s, at - d, g, k);
-        // Is it in front of this pixel, and does it move far enough to come over it? Or behind, and does this pixel move far enough to uncover it?
-        const float2 deep = float2(a.far, b.far), front = saturate(0.5 + (far - deep) / (0.04 * min(deep, float2(far)) + 0.02));
-        float2 w = front * saturate(float2(a.way, b.way) - away + 1) + (1 - front) * saturate(go - away + 1);
-        // What cannot be seen on one side, as it is covered there, is taken from the other side.
-        const bool2 turned = bool2(a.far > b.far, b.way > a.way);
-        w = float2(all(turned) ? w.y : w.x, any(turned) ? w.y : w.x);
-        sum += float4(a.light, 1) * w.x + float4(b.light, 1) * w.y;
+        const float4 m = moved(move, at * k.size.zw, k);
+        const float2 own = way(m, k);
+        const float go = length(own);
+        if (same) {
+            // All around goes the same way, as when the camera turns: nothing covers or uncovers anything. Two pixels side by side share the work.
+            const int n = clamp(int(ceil(go * 0.6)), 2, 16);
+            const float turn = 0.25 + (flat ? in.x : in.y) * 0.5 + (chance - 0.5) * saturate(go / n - 2);       // by chance only where gaps would be left
+            const float2 per = 1 / float2(light.get_width(), light.get_height()), from = together(at, own);
+            for (int t = 0; t < n; t++) mine.rgb += lit(light.sample(s, clamp(from + own * ((t + turn) / n * 2 - 1), float2(0.5), k.size.xy - 0.5) * per, level(0)).rgb);
+            mine = float4(mine.rgb / n, 1);
+        } else {
+            const int pairs = clamp(int(ceil(most * 0.3)), 2, 6);
+            const float2 along = together(at, wide), too = together(at, own);
+            const float turn = fract(0.125 + in.x * 0.5 + in.y * 0.25 + (chance - 0.5) * saturate(most / pairs / 2 - 1)), far = m.z > 0 ? m.z : 1e5;
+            for (int n = 0; n < pairs; n++) {
+                const float t = (n + turn) / pairs;
+                const bool self = (n & 1) && go > 0.5;
+                const float2 d = (self ? own : wide) * t, from = self ? too : along;
+                const float away = length(d);
+                const Seen a = look_at(light, move, s, from + d, k), b = look_at(light, move, s, from - d, k);
+                // Is it in front of this pixel, and does it move far enough to come over it? Or behind, and does this pixel move far enough to uncover it?
+                const float2 deep = float2(a.far, b.far), front = saturate(0.5 + (far - deep) / (0.04 * min(deep, float2(far)) + 0.02));
+                float2 w = front * saturate(float2(a.way, b.way) - away + 1) + (1 - front) * saturate(go - away + 1);
+                // What cannot be seen on one side, as it is covered there, is taken from the other side.
+                const bool2 turned = bool2(a.far > b.far, b.way > a.way);
+                w = float2(all(turned) ? w.y : w.x, any(turned) ? w.y : w.x);
+                mine += float4(a.light, 1) * w.x + float4(b.light, 1) * w.y;
+            }
+            mine *= 0.5 / pairs;
+        }
     }
-    mine = sum * (0.5 / pairs);
-    }
-    // The other three have to come by here too, so nobody leaves before. Not with dfdx: that is the same difference for both rows, and gives shares below zero.
-    const float4 all = quad_sum(mine);
-    if (mine.a <= 0 || all.a <= 1e-4) return here;
-    return float4(squeezed(all.rgb / all.a * mine.a + lit(here.rgb) * (1 - mine.a)), here.a);
+    // The others have to come by here too, so nobody leaves before. Not with dfdx: that is the same difference for both rows, and gives shares below zero.
+    const float4 beside = quad_shuffle_xor(mine, 1), below = quad_shuffle_xor(mine, 2), four = quad_sum(mine), sum = same ? mine + (flat ? beside : below) : four;
+    if (mine.a <= 0 || sum.a <= 1e-4) return here;
+    return squeezed(sum.rgb / sum.a * mine.a + lit(here) * (1 - mine.a));
+}
+fragment float4 fs_smear(Full i [[stage_in]], constant Smear &k [[buffer(0)]], texture2d<float> light [[texture(0)]],
+                         texture2d<float> move [[texture(1)]], texture2d<float> tiles [[texture(2)]], sampler s [[sampler(0)]]) {
+    const float4 here = light.read(uint2(i.at.xy));
+    return float4(smeared(i.at.xy, here.rgb, k, light, move, tiles, s), here.a);
 }
 
 // ---------------------------------------------------------------- the lens
@@ -401,18 +432,32 @@ fragment Small fs_lens_small(Full i [[stage_in]], constant Globals &g [[buffer(0
     far_light *= clamp(max3(strong) * soft / max(max3(far_light + near_light), 1e-4) - 0.5, 1.0, 64.0);      // a lamp among the four
     return { float4(far_light, packed(max(high, 0.0), behind.a)), float4(near_light, packed(-low, before.a)) };
 }
-// x: how far something near reaches from this tile, y: the largest radius of all.
+// The largest radius, x: of what is near, y: of all, in 4 by 4 pixels and then in 4 by 4 of those: small steps, as a graphics card is slow with few pixels that read much.
 fragment float4 fs_lens_reach(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> far [[texture(0)]], texture2d<float> near [[texture(1)]]) {
-    const int side = int(k.blur.z) + 1;
-    const int2 from = int2(i.at.xy) * side, to = min(from + side, int2(ceil(k.size.xy / 2)));
+    const int2 from = int2(i.at.xy) * 4, last = int2(ceil(k.size.xy / 2)) - 1;
     float2 most = 0;
-    for (int y = from.y; y < to.y; y++) for (int x = from.x + (y & 1); x < to.x; x += 2) { const float n = radius_in(near.read(uint2(x, y)).a); most = max(most, float2(n, max(n, radius_in(far.read(uint2(x, y)).a)))); }
+    for (int n = 0; n < 8; n++) {                            // every second one, as on a chess board
+        const uint2 p = uint2(min(from + int2((n & 1) * 2 + (n >> 1 & 1), n >> 1), last));
+        const float x = radius_in(near.read(p).a);
+        most = max(most, float2(x, max(x, radius_in(far.read(p).a))));
+    }
     return float4(most, 0, 0);
 }
-fragment float4 fs_lens_wide(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
-    const int2 last = int2(ceil(ceil(k.size.xy / 2) / (int(k.blur.z) + 1))) - 1;
+fragment float4 fs_lens_reached(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    const int2 from = int2(i.at.xy) * 4, last = int2(ceil(ceil(k.size.xy / 2) / 4)) - 1;
     float2 most = 0;
-    for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) most = max(most, t.read(uint2(clamp(int2(i.at.xy) + int2(x, y), int2(0), last))).xy);
+    for (int n = 0; n < 16; n++) most = max(most, t.read(uint2(min(from + int2(n & 3, n >> 2), last))).xy);
+    return float4(most, 0, 0);
+}
+// What comes as far as this tile of 16 by 16 pixels, or is in it.
+fragment float4 fs_lens_wide(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    const int2 last = int2(ceil(ceil(k.size.xy / 2) / 16)) - 1;
+    const int all = int(ceil(k.blur.z / 16));
+    float2 most = 0;
+    for (int y = -all; y <= all; y++) for (int x = -all; x <= all; x++) {
+        const float2 r = t.read(uint2(clamp(int2(i.at.xy) + int2(x, y), int2(0), last))).xy;
+        most = max(most, r * float2(r > float(max(abs(x), abs(y)) - 1) * 16));
+    }
     return float4(most, 0, 0);
 }
 // How far the edge of the opening is from its middle at angle a, on the form that the blades make. 1 where it is round.
@@ -451,7 +496,7 @@ static float2 in_opening(float2 o, float less, bool round_, constant Lens &k) {
 fragment Blurred fs_lens_blur(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> behind [[texture(0)]], texture2d<float> before [[texture(1)]],
                               texture2d<float> tiles [[texture(2)]]) {
     const float2 p = i.at.xy, size = ceil(k.size.xy / 2), end = size - 1;
-    const float reach = tiles.read(uint2(p / (floor(k.blur.z) + 1))).x, tube = k.focus.w;
+    const float reach = tiles.read(uint2(p / 16)).x, tube = k.focus.w;
     const float4 own = behind.read(uint2(p)), front = reach > 0 ? before.read(uint2(p)) : float4(0);
     const float2 share = float2(share_in(own.a), share_in(front.a));
     // At the edge of the picture the light comes in aslant, and the tube of the lens cuts a part of the opening off.
@@ -485,11 +530,17 @@ fragment Blurred fs_lens_blur(Full i [[stage_in]], constant Lens &k [[buffer(0)]
     near /= max(near.a, 1.0);
     return { far, near };
 }
+// What is known of the background, in half the size again, five times: where something near covers it, the color behind is taken from these. k: the size of the larger one.
+fragment float4 fs_lens_hole(Full i [[stage_in]], constant float4 &k [[buffer(0)]], texture2d<float> t [[texture(0)]]) {
+    const int2 p = int2(i.at.xy) * 2, last = int2(k.xy) - 1;
+    return (t.read(uint2(min(p, last))) + t.read(uint2(min(p + int2(1, 0), last))) + t.read(uint2(min(p + int2(0, 1), last))) + t.read(uint2(min(p + 1, last)))) / 4;
+}
 // What was left between the points that were looked at: the mean of nine pixels, in four reads between them. Small discs were seen whole already and stay as they are.
 fragment Blurred fs_lens_fill(Full i [[stage_in]], constant Lens &k [[buffer(0)]], texture2d<float> far [[texture(0)]], texture2d<float> near [[texture(1)]],
-                              texture2d<float> half_ [[texture(2)]], texture2d<float> tiles [[texture(3)]], sampler s [[sampler(0)]]) {
+                              texture2d<float> half_ [[texture(2)]], texture2d<float> tiles [[texture(3)]], texture2d<float> hole0 [[texture(4)]], texture2d<float> hole1 [[texture(5)]],
+                              texture2d<float> hole2 [[texture(6)]], texture2d<float> hole3 [[texture(7)]], texture2d<float> hole4 [[texture(8)]], sampler s [[sampler(0)]]) {
     const float2 size = ceil(k.size.xy / 2), per = 1 / float2(far.get_width(), far.get_height());
-    const float reach = tiles.read(uint2(i.at.xy / (floor(k.blur.z) + 1))).x, own = half_.read(uint2(i.at.xy)).a, r = radius_in(own);
+    const float reach = tiles.read(uint2(i.at.xy / 16)).x, own = half_.read(uint2(i.at.xy)).a, r = radius_in(own);
     Blurred o = { 0, 0 };
     // The pixels up to the next point of the grid, fewer and fewer of each: together exactly one for each point, and no edge of the grid shows.
     #define TOGETHER(t, step, into) if (step <= 1) into = t.read(uint2(i.at.xy)); \
@@ -501,14 +552,13 @@ fragment Blurred fs_lens_fill(Full i [[stage_in]], constant Lens &k [[buffer(0)]
     const float near_step = step_for(reach), far_step = step_for(r);
     if (reach > 0) TOGETHER(near, near_step, o.near)
     if (reach > 0 && share_in(own) < 0.003 && near.read(uint2(i.at.xy)).a > 0.003) {
-        // Something near covers all that is behind it, but its soft edge lets it shine through. What is next to it is the best guess, and the nearer the better.
-        const float turn = ninth(i.at.xy) * 0.7853982, most = max(reach, 2.0);
-        for (int ring = 0; ring < 5; ring++) for (int n = 0; n < 8; n++) {
-            const float a = turn + (n + (ring & 1) * 0.5) * 0.7853982, away = 1.4 + (most * 1.2 - 1.4) * ring * ring / 16;
-            const float4 c = far.sample(s, clamp(i.at.xy + float2(cos(a), sin(a)) * away, float2(0.5), size - 0.5) * per, level(0));
-            o.far += c / (away * away * away);
-        }
-        o.far *= 0.01 / max(o.far.a, 1e-6);
+        // Something near covers all that is behind it, but its soft edge lets it shine through. What is next to it is the best guess: from the finest of the small pictures
+        // that knows anything here, and smoothly from there to the next one.
+        float3 c = 0;
+        #define NEXT(t, times) { const float4 v = t.sample(s, clamp(i.at.xy / times, float2(0.5), max(floor(size / times), 1.0) - 0.5) / float2(t.get_width(), t.get_height()), level(0)); \
+            c = mix(c, v.rgb / max(v.a, 1e-6), v.a / (v.a + 0.003)); }
+        NEXT(hole4, 32) NEXT(hole3, 16) NEXT(hole2, 8) NEXT(hole1, 4) NEXT(hole0, 2)
+        o.far = float4(c, 1) * 0.01;
     } else TOGETHER(far, far_step, o.far)
     return o;
 }
@@ -530,34 +580,37 @@ fragment float4 fs_lens(Full i [[stage_in]], constant Lens &k [[buffer(0)]], tex
 
 // ---------------------------------------------------------------- light that spills over around bright things
 
-struct Step { float4 from; float4 limit; };                  // from: pixel of this picture to uv of the other, 1 / its size. limit: last uv, first step or not, how much of it goes on
+struct Step { float4 from; float4 limit; };                               // from: pixel of this picture to uv of the other, 1 / its size. limit: last uv, first step or not, how much of it goes on
 
-constant float HOT = 6;                                      // times white: from here on the curve in `tone` has next to no steps left
 static float3 pick(texture2d<float> t, sampler s, float2 uv, constant Step &k) { return t.sample(s, min(uv, k.limit.xy), level(0)).rgb; }
 
-// How much brighter the picture is made, in stops: one number for all of it, in a picture of one pixel. It goes part of the way to what an eye or a camera would do.
-// By night at most half a stop, for a night has to stay a night. By day three quarters of the way in a dark place, up to 3 stops, as in a room with small windows or
-// under trees, and up to 2 down on snow in the sun: there one knows how bright it is. In between nearly nothing, so that dull and bright days differ. When even the
-// brightest tenth of the picture is dark, there is nothing to see, and it stays dark.
-struct Eye { float4 last; float4 how; };                     // last: the place of the last pixel, as uv. z: how much the eye gets used to, 0 to 1. w: 1 on a bright day, 0 at night
+// How far the picture is opened, in stops: one number for all of it, in a picture of one pixel, as the meter of a camera finds it. What it sees is sorted by brightness. The
+// darkest third and the brightest few hundredths do not count, or a black coat and a lamp would decide; the middle counts more than the edges. The mean of the rest
+// is to become a middle grey. A night has to stay a night, though: the darker it really is, in candela, the darker the picture stays, a stop for each seven. In the same way
+// snow and white walls stay white.
+struct Eye { float4 last; float4 how; };                     // last: the place of the last pixel, as uv. z: how much the eye gets used to, 0 to 1. w: how many lux 1.0 stands for
                                                              // how: how much darker and brighter it may get in this step, 0 to 1; 1 when there is no past; a fixed exposure or 0
+constant float GREY = 0.22, DAYLIGHT = 250;                  // what the mean becomes on a dull day, and how many candela it has then
 fragment float4 fs_eye(Full i [[stage_in]], constant Eye &k [[buffer(0)]], texture2d<float> t [[texture(0)]], texture2d<float> past [[texture(1)]], sampler s [[sampler(0)]]) {
     if (k.how.w > 0) return log2(k.how.w);
-    float sum = 0, total = 0, night = 0, many[32] = { 0 };   // many: how much of the picture is how bright, in halves of a stop from -12
+    float many[64] = { 0 }, bright[64] = { 0 }, total = 0;   // how much of the picture is how bright, in halves of a stop from -22, and the sum of it
     for (int y = 0; y < 30; y++) for (int x = 0; x < 48; x++) {
-        float2 at = (float2(x, y) + 0.5) / float2(48, 30), mid = at * 2 - 1;
+        const float2 at = (float2(x, y) + 0.5) / float2(48, 30), mid = at * 2 - 1;
         float3 c = t.sample(s, at * k.last.xy, level(0)).rgb;
         c /= max(1 - max3(c), 0.005);
-        const float w = 1 - 0.35 * dot(mid, mid), l = log2(dot(c, float3(0.2126, 0.7152, 0.0722)) + 1e-4);
-        sum += w * clamp(l, -9.0, 2.0); night += w * clamp(l, -5.5, 2.0); total += w;
-        many[clamp(int((l + 12) * 2), 0, 31)] += w;
+        const float w = 1 - 0.35 * dot(mid, mid), l = clamp(log2(dot(c, float3(0.2126, 0.7152, 0.0722)) + 2e-7), -22.0, 9.9);
+        const int n = int((l + 22) * 2);
+        many[n] += w; bright[n] += w * l; total += w;
     }
-    int n = 31;
-    for (float left = total * 0.1; n > 0 && left > many[n]; n--) left -= many[n];
-    const float mean = sum / total, day = k.last.w * smoothstep(-8.0, -5.5, float(n) * 0.5 - 12);
-    const float dark = clamp(-0.1 - 0.2 * night / total, -0.5, 0.5);
-    const float light = clamp(-0.1 - 0.2 * mean + 0.55 * (max(-3.5 - mean, 0.0) - max(mean - 0.5, 0.0)), -2.0, 3.0);
-    const float want = mix(dark, light, day) * k.last.z, old = past.read(uint2(0)).r;
+    float low = total * 0.35, high = total * 0.97, before = 0, sum = 0, part = 0;
+    for (int n = 0; n < 64; n++) {
+        const float after = before + many[n], in = min(after, high) - max(before, low);
+        if (in > 0) { sum += bright[n] / many[n] * in; part += in; }
+        before = after;
+    }
+    // Below two thousandths of a candela eyes see nothing any more, and a camera only its own noise.
+    const float unit = max(k.last.w, 1.0), mean = max(sum / max(part, 1e-4), log2(0.002 * M_PI_F / 30)), candela = exp2(mean) * unit / M_PI_F;
+    const float want = clamp(log2(GREY) + 0.14 * log2(candela / DAYLIGHT) - mean, -6.0, 8.0) * k.last.z, old = past.read(uint2(0)).r;
     return k.how.z > 0 ? want : mix(old, want, want < old ? k.how.x : k.how.y);
 }
 
@@ -567,17 +620,17 @@ fragment float4 fs_down(Full i [[stage_in]], constant Step &k [[buffer(0)]], tex
     float2 uv = i.at.xy * k.from.xy, d = k.from.zw;
     float3 sum = 0;
     float total = 0, bright = k.limit.z > 0 ? exp2(eye.read(uint2(0)).r) * k.limit.z : 1;
-    if (k.limit.z > 0) bright = mix(bright, 1.0, as_in_file(k.limit.w, t, memo, uint2(i.at.xy) * 4 + 1));   // one of the sixteen pixels it stands for
+    const float as_file = k.limit.z > 0 ? as_in_file(k.limit.w, t, memo, uint2(i.at.xy) * 4 + 1) : 0;       // one of the sixteen pixels it stands for
+    if (k.limit.z > 0) bright = mix(bright, 1.0, as_file);
     const float2 where[5] = { float2(0), float2(-1, -1), float2(1, -1), float2(-1, 1), float2(1, 1) };
     // The first step makes it four times smaller at once: four reads, each between four pixels, see all sixteen.
     for (int n = k.limit.z > 0; n < 5; n++) {
         float3 c = pick(t, s, uv + where[n] * d, k);
         float w = n ? 0.125 : 0.5;
-        if (k.limit.z > 0) {                                 // only what the picture cannot show any more, and no single hot pixel
+        if (k.limit.z > 0) {                                 // all light goes astray a little, that of a lamp just shows more. No single hot pixel, though
             c = c / max(1 - max3(c), 0.005) * bright;
-            float peak = max3(c), over = clamp(peak - HOT * 0.5, 0.0, HOT);
-            c *= max(over * over / (2 * HOT), peak - HOT) / max(peak, 1e-4);     // starts softly
-            w /= 1 + max3(c);
+            c = mix(c, max(c - 1, 0.0), as_file);            // a drawn picture stays clean, up to white
+            w /= 1 + 0.05 * max3(c);
         }
         sum += c * w; total += w;
     }
@@ -591,18 +644,21 @@ fragment float4 fs_up(Full i [[stage_in]], constant Step &k [[buffer(0)]], textu
     return float4(c / 16 * k.limit.w, 1);
 }
 
-// Like film: dark tones a little darker, middle ones with more depth, bright ones ever closer together up to 20 times white, so that a wall next to a lamp still
-// shows its colour and its shape (the form of the curve after "Advanced Techniques and Optimization of HDR Color Pipelines", Lottes, 2016). Each of the three by
-// itself turns warm light to cream and then to white, as film does; all by the brightest keeps the colour, but turns orange to pink on its way to white. So the
-// second for what is not bright, more and more of the first for what is. A little of the grey in each lets pure red and blue get pale without a jump, and what
-// that takes from the other colours is given back afterwards.
-template <typename T> static T film(T c) { c = min(c, T(20)); return pow(c, T(1.45)) / (pow(c, T(1.392)) * 1.1850 + 0.3071); }
+// From light to what a screen can show, like a good film: nothing falls into black, a lamp gets white only slowly, and sixteen stops lie between the two. The form is that of
+// AgX by Troy Sobotka, in the fit of Benjamin Wrensch. Alone it lets all colors get pale and turn on their way to white: the glow around a low sun from orange to gold, as it
+// should, but a tail lamp to pink. So half of what is not bright yet has exactly the color of the light, as bright as its strongest part may be, and a pure color keeps that longest.
+static float3 film(float3 c) {
+    c = float3(dot(c, float3(0.842479062253094, 0.0784335999999992, 0.0792237451477643)), dot(c, float3(0.0423282422610123, 0.878468636469772, 0.0791661274605434)), dot(c, float3(0.0423756549057051, 0.0784336, 0.879142973793104)));
+    const float3 x = saturate((log2(max(c, 1e-10)) + 12.47393) / 16.5), x2 = x * x, x4 = x2 * x2;
+    c = pow(max(15.5 * x4 * x2 - 40.14 * x4 * x + 31.96 * x4 - 6.868 * x2 * x + 0.4298 * x2 + 0.1191 * x - 0.00232, 0.0), 1.20);           // with a little more depth
+    c = max(mix(float3(dot(c, float3(0.2126, 0.7152, 0.0722))), c, 1.3), 0.0);            // and color
+    c = float3(dot(c, float3(1.19687900512017, -0.0980208811401368, -0.0990297440797205)), dot(c, float3(-0.0528968517574562, 1.15190312990417, -0.0989611768448433)), dot(c, float3(-0.0529716355144438, -0.0980434501171241, 1.15107367264116)));
+    return pow(saturate(c), 2.2);
+}
 static float3 tone(float3 c) {
-    float most = max(max3(c), 1e-5), high = film(most);
-    float3 each = film(max(mix(c, float3(dot(c, float3(0.2126, 0.7152, 0.0722))), 0.05), 1e-6));
-    float top = max3(each);
-    each = max(top - 1.45 * (top - each), 0.0);
-    return min(mix(each, c * (high / most), 0.9 / (1 + 0.03 * most * most)), 1.0);
+    const float most = max(max3(c), 1e-6), high = film(float3(most)).g;
+    const float pure = (1 - min(c.r, min(c.g, c.b)) / most) * (1 - smoothstep(16.0, 48.0, most));   // the light of a tail lamp gets white much later than that of a candle, the sun always
+    return mix(film(c), c * (high / most), 0.55 * (1 - smoothstep(0.4, 1.0, high) * (1 - 0.8 * pure * pure)));
 }
 static float3 srgb(float3 c) { return select(1.055 * pow(max(c, 0.0031308), 1 / 2.4) - 0.055, c * 12.92, c <= 0.0031308); }
 static float3 grain(float2 p) { return fract(52.9829189 * fract(p.x * 0.06711056 + p.y * 0.00583715 + float3(0, 0.37, 0.71))); }
@@ -624,16 +680,33 @@ static float silver(float2 p, float n) {
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) sum += (speck(p + float2(x, y), n) - 0.5) * (x == 0 && y == 0 ? 1.0 : x == 0 || y == 0 ? 0.42 : 0.18);
     return sum;
 }
-//    // marks, overlay. glow.x: how much of the light that spilled over. spill: pixel to uv, last uv
+//    // marks, overlay. glow.x: how much light goes astray, z: what it has to be multiplied with first, w: how uneven the film is. more.w: how much the eye gets used to the dark. spill: pixel to uv, last uv
 
 // From the light to what the screen shows is a long way for a color: grading, curve, the steps of the screen. So it is worked out once for 48 by 48 by 48 colors, side by side
 // in one picture, and again only when the look changes. Each step is a third of a stop, from a thousandth of white to 64 times white. Between them the six
 // pyramids of a cube are used and not its eight corners: they meet where two of the colors are equal, just where the curve has its bends, so that greys stay grey.
 constant float CUBE = 48, STOPS = 16, DEEP = 10;
-fragment float4 fs_cube(Full i [[stage_in]], constant float4 &look [[buffer(0)]]) {
+struct Look { float4 look, shadows, middle, lights, table; };  // table: how much of it, how many steps it has to a side
+// A table of colors from a file, laid side by side in one picture as those here.
+static float3 from_table(texture2d<float> t, float3 e, float n) {
+    const float3 p = saturate(e) * (n - 1), low = min(floor(p), n - 2), f = p - low;
+    float3 sum = 0;
+    for (int k = 0; k < 8; k++) {
+        const float3 o = float3(k & 1, k >> 1 & 1, k >> 2), at = low + o, w = mix(1 - f, f, o);
+        sum += t.read(uint2(uint(at.r + at.b * n), uint(at.g))).rgb * (w.r * w.g * w.b);
+    }
+    return sum;
+}
+// The three wheels of a colorist: one for the dark parts, one for the middle and one for the bright parts, each going over softly into the next.
+static float3 turned(float3 e, constant Look &k) {
+    const float l = dot(e, float3(0.2126, 0.7152, 0.0722)), dark = (1 - l) * (1 - l), bright = l * l;
+    return saturate(e * (k.shadows.rgb * dark + k.middle.rgb * (1 - dark - bright) + k.lights.rgb * bright) + (k.shadows.rgb - 1) * dark * 0.07);
+}
+fragment float4 fs_cube(Full i [[stage_in]], constant Look &k [[buffer(0)]], texture2d<float> table [[texture(0)]]) {
     const float2 p = floor(i.at.xy);
     const float3 at = float3(fmod(p.x, CUBE), p.y, floor(p.x / CUBE));
-    return float4(srgb(saturate(tone(graded(exp2(at / (CUBE - 1) * STOPS - DEEP) - exp2(-DEEP), look)))), 1);
+    const float3 e = turned(srgb(saturate(tone(graded(exp2(at / (CUBE - 1) * STOPS - DEEP) - exp2(-DEEP), k.look)))), k);
+    return float4(k.table.x > 0 ? mix(e, from_table(table, e, k.table.y), k.table.x) : e, 1);
 }
 static float3 shown(texture2d<float> cube, float3 c) {
     const float3 p = clamp((log2(c + exp2(-DEEP)) + DEEP) * ((CUBE - 1) / STOPS), 0.0, CUBE - 1.001), low = floor(p), f = p - low;
@@ -646,14 +719,22 @@ static float3 shown(texture2d<float> cube, float3 c) {
 }
 static float3 light_from(float3 c) { return select(pow((c + 0.055) / 1.055, 2.4), c / 12.92, c <= 0.04045); }
 
-static float4 finished(Full i, float3 c, float as_file, constant Globals &g, constant Finish &f, texture2d<float> all, texture2d<float> seen, texture2d<float> over, texture2d<float> spill,
+// Where it gets really dark, below a tenth of a candela, eyes see with their other kind of cells: those know no color, and blue is bright to them and red black. So
+// moonlight looks blue, although it is not, and a red car in it black. `unit`: how many candela 1.0 is, 0 for a camera that does not do this.
+static float3 by_night(float3 c, float unit) {
+    if (unit <= 0) return c;
+    const float cells = dot(c, float3(0.05, 0.55, 0.40)), part = 0.85 / (1 + dot(c, float3(0.2126, 0.7152, 0.0722)) * unit * 16);
+    return mix(c, cells * float3(0.62, 0.92, 1.42), part);
+}
+static float4 finished(Full i, float3 c, float3 more, float as_file, constant Globals &g, constant Finish &f, texture2d<float> all, texture2d<float> seen, texture2d<float> over, texture2d<float> spill,
                        texture2d<float> eye, texture2d<float> cube, sampler s) {
     uint2 p = uint2(i.at.xy);
     int2 last = int2(g.size.xy) - 1;
     if (f.has.z) return float4(sqrt(c), 1);                  // the light itself, for measuring
     c /= max(1 - max3(c), 0.002);
     float3 plain = c;                                        // a sprite without light: the colours of its file
-    c *= exp2(eye.read(uint2(0)).r) * f.look.x;
+    const float open = exp2(eye.read(uint2(0)).r) * f.look.x;
+    c *= open;
     if (as_file > 0) plain = graded(plain * f.look.x, f.look);
     if (f.more.x > 0) {
         // Light that comes in aslant has a longer way through the lens and falls on a wider place.
@@ -662,12 +743,15 @@ static float4 finished(Full i, float3 c, float as_file, constant Globals &g, con
         c /= dark * dark;
         plain /= dark * dark;
     }
-    const float3 spilled = spill.sample(s, min(i.at.xy * f.spill.xy, f.spill.zw), level(0)).rgb * f.glow.x;
-    float3 e = shown(cube, c + spilled);
-    if (!f.has.w && as_file <= 0) return float4(e + (grain(i.at.xy) - 0.5) / 255, 1);
+    // What goes astray in the lens is missing where it belongs.
+    const float3 spilled = spill.sample(s, min(i.at.xy * f.spill.xy, f.spill.zw), level(0)).rgb * f.glow.z;
+    float3 e = shown(cube, by_night(mix(c, spilled, f.glow.x) + more, f.more.w * g.ground.w / (M_PI_F * open)));
+    // No film and no sensor is quite even. This is hardly seen, but without it a wall looks like plastic. The other one hides the steps of the screen.
+    const float3 fine = (speck(i.at.xy, f.more.z) - 0.5) * f.glow.w * (1.1 - e) + (grain(i.at.xy) - 0.5) / 255;
+    if (!f.has.w && as_file <= 0) return float4(e + fine, 1);
     c = light_from(e);                                       // outlines, handles and the grain of a film are laid over the light
     if (as_file > 0) {                                       // up to white as it is, and fire in front of it goes over into white slowly
-        plain += spilled;
+        plain += max(spilled - plain, 0.0) * f.glow.x;
         const float most = max3(plain);
         if (most > 1) plain = mix(plain / most, float3(1), 1 - 1 / (1 + 0.12 * (most - 1)));
         c = mix(c, plain, as_file);
@@ -689,19 +773,148 @@ static float4 finished(Full i, float3 c, float as_file, constant Globals &g, con
     }
     if (f.has.y) { float4 o = over.read(p); c = c * (1 - o.a) + o.rgb; }
     e = srgb(saturate(c));
-    return float4(e + (grain(i.at.xy) - 0.5) / 255 * (1 - as_file), 1);
+    return float4(e + fine * (1 - as_file), 1);
 }
 fragment float4 fs_finish(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]],
                           texture2d<float> hdr [[texture(0)]], texture2d<float> all [[texture(1)]], texture2d<float> seen [[texture(2)]],
                           texture2d<float> over [[texture(3)]], texture2d<float> spill [[texture(4)]], texture2d<float> eye [[texture(5)]], texture2d<float> cube [[texture(6)]],
                           texture2d<float> memo [[texture(7)]], sampler s [[sampler(4)]]) {
     const uint2 p = uint2(i.at.xy);
-    return finished(i, hdr.read(p).rgb, as_in_file(f.glow.y, hdr, memo, p), g, f, all, seen, over, spill, eye, cube, s);
+    return finished(i, hdr.read(p).rgb, 0, as_in_file(f.glow.y, hdr, memo, p), g, f, all, seen, over, spill, eye, cube, s);
+}
+// What moves is smeared here too when nothing else wants the smeared picture.
+fragment float4 fs_finish_smear(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Smear &k [[buffer(2)]],
+                          texture2d<float> hdr [[texture(0)]], texture2d<float> all [[texture(1)]], texture2d<float> seen [[texture(2)]],
+                          texture2d<float> over [[texture(3)]], texture2d<float> spill [[texture(4)]], texture2d<float> eye [[texture(5)]], texture2d<float> cube [[texture(6)]],
+                          texture2d<float> memo [[texture(7)]], texture2d<float> move [[texture(8)]], texture2d<float> tiles [[texture(9)]], sampler s [[sampler(4)]]) {
+    const uint2 p = uint2(i.at.xy);
+    return finished(i, smeared(i.at.xy, hdr.read(p).rgb, k, hdr, move, tiles, s), 0, as_in_file(f.glow.y, hdr, memo, p), g, f, all, seen, over, spill, eye, cube, s);
+}
+// What a real lens does wrong, and what is done to the finished picture for its own sake. Only when something of it is wanted.
+struct Rich {
+    float4 bent;                                             // x: how much it bends, y: how far red and blue are apart, z: how much the picture gets larger with a near focus, times f, w: width over height
+    float4 also;                                             // x: sharpen, y: flare, z: rays, w: how much higher than wide the opening is
+    float4 sun;                                              // where the sun is in the picture, from 0 to 1. w: how much it faces the camera, 0 is not at all
+    float4 color;                                            // of the sun, the strongest of its three colors is 1
+};
+// Where in the picture this place of the finished one comes from. Never from outside.
+static float2 bent(float2 uv, constant Rich &k, float at, float apart) {
+    const float a = k.bent.w, corner = a * a + 1;
+    const float2 d = uv - 0.5;
+    const float r2 = dot(d * float2(a, 1), d * float2(a, 1)) * 4 / corner, by = k.bent.x * 0.35;
+    const float most = by > 0 ? 1 + by : 1 + by * min(a * a, 1.0) / corner;               // bulging, the corners stay where they are; drawn in, the middles of the edges do
+    return 0.5 + d * ((1 + by * r2) / most * (1 - clamp(k.bent.z * at, 0.0, 0.3)) * (1 + apart * k.bent.y * 0.012 * (r2 - 1)));
+}
+fragment float4 fs_finish_rich(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Rich &k [[buffer(2)]],
+                          texture2d<float> hdr [[texture(0)]], texture2d<float> all [[texture(1)]], texture2d<float> seen [[texture(2)]],
+                          texture2d<float> over [[texture(3)]], texture2d<float> spill [[texture(4)]], texture2d<float> eye [[texture(5)]], texture2d<float> cube [[texture(6)]],
+                          texture2d<float> memo [[texture(7)]], texture2d<float> focus [[texture(8)]], texture2d<float> flare [[texture(9)]], sampler s [[sampler(4)]]) {
+    const uint2 p = uint2(i.at.xy);
+    const float2 whole = g.size.xy, room = float2(hdr.get_width(), hdr.get_height()), uv = i.at.xy / whole;
+    float3 c;
+    const float at = k.bent.z > 0 ? focus.read(uint2(0)).x : 0;
+    const bool moves = any(k.bent.xyz != 0);
+    const float2 from = moves ? bent(uv, k, at, 0) : uv;
+    if (!moves) c = hdr.read(p).rgb;
+    else {
+        c = smooth_past(hdr, s, clamp(from, 0.5 / whole, 1 - 0.5 / whole), whole, room).rgb;
+        // Glass bends blue light more than red: away from the middle the three colors do not quite meet.
+        if (k.bent.y > 0) {
+            c.r = smooth_past(hdr, s, clamp(bent(uv, k, at, -1), 0.5 / whole, 1 - 0.5 / whole), whole, room).r;
+            c.b = smooth_past(hdr, s, clamp(bent(uv, k, at, 1), 0.5 / whole, 1 - 0.5 / whole), whole, room).b;
+        }
+    }
+    if (k.also.x > 0) {
+        // Every pixel gets farther from its four neighbors, but never past what the brightest and the darkest of them leave room for: no bright lines along edges.
+        float3 around = 0, low = c, high = c;
+        for (int n = 0; n < 4; n++) {
+            const float2 q = clamp(from * whole + float2(n == 0 ? -1 : n == 1 ? 1 : 0, n == 2 ? -1 : n == 3 ? 1 : 0), 0.5, whole - 0.5);
+            const float3 o = moves ? hdr.sample(s, q / room, level(0)).rgb : hdr.read(uint2(q)).rgb;
+            around += sqrt(o); low = min(low, o); high = max(high, o);
+        }
+        const float w = -sqrt(saturate(min(max3(low), 1 - max3(high)) / max(max3(high), 1e-4))) * mix(0.09, 0.2, saturate(k.also.x)) * saturate(k.also.x * 4);
+        const float3 e = max((sqrt(c) + around * w) / (1 + 4 * w), 0.0);
+        c = e * e;
+    }
+    const float3 more = k.also.y > 0 || k.also.z > 0 ? flare.sample(s, min(i.at.xy * f.spill.xy, f.spill.zw), level(0)).rgb : 0;
+    return finished(i, c, more, as_in_file(f.glow.y, hdr, memo, p), g, f, all, seen, over, spill, eye, cube, s);
+}
+// The line that squeezed glass draws through a bright light, in a quarter of the size. First only what is much brighter than white, then a soft piece of line around
+// each, and then such pieces one beside the other, as far apart as each is wide, so that the line has no holes however small the light is.
+fragment float4 fs_line_from(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Rich &k [[buffer(2)]],
+                             texture2d<float> light [[texture(0)]], texture2d<float> eye [[texture(1)]], sampler s [[sampler(0)]]) {
+    const float open = exp2(eye.read(uint2(0)).r) * f.look.x;
+    const float2 per = 1 / float2(light.get_width(), light.get_height());
+    float sum = 0;
+    for (int n = 0; n < 4; n++) sum += clamp(max3(lit(light.sample(s, min((floor(i.at.xy) * 4 + float2(n & 1, n >> 1) * 2 + 1), g.size.xy - 0.5) * per, level(0)).rgb)) * open - 5.0, 0.0, 24.0);     // a lamp, but not a wall beside it
+    return float4(sum / 4, 0, 0, 1);
+}
+fragment float4 fs_line_piece(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Rich &k [[buffer(2)]],
+                              texture2d<float> t [[texture(0)]], sampler s [[sampler(0)]]) {
+    const float2 whole = ceil(g.size.xy / 4), per = 1 / float2(t.get_width(), t.get_height());
+    float sum = 0;
+    for (int n = -8; n < 8; n++) {
+        const float x = i.at.x + n * 2 + 0.5;                // between two pixels: both in one read
+        if (x > 0.5 && x < whole.x - 0.5) sum += t.sample(s, float2(x, i.at.y) * per, level(0)).r * (1 - abs(n * 2 + 0.5) / 16.0) / 8;
+    }
+    return float4(sum, 0, 0, 1);
+}
+fragment float4 fs_line_long(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Rich &k [[buffer(2)]],
+                        texture2d<float> t [[texture(0)]], texture2d<float> eye [[texture(1)]]) {
+    const int wide = int(ceil(g.size.x / 4));
+    float sum = 0;
+    for (int n = -11; n <= 11; n++) {
+        const int x = int(i.at.x) + n * 16;
+        if (x >= 0 && x < wide) sum += t.read(uint2(x, uint(i.at.y))).r * exp(-abs(n) * 0.3) * (1 - abs(n) / 12.0);
+    }
+    const float open = exp2(eye.read(uint2(0)).r) * f.look.x;
+    return float4(sum * 0.35 / (1 + sum * 0.3) / max(open, 1e-4), 0, 0, 1);         // a strong light does not get a line of the same strength
+}
+// In a quarter of the size: light that goes back and forth between the glasses of the lens, and beams that come from the sun between leaves and through gaps.
+fragment float4 fs_flare(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Rich &k [[buffer(2)]],
+                         texture2d<float> spill [[texture(0)]], texture2d<float> line [[texture(1)]], depth2d<float> near [[texture(2)]], texture2d<float> eye [[texture(3)]], sampler s [[sampler(0)]]) {
+    const float2 fit = f.spill.xy * g.size.xy, uv = i.at.xy / ceil(g.size.xy / 4);
+    float3 sum = 0;
+    if (k.also.y > 0) {
+        // Each pair of glasses throws a small picture of all lights, turned around the middle, in the color of its coating.
+        const float4 ghosts[7] = { { 1.9, 0.9, 0.55, 0.25 }, { 1.25, 0.35, 0.6, 0.95 }, { 0.75, 0.95, 0.75, 0.4 }, { 0.42, 0.45, 0.85, 0.55 }, { 0.22, 0.85, 0.4, 0.75 }, { -0.35, 0.3, 0.55, 1.0 }, { -0.62, 0.8, 0.65, 0.35 } };
+        for (int n = 0; n < 7; n++) for (int c = 0; c < 3; c++) {
+            const float2 q = 0.5 - (uv - 0.5) * ghosts[n].x * (1 + (c - 1) * 0.02), away = abs(q - 0.5) * 2;
+            if (max(away.x, away.y) >= 1) continue;
+            const float edge = saturate(1 - length(q - 0.5) * 1.5);
+            sum[c] += max(spill.sample(s, min(q * fit, f.spill.zw), level(0))[c] - 3.0, 0.0) * ghosts[n][c + 1] * edge * edge * 0.045 / (0.3 + abs(ghosts[n].x));
+        }
+        // A pale ring around the middle, where light grazes the rim of the glass.
+        const float2 d = (0.5 - uv) * float2(k.bent.w, 1), way = d / max(length(d), 1e-4) / float2(k.bent.w, 1), q = uv + way * 0.46;
+        if (all(q > 0) && all(q < 1)) sum += max(spill.sample(s, min(q * fit, f.spill.zw), level(0)).rgb - 3.0, 0.0) * float3(0.55, 0.75, 1.0) * 0.02 * smoothstep(0.75, 0.35, abs(length(d) - 0.35) * 2.5);
+        // Squeezed glass draws bright lights out to blue lines from side to side.
+        if (k.also.w > 1.1) sum += line.read(uint2(i.at.xy)).r * float3(0.16, 0.42, 1.0) * saturate((k.also.w - 1) * 1.5);
+        sum *= k.also.y;
+    }
+    if (k.also.z > 0 && k.sun.w > 0) {
+        const float open = exp2(eye.read(uint2(0)).r) * f.look.x, chance = fract(52.9829189 * fract(dot(floor(i.at.xy), float2(0.06711056, 0.00583715))));
+        const float2 to = k.sun.xy - uv;
+        const int steps = 24;
+        float got = 0;
+        for (int n = 0; n < steps; n++) {
+            const float t = (n + chance) / steps;
+            const float2 q = uv + to * t;
+            if (any(q < 0) || any(q > 1)) continue;
+            // Only the open sky around the sun throws beams, and what stands before it takes them away.
+            const float2 near_at = (q + g.shift.xy * float2(0.5, -0.5)) * float2(near.get_width(), near.get_height());
+            if (near.read(uint2(clamp(near_at, float2(0), float2(near.get_width(), near.get_height()) - 1))) < 1) continue;
+            const float2 off = (q - k.sun.xy) * float2(k.bent.w, 1);
+            got += exp(-dot(off, off) * 14) * (1 - t * 0.35);
+        }
+        const float2 off = to * float2(k.bent.w, 1);
+        sum += k.color.rgb * (got / steps * k.also.z * k.sun.w * 0.85 * exp(-dot(off, off) * 1.6)) * min(open, 4.0) / max(open, 1e-4) * min(open, 1.0);
+    }
+    return float4(min(sum, 60.0), 1);
 }
 // With a lens and nothing smeared: the last step of the lens is done here too, which saves writing a whole picture and reading it again.
 fragment float4 fs_finish_lens(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Finish &f [[buffer(1)]], constant Lens &k [[buffer(2)]],
                           texture2d<float> crisp [[texture(0)]], texture2d<float> all [[texture(1)]], texture2d<float> seen [[texture(2)]],
                           texture2d<float> over [[texture(3)]], texture2d<float> spill [[texture(4)]], texture2d<float> eye [[texture(5)]], texture2d<float> cube [[texture(6)]],
                           texture2d<float> memo [[texture(7)]], texture2d<float> far [[texture(8)]], texture2d<float> near [[texture(9)]], sampler s [[sampler(4)]]) {
-    return finished(i, through(i.at.xy, k, crisp, far, near, s), f.glow.y == 2 ? memo.read(uint2(i.at.xy)).w : 0, g, f, all, seen, over, spill, eye, cube, s);
+    return finished(i, through(i.at.xy, k, crisp, far, near, s), 0, f.glow.y == 2 ? memo.read(uint2(i.at.xy)).w : 0, g, f, all, seen, over, spill, eye, cube, s);
 }

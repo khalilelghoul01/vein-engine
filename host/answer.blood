@@ -82,8 +82,9 @@ fn Host.carry_out(mut h: Host, i: u64, r: wire.Request) -> str needs { std.sys.F
             }
         }
         "tree" => h.tree(args<TreeArgs>(r.params)?.since)
+        "plugins" => h.list_plugins()
         "subscribe" => { h.conns[i].listening = true; "{}" }
-        _ => fail refuse("method", "there is no method `${r.method}`", core.suggest(r.method, ["hello", "overview", "describe", "query", "apply", "history", "tree", "subscribe", "stop"]))
+        _ => fail refuse("method", "there is no method `${r.method}`", core.suggest(r.method, ["hello", "overview", "describe", "query", "apply", "history", "tree", "plugins", "subscribe", "stop"]))
     }
 }
 
@@ -131,8 +132,15 @@ fn Host.apply(mut h: Host, i: u64, a: command.ApplyArgs, request: str) -> str ne
     for n in 0..list.len() { if list.at_view(n) is .Some(c) { commands.push(c.to_owned()) } }
     let base = a.base_revision ?? h.conns[i].session.base
     if base > h.project.revision() { fail refuse("base_revision", "there is no revision ${base}, the latest is ${h.project.revision()}", "") }
-    let c = h.project.plan(commands, h.who(i, request), a.label, base)?
-    h.conclude(move c, a.dry_run)?
+    h.run(commands, h.who(i, request), a.label, base, a.dry_run)?
+}
+
+/// Commands from the folders they need to the answer.
+fn Host.run(mut h: Host, commands: Vec<std.json.Value>, who: command.Who, label: str, base: u64, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    let brought = h.bring(commands)?
+    let done = try { let c = h.project.plan(commands, who, label, base)?; h.conclude(move c, dry_run)? }
+    h.unbring(brought)
+    done?
 }
 
 /// Undo, redo and restore.

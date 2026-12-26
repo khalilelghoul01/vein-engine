@@ -1,0 +1,43 @@
+namespace stage
+
+fn near(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "a lens sees as wide as a photographer expects" {
+    // The usual tables for a full frame camera, from the lower to the upper edge.
+    assert near(angle_of(24.0, 24.0), 53.1, 0.1)
+    assert near(angle_of(50.0, 24.0), 27.0, 0.1)
+    assert near(angle_of(85.0, 24.0), 16.1, 0.1)
+    // Without a length it is the one that sees as the camera did.
+    let g = whole_glass(core.Lens {}, 60.0)
+    assert near(angle_of(g.length, g.sensor), 60.0, 0.01)
+    assert near(g.length, 20.8, 0.1)
+}
+
+test "what is said wins over the ready lens, and brightness follows the rule of the sunny day" {
+    let g = whole_glass(core.Lens { like: .Portrait, opening: 4.0 }, 60.0)
+    assert g.length == 85.0 && g.opening == 4.0 && g.blades == 9.0
+    assert near(let_in(16.0, 100.0, 100.0), 1.0, 0.0001)
+    // One step wider, twice the time, or twice the iso: twice as bright.
+    assert near(let_in(11.3137, 100.0, 100.0), 2.0, 0.001)
+    assert near(let_in(16.0, 50.0, 100.0), 2.0, 0.001)
+    assert near(let_in(16.0, 100.0, 200.0), 2.0, 0.001)
+}
+
+test "between two shots a lens glides, and none at all is one that shows everything sharp" {
+    assert lens_between(60.0, .None, 40.0, .None, 0.5) is .None
+    let half = lens_between(60.0, .Some(core.Lens { length: 25.0, opening: 2.0 }), 60.0, .Some(core.Lens { length: 100.0, opening: 8.0 }), 0.5) ?? core.Lens {}
+    assert near(half.length, 50.0, 0.01) && near(half.opening, 4.0, 0.01)
+    let start = lens_between(60.0, .None, 60.0, .Some(core.Lens { like: .Portrait }), 0.0) ?? core.Lens {}
+    assert near(start.opening, 64.0, 0.01) && near(angle_of(start.length, start.sensor), 60.0, 0.1)
+}
+
+test "a camera with a lens focuses on what it names, and a picture without depth has no lens" {
+    let place = math.Mat4.from_translation(math.Vec3.new(0.0, 1.0, 0.0))
+    let v = camera_through(place, core.Camera {}, .Some(core.Lens { like: .Portrait, auto: false, shutter: 125.0, iso: 400.0 }), 1600.0, 900.0, .Some(math.Vec3.new(3.0, 1.0, -4.0)))
+    // Metres straight ahead and not along the slant: what is sharp is a flat wall in front of the camera.
+    assert near(v.film.focus, 4.0, 0.001)
+    assert near(v.film.length, 0.085, 0.00001) && near(v.film.shutter, 0.008, 0.00001)
+    assert near(v.film.bright, 256.0 / 3.24 * 0.8 * 4.0, 0.1)
+    assert camera_through(place, core.Camera { flat: 5.0 }, .Some(core.Lens {}), 1600.0, 900.0, .None).film.length == 0.0
+    assert camera_through(place, core.Camera {}, .None, 1600.0, 900.0, .None).film.length == 0.0
+}

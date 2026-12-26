@@ -1,0 +1,105 @@
+/// A town that nobody watches goes wrong in silence: two houses in one place, a car through a crowd, a crossing where everybody waits for ever.
+namespace town
+
+fn corners(x: f32, z: f32, turn: f32, half: f32, wide: f32) -> [(f32, f32); 4] {
+    let (s, c) = std.f32.sin_cos(turn)
+    let out: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 0.0), (0.0, 0.0), (0.0, 0.0)]
+    for k in 0..4u64 {
+        let (a, b) = (if k == 0 || k == 3 { -wide } else { wide }, if k < 2 { -half } else { half })
+        out[k] = (x + a * c + b * s, z - a * s + b * c)
+    }
+    out
+}
+/// How deep two rectangles are in each other. Below 0 they are apart.
+fn deep(a: [(f32, f32); 4], b: [(f32, f32); 4]) -> f32 {
+    let least: f32 = 1.0e9
+    for (p, q) in [(a, b), (b, a)] { for k in 0..2u64 {
+        let (x, z) = (p[k + 1].0 - p[k].0, p[k + 1].1 - p[k].1)
+        let l = std.f32.sqrt(x * x + z * z)
+        let (lo0, hi0, lo1, hi1): (f32, f32, f32, f32) = (1.0e9, -1.0e9, 1.0e9, -1.0e9)
+        for n in 0..4u64 {
+            let (u, v) = ((p[n].0 * x + p[n].1 * z) / l, (q[n].0 * x + q[n].1 * z) / l)
+            lo0 = std.num.min(lo0, u); hi0 = std.num.max(hi0, u); lo1 = std.num.min(lo1, v); hi1 = std.num.max(hi1, v)
+        }
+        least = std.num.min(least, std.num.min(hi0, hi1) - std.num.max(lo0, lo1))
+    } }
+    least
+}
+
+test "houses stand beside each other, off the pavement, and the same numbers give the same town" {
+    for (crooked, seed) in [(0.0f32, 5u32), (0.2, 5), (0.7, 5), (1.0, 3)] {
+        let t = town(Spec { crooked, seed })
+        let u = town(Spec { crooked, seed })
+        assert t.houses.len() == u.houses.len() && t.houses.len() > 400
+        assert t.houses[77].place == u.houses[77].place
+        let bad: u64 = 0
+        let boxes: Vec<[(f32, f32); 4]> = Vec.from_fn(t.houses.len(), { n =>
+            let h = t.houses[n]
+            let back = math.Vec3.new(std.f32.sin(h.turn), 0.0, std.f32.cos(h.turn)).scale(-h.deep * 0.5)
+            corners(h.place.x + back.x, h.place.z + back.z, h.turn, h.deep * 0.5, h.wide() * 0.5) })
+        for a in 0..boxes.len() { for b in 0..a { if (t.houses[a].place.x - t.houses[b].place.x).abs() < 40.0 && (t.houses[a].place.z - t.houses[b].place.z).abs() < 40.0 { if deep(boxes[a], boxes[b]) > 0.4 { bad += 1 } } } }
+        assert bad == 0
+        // No way of anybody goes through a house.
+        for l in t.walks.all { for k in 0..5u32 {
+            let p = t.walks.places[l.a.to_u64()].add(l.way.scale(l.long * k.to_f32() / 4.0))
+            for b in 0..boxes.len() { if (t.houses[b].place.x - p.x).abs() < 20.0 && (t.houses[b].place.z - p.z).abs() < 20.0 { assert deep(boxes[b], corners(p.x, p.z, 0.0, 0.3, 0.3)) < 0.05 } }
+        } }
+    }
+}
+
+test "in a full town cars keep apart from each other and from people, and everybody gets on" {
+    for crooked in [0.0f32, 0.35] {
+        let t = town(Spec { crooked, seed: 3 })
+        // As full as a City at its busiest.
+        let p = People { thick: 0.14, seed: 9 }
+        let c = Cars { thick: 0.027, seed: 4 }
+        let e = Eye { place: math.Vec3.new(8.0, 0.0, 9.0) }
+        p.fill(t, e, true)
+        c.fill(t, e, true)
+        assert p.all.len() > 120
+        assert c.all.len() > 40
+        let (hit, bump, worst, moved, drove, seen): (u64, u64, f32, f64, f64, u64) = (0, 0, 0.0, 0.0, 0.0, 0)
+        let (waits, still): (f32, u64) = (0.0, 0)
+        let first = ""
+        for n in 0..60u64 * 150 {
+            let now = n.to_f64() / 60.0
+            c.step(t, p, now, n, e)
+            p.step(t, c, now, n, e)
+            if n % 6 != 0 { continue }
+            seen += 1
+            let boxes: Vec<[(f32, f32); 4]> = Vec.from_fn(c.all.len(), { k => corners(c.all[k].x, c.all[k].z, c.all[k].turn, 2.1, 0.88) })
+            for a in 0..boxes.len() {
+                drove += (c.all[a].v / c.all.len().to_f32()).to_f64()
+                waits = std.num.max(waits, c.all[a].stood)
+                if c.all[a].stood > 45.0 { still += 1 }
+                for b in 0..a { if (c.all[a].x - c.all[b].x).abs() < 6.0 && (c.all[a].z - c.all[b].z).abs() < 6.0 { let d = deep(boxes[a], boxes[b]); if d > 0.0 { if bump == 0 { let (p, q) = (c.all[a], c.all[b]); first = "at ${now}: ${p.lane} ${p.s} ${p.v} holds ${p.holds} was ${p.was} next ${p.next} stood ${p.stood}, ${q.lane} ${q.s} ${q.v} holds ${q.holds} was ${q.was} next ${q.next} stood ${q.stood}, crooked ${crooked}" }; bump += 1; worst = std.num.max(worst, d) } } }
+                for k in p.loose { let o = p.all[k.to_u64()]; if (o.x - c.all[a].x).abs() < 3.0 && (o.z - c.all[a].z).abs() < 3.0 && deep(boxes[a], corners(o.x, o.z, 0.0, 0.2, 0.2)) > 0.0 { hit += 1 } }
+            }
+            for a in p.all { moved += (std.f32.sqrt(a.vx * a.vx + a.vz * a.vz) / p.all.len().to_f32()).to_f64() }
+        }
+        let (walk, drive) = (moved / seen.to_f64(), drove / seen.to_f64())
+        assert walk > 0.7
+        assert drive > 2.0
+        assert hit < 3
+        assert first == ""
+    }
+}
+
+/// Every material is a call to the graphics card for every house in every picture, which nobody sees but the clock.
+test "a house and a street have few materials, and each corner still has its colour" {
+    let paints = Paints {}
+    for name in ["town house 0 5 5 1 0", "town house 1 6 9 1 1", "town house 2 4 6 0 0", "town house 3 6 13 1 1", "town ground 200 80 0.2 60 1 0 0"] {
+        let m = model_named(name, mut paints) ?? asset.Model {}
+        assert m.parts.len() > 0 && m.parts.len() <= 5
+        for p in m.parts {
+            let x: view asset.Material = m.materials[p.material.to_u64()]
+            if x.name != "Colors" { continue }
+            let picture: view asset.Picture = m.pictures[(x.color_map ?? 0).to_u64()]
+            // In the middle of a colour, not between two.
+            for k in p.first.to_u64()..(p.first + p.count).to_u64() {
+                let u = m.vertices[m.indices[k].to_u64() * asset.STRIDE + 6] * picture.w.to_f32() / SWATCH.to_f32()
+                assert (u - u.floor() - 0.5).abs() < 0.01
+            }
+        }
+    }
+}

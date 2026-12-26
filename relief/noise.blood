@@ -1,0 +1,66 @@
+/// Chance that is the same on every computer. Nothing here asks the system for a sine or a power, as those differ from one to the next.
+namespace relief
+
+@overflow(wrap)
+fn mixed(a: u32) -> u32 {
+    let x = a ^ (a >> 16)
+    x = x * 0x7feb352d
+    x = x ^ (x >> 15)
+    x = x * 0x846ca68b
+    x ^ (x >> 16)
+}
+
+/// What a corner of the grid of chance adds to a place that lies `u` and `v` from it.
+@inline
+@overflow(wrap)
+fn pull(x: i32, z: i32, seed: u32, u: f32, v: f32) -> f32 {
+    let h = mixed((x + 0x40000000).to_u32() * 0x8da6b343 ^ (z + 0x40000000).to_u32() * 0xd8163841 ^ seed)
+    ((h & 0xffff).to_f32() * 0.000030517578 - 1.0) * u + ((h >> 16).to_f32() * 0.000030517578 - 1.0) * v
+}
+
+/// Smooth hills and hollows about 1 wide, from about -1 to 1.
+fn wave(x: f32, z: f32, seed: u32) -> f32 {
+    let (fx, fz) = (std.f32.floor(x), std.f32.floor(z))
+    let (ix, iz) = (fx.to_i32(), fz.to_i32())
+    let (u, v) = (x - fx, z - fz)
+    let (p, q) = (u * u * u * (u * (u * 6.0 - 15.0) + 10.0), v * v * v * (v * (v * 6.0 - 15.0) + 10.0))
+    let (a, b) = (pull(ix, iz, seed, u, v), pull(ix + 1, iz, seed, u - 1.0, v))
+    let (c, d) = (pull(ix, iz + 1, seed, u, v - 1.0), pull(ix + 1, iz + 1, seed, u - 1.0, v - 1.0))
+    let (n, s) = (a + (b - a) * p, c + (d - c) * p)
+    (n + (s - n) * q) * 1.6
+}
+
+/// Several of them, each half as wide and half as high as the one before. Each is turned, so that nothing lines up with the grid.
+fn waves(x: f32, z: f32, seed: u32, times: u32) -> f32 {
+    let (px, pz, much, sum): (f32, f32, f32, f32) = (x, z, 0.5, 0.0)
+    for k in 0..times {
+        sum += much * wave(px, pz, mixed(seed ^ k))
+        let t = 0.8 * px - 0.6 * pz
+        pz = (0.6 * px + 0.8 * pz) * 2.03 + 11.7
+        px = t * 2.03 - 5.3
+        much *= 0.5
+    }
+    sum
+}
+
+/// Long backs that branch, from 0 between them to about 1 on top.
+fn backs(x: f32, z: f32, seed: u32, times: u32) -> f32 {
+    let (px, pz, much, sum, holds): (f32, f32, f32, f32, f32) = (x, z, 0.6, 0.0, 1.0)
+    for k in 0..times {
+        let n = std.num.max(1.0 - std.f32.abs(wave(px, pz, mixed(seed ^ k ^ 0x5bd1)) * 1.3), 0.0)
+        sum += much * n * n * holds
+        holds = std.num.min(n * 1.6, 1.0)
+        let t = 0.8 * px - 0.6 * pz
+        pz = (0.6 * px + 0.8 * pz) * 2.07 + 3.1
+        px = t * 2.07 - 8.9
+        much *= 0.45
+    }
+    sum
+}
+
+/// 0 below `a`, 1 above `b`, smooth between.
+fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.num.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn blend(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }

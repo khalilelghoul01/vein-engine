@@ -45,6 +45,9 @@ bool detail_short(Detail *d);
 
 /* gpu.c has these. The first keeps the reason for `render_problem` and answers 0. The second: the part of a renderer that is for heavy models, made with its pipelines when it is first asked for. */
 uint32_t render_refuse(const char *what);
+/* What the processor sends for a picture goes together and ahead of it, see gpu.c. */
+SDL_GPUCopyPass *render_sends(SDL_GPUCommandBuffer *c);
+void render_sent(SDL_GPUCopyPass *p);
 /* Makes a kernel, or has it made on another thread, see ready.c. Then `to` is filled before the first picture. */
 bool render_kernel(uint64_t gpu, SDL_GPUComputePipeline **to, const SDL_GPUComputePipelineCreateInfo *how);
 Detail **render_detail_of(uint64_t handle);

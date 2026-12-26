@@ -1,0 +1,194 @@
+/// Plays the finished game from a file, for checks without a hand on the mouse: `VEIN_SCRIPT=file`. The window stays hidden, no sound is made
+/// and no real key counts. One step per line, places in points as a person would say them:
+///
+/// `play FILE` goes through the steps of an `engine play` call and prints what came of it, one step of the game to a picture. `hold forward up ..`,
+/// `turn X Y`, `click X Y`, `down|move|up X Y`, `key escape`, `type TEXT` (`|` is Enter), `press PLACE` a key that is being set, `pad left=0,1 a menu ..`, `size W H`, `wait PICTURES`,
+/// `pause MILLISECONDS`, `measure PICTURES [all]` (with `all` every pixel is drawn), `shot FILE`, `say`, `quit`.
+namespace alone
+
+/// So many microseconds for one picture that the window never draws fewer pixels to save time.
+const NO_HURRY: u32 = 1_000_000
+
+struct Script {
+    on: bool = false
+    /// With `unshown` in the first line the window is a real one that never comes to the screen. It has no pictures to look at.
+    unshown: bool = false
+    steps: Vec<str> = []
+    at: u64 = 0
+    /// Pictures until the next step, and the time before which there is none.
+    rest: u64 = 0
+    until: u64 = 0
+    hands: pad.Held = pad.Held {}
+    gamepad: pad.Gamepad = pad.Gamepad {}
+    text: str = ""
+    /// The key that somebody who sets the keys presses, by its place.
+    caught: Option<u32> = .None
+    events: render.Glance = render.Glance {}
+    /// The game goes through steps as `engine play` has them.
+    run: Option<play.Run> = .None
+    // While it measures: pictures that are left, how many there were to be, since when, the last one and the slowest.
+    left: u64 = 0
+    count: u64 = 0
+    since: u64 = 0
+    last: u64 = 0
+    worst: u64 = 0
+    /// What the graphics card took for each.
+    cards: Vec<u32> = []
+    /// Every pixel is wanted: how many pictures in a row had them, and how long it still waits for that.
+    all: bool = false
+    full: u32 = 0
+    patience: u32 = 0
+}
+
+fn Script.read() -> Script needs { std.sys.Env, std.sys.Fs } {
+    let .Some(file) = std.sys.Env.var("VEIN_SCRIPT") else { return Script {} }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => return Script { on: true, steps: ["quit"] } }
+    let steps = std.text.split(text, "\n").filter { l => l.trim().len() > 0 }
+    let unshown = steps.len() > 0 && steps[0].trim() == "unshown"
+    Script { steps, unshown, at: if unshown { 1 } else { 0 }, on: true, rest: 5 }
+}
+
+/// What the window says happened, from the script instead of from a person.
+fn Script.glance(mut s: Script, real: render.Glance) -> render.Glance {
+    if !s.on { return real }
+    let e = s.events
+    s.events = render.Glance { x: e.x, y: e.y }
+    render.Glance { x: e.x * real.scale, y: e.y * real.scale, down: e.down, up: e.up, wheel: e.wheel, escape: e.escape, quit: e.quit, away: false, unseen: false, ..real }
+}
+
+/// Does the next step. `true` when the game should end.
+fn Script.next(mut s: Script, mut a: App, mut b: code.Runner, mut r: render.Renderer) -> bool needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } {
+    if !s.on { return false }
+    if s.left > 0 {
+        // The number of pixels grows from picture to picture, so it begins when all of them have been there for a while.
+        if s.all && s.since == 0 && s.full < 8 && s.patience > 0 {
+            s.patience -= 1
+            s.full = if a.share >= 1000 { s.full + 1 } else { 0 }
+            return false
+        }
+        if s.since == 0 { s.since = a.now } else { s.worst = std.num.max(s.worst, a.now - s.last) }
+        s.last = a.now
+        s.left -= 1
+        s.cards.push(a.took)
+        if s.left == 0 {
+            s.cards.sort()
+            std.sys.Stdio.eprintln("a picture every ${(a.now - s.since) / 1000 / std.num.max(1, s.count - 1)} us, slowest ${s.worst / 1000} us, graphics card ${s.cards[s.cards.len() / 2]} us (middle of ${s.cards.len()} pictures, best tenth ${s.cards[s.cards.len() / 10]}), drawn with ${(a.share + 5) / 10} % of the pixels each way")
+            if s.all { a.apply(mut r) }
+        }
+        return false
+    }
+    if move s.run.take() is .Some(run) { if s.go_on(mut a, mut b, mut run) { s.run = .Some(run); return false } }
+    if a.now < s.until { return false }
+    if s.rest > 0 { s.rest -= 1; return false }
+    if s.at >= s.steps.len() { return true }
+    let step = s.steps[s.at].trim().clone()
+    s.at += 1
+    s.rest = 3
+    let p = std.text.split(step, " ")
+    match p[0] {
+        "play" => { if s.start(mut a, mut b, p[1]) { s.rest = 0 } else { return true } }
+        "click" => { s.events.x = figure(p, 1); s.events.y = figure(p, 2); s.events.down = true; s.events.up = true }
+        "down" => { s.events.x = figure(p, 1); s.events.y = figure(p, 2); s.events.down = true; s.hands.shoot = true }
+        "up" => { s.events.up = true; s.hands.shoot = false }
+        "move" => { s.events.x = figure(p, 1); s.events.y = figure(p, 2) }
+        "scroll" => s.events.wheel = figure(p, 1)
+        "key" => s.events.escape = p[1] == "escape"
+        "press" => s.caught = .Some(figure(p, 1).to_u32())
+        "type" => s.text = std.text.replace(step[5..step.len()].clone(), "|", "\n")
+        "hold" => s.hands = pad.Held { forward: p.contains("forward"), back: p.contains("back"), left: p.contains("left"), right: p.contains("right"), jump: p.contains("jump"), run: p.contains("run"), up: p.contains("up"), ok: p.contains("enter"), shoot: p.contains("shoot"), letters: held_letters(p) }
+        "turn" => { s.hands.x = figure(p, 1); s.hands.y = figure(p, 2) }
+        "pad" => s.gamepad = held_gamepad(p)
+        "size" => r.window_size(figure(p, 1), figure(p, 2))
+        "wait" => s.rest = figure(p, 1).to_u64()
+        "pause" => s.until = a.now + figure(p, 1).to_u64() * 1_000_000
+        "measure" => { s.count = figure(p, 1).to_u64(); s.left = s.count; s.since = 0; s.worst = 0; s.cards = []; s.all = p.contains("all"); s.full = 0; s.patience = 600; if s.all { r.pace(NO_HURRY) } }
+        "shot" => shoot(r, p[1]) catch { _ => std.sys.Stdio.eprintln("no picture for ${p[1]}") }
+        "say" => std.sys.Stdio.eprintln("${a.game.scene().doc}, ${a.game.state}, ${a.game.points} points after ${a.game.seconds()} s${if a.paused { ", paused" } else { "" }}, ${a.look.w} by ${a.look.h}")
+        "quit" => return true
+        _ => std.sys.Stdio.eprintln("no step called ${p[0]}")
+    }
+    false
+}
+
+/// Begins to go through the steps of an `engine play` call.
+fn Script.start(mut s: Script, mut a: App, mut b: code.Runner, file: str) -> bool needs { std.sys.Host, sound.Native } {
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => { std.sys.Stdio.eprintln("${file} cannot be read"); return false } }
+    let args = try { std.json.decode<play.PlayArgs>(text)? } catch { e => { std.sys.Stdio.eprintln("${file} is not what `engine play` takes: ${e}"); return false } }
+    match try play.begin(a.copy, a.root, args, b.wants(), true) {
+        .Err(x) => { complain(x); false }
+        .Ok(run) => {
+            // From the beginning, as `engine play` does it: the same steps then have the same end.
+            // What the code answers to the last step belongs to the other game.
+            if !b.holds() { let _ = b.answer(mut a.game, code.PATIENCE_NS) }
+            std.mem.swap(mut a.game, mut run.game)
+            a.begin()
+            s.run = .Some(run)
+            true
+        }
+    }
+}
+
+/// One step of them, in the very game that the window shows. `false` when they are done.
+fn Script.go_on(mut s: Script, mut a: App, mut b: code.Runner, mut run: play.Run) -> bool needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } {
+    a.lend(mut run)
+    let more = run.next(a.copy)
+    if more {
+        // As code/play.blood does it.
+        if !run.held { b.step(mut run.game) }
+        let own = if run.wants_state() { b.state(mut run.game) } else { "" }
+        run.mind_saves(a.copy, own)
+        if run.went_back() is .Some(text) { b.restore(mut run.game, text) }
+        b.shelf(run.cards())
+    }
+    if !more {
+        let (out, _pictures) = run.done()
+        std.sys.Stdio.write_out("${std.json.encode(out)}\n") catch { _ => std.sys.Stdio.eprintln("The answer could not be written") }
+    }
+    let other = a.game.scene().doc != run.game.scene().doc
+    a.lend(mut run)
+    if other || a.game.scene().doc != a.shows { a.stale = true }
+    if more && b.holds() { std.sys.Stdio.eprintln("The code of the game does not run any more"); return false }
+    more
+}
+
+/// The game, its screen and its models change hands, and with the next call back.
+fn App.lend(mut a: App, mut run: play.Run) { std.mem.swap(mut a.game, mut run.game); std.mem.swap(mut a.face, mut run.face); std.mem.swap(mut a.forms, mut run.models) }
+
+fn shoot(r: render.Renderer, file: str) needs { std.sys.Host, render.Native } fails { render.Error, std.sys.IoError } {
+    let bytes: Vec<u8> = []
+    let (w, h) = r.window_picture(mut bytes)?
+    for i in 0..bytes.len() / 4 { let blue = bytes[i * 4]; bytes[i * 4] = bytes[i * 4 + 2]; bytes[i * 4 + 2] = blue; bytes[i * 4 + 3] = 255 }
+    let png = image.png_encode(image.Image { w, h, pixels: move bytes }) catch { _ => fail render.Error { reason: "the picture could not be written as PNG" } }
+    std.sys.Fs.write(file, png)?
+}
+
+/// `hold f` keeps a letter down, and `hold up` the use key.
+fn held_letters(p: Vec<str>) -> u32 {
+    let out: u32 = if p.contains("up") { play.USE } else { 0 }
+    for w in p { if w.len() == 1 && w.byte(0) >= 'a' && w.byte(0) <= 'z' { out |= 1u32 << (w.byte(0) - 'a').to_u32() } }
+    out
+}
+
+fn held_gamepad(p: Vec<str>) -> pad.Gamepad {
+    if p.contains("off") { return pad.Gamepad {} }
+    let g = pad.Gamepad { there: true }
+    if p.contains("signs") { g.a = 0x2715; g.b = 0x25cb; g.c = 0x25a1; g.d = 0x25b3 }
+    for w in p {
+        let parts = std.text.split(w, "=")
+        let n = std.text.split(if parts.len() > 1 { parts[1] } else { "0" }, ",").map { x => (std.num.parse_f64(x) ?? 0.0).to_f32() }
+        let second = if n.len() > 1 { n[1] } else { 0.0 }
+        match parts[0] {
+            "left" => { g.x = n[0]; g.y = second }
+            "look" => { g.look_x = n[0]; g.look_y = second }
+            "gas" => g.right_pull = n[0]
+            "brake" => g.left_pull = n[0]
+            "a" => g.buttons |= pad.A, "b" => g.buttons |= pad.B, "x" => g.buttons |= pad.X, "y" => g.buttons |= pad.Y
+            "up" => g.buttons |= pad.UP, "down" => g.buttons |= pad.DOWN, "menu" => g.buttons |= pad.MENU
+            _ => ()
+        }
+    }
+    g
+}
+
+/// Word `i` as a number.
+fn figure(p: Vec<str>, i: u64) -> f32 { if i < p.len() { (std.num.parse_f64(p[i]) ?? 0.0).to_f32() } else { 0.0 } }

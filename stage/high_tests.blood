@@ -1,0 +1,108 @@
+namespace stage
+
+priv fn sum_of(points: Vec<f32>, corners: Vec<u32>) -> u64 {
+    let h: u64 = 0xcbf29ce484222325
+    for x in points { h = (h ^ x.to_bits().to_u64()).wrapping_mul(0x100000001b3) }
+    for x in corners { h = (h ^ x.to_u64()).wrapping_mul(0x100000001b3) }
+    h
+}
+
+priv fn ground_of(x: f32, z: f32, f: asset.Body) -> f32 { if on_terrain(f.points, math.Mat4.IDENTITY, x, z) is .Some((y, _)) { y } else { assert false; 0.0 } }
+
+priv const MOUNTAINS: u64 = 14448286620635340096
+
+priv fn high_on(s: Scene, m: Models, places: Vec<math.Mat4>, id: str, at: math.Vec3) -> f32 {
+    let i = s.find(id) ?? 0
+    let .Some(mesh) = s.things[i].parts.mesh else { return -1.0e9 }
+    let .Some((points, _)) = m.form(mesh.model) else { return -1.0e9 }
+    if on_terrain(points, places[i], at.x, at.z) is .Some((y, _)) { y } else { -1.0e9 }
+}
+
+// Houses, trees and saved games stand on these. When a number means another land all of a sudden, they float or are buried, in every game that has one.
+test "the lands of before are what they were, to the last bit" {
+    let t = core.Terrain { size: 160.0, height: 10.0, hills: 45.0, level: 18.0 }
+    assert terrain_name(t) == "terrain 160.0 10.0 45.0 0.35 18.0 1.0 0.33 0.42 0.2 0.33 0.3 0.27 0"
+    let .Some(f) = made_land(terrain_name(t)) else { assert false; return }
+    assert sum_of(f.points, f.corners) == 10804392629983168104
+}
+
+test "a land with mountains is the same for the same number, and one stands on the triangles that one sees" {
+    let t = core.Terrain { size: 1200.0, height: 180.0, peaks: 1.0, rough: 0.4, hills: 90.0, seed: 6.0, snow: 120.0, mountains: [core.Mountain { x: 200.0, z: -150.0, height: 260.0, wide: 600.0 }] }
+    let words = " river 40 1 -30 1 0 0 1 0 1 14 200 1.5 trail 3 0 -200 100 -60 40 80 60 220 -40"
+    let name = "${terrain_name(t)}${words}"
+    let .Some(g) = ground_named(name) else { assert false; return }
+    assert g.land == t && g.rivers.len() == 1 && g.trails.len() == 1 && g.trails[0].points.len() == 4
+    let .Some(f) = made_land(name) else { assert false; return }
+    // On this Mac and on every other. When the way mountains are made changes on purpose, the test says what is to stand here.
+    let sum = sum_of(f.points, f.corners)
+    if sum != MOUNTAINS { provide { std.sys.Host } { std.sys.Stdio.eprintln("The mountains are others than before, their sum is ${sum}") }; assert false }
+    let (seen, highest): (u32, f32) = (0, -1.0e9)
+    for i in 0..f.corners.len() / 3 {
+        if i % 977 != 0 { continue }
+        let (x, y, z): (f32, f32, f32) = (0.0, 0.0, 0.0)
+        for c in 0u64..3 {
+            let at = f.corners[i * 3 + c].to_u64() * 3
+            x += f.points[at] * [0.5f32, 0.3, 0.2][c]
+            y += f.points[at + 1] * [0.5f32, 0.3, 0.2][c]
+            z += f.points[at + 2] * [0.5f32, 0.3, 0.2][c]
+        }
+        // Between the corners of a large triangle the land bends a little, by less than anybody can see there.
+        assert (ground_of(x, z, f) - y).abs() < 0.9
+        highest = std.num.max(highest, y)
+        seen += 1
+    }
+    assert seen > 50 && highest > 60.0
+}
+
+// Beside each other or one within the other: whoever walks over the edge must not fall, and nothing may shine through.
+test "where a fine land lies within a wide one with mountains, there is no step and the wide one is below" {
+    let s = scene_of([
+        ("wide", r#"{"Transform":{"position":[0,-4,0]},"Terrain":{"size":1200,"height":8,"hills":90,"seed":7,"mountains":[{"x":-300,"z":-200,"height":160,"wide":500}]}}"#)
+        ("fine", r#"{"Transform":{"position":[20,6,10],"rotation":[0,25,0]},"Terrain":{"size":80,"height":9,"hills":24,"seed":5}}"#)])
+    provide { std.sys.Host } {
+        let m = Models.new("/nowhere")
+        m.read(s)
+        let places = s.places([])
+        for k in 0..40u32 {
+            let along = k.to_f32() * 1.9 - 37.0
+            for (u, v, out_u, out_v) in [(along, 40.0f32, 0.0f32, 1.0f32), (along, -40.0, 0.0, -1.0), (40.0, along, 1.0, 0.0), (-40.0, along, -1.0, 0.0)] {
+                let here = places[s.find("fine") ?? 0]
+                let (a, b, c) = (here.transform_point3(math.Vec3.new(u - out_u * 0.05, 0.0, v - out_v * 0.05)), here.transform_point3(math.Vec3.new(u + out_u * 0.05, 0.0, v + out_v * 0.05)), here.transform_point3(math.Vec3.new(u - out_u * 9.0, 0.0, v - out_v * 9.0)))
+                assert (high_on(s, m, places, "fine", a) - high_on(s, m, places, "wide", b)).abs() < 0.15
+                assert high_on(s, m, places, "wide", c) < high_on(s, m, places, "fine", c) - 0.4
+            }
+        }
+    }
+}
+
+test "a trail is level from side to side, leaves room for a bridge, and nothing sown grows on it" {
+    let s = scene_of([
+        ("land", r#"{"Transform":{"position":[0,1,0]},"Terrain":{"size":120,"height":14,"hills":26,"seed":3}}"#)
+        ("path", r#"{"Transform":{},"Trail":{"points":[[-40,0,-12],[-10,0,8],[14,0,-6],[45,0,10]],"width":3}}"#)
+        ("pool", r#"{"Transform":{"position":[14,40,-6]},"Water":{"width":8,"length":40}}"#)
+        ("wood", planted(2500.0, 0.0))])
+    provide { std.sys.Host } {
+        let m = Models.new("/nowhere")
+        m.read(s)
+        let places = s.places([])
+        let .Some(mesh) = s.things[s.find("land") ?? 0].parts.mesh.clone() else { assert false; return }
+        let .Some(g) = ground_named(mesh.model) else { assert false; return }
+        assert g.trails.len() == 1 && g.ponds.len() == 1
+        let l = hills_of(g.land).lanes(g)
+        let (level, bridge): (u32, u32) = (0, 0)
+        for w in l.all {
+            if w.gap { bridge += 1; assert (w.x0 - 14.0).abs() < 8.0; continue }
+            let (dx, dz) = (w.x1 - w.x0, w.z1 - w.z0)
+            let long = (dx * dx + dz * dz).sqrt()
+            let (ax, az) = (dz / long * 0.8, -dx / long * 0.8)
+            let (.Some((a, _)), .Some((b, _))) = (ground_at(s, m, places, w.x0 + ax, w.z0 + az), ground_at(s, m, places, w.x0 - ax, w.z0 - az)) else { assert false; return }
+            assert (a - b).abs() < 0.12
+            level += 1
+        }
+        assert level > 12 && bridge > 1
+        let .Some(x) = m.sown.get_view("wood") else { assert false; return }
+        let n: u32 = 0
+        for row in x.rows { for p in row.members { n += 1; if l.near(p.place.x, p.place.z) is .Some(w) { assert w.off > 0.0 } } }
+        assert n > 1000
+    }
+}

@@ -357,13 +357,13 @@ bool detail_cull(Detail *d, SDL_GPUCommandBuffer *c, SDL_GPUBuffer *instances, c
     /* Without a second turn nothing may wait for it. */
     if (!hide) for (uint32_t k = 0; k < d->view_count; k++) ((uint32_t *)(at + sizes[0] + sizes[1] + sizes[2]))[k * VIEW + 33] &= ~2u;
     SDL_UnmapGPUTransferBuffer(d->device, d->upload);
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
+    SDL_GPUCopyPass *p = render_sends(c);
     uint32_t from = 0;
     for (int k = 0; k < 4; k++) {
         SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->upload, from }, &(SDL_GPUBufferRegion){ d->buffers[into[k]], 0, sizes[k] }, true);
         from += sizes[k];
     }
-    SDL_EndGPUCopyPass(p);
+    render_sent(p);
 
     SDL_GPUBuffer **b = d->buffers;
     if (!step(d, c, &(Step){ K_GROUPS, { COUNTERS, LISTED, WAITING }, 3, { b[JOBS], d->heaps[GROUPS].buffer, instances, b[VIEWS], b[PYRAMID] }, 5 }, -1, d->job_count)) return false;

@@ -1,0 +1,115 @@
+/// The files of a plugin: which may be in it, and how they are copied. A plugin comes from somebody else, so nothing in it may reach out of
+/// its own folder: no links, no `..`, no absolute paths.
+namespace plug
+
+/// More than this is not a plugin but somebody's whole disk.
+pub const MOST_FILES: u64 = 2000
+pub const MOST_BYTES: u64 = 536_870_912
+priv const DEEPEST: u64 = 8
+
+/// The files in a folder, in order. Hidden ones, as Finder and Git leave them, are not part of a plugin.
+fn files_of(root: str, mut problems: Vec<core.Problem>) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let bytes: u64 = 0
+    walk(root, "", 0, mut out, mut bytes, mut problems)
+    out.sort()
+    out
+}
+
+fn walk(root: str, dir: str, depth: u64, mut out: Vec<str>, mut bytes: u64, mut problems: Vec<core.Problem>) needs { std.sys.Fs } {
+    let here = if dir.len() == 0 { root.clone() } else { "${root}/${dir}" }
+    let all = std.sys.Fs.list(here) catch { std.sys.IoError { kind, .. } => { if dir.len() > 0 { problems.push(core.Problem { at: dir.clone(), reason: "cannot be read: ${kind}" }) }; return } }
+    for e in all {
+        if e.name.starts_with(".") || e.name == "__MACOSX" { continue }
+        let path = if dir.len() == 0 { e.name.clone() } else { "${dir}/${e.name}" }
+        if why_not(path) is .Some(why) { problems.push(core.Problem { at: path, reason: why, fix: "Rename it" }); continue }
+        // Asked again for each file, because a list may not tell a link from a file.
+        let st = std.sys.Fs.stat("${root}/${path}") catch { std.sys.IoError { kind, .. } => { problems.push(core.Problem { at: path, reason: "cannot be read: ${kind}" }); continue } }
+        if st.kind is .Dir {
+            if depth + 1 >= DEEPEST { problems.push(core.Problem { at: path, reason: "is too deep inside other folders", fix: "At most ${DEEPEST} inside each other" }); continue }
+            walk(root, path, depth + 1, mut out, mut bytes, mut problems)
+            continue
+        }
+        if !(st.kind is .File) { problems.push(core.Problem { at: path, reason: "is a link or something else that is not a plain file, and it could lead out of the plugin", fix: "Put the file itself there" }); continue }
+        out.push(path)
+        bytes += st.len
+        if too_much(out.len(), bytes) is .Some(why) { if !(problems.any { p => p.reason == why }) { problems.push(core.Problem { at: root.clone(), reason: why, fix: "Take out what the plugin does not need" }) }; return }
+    }
+}
+
+fn too_much(files: u64, bytes: u64) -> Option<str> {
+    if files > MOST_FILES { return .Some("has more than ${MOST_FILES} files, which is more than a plugin may have") }
+    if bytes > MOST_BYTES { return .Some("is larger than ${MOST_BYTES / 1_048_576} MB, which is more than a plugin may be") }
+    .None
+}
+
+/// Why this cannot be the path of a file in a plugin, wherever the path comes from: a folder, or a zip file that somebody made.
+fn why_not(path: str) -> Option<str> {
+    if path.len() == 0 || path.len() > 200 { return .Some("has no usable name") }
+    if path.starts_with("/") || path.starts_with("~") { return .Some("is an absolute path, and a plugin stays in its own folder") }
+    for i in 0..path.len() { let b = path.byte(i); if b < 32 || b == 127 || b == '\\' || b == ':' || b == '#' || b == '@' { return .Some("has a sign in its name that files of a plugin may not have") } }
+    for part in std.text.split(path, "/") {
+        if part == ".." || part == "." { return .Some("leads out of the plugin's folder") }
+        if part.len() == 0 { return .Some("has no usable name") }
+    }
+    .None
+}
+
+/// A scene, prefab or material may name files, and those are read later. They must not lead out either.
+fn check_places(root: str, file: str, mut problems: Vec<core.Problem>) needs { std.sys.Fs } {
+    let v = std.json.Value.parse(text_of("${root}/${file}")) ?? .Null
+    look_for_places(v, file, mut problems)
+}
+
+fn look_for_places(v: std.json.Value, file: str, mut problems: Vec<core.Problem>) {
+    if v.as_str() is .Some(s) {
+        let parts = std.text.split(s, "/")
+        let out = parts.len() > 1 && (parts.contains("..") || ((parts[0].len() == 0 || parts[0] == "~") && std.text.contains(parts[parts.len() - 1], ".")))
+        if out { problems.push(core.Problem { at: file.clone(), reason: "names `${s}`, which is outside of the plugin", fix: "Put that file into the plugin, and name it as in plugins/NAME/assets/box.glb" }) }
+        return
+    }
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(one) { look_for_places(one, file, mut problems) } }; return }
+    for (_, one) in core.members(v) ?? [] { look_for_places(one, file, mut problems) }
+}
+
+/// Copies the files of a plugin to a folder that is not there yet. Afterwards `read` the copy: only that one counts.
+pub fn copy(from: str, to: str) needs { std.sys.Fs } fails { core.Refused } {
+    let problems: Vec<core.Problem> = []
+    let files = files_of(from, mut problems)
+    if !files.contains(SHEET) { fail core.Refused { problems: read(from).problems } }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    try {
+        for f in files {
+            let target = "${to}/${f}"
+            std.sys.Fs.make_dir_all(std.path.parent(target) ?? to)?
+            let _ = std.sys.Fs.copy_file("${from}/${f}", target)?
+        }
+    } catch { std.sys.IoError { kind, path } => fail core.Refused.one(path, "cannot be copied: ${kind}", "") }
+}
+
+/// Eight signs that tell this content from another.
+pub fn mark(root: str) -> str needs { std.sys.Fs } {
+    let none: Vec<core.Problem> = []
+    let h = std.hash.Blake3.new()
+    for f in files_of(root, mut none) {
+        let size = if (try std.sys.Fs.stat("${root}/${f}")) is .Ok(st) { st.len } else { 0 }
+        let line: str = "${f} ${size}\n"
+        h.update(line)
+        // Pictures and models are told apart well enough by their size.
+        if size < 262_144 { if (try std.sys.Fs.read("${root}/${f}")) is .Ok(b) { h.update(b[0..b.len()]) } }
+    }
+    let out = ""
+    let digits = "0123456789abcdef"
+    for b in h.finish() { if out.len() < 8 { let (hi, lo) = ((b >> 4).to_u64(), (b & 15).to_u64()); out.push(digits[hi..hi + 1]); out.push(digits[lo..lo + 1]) } }
+    out
+}
+
+/// Another number when any file of the folder is another one. 0 when there is no folder.
+pub fn stamp(root: str) -> u64 needs { std.sys.Fs } {
+    let none: Vec<core.Problem> = []
+    let all = files_of(root, mut none)
+    if all.len() == 0 { return 0 }
+    let sum = std.hash.fnv1a("")
+    for f in all { if (try std.sys.Fs.stat("${root}/${f}")) is .Ok(st) { let line: str = "${f} ${st.len} ${st.modified.ns} ${st.changed.ns}"; sum = std.hash.fnv1a_from(sum, line) } }
+    sum
+}

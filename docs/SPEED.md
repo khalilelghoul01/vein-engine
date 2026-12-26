@@ -184,7 +184,26 @@ Measured in the same way (1600 x 1000, one run each of about 27 pictures). All p
 
 The drawing of pieces belongs to the swarms and is not in the last line. `many` is still above the limit of 1.0 and has twenty effects at once.
 
-A camera in the middle of thick smoke took 9.93 and 11.70 (others 25 %, load 25), so smoke there is far over the limit. Drawing it smaller when it fills the picture comes with the next part.
+A camera in the middle of thick smoke took 9.93 and 11.70 (others 25 %, load 25), so smoke there was far over the limit. The next part mends that.
+
+### Many small ones, thick smoke and shaders of a project, 26 December 2026, 08:50 to 10:50
+
+Measured in the same way (1600 x 1000, all parts of the particles together, milliseconds, best tenth and middle). Before and after were measured in turns while the card was held, so that both had the same others beside them.
+
+| scene | others | load | best tenth | middle | before |
+| --- | --- | --- | --- | --- | --- |
+| `many`, 100,000 alive | 19 % | 50 | 0.79 | 0.84 | 1.19, 1.35 |
+| `many`, 1,000,000 alive: moved 0.72, found 2.19, drawn 3.04 | 17 to 22 % | 16 to 27 | 5.95 | 7.01 | 14.57, 18.03 |
+| inside of thick smoke | 17 to 22 % | 16 to 27 | 1.50 | 1.55 | 9.93, 11.70 |
+| `roof`, smoke that spreads below a roof | 17 to 22 % | 16 to 27 | 0.38 | 0.49 | 0.53, 0.86 |
+| `sparks`, one grinder | 17 to 22 % | 16 to 27 | 0.62 | 0.93 | not comparable |
+| `burning`, a ball on fire, a sparkling box and a steaming barrel | 17 to 22 % | 16 to 27 | 0.45 | 0.51 | new |
+
+For 1,000,000 the three parts were added up here, their best tenths and their middles. Its numbers from before had the waiting in them, so that line flatters the new ones.
+
+What made the difference: small round things and streaks have a shader of their own that knows nothing else, those thinner than a pixel stand for others, and smoke that fills the picture is drawn in fewer, larger dots. Fewer lights from sparks changed nothing.
+
+Not below 1.0: a camera inside of thick smoke, and a million at once.
 
 ## Water: pool and sea, 26 December 2026, between 03:25 and 03:35
 
@@ -411,3 +430,87 @@ A number below zero shows how far they are off by chance: about 0.05. The same s
 With fog, `many_lit` now also asks for the shadows of planted trees that fall only into the air. The whole forest picture with that and without, in turns: 12.17, 12.81 (513 pictures) against 12.36, 13.11 (448), and at about 07:28 12.02, 12.71 against 12.49, 13.29. So no extra cost can be seen in the whole picture. The shadow part by itself, and `wolf-wood`, were not measured.
 
 How much there is to do: 96 x 60 x 56 = 322,560 cells, and 800 x 500 ways with 8 looks at the shadows of the sun each.
+
+## The finished picture: settling, motion blur, lens, 26 December 2026, 07:38 to 07:42
+
+Apple M4, 1600 x 1000, release build of `film_demo`, `move portrait pan` (a room with a person, the camera turns), 40 pictures each, with the card for itself (`card alone`). Other programs still used 27 % of the card, load 14 to 24. Before (the version handed in at 06:28:59) and after by turns, two rounds. Milliseconds of the graphics card, fastest tenth, then the middle of the first and the second round.
+
+| part | before | after |
+| --- | --- | --- |
+| movement | 0.088 / 0.093 | 0.087 / 0.088 |
+| settling | 0.919 / 0.978 (middle 1.22 / 1.16) | 0.927 / 0.937 (middle 0.98 / 0.99) |
+| eye | 0.011 / 0.011 | 0.011 / 0.011 |
+| glow | 0.281 / 0.281 | 0.275 / 0.284 |
+| finish | 0.150 / 0.161 | 0.152 / 0.152 |
+| together, lens and motion blur off | 1.45 / 1.52 | 1.45 / 1.47 |
+| motion blur, more than that | 2.08 / 2.14 | 0.33 / 0.33 |
+| lens, 50 mm, f/1.8, more than that | 1.47 / 1.50 | 0.85 / 0.85 |
+
+"More than that" counts everything: the lens also makes settling dearer by 0.22 and the finish by 0.05. The aims are 1.5 for all together, 0.5 for motion blur and 0.5 for the lens, so the lens is still 0.35 too dear.
+
+What made both dear was one kind of step: a few hundred pixels that read many others each, about 1,700 with the lens, to find the fastest movement or the largest disc in a tile. A graphics card is slow with few pixels that read much. The same in three small steps costs 0.09 ms for the movement; in one step it was 1.66 to 1.81 (measured at 06:55).
+
+## The same game as an app of its own and in the editor's window, 26 December 2026, 10:16 to 10:26
+
+Apple M4, 1920 x 1080 for the game itself, every pixel drawn, hidden windows, release build of 09:36 for both, `measure 150 all` a few seconds after the start, the player stands still. Each pair one after the other with the card for itself (`card alone`; other programs still used 20 to 67 % of it, load 19 to 29 on 10 cores). Milliseconds, middle of 57 to 150 pictures. "Card" is from handing a picture over until it is ready, with what still lies before it, so it is more than the card's own time for one picture.
+
+| game | card: app, editor | a new picture every: app, editor | first of the pair |
+| --- | --- | --- | --- |
+| Wolf Wood | 13.45, 18.18 | 13.46, 21.52 | app |
+| Wolf Wood | 14.15, 18.69 | 14.91, 19.38 | app |
+| Wolf Wood | 14.78, 18.41 | 14.80, 22.71 | editor |
+| The Letter, the street | 9.39, 10.34 | 9.53, 12.08 | editor |
+
+So a picture takes less time in the app in every pair, 1 to 5 ms less of the card. Neither game reaches 8.3 ms with every pixel here. In play the app draws fewer pixels while things move, as the editor does.
+
+Not measured: a window that somebody sees. A real window that is not put on the screen gave a new picture every 8.8 ms, in step with a screen of 120 pictures a second, while others used the card too.
+
+## The sample reef in the window, 26 December 2026, 10:50 to 10:55
+
+Apple M4, engine r24 of 10:15 (release), `samples/reef` in a hidden window of the editor in Play, 1920 x 1032, `measure 150 all`, so every pixel is drawn. Alone among our programs (`card alone`), others used 24 to 36 % of the card, so these are upper limits. 397 things, 4.6 million triangles before the engine leaves out what is not needed, 20,636 fish.
+
+| | the card, middle | best tenth | a new picture every |
+| --- | --- | --- | --- |
+| standing, first try | 26.4 | 24.9 | 27.3 |
+| swimming, first try | 26.7 | 24.8 | 26.7 |
+| standing, handed in | 25.1 | 23.9 | 24.7 |
+| swimming, handed in | 26.2 | 24.8 | 26.6 |
+
+That is three times the goal of 8.3. Without `all` the window draws fewer pixels while things move. In a run with `RENDER_TIMES=1` the largest parts were water with its light 5.8 to 6.6, things 6.6, shadows 3.3 to 3.5, sun 1.8, probes 1.7, settling 1.6, quick shades 1.5, light 1.4, all fish 1.1.
+
+What was tried in the sample: the view ends at 90 m instead of 220 (nobody sees that far in such water), and its shaders for stone and wood leave out what is finer than a pixel. Together that is about 1 ms standing and half a millisecond swimming, hardly more than the noise. Taking away all shaders of the sample, or all kelp, changed the sum of the parts by nothing that could be seen. So what is left to win here is in the water, the things and the shadows of the engine.
+
+## The sample reef with the light in real units, 26 December 2026, 11:29
+
+Same window and same way as at 10:50, engine r25 of 11:05 (release), the scene with its corrected light and without the drawn cone of the lamp; others used 24 % of the card. Standing: the card 25.6 ms in the middle, 23.1 the best tenth, a new picture every 25.6. Swimming: 26.3, 24.5, 26.6. No difference from r24 that is larger than the noise, and still three times the goal.
+
+## The map on paper and the brush stroke, 26 December 2026, 11:06
+
+Apple M4, 1920 x 1080, the drawing of the interface alone, without the picture under it: a map of paper as wide as 22 hundredths of the picture over a valley of 866,000 triangles, the stroke for health, the sword with its name. `card alone`, others used 24 % of the card. Medians of 41 pictures each, the middle of three runs, in milliseconds of the card.
+
+| | |
+| --- | --- |
+| walking | 0.23 |
+| the same without the map | 0.06 |
+| one letter and nothing else | 0.02 |
+| the one picture in which the land is drawn | 1.36 |
+
+The land is drawn once onto a sheet that reaches farther than the map. In that valley the next sheet comes after about 130 m. The interface is drawn only when something on it is new, so standing still costs nothing.
+
+## Water with a small light picture, 26 December 2026, 11:57 to 12:02
+
+Apple M4, 1920 x 1080, drawn without a window, the eye stands still, 60 pictures (valley 50), with the card for itself (`card alone`; other programs still used 24 to 29 % of it). Load of the Mac about 12 to 18. Old and new in turn. Milliseconds of the card, the middle of three rounds in the reef and of two in the valley.
+
+| part | reef before | reef after | valley before | valley after |
+|---|---|---|---|---|
+| light in and on the water | 3.23 | 1.42 | 0.36 | 0.37 |
+| beams and dark lanes, at a quarter of the width and height | none | 0.27 | none | none |
+| surface | 1.01 | 0.76 | 0.51 | 0.49 |
+| mirror | 0.70 | 0.36 | 0.25 | 0.24 |
+| movement of water | 0.22 | in the next row | 0.38 | in the next row |
+| movement of everything | 0.35 | 0.40 | 0.26 | 0.70 |
+| copies of pictures, all of the engine | 0.90 | 0.52 | 0.91 | 0.78 |
+
+Under water this saves about 2.6 ms: water costs about 2.9 instead of 5.5. The goal is 1.8, so it is not reached. In the valley nothing is won: the two rounds of its movement row were 0.23 and 1.18, so that row says little. The goal there is 0.8.
+
+The look was compared in still pictures of the reef, the valley and the bay (above, at the water line, below), and in five pictures in a row while the eye turns in the reef, enlarged. No bands in the beams. Nothing is set in a scene for this.

@@ -6,11 +6,25 @@ namespace asset
 const TUFTS: [(u32, u32, f32, f32); 5] = [(16, 4, 1.0, 0.0), (16, 2, 1.0, 0.004), (11, 1, 1.5, 0.011), (6, 1, 2.5, 0.028), (3, 1, 4.6, 0.06)]
 /// Between them short ones cover the ground, where one stands close enough to look down on it: how many, in how many pieces, how much wider.
 const SHORT: [(u32, u32, f32); 5] = [(30, 2, 1.0), (30, 1, 1.0), (14, 1, 1.7), (0, 1, 1.0), (0, 1, 1.0)]
+/// The same for the tall grass of a meadow.
+const TALL: [(u32, u32, f32, f32); 5] = [(36, 5, 1.0, 0.0), (36, 3, 1.0, 0.004), (22, 2, 1.55, 0.010), (11, 1, 2.8, 0.024), (4, 1, 7.0, 0.065)]
+const UNDER: [(u32, u32, f32); 5] = [(30, 2, 1.0), (30, 1, 1.0), (10, 1, 2.2), (0, 1, 1.0), (0, 1, 1.0)]
 pub const GRASS_GREEN: [f32; 3] = [0.115, 0.21, 0.035]
 
+/// What makes a lawn or a meadow of a tuft, in metres: the forms of its long blades and of the short ones, how wide it is, how high its blades get and how
+/// far they lean, the least and what chance adds, then half of how wide one is, how much a blade turns down again at its end,
+/// every how many of them is dry, and how many stalks with seeds stand between them.
+struct Turf { long: [(u32, u32, f32, f32); 5], short: [(u32, u32, f32); 5], wide: (f32, f32), high: (f32, f32), far: (f32, f32), low_high: (f32, f32), low_far: (f32, f32), half: f32, fall: f32, dry: u32, heads: u32, area: [f32; 3] }
+const LAWN: Turf = Turf { long: TUFTS, short: SHORT, wide: (0.27, 0.31), high: (0.19, 0.17), far: (0.04, 0.13), low_high: (0.06, 0.11), low_far: (0.03, 0.09), half: 0.0052, fall: 0.0, dry: 0, heads: 0, area: [0.03, 0.014, 0.03] }
+const MEADOW: Turf = Turf { long: TALL, short: UNDER, wide: (0.24, 0.42), high: (0.52, 0.40), far: (0.16, 0.42), low_high: (0.16, 0.20), low_far: (0.05, 0.14), half: 0.0023, fall: 0.42, dry: 12, heads: 2, area: [0.085, 0.045, 0.085] }
+
 /// A tuft of 16 blades, about 30 cm high and 60 cm wide, to be drawn as it is.
-pub fn grass() -> Model {
-    let f = grass_forms()
+pub fn grass() -> Model { tuft_model(grass_forms()) }
+
+/// A tuft of tall grass, 50 to 80 cm high and 80 cm wide. Its blades are fine and hang over at their ends.
+pub fn meadow() -> Model { tuft_model(meadow_forms()) }
+
+fn tuft_model(f: Forms) -> Model {
     let m = Model { materials: [Material { color: [GRASS_GREEN[0], GRASS_GREEN[1], GRASS_GREEN[2], 1.0], roughness: 0.8, two_sided: true }],
         parts: [Part { first: 0, count: f.parts[1], material: 0 }] }
     for i in f.indices.slice(0, f.parts[1].to_u64()) { m.indices.push(i) }
@@ -22,12 +36,15 @@ pub fn grass() -> Model {
 }
 
 /// All forms of it, for a crowd. In place of a picture's corner every vertex says how far it is from the middle of its blade, in metres, and
-/// how far up, from 0 to 1. Short ones end lower: down there it is darker, and the wind does not get so far.
-pub fn grass_forms() -> Forms {
-    let out = Forms { grass: true, area: [0.03, 0.014, 0.03], color: GRASS_GREEN }
+/// how far up, from 0 to 1. What is dry has a tangent of the other hand. Short ones end lower: down there it is darker, and the wind does not get so far.
+pub fn grass_forms() -> Forms { tuft_forms(LAWN) }
+pub fn meadow_forms() -> Forms { tuft_forms(MEADOW) }
+
+fn tuft_forms(q: Turf) -> Forms {
+    let out = Forms { grass: true, area: q.area, color: GRASS_GREEN }
     for form in 0u64..5 {
-        let (blades, rows, wider, error) = TUFTS[form]
-        let (short, pieces, broader) = SHORT[form]
+        let (blades, rows, wider, error) = q.long[form]
+        let (short, pieces, broader) = q.short[form]
         let s: u32 = 77
         let first = out.indices.len().to_u32()
         for n in 0..blades + short {
@@ -39,33 +56,68 @@ pub fn grass_forms() -> Forms {
             let c: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
             for i in 0u64..6 { s = (s * 1103 + 12345) % 1000003; c[i] = (s % 10007).to_f32() / 10007.0 }
             let a = c[0] * 6.2832
-            let r = (if low { 0.31 } else { 0.27 }) * std.f32.sqrt(c[1])
+            let r = (if low { q.wide.1 } else { q.wide.0 }) * std.f32.sqrt(c[1])
             let root = math.Vec3.new(std.f32.cos(a) * r, 0.0, std.f32.sin(a) * r)
             let b = c[2] * 6.2832
             let side = math.Vec3.new(std.f32.cos(b), 0.0, std.f32.sin(b))
             // It leans away from the middle more than towards it.
             let lean = math.Vec3.new(-side.z, 0.0, side.x)
             if lean.dot(root) < 0.0 && c[5] < 0.75 { lean = lean.scale(-1.0) }
-            let high = if low { 0.06 + 0.11 * c[3] } else { 0.19 + 0.17 * c[3] }
-            let far = if low { 0.03 + 0.09 * c[4] } else { 0.04 + 0.13 * c[4] }
+            let high = if low { q.low_high.0 + q.low_high.1 * c[3] } else { q.high.0 + q.high.1 * c[3] }
+            let far = if low { q.low_far.0 + q.low_far.1 * c[4] } else { q.far.0 + q.far.1 * c[4] }
+            let fall = if low { 0.0 } else { q.fall }
+            let hand: f32 = if !low && q.dry > 0 && n % q.dry == 2 { -1.0 } else { 1.0 }
             let base = (out.vertices.len() / STRIDE).to_u32()
             for k in 0..rows + 1 {
                 let h = k.to_f32() / rows.to_f32()
-                let at = root.add(lean.scale(far * h * h)).add(math.Vec3.Y.scale(high * h * (1.0 - 0.15 * h)))
-                let along = lean.scale(2.0 * far * h).add(math.Vec3.Y.scale(high * (1.0 - 0.3 * h)))
+                let at = root.add(lean.scale(far * h * h)).add(math.Vec3.Y.scale(high * h * (1.0 - 0.15 * h - fall * h * h)))
+                let along = lean.scale(2.0 * far * h).add(math.Vec3.Y.scale(high * (1.0 - 0.3 * h - 3.0 * fall * h * h)))
                 let up = along.cross(side).normalize_or_zero()
-                let half = 0.0052 * wider * (1.0 - h * h)
+                let half = q.half * wider * (1.0 - h * h)
                 let two: Vec<f32> = if k == rows { [0.0] } else { [-half, half] }
-                for q in two {
-                    let p = at.add(side.scale(q))
-                    out.vertices.append_copy([p.x, p.y, p.z, up.x, up.y, up.z, q, if low { h * 0.6 } else { h }, side.x, side.y, side.z, 1.0])
+                for x in two {
+                    let p = at.add(side.scale(x))
+                    out.vertices.append_copy([p.x, p.y, p.z, up.x, up.y, up.z, x, if low { h * 0.6 } else { h }, side.x, side.y, side.z, hand])
                 }
                 if k + 1 < rows { let v = base + k * 2; out.indices.append_copy([v, v + 1, v + 2, v + 2, v + 1, v + 3]) }
                 if k + 1 == rows { let v = base + k * 2; out.indices.append_copy([v, v + 1, v + 2]) }
             }
         }
+        for n in 0..q.heads { seeds(mut out, form, n, q.high.0 + q.high.1) }
         out.parts.append_copy([first, out.indices.len().to_u32() - first])
         out.errors.push(error)
     }
     out
+}
+
+/// A dry stalk with seeds, number `n` of a tuft, a little higher than the blades, which are `tall`. From far away nobody sees it.
+fn seeds(mut out: Forms, form: u64, n: u32, tall: f32) {
+    // Where along it the corners are, and how wide it is there, in metres to each side.
+    let places: Vec<(f32, f32)> = match form {
+        0 => [(0.0, 0.0011), (0.3, 0.0010), (0.55, 0.0009), (0.72, 0.0008), (0.78, 0.0024), (0.86, 0.0028), (0.94, 0.0018), (1.0, 0.0)]
+        1 => [(0.0, 0.0011), (0.4, 0.0010), (0.72, 0.0009), (0.84, 0.0029), (1.0, 0.0)]
+        2 => [(0.0, 0.0014), (0.72, 0.0012), (0.84, 0.0034), (1.0, 0.0)]
+        _ => { return }
+    }
+    let k = n.to_f32()
+    let (s, c) = std.f32.sin_cos(k * 2.4 + 0.7)
+    let side = math.Vec3.new(0.0 - s, 0.0, c)
+    let lean = math.Vec3.new(c, 0.0, s)
+    let high = tall * (0.98 + 0.09 * k)
+    let far = 0.10 + 0.07 * k
+    let base = (out.vertices.len() / STRIDE).to_u32()
+    let rows = places.len().to_u32() - 1
+    for i in 0..rows + 1 {
+        let (h, half) = places[i.to_u64()]
+        let at = lean.scale(0.05 + 0.04 * k + far * h * h * h).add(math.Vec3.Y.scale(high * h * (1.0 - 0.10 * h * h * h)))
+        let up = lean.scale(3.0 * far * h * h).add(math.Vec3.Y.scale(high * (1.0 - 0.4 * h * h * h))).cross(side).normalize_or_zero()
+        let two: Vec<f32> = if i == rows { [0.0] } else { [-half, half] }
+        for x in two {
+            let p = at.add(side.scale(x))
+            out.vertices.append_copy([p.x, p.y, p.z, up.x, up.y, up.z, x, h, side.x, side.y, side.z, -1.0])
+        }
+        let v = base + i * 2
+        if i + 1 < rows { out.indices.append_copy([v, v + 1, v + 2, v + 2, v + 1, v + 3]) }
+        if i + 1 == rows { out.indices.append_copy([v, v + 1, v + 2]) }
+    }
 }

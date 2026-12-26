@@ -1,0 +1,484 @@
+/// The life in a City and of Crowds: who walks and drives there, and how they and the player meet. How they do it is in the package `town`.
+namespace play
+
+/// A City with its people and cars, or a Crowd on open ground.
+struct Quarter {
+    of: u64
+    /// Its middle. Everything of `town` is seen from there.
+    at: math.Vec3
+    plan: town.Town
+    people: town.People = town.People {}
+    cars: town.Cars = town.Cars {}
+    /// The first ones are there at once, all others come from further away.
+    begun: bool = false
+    /// Bodies for those nearest to the player.
+    guards: Vec<Guard> = []
+    /// Cars at the kerb, as numbers of posts, with their bodies, and those that somebody drove away.
+    parked: Vec<(u32, physics.BodyId)> = []
+    towed: Vec<u32> = []
+}
+
+/// A body that goes with somebody. `who` is one more than their key, 0 is nobody, and those of cars come after a thousand times a thousand.
+@derive(Copy)
+struct Guard { body: physics.BodyId, car: bool, who: u32 = 0 }
+
+/// So many cars and people are solid at a time, and within so many metres.
+const SOLID_CARS: u64 = 14
+const SOLID_PEOPLE: u64 = 24
+const CARS_NEAR: f32 = 45.0
+const PEOPLE_NEAR: f32 = 9.0
+/// Where bodies wait that nobody needs now.
+const BELOW: math.Vec3 = math.Vec3 { x: 0.0, y: -900.0, z: 0.0 }
+/// Half of the box that is somebody.
+const MAN: f32 = 0.86
+/// People and cars on each metre when a City is as `busy` as it gets.
+const FULL_OF_PEOPLE: f32 = 0.14
+const FULL_OF_CARS: f32 = 0.027
+
+/// Every City and every Crowd, when the world is built.
+fn Game.settle_towns(mut g: Game, s: stage.Scene) {
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.city else { continue }
+        let q = Quarter { of: i, at: stage.origin(g.now[i]), plan: town.town(stage.city_spec(k)) }
+        let busy = std.num.clamp(k.busy, 0.0, 1.0)
+        q.people.thick = busy * FULL_OF_PEOPLE
+        q.cars.thick = busy * FULL_OF_CARS
+        q.people.seed = q.plan.spec.seed ^ 0x51ed
+        q.cars.seed = q.plan.spec.seed ^ 0x7a31
+        q.parked = g.wall_in(q, i.to_u32() + 1)
+        g.quarters.push(move q)
+    }
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.crowd else { continue }
+        let at = stage.origin(g.now[i])
+        let (count, speed) = (std.num.clamp(k.count, 0.0, 1.0e6), std.num.clamp(k.speed, 0.2, 4.0))
+        // In a City they go along its pavements.
+        let inside: Option<u64> = .None
+        for n in 0..g.quarters.len() { let q: view Quarter = g.quarters[n]; if q.plan.houses.len() > 0 && (at.x - q.at.x).abs() < q.plan.spec.reach && (at.z - q.at.z).abs() < q.plan.spec.reach { inside = .Some(n) } }
+        if inside is .Some(n) {
+            let here = at.sub(g.quarters[n].at)
+            let h = town.Haunt { x: here.x, z: here.z, reach: std.num.max(k.around, 0.0), thick: 1.0, speed }
+            h.thick = count / std.num.max(g.quarters[n].plan.walks.long_in(h), 1.0)
+            g.quarters[n].people.haunts.push(h)
+            g.quarters[n].people.afraid = k.afraid
+            continue
+        }
+        let q = Quarter { of: i, at, plan: town.Town { spec: town.Spec {} } }
+        q.plan.walks = g.paths_over(at, if k.around > 0.0 { std.num.clamp(k.around, 4.0, 2000.0) } else { 120.0 }, stage.seed_of(k.seed))
+        q.people.speed = speed
+        q.people.afraid = k.afraid
+        q.people.seed = stage.seed_of(k.seed) ^ 0x51ed
+        q.people.thick = count / std.num.max(q.plan.walks.long_in(town.Haunt { x: 0.0, z: 0.0, thick: 1.0 }), 1.0)
+        g.quarters.push(move q)
+    }
+}
+
+/// Streets, pavements, houses and everything that stands there, as something to walk on and to bump into.
+priv fn Game.wall_in(mut g: Game, q: Quarter, tag: u32) -> Vec<(u32, physics.BodyId)> {
+    let far = q.plan.spec.reach + q.plan.spec.streets + 30.0
+    // Deep, so that nobody is ever pushed out of it below.
+    let _ = g.world.add(physics.Body { shape: .Box(math.Vec3.new(far, 20.0, far)), place: q.at.sub(math.Vec3.Y.scale(20.0)), friction: 0.9, tag })
+    for b in q.plan.blocks { let (points, corners) = b.solid(); let _ = g.world.add(physics.Body { shape: .Surface { points, corners }, place: q.at, friction: 0.9, tag }) }
+    for h in q.plan.houses {
+        let (tall, turn) = (h.tall() + 1.5, math.Quat.from_rotation_y(h.turn))
+        let mid = h.place.add(turn.mul_vec3(math.Vec3.new(0.0, tall * 0.5 - 0.5, -h.deep * 0.5)))
+        let _ = g.world.add(physics.Body { shape: .Box(math.Vec3.new(h.wide() * 0.5, tall * 0.5 + 0.5, h.deep * 0.5)), place: q.at.add(mid), turn, tag })
+    }
+    let parked: Vec<(u32, physics.BodyId)> = []
+    for i in 0..q.plan.posts.len() {
+        let p = q.plan.posts[i]
+        let (shape, up): (physics.Shape, f32) = match p.kind {
+            .Lamp => (.Cylinder { radius: 0.09, half: 2.6 }, 2.6)
+            .Light => (.Cylinder { radius: 0.08, half: 1.7 }, 1.7)
+            .Tree => (.Cylinder { radius: 0.17, half: 2.0 }, 2.0)
+            .Bench => (.Box(math.Vec3.new(0.85, 0.22, 0.24)), 0.22)
+            .Bin => (.Cylinder { radius: 0.22, half: 0.45 }, 0.45)
+            .Parked => (.Box(math.Vec3.new(0.88, 0.62, town.car_half(p.own % town.CAR_KINDS))), 0.80)
+        }
+        let body = g.world.add(physics.Body { shape, place: q.at.add(p.place).add(math.Vec3.Y.scale(up)), turn: math.Quat.from_rotation_y(p.turn), tag })
+        if p.kind == .Parked { parked.push((i.to_u32(), body)) }
+    }
+    parked
+}
+
+/// Whoever begins in a house of a City stands on the pavement before it instead: nobody knows where the houses of a seed will be.
+fn Game.before_the_house(g: Game, feet: math.Vec3) -> math.Vec3 {
+    for q in g.quarters {
+        let at = feet.sub(q.at)
+        if q.plan.houses.len() == 0 || at.x.abs() > q.plan.spec.reach || at.z.abs() > q.plan.spec.reach || at.y.abs() > 60.0 { continue }
+        if q.plan.pavement(at) is .Some(p) { return q.at.add(p).add(math.Vec3.Y.scale(0.03)) }
+    }
+    feet
+}
+
+/// Ways over open ground for a Crowd without a City: points that somebody can stand on, and lines between them that nothing is in the way of.
+priv fn Game.paths_over(g: Game, at: math.Vec3, around: f32, seed: u32) -> town.Walks {
+    let out = town.Walks {}
+    let step = std.num.max(around / 14.0, 3.5)
+    let n = (around / step).to_i64()
+    let side = n * 2 + 1
+    let found: Vec<u32> = Vec.filled((side * side).to_u64(), NONE)
+    for j in -n..n + 1 { for i in -n..n + 1 {
+        let own = town.mixed(((j + 4096) * 8192 + i + 4096).to_u32() ^ town.mixed(seed))
+        let (x, z) = ((i.to_f32() + (town.share(own, 1) - 0.5) * 0.7) * step, (j.to_f32() + (town.share(own, 2) - 0.5) * 0.7) * step)
+        if x * x + z * z > around * around { continue }
+        let .Some(hit) = g.world.cast(at.add(math.Vec3.new(x, 60.0, z)), math.Vec3.NEG_Y, 160.0, []) else { continue }
+        if hit.normal.y < 0.75 || !g.world.room(hit.point.add(math.Vec3.Y.scale(0.08)), 0.45, 1.75) { continue }
+        found[((j + n) * side + i + n).to_u64()] = out.places.len().to_u32()
+        out.places.push(hit.point.sub(at))
+    } }
+    let high = math.Vec3.Y.scale(0.65)
+    // Which points belong together: each knows one before it, down to the first of all of them.
+    let first: Vec<u32> = Vec.from_fn(out.places.len(), { n => n.to_u32() })
+    let lines: Vec<(u32, u32)> = []
+    for j in 0..side { for i in 0..side {
+        let a = found[(j * side + i).to_u64()]
+        if a == NONE { continue }
+        for (di, dj) in [(1i64, 0i64), (0, 1), (1, 1), (-1, 1)] {
+            if i + di < 0 || i + di >= side || j + dj >= side { continue }
+            let b = found[((j + dj) * side + i + di).to_u64()]
+            if b == NONE || (di != 0 && dj != 0 && town.share(a * 31 + b, 3) < 0.6) { continue }
+            let (p, q) = (at.add(out.places[a.to_u64()]).add(high), at.add(out.places[b.to_u64()]).add(high))
+            let to = q.sub(p)
+            let far = to.length()
+            if to.y.abs() > far * 0.5 { continue }
+            if g.world.sweep_ball(p, to.scale(1.0 / far), far, 0.4, []) is .Some { continue }
+            lines.push((a, b))
+            let (x, y) = (a, b)
+            while first[x.to_u64()] != x { x = first[x.to_u64()] }
+            while first[y.to_u64()] != y { y = first[y.to_u64()] }
+            first[std.num.max(x, y).to_u64()] = std.num.min(x, y)
+        }
+    } }
+    // A roof or a ledge that nobody gets down from is no place for a crowd.
+    let many: Vec<u32> = Vec.filled(first.len(), 0u32)
+    for n in 0..first.len() { let x = n.to_u32(); while first[x.to_u64()] != x { x = first[x.to_u64()] }; first[n] = x; many[x.to_u64()] += 1 }
+    let most: u32 = 0
+    for m in many { most = std.num.max(most, m) }
+    for (a, b) in lines { if many[first[a.to_u64()].to_u64()] * 4 > most { out.add(a, b, 0.9, NONE, 1.0) } }
+    out.tie()
+    out
+}
+
+/// The player, as people and drivers see somebody.
+priv fn Game.town_eye(g: Game) -> town.Eye {
+    let way = way_of(g.look.yaw, 0.0)
+    if g.seat is .Some(k) { return town.Eye { way, ..g.wagon_eye(k.wagon) } }
+    town.Eye { place: g.walker.feet, way, vx: g.pace.x, vz: g.pace.z, radius: g.walker.radius }
+}
+
+priv fn Game.wagon_eye(g: Game, w: u64) -> town.Eye {
+    let k = g.wagons[w]
+    let at = g.fallers[k.n].pose
+    let (speed, _) = g.world.velocity(g.fallers[k.n].body)
+    let wide = std.num.min(k.half.x, k.half.z)
+    town.Eye { place: at.place.sub(math.Vec3.Y.scale(k.stands)), vx: speed.x, vz: speed.z, radius: wide, nose: at.turn.mul_vec3(math.Vec3.new(0.0, 0.0, -(k.half.z - wide))) }
+}
+
+/// Everybody a step further. After those who move by themselves and before the player walks.
+fn Game.live_in_town(mut g: Game, s: stage.Scene) {
+    let eye = g.town_eye()
+    let now = g.steps.to_f64() * DT.to_f64()
+    let others: Vec<town.Eye> = []
+    for w in 0..g.wagons.len() {
+        let k = g.wagons[w]
+        if k.of == GONE || g.gone[k.of] || g.fallers[k.n].lost || (if g.seat is .Some(x) { x.wagon == w } else { false }) { continue }
+        others.push(g.wagon_eye(w))
+    }
+    for n in 0..g.quarters.len() {
+        let at = g.quarters[n].at
+        let e = town.Eye { place: eye.place.sub(at), ..eye }
+        g.quarters[n].cars.others = others.map { o => town.Eye { place: o.place.sub(at), ..o } }
+        if !g.quarters[n].begun { g.quarters[n].begin(e) }
+        g.quarters[n].step(e, now, g.steps)
+        g.feel_ground(n, e)
+        g.guard(n, e)
+        g.run_over(s, n, e)
+        g.honk(n, e)
+    }
+}
+
+fn Quarter.begin(mut q: Quarter, e: town.Eye) {
+    q.begun = true
+    q.people.fill(q.plan, e, true)
+    q.cars.fill(q.plan, e, true)
+}
+
+fn Quarter.step(mut q: Quarter, e: town.Eye, now: f64, count: u64) {
+    q.cars.step(q.plan, q.people, now, count, e)
+    q.people.step(q.plan, q.cars, now, count, e)
+}
+
+/// On open ground a way goes straight from one point to the next, but the ground does not: a few of those near by look down in every step.
+priv fn Game.feel_ground(mut g: Game, n: u64, e: town.Eye) {
+    if g.quarters[n].plan.houses.len() > 0 { return }
+    let at = g.quarters[n].at
+    for k in 0..g.quarters[n].people.all.len() {
+        if (g.steps + k) % 6 != 0 { continue }
+        let a = g.quarters[n].people.all[k]
+        if (a.x - e.place.x).abs() + (a.z - e.place.z).abs() > 70.0 { continue }
+        // Not onto the bodies of others.
+        if g.world.cast(at.add(math.Vec3.new(a.x, a.y + 0.9, a.z)), math.Vec3.NEG_Y, 3.0, [g.quarters[n].of.to_u32() + 1, PLAYER]) is .Some(hit) {
+            let up = hit.point.y - at.y - a.y
+            // At once, or those who stand still would be lifted again and again.
+            let lift = std.num.clamp(a.lift + up * 0.5, -2.0, 2.0)
+            g.quarters[n].people.all[k].y += lift - a.lift
+            g.quarters[n].people.all[k].lift = lift
+        }
+    }
+}
+
+/// Gives those next to the player a body.
+priv fn Game.guard(mut g: Game, n: u64, e: town.Eye) {
+    let tag = g.quarters[n].of.to_u32() + 1
+    if g.quarters[n].guards.len() == 0 {
+        if g.quarters[n].cars.thick > 0.0 { for _ in 0..SOLID_CARS { let body = g.world.add(physics.Body { kind: .Carried, shape: .Box(math.Vec3.new(0.88, 0.55, 2.05)), place: BELOW, tag }); g.quarters[n].guards.push(Guard { body, car: true }) } }
+        for _ in 0..SOLID_PEOPLE { let body = g.world.add(physics.Body { kind: .Carried, shape: .Capsule { radius: 0.24, half: MAN - 0.24 }, place: BELOW, tag }); g.quarters[n].guards.push(Guard { body, car: false }) }
+    }
+    let at = g.quarters[n].at
+    let near: Vec<(u32, bool, math.Vec3, f32)> = []
+    for a in g.quarters[n].cars.all {
+        let (x, z) = (a.x - e.place.x, a.z - e.place.z)
+        if x * x + z * z < CARS_NEAR * CARS_NEAR { near.push((a.key + 1 + CARS, true, math.Vec3.new(a.x, 0.78, a.z), a.turn)) }
+    }
+    // Nobody wants to be stopped by a person while driving: they fall over instead.
+    if g.seat is .None { for a in g.quarters[n].people.all {
+        let (x, z) = (a.x - e.place.x, a.z - e.place.z)
+        if a.mood != .Lies && x * x + z * z < PEOPLE_NEAR * PEOPLE_NEAR { near.push((a.key + 1, false, math.Vec3.new(a.x, a.y + MAN + 0.03, a.z), 0.0)) }
+    } }
+    let taken: Vec<bool> = Vec.filled(near.len(), false)
+    for k in 0..g.quarters[n].guards.len() {
+        let b = g.quarters[n].guards[k]
+        if b.who == 0 { continue }
+        if near.find_index({ x => x.0 == b.who }) is .Some(i) { taken[i] = true; g.world.carry(b.body, at.add(near[i].2), math.Quat.from_rotation_y(near[i].3)) }
+        else { g.world.put(b.body, BELOW, math.Quat.IDENTITY); g.quarters[n].guards[k].who = 0 }
+    }
+    for i in 0..near.len() {
+        if taken[i] { continue }
+        let .Some(k) = g.quarters[n].guards.find_index({ b => b.who == 0 && b.car == near[i].1 }) else { continue }
+        g.quarters[n].guards[k].who = near[i].0
+        g.world.put(g.quarters[n].guards[k].body, at.add(near[i].2), math.Quat.from_rotation_y(near[i].3))
+    }
+}
+
+/// Keys of cars begin after this among the guards.
+const CARS: u32 = 1000000
+
+/// Whoever is in front of a car that does not stop falls over: people before a Vehicle, the player before a car.
+priv fn Game.run_over(mut g: Game, s: stage.Scene, n: u64, e: town.Eye) {
+    let at = g.quarters[n].at
+    for w in 0..g.wagons.len() {
+        let k = g.wagons[w]
+        if k.of == GONE || g.gone[k.of] || g.fallers[k.n].lost { continue }
+        let (speed, _) = g.world.velocity(g.fallers[k.n].body)
+        let fast = flat(speed).length()
+        if fast < 2.5 { continue }
+        let (pose, feet) = (g.fallers[k.n].pose, at)
+        for m in 0..g.quarters[n].people.all.len() {
+            let a = g.quarters[n].people.all[m]
+            if a.mood == .Lies { continue }
+            let p = pose.from(feet.add(math.Vec3.new(a.x, a.y + 0.7, a.z)))
+            if p.x.abs() > k.half.x + 0.2 || p.z.abs() > k.half.z + 0.2 || p.y.abs() > k.half.y + 0.9 { continue }
+            g.quarters[n].people.fell(m, g.steps, if fast < 9.0 { 4.0 } else { 0.0 })
+            let there = at.add(math.Vec3.new(a.x, a.y, a.z))
+            g.whisper("knocked", k.of, there, fast)
+            g.alarm(there, 24.0)
+        }
+        // A car that comes at them this fast makes people run.
+        if fast > 7.0 && g.steps % 20 == 0 && g.seat is .Some(x) { if x.wagon == w && g.quarters[n].plan.block_at(pose.place.sub(at)) is .Some { g.alarm(pose.place, 13.0) } }
+    }
+    let .Some(me) = g.played else { return }
+    if g.seat is .Some || g.state != .Playing || g.film is .Some { return }
+    for m in 0..g.quarters[n].cars.all.len() {
+        let a = g.quarters[n].cars.all[m]
+        if a.v < 2.0 || (a.x - e.place.x).abs() + (a.z - e.place.z).abs() > 5.0 { continue }
+        let (sin, cos) = std.f32.sin_cos(a.turn)
+        let (x, z) = (e.place.x - a.x, e.place.z - a.z)
+        let (along, across) = (-x * sin - z * cos, x * cos - z * sin)
+        if along < 0.0 || along > a.half + 0.55 || across.abs() > 1.2 || e.place.y > 1.2 { continue }
+        let way = math.Vec3.new(-sin, 0.0, -cos)
+        if g.thrown == 0 { g.shove(me, way.scale(a.v * 0.9).add(math.Vec3.Y.scale(std.num.min(a.v * 0.35, 4.0)))); g.whisper("knocked", me, g.walker.feet, a.v) }
+        if g.frail[me] != NONE && a.v > 4.0 { let _ = g.hurt(s, g.frail[me].to_u64(), a.v * 0.12, way, 0.0, .Some(g.quarters[n].of)) }
+    }
+}
+
+/// Who has waited behind the player for a while says so, and not all at the same time.
+priv fn Game.honk(mut g: Game, n: u64, e: town.Eye) {
+    let at = g.quarters[n].at
+    let told: Vec<(math.Vec3, f32)> = []
+    for a in g.quarters[n].cars.all {
+        if a.held_up < 1.6 { continue }
+        let beat = ((a.held_up - 1.6) / DT).to_u64() % (160 + a.own.to_u64() % 90)
+        if beat == 0 || (beat == 22 && a.own % 3 == 0) { told.push((at.add(math.Vec3.new(a.x, 0.9, a.z)), town.share(a.own, 71))) }
+    }
+    for (p, high) in told { g.whisper("honked", g.quarters[n].of, p, high) }
+}
+
+/// Something loud happened: people near there run.
+fn Game.alarm(mut g: Game, place: math.Vec3, reach: f32) {
+    for n in 0..g.quarters.len() { let at = g.quarters[n].at; g.quarters[n].startle(place.sub(at), reach, g.steps) }
+}
+fn Quarter.startle(mut q: Quarter, place: math.Vec3, reach: f32, count: u64) { q.people.scare(q.plan.walks, place, reach, count) }
+
+/// Shots and blasts of the step that is just over.
+fn Game.hear_shots(mut g: Game) {
+    let loud: Vec<(math.Vec3, f32)> = []
+    for x in g.fresh { if x.what == "shot" { loud.push((x.place, 38.0)) } else if x.what == "exploded" { loud.push((x.place, 30.0 + x.strength * 4.0)) } }
+    // Those who stand in a blast do not run any more.
+    for x in g.fresh.clone() {
+        if x.what != "exploded" { continue }
+        for n in 0..g.quarters.len() {
+            let p = x.place.sub(g.quarters[n].at)
+            for m in 0..g.quarters[n].people.all.len() {
+                let a = g.quarters[n].people.all[m]
+                if a.mood != .Lies && math.Vec3.new(a.x, a.y + 0.9, a.z).distance(p) < x.strength { g.quarters[n].people.fell(m, g.steps, 0.0) }
+            }
+        }
+    }
+    for (p, r) in loud { g.alarm(p, r) }
+}
+
+/// Whether a shot meets somebody in the next `far` metres, before it meets anything else.
+fn Game.shot_somebody(mut g: Game, from: math.Vec3, way: math.Vec3, far: f32, x: Bullet) -> bool {
+    let best: Option<(u64, u64)> = .None
+    let least = far
+    for n in 0..g.quarters.len() { if g.quarters[n].people.hit(from.sub(g.quarters[n].at), way, least) is .Some((m, d)) { least = d; best = .Some((n, m)) } }
+    let .Some((n, m)) = best else { return false }
+    // Their own bodies are not in the way, but a wall is.
+    if g.world.cast(from, way, least, g.guns[x.gun].without) is .Some(hit) { if hit.tag != g.quarters[n].of.to_u32() + 1 { return false } }
+    g.quarters[n].people.fell(m, g.steps, 0.0)
+    g.whisper("hit", g.quarters[n].of, from.add(way.scale(least)), x.harm)
+    true
+}
+
+/// Where everybody is, for the picture: `between` 0, the step before, and 1, the last one.
+fn Game.show_towns(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
+    for q in g.quarters { m.show_life(g.copy, q.of, q.people, q.cars, q.at, between, (g.steps.to_f64() - 1.0 + between.to_f64()) * DT.to_f64(), mut f) }
+    let .Some(k) = g.seat else { return }
+    let w = g.wagons[k.wagon]
+    if g.copy.things[w.of].parts.mesh is .Some(x) { if x.model.starts_with("town car ") {
+        let v = g.world.car_speed(w.car)
+        m.show_lights(g.copy, x.model, (if g.stirred[w.of] { mix(g.before[w.of], g.now[w.of], between) } else { g.now[w.of] }), g.held || (g.gas * v < -0.2 && v.abs() > 0.5), w.of.to_u32() + 1, mut f)
+    } }
+}
+
+/// The scene was built anew while somebody plays: the same people go on in the same town.
+fn Game.towns_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    for q in g.quarters {
+        let .Some(of) = now_at[q.of] else { continue }
+        let .Some(k) = n.quarters.find_index({ x => x.of == of }) else { continue }
+        if !q.begun || n.quarters[k].plan.walks.all.len() != q.plan.walks.all.len() || n.quarters[k].plan.lanes.len() != q.plan.lanes.len() { continue }
+        n.take_town(k, q.kept())
+    }
+}
+fn Quarter.take(mut q: Quarter, k: town.Kept) { town.take(k, q.plan, mut q.people, mut q.cars); q.begun = true }
+/// What a saved game keeps of it.
+fn Quarter.kept(q: Quarter) -> town.Kept { town.Kept { towed: q.towed.clone(), ..town.keep(q.people, q.cars) } }
+/// A saved game goes on in quarter `n`.
+fn Game.take_town(mut g: Game, n: u64, k: town.Kept) {
+    g.quarters[n].take(k)
+    for post in k.towed { g.tow(n, post) }
+    // Those near the player have their bodies at once, or the next step would push nobody.
+    let eye = g.town_eye()
+    g.guard(n, town.Eye { place: eye.place.sub(g.quarters[n].at), ..eye })
+}
+
+/// The car at the kerb is not there any more.
+fn Game.tow(mut g: Game, n: u64, post: u32) {
+    let .Some(k) = g.quarters[n].parked.find_index({ p => p.0 == post }) else { return }
+    g.world.remove(g.quarters[n].parked[k].1)
+    let _ = try g.quarters[n].parked.swap_remove(k)
+    g.quarters[n].towed.push(post)
+}
+
+/// A car of a City next to the player that waits for nobody: one at the kerb, or one that stands in the traffic.
+@derive(Copy)
+struct Ready { quarter: u64, parked: bool, n: u64, place: math.Vec3, turn: f32, kind: u32, own: u32, far: f32 }
+
+/// So many cars of a town are heard at a time, and from so far.
+const HEARD_CARS: u64 = 5
+const HEARD_FROM: f32 = 34.0
+/// Numbers of cars of a town for the ears, which no thing of a scene has.
+const HUM: u32 = 0x60000000
+
+/// The motors of the nearest cars.
+fn Game.motors_around(g: Game) -> Vec<sound.Motor> {
+    let near: Vec<(f32, sound.Motor)> = []
+    let me = g.look.feet
+    for n in 0..g.quarters.len() {
+        let at = g.quarters[n].at
+        for a in g.quarters[n].cars.all {
+            let place = at.add(math.Vec3.new(a.x, 0.6, a.z))
+            let far = place.distance(me)
+            if far > HEARD_FROM { continue }
+            let kind = a.own % town.CAR_KINDS
+            let one = sound.Motor { of: HUM + n.to_u32() * 65536 + a.key, turns: 0.04 + std.num.min(a.v / 24.0, 0.7), work: if a.v > 0.5 { 0.2 } else { 0.0 }, large: if kind == 3 { 1.9 } else { 0.9 + 0.2 * town.share(a.own, 21) }, at: .Some(place) }
+            if near.len() < HEARD_CARS { near.push((far, one)); continue }
+            let last = 0u64
+            for k in 1..near.len() { if near[k].0 > near[last].0 { last = k } }
+            if far < near[last].0 { near[last] = (far, one) }
+        }
+    }
+    near.map { x => x.1.clone() }
+}
+
+/// The nearest one within reach. `me` is the middle of the player.
+fn Game.ready_car(g: Game, me: math.Vec3) -> Option<Ready> {
+    let best: Option<Ready> = .None
+    // From the middle of the pavement: a car at the kerb is on the other side of the gutter.
+    let least = BY_THE_DOOR + 0.7
+    for q in 0..g.quarters.len() {
+        let at = g.quarters[q].at
+        for (post, _) in g.quarters[q].parked {
+            let p = g.quarters[q].plan.posts[post.to_u64()]
+            let r = Ready { quarter: q, parked: true, n: post.to_u64(), place: at.add(math.Vec3.new(p.place.x, 0.0, p.place.z)), turn: p.turn, kind: p.own % town.CAR_KINDS, own: p.own, far: 0.0 }
+            r.far = r.off(me)
+            if r.far < least { least = r.far; best = .Some(r) }
+        }
+        for n in 0..g.quarters[q].cars.all.len() {
+            let a = g.quarters[q].cars.all[n]
+            if a.v > 2.5 { continue }
+            let r = Ready { quarter: q, parked: false, n, place: at.add(math.Vec3.new(a.x, 0.0, a.z)), turn: a.turn, kind: a.own % town.CAR_KINDS, own: a.own, far: 0.0 }
+            r.far = r.off(me)
+            if r.far < least { least = r.far; best = .Some(r) }
+        }
+    }
+    best
+}
+/// Metres from its sides.
+fn Ready.off(r: Ready, me: math.Vec3) -> f32 {
+    let d = me.sub(r.place)
+    if d.x.abs() + d.z.abs() > 9.0 || d.y.abs() > 2.5 { return 1.0e9 }
+    let (s, c) = std.f32.sin_cos(r.turn)
+    let (x, z) = (std.num.max((d.x * c - d.z * s).abs() - 0.9, 0.0), std.num.max((d.x * s + d.z * c).abs() - town.car_half(r.kind), 0.0))
+    std.f32.sqrt(x * x + z * z)
+}
+/// The car around its middle, as seen from the City, for the words that stand there.
+fn Game.ready_box(g: Game, of: u64) -> Option<math.Aabb> {
+    if g.quarters.len() == 0 { return .None }
+    let .Some(r) = g.ready_car(g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))) else { return .None }
+    if g.quarters[r.quarter].of != of { return .None }
+    let p = pose_of(g.now[of])
+    let mid = p.turn.conjugate().mul_vec3(r.place.add(math.Vec3.Y.scale(0.75)).sub(p.place))
+    .Some(math.Aabb.new(mid.sub(math.Vec3.new(0.9, 0.7, 0.9)), mid.add(math.Vec3.new(0.9, 0.7, 0.9))))
+}
+
+/// The player takes it. From now on it is a Vehicle as any other, and whoever sat in it runs.
+fn Game.take_ready(mut g: Game, mut s: stage.Scene) {
+    g.grabs = false
+    let .Some(r) = g.ready_car(g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))) else { return }
+    let .Some(kit) = s.kit(stage.car_kit(r.kind)) else { return }
+    let .Some(i) = g.make(mut s, kit, Pose { place: r.place.add(math.Vec3.Y.scale(0.03)), turn: math.Quat.from_rotation_y(r.turn) }, "", 0, .None) else { return }
+    if s.things[i].parts.mesh is .Some(m) { let c = stage.car_color(r.own >> 5); s.things[i].parts.mesh = .Some(core.Mesh { color: c, ..m }); g.touched(i) }
+    let count = g.steps
+    if r.parked { g.tow(r.quarter, r.n.to_u32()); s.towed.push((g.quarters[r.quarter].of.to_u32(), r.n.to_u32())) } else {
+        let left = math.Vec3.new(-std.f32.cos(r.turn), 0.0, std.f32.sin(r.turn))
+        let q = r.quarter
+        let out = r.place.sub(g.quarters[q].at).add(left.scale(1.5))
+        let _ = try g.quarters[q].cars.all.remove(r.n)
+        g.quarters[q].step_out(out, r.own, count)
+    }
+    if g.wagon_of(i) is .Some(w) { g.get_in(s, w) }
+}
+fn Quarter.step_out(mut q: Quarter, at: math.Vec3, own: u32, count: u64) { q.people.add(q.plan, at, own, count) }
+

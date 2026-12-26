@@ -1,4 +1,4 @@
-/// Pines: a trunk that goes straight up, and boughs in whorls, one for every year. The lower ones have died.
+/// Pines: a trunk that goes straight up, and boughs in whorls, one for every year. The lower ones have died. And cedars, which keep theirs.
 namespace grow
 
 const PINE: [Gross; 6] = [
@@ -61,6 +61,77 @@ fn pine(p: core.Plant, skin: asset.Picture) -> Cloth {
     out
 }
 
+/// Dark and slim, a cone from its top nearly down to the ground, as whole woods of them stand on a slope: boughs in close rows, which hang a little and
+/// are flat like fans.
+fn cedar(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, CEDAR_SALT)
+    let w = Wood {}
+    let trunk = w.stem(h, std.f32.clamp(p.crooked, 0.0, 1.0) * 0.45, mut c)
+    let foot = c.between(0.05, 0.13)
+    let wide = h * c.between(0.145, 0.195)
+    let y = foot
+    let start = c.one() * 6.28
+    while y < 0.975 {
+        let t = (y - foot) / (1.0 - foot)
+        let many: u32 = if t > 0.9 { 3 } else { 4 + (c.one() * 2.6).to_u32() }
+        start += 0.9 + c.one() * 0.8
+        // One row reaches farther out than the next, so that its edge is a saw against the sky.
+        let row = c.between(0.74, 1.08)
+        for i in 0..many {
+            if c.one() < 0.07 { continue }
+            let l = (wide * std.f32.pow(1.0 - t, 0.86) * step(-0.06, 0.10, t) * row + h * 0.012) * c.between(0.82, 1.12)
+            let up = (y + c.about() * 0.006) * PIECES.to_f32()
+            let a = start + (i.to_f32() + c.about() * 0.3) * std.f32.TAU / many.to_f32()
+            fan(mut w, mut c, trunk[up.min(PIECES.to_f32()).to_u64()], a, l, t, h)
+        }
+        y += blend(0.034, 0.024, t) * c.between(0.8, 1.2)
+    }
+    w.thicken(h * c.between(0.0110, 0.0140), h * 0.00035, 2.3)
+    w.smooth(1)
+    w.loosen(mut c)
+    let out = Cloth {}
+    let much = h / 18.0
+    w.dress(mut out, Dress { ends: 3, every: 0.18 * much, shoot: 0.46 * much, off: 0.90, fall: 0.34, lift: 0.02, twigs: 2, twig: 0.28 * much, twig_off: 0.80, leaves: 5, leaf: 0.38 * much, low: 0.70, top: 0.12, crowd: 0.75,
+        flat: 0.5, droop: 0.26, area: 0.16, dark: 0.995 }, p.leaves, math.Vec3.new(0.0, h * (foot + 0.25), 0.0), mut c)
+    let roots = feet(mut c, 6, 0.55, h * 0.017, 0.05)
+    for g in PINE {
+        w.bark(mut out, g, h, Bark { tile: 0.5, deep: 0.014 }, roots, skin)
+        out.done(h * g.error)
+    }
+    out
+}
+
+const CEDAR_SALT: u32 = 21
+
+/// A bough like a fan: it goes out nearly level, hangs, and has smaller ones on both sides in the same plane.
+fn fan(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, t: f32, h: f32) {
+    let (s, k) = std.f32.sin_cos(a)
+    let way = unit(math.Vec3.new(k, blend(-0.02, 0.95, t * t * t) + c.about() * 0.10, s), math.Vec3.X)
+    let stride = h * 0.021
+    let n = (l / stride).to_u32() + 1
+    let at = w.knots[from.to_u64()].at
+    let last = from
+    let side: f32 = if c.one() < 0.5 { 1.0 } else { -1.0 }
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        way = unit(way.add(c.way().scale(0.10)).add(math.Vec3.Y.scale(if u < 0.6 { -0.07 * (1.0 - t) } else { 0.07 })), way)
+        at = at.add(way.scale(l / n.to_f32()))
+        last = w.add(at, last)
+        if u < 0.15 || u > 0.93 { continue }
+        side = 0.0 - side
+        let across = unit(way.cross(math.Vec3.Y), math.Vec3.X)
+        let go = unit(way.scale(0.8).add(across.scale(side * c.between(0.6, 0.9))).add(math.Vec3.Y.scale(c.between(-0.16, 0.04))), way)
+        let b = at
+        let on = last
+        for _ in 0..(l * (1.05 - u) * c.between(0.30, 0.50) / stride + 0.5).to_u32() {
+            go = unit(go.add(c.way().scale(0.12)).sub(math.Vec3.Y.scale(0.05)), go)
+            b = b.add(go.scale(stride))
+            on = w.add(b, on)
+        }
+    }
+}
+
 /// A bough that leaves the trunk at the knot `from`, with smaller ones to both sides. It hangs a little by its weight, and its end turns up.
 fn arm(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, t: f32, h: f32) {
     let (s, k) = std.f32.sin_cos(a)
@@ -93,8 +164,12 @@ fn arm(mut w: Wood, mut c: Chance, from: u32, a: f32, l: f32, t: f32, h: f32) {
 /// Of a pine: broad flat scales, red where they are young.
 fn pine_bark() -> Cover { rind(Rind { salt: 31, across: 8, up: 4, high: 0.55, bend: 1.2, groove: 0.30, dark: 0.45, strong: 5.0, one: [92.0, 80.0, 72.0], two: [126.0, 88.0, 66.0] }) }
 
+fn needle_paint() -> Cover { needles([58.0, 86.0, 52.0], [16.0, 8.0, -10.0]) }
+/// Of a cedar: nearly black where they are old.
+fn cedar_paint() -> Cover { needles([38.0, 60.0, 34.0], [18.0, 10.0, -8.0]) }
+
 /// Needles: dark at their foot, lighter at the tip, and one half of the picture a little yellower. Hardly any light passes.
-fn needle_paint() -> Cover {
+fn needles(green: [f32; 3], more: [f32; 3]) -> Cover {
     let w: u32 = 64
     let c = Chance { s: 77 }
     let rgba: Vec<u8> = []
@@ -104,7 +179,7 @@ fn needle_paint() -> Cover {
         for x in 0..w {
             let old: f32 = if x >= 32 { 1.0 } else { 0.0 }
             let light = 0.72 + 0.42 * t + c.about() * 0.08
-            rgba.append_copy([byte((58.0 + 16.0 * old) * light), byte((86.0 + 8.0 * old) * light), byte((52.0 - 10.0 * old) * light), 255])
+            rgba.append_copy([byte((green[0] + more[0] * old) * light), byte((green[1] + more[1] * old) * light), byte((green[2] + more[2] * old) * light), 255])
             relief.append_copy([128, 128, 255, 90])
         }
     }

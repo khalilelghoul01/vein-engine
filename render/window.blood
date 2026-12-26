@@ -1,0 +1,120 @@
+/// A window of its own for a finished game. The picture goes straight to the screen, in step with it, up to 120 times a second, and what the interface
+/// painted lies over it. See window.c.
+///
+///     render.in_front()                              before `Renderer.open`, unless the window stays hidden
+///     r.window("Wolf Wood", 1280.0, 800.0, ...)
+///     loop {
+///         r.wait()                                   until another picture can be begun
+///         let g = r.glance()                         what was pressed, and how large the window is
+///         ...
+///         face paints into r.over(w, h), then r.over_done()
+///         r.show(frame, w, h)                        or r.show_again() while there is no picture yet
+///     }
+namespace render
+
+/// Where the window opens.
+@derive(Copy, Eq, Show)
+pub enum Opens {
+    Window
+    Full
+    /// Shows nothing to anybody, and its picture can be read back.
+    Hidden
+    /// A real window that never comes to the screen: everything on the way there is used but the last step.
+    Unshown
+}
+
+/// What happened in the window since the last look.
+@derive(Copy, Eq, Show)
+pub struct Glance {
+    /// Its size in pixels, and how many of them make a point.
+    pub w: u32 = 0
+    pub h: u32 = 0
+    pub scale: f32 = 1.0
+    /// The pointer, in pixels, and how far the wheel turned.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub wheel: f32 = 0.0
+    /// Somebody wants to close it.
+    pub quit: bool = false
+    pub escape: bool = false
+    /// The mouse button went down, or came up.
+    pub down: bool = false
+    pub up: bool = false
+    /// Cmd F, or Alt Enter: full screen or a window, the other of the two.
+    pub turn: bool = false
+    pub full: bool = false
+    /// Another app is in front, or nothing of the window can be seen.
+    pub away: bool = false
+    pub unseen: bool = false
+}
+
+/// Before `Renderer.open`: this program has a window that people see, and a place in the Dock.
+pub fn in_front() needs { Native } { Native.in_front() }
+
+/// Opens the window, `w` by `h` points. `scale` counts only for a hidden one, which has no screen to ask.
+pub fn Renderer.window(mut r: Renderer, title: str, w: f32, h: f32, how: Opens, scale: f32) needs { Native } fails { Error } {
+    if Native.window(r.gpu, std.bytes.of_str(title), [w, h, scale], match how { .Window => 0, .Hidden => 1, .Full => 2, .Unshown => 4 }) == 0 { fail problem() }
+}
+
+/// Waits until there is room for another picture. Look at the keys after it, not before: then a picture shows what was pressed last.
+pub fn Renderer.wait(r: Renderer) needs { Native } { Native.window_wait(r.gpu) }
+
+pub fn Renderer.glance(mut r: Renderer) -> Glance needs { Native } {
+    let n: Vec<f32> = [0.0, 0.0, 1.0, 0.0, 0.0, 0.0]
+    let k = Native.window_look(r.gpu, mut n)
+    Glance { w: n[0].to_u32(), h: n[1].to_u32(), scale: n[2], x: n[3], y: n[4], wheel: n[5], quit: k & 1 != 0, escape: k & 2 != 0, down: k & 4 != 0, up: k & 8 != 0, turn: k & 16 != 0, full: k & 32 != 0, away: k & 64 != 0, unseen: k & 128 != 0 }
+}
+
+pub fn Renderer.full_screen(mut r: Renderer, on: bool) needs { Native } { Native.window_set(r.gpu, 1, if on { 1.0 } else { 0.0 }, 0.0) }
+pub fn Renderer.window_size(mut r: Renderer, w: f32, h: f32) needs { Native } { Native.window_set(r.gpu, 0, w, h) }
+/// The pointer is a hand while it is on something that can be pressed.
+pub fn Renderer.point(mut r: Renderer, hand: bool) needs { Native } { Native.window_set(r.gpu, 2, if hand { 1.0 } else { 0.0 }, 0.0) }
+
+/// How large the window is, in points, to open it like that the next time. `None` for a hidden one.
+pub fn Renderer.window_points(r: Renderer) -> Option<(f32, f32)> needs { Native } {
+    let n: Vec<f32> = [0.0, 0.0]
+    if Native.window_size(r.gpu, mut n) == 0 { .None } else { .Some((n[0], n[1])) }
+}
+
+/// Memory for the interface as an `id<MTLTexture>`, blue green red alpha as an sRGB picture, that may be copied into. It is a little wider than `w`.
+pub fn Renderer.over(mut r: Renderer, w: u32, h: u32) -> u64 needs { Native } fails { Error } {
+    let t = Native.window_over(r.gpu, w, h)
+    if t == 0 { fail problem() }
+    t
+}
+/// What was painted there is finished, and the next picture shown has it.
+pub fn Renderer.over_done(mut r: Renderer) needs { Native } fails { Error } { if Native.window_over_done(r.gpu) == 0 { fail problem() } }
+/// There is no interface now.
+pub fn Renderer.bare(mut r: Renderer) needs { Native } { Native.window_bare(r.gpu) }
+
+/// `ground`: the colour where there is no picture, as light. `bright`: 1 is the picture as it was made. `there`: how much of the picture shows, from 0 to 1.
+pub fn Renderer.look_as(mut r: Renderer, ground: [f32; 3], bright: f32, there: f32) needs { Native } { Native.window_look_as(r.gpu, [ground[0], ground[1], ground[2], bright, there]) }
+
+/// The next picture of `f`, as `live` makes them, but it goes to the window at once. `w` and `h` are those of the window, or less for a softer and quicker picture.
+/// `texture` of the answer says nothing.
+pub fn Renderer.show(mut r: Renderer, f: Frame, w: u32, h: u32) -> Live needs { Native } fails { Error } {
+    if w == 0 || h == 0 || w > 8192 || h > 8192 { fail Error { reason: "a picture must be 1 to 8192 pixels wide and high" } }
+    r.plan.hold = r.moving
+    r.lay(f, w, h, true)?
+    let p = r.plan
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0, 0]
+    if Native.window_show(r.gpu, w, h, p.globals, p.instances, p.tags, p.order, p.draws, p.ranges,
+        p.lamps, p.shadows, p.views, p.masks, p.lines, p.which, p.lights, mut out) == 0 { fail problem() }
+    r.moving = out[6] != 0
+    Live { texture: 0, w: out[1].to_u32(), h: out[2].to_u32(), settled: out[3] != 0, took: out[4].to_u32(), share: out[5].to_u32() }
+}
+
+/// Shows the window again without a new picture: with the last one, or with none. `false` when nothing in it is new.
+pub fn Renderer.show_again(mut r: Renderer, picture: bool) -> bool needs { Native } fails { Error } {
+    match Native.window_again(r.gpu, if picture { 1 } else { 0 }) { 0 => fail problem(), n => n == 1 }
+}
+
+/// What a hidden window would show, as `draw` lays it out, and its width and height.
+pub fn Renderer.window_picture(r: Renderer, mut out: Vec<u8>) -> (u32, u32) needs { Native } fails { Error } {
+    let size: Vec<u32> = [0, 0]
+    out = []
+    if Native.window_read(r.gpu, mut size, mut out) == 0 { fail problem() }
+    out = Vec.filled<u8>(size[0].to_u64() * size[1].to_u64() * 4, 0)
+    if Native.window_read(r.gpu, mut size, mut out) == 0 { fail problem() }
+    (size[0], size[1])
+}

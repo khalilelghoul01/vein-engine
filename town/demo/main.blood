@@ -1,0 +1,157 @@
+/// A town without a game, to look at its rules: `town_demo sim SEED CROOKED SECONDS` says how its people and cars get on and what a step costs,
+/// `town_demo map FILE SEED CROOKED SECONDS` draws it from above, and `town_demo look FILE X Y Z TOX TOY TOZ MODEL...` shows houses in a row.
+namespace town_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        if args.len() >= 4 && args[0] == "sim" { sim(std.num.parse_u32(args[1])?, std.num.parse_f32(args[2])?, std.num.parse_u32(args[3])?)? }
+        else if args.len() >= 5 && args[0] == "map" { map(args[1], std.num.parse_u32(args[2])?, std.num.parse_f32(args[3])?, std.num.parse_u32(args[4])?)? }
+        else if args.len() >= 11 && args[0] == "folk" { provide { render.Native, asset.Cook } { folk(args)? } }
+        else if args.len() >= 9 && args[0] == "look" { provide { render.Native, asset.Cook } { look(args)? } }
+        else { std.sys.Stdio.eprintln("usage: see main.blood"); return 2 }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn sim(seed: u32, crooked: f32, seconds: u32) needs { std.sys.Clock, std.sys.Stdio } fails { std.sys.IoError, std.Malformed, std.Overflow } {
+    let from = std.perf.now_ns()
+    let t = town.town(town.Spec { crooked, seed })
+    let took = (std.perf.now_ns() - from) / 1000
+    std.sys.Stdio.write_out("town in ${took} us: ${t.houses.len()} houses, ${t.posts.len()} posts, ${t.walks.all.len()} walks, ${t.lanes.len()} lanes\n")?
+    let p = town.People { thick: 0.075, seed: 9 }
+    let c = town.Cars { thick: 0.021, seed: 4 }
+    let e = town.Eye { place: math.Vec3.new(8.0, 0.0, 9.0), radius: 0.3 }
+    p.fill(t, e, true)
+    c.fill(t, e, true)
+    let (cars, people, most): (u64, u64, u64) = (0, 0, 0)
+    for n in 0..60u64 * seconds.to_u64() {
+        let now = n.to_f64() / 60.0
+        let a = std.perf.now_ns()
+        c.step(t, p, now, n, e)
+        let b = std.perf.now_ns()
+        p.step(t, c, now, n, e)
+        let d = std.perf.now_ns()
+        cars += b - a
+        people += d - b
+        most = std.num.max(most, d - a)
+        if n % 600 == 599 {
+            let (walk, drive, long): (f32, f32, f32) = (0.0, 0.0, 0.0)
+            let moods: [u32; 5] = [0, 0, 0, 0, 0]
+            for x in p.all { walk += std.f32.sqrt(x.vx * x.vx + x.vz * x.vz); let k: u64 = match x.mood { .Walks => 0, .Waits => 1, .Stands => 2, .Flees => 3, .Lies => 4 }; moods[k] += 1 }
+            for x in c.all { drive += x.v; long = std.num.max(long, x.stood) }
+            std.sys.Stdio.write_out("${n / 60} s: ${p.all.len()} people ${walk / p.all.len().to_f32()} m/s, walk ${moods[0]} wait ${moods[1]} stand ${moods[2]}; ${c.all.len()} cars ${drive / c.all.len().to_f32()} m/s, longest wait ${long}; us a step: cars ${cars / 600000} people ${people / 600000} most ${most / 1000}\n")?
+            cars = 0; people = 0; most = 0
+        }
+    }
+}
+
+struct Paper { w: u32, h: u32, px: Vec<u8> }
+fn Paper.dot(mut p: Paper, x: i32, y: i32, c: u32) { if x >= 0 && y >= 0 && x < p.w.to_i32() && y < p.h.to_i32() { let k = (y.to_u32() * p.w + x.to_u32()).to_u64() * 4; p.px[k] = ((c >> 16) & 255).to_u8(); p.px[k + 1] = ((c >> 8) & 255).to_u8(); p.px[k + 2] = (c & 255).to_u8() } }
+fn Paper.box(mut p: Paper, x: f32, y: f32, turn: f32, wide: f32, long: f32, c: u32) {
+    let (s, k) = std.f32.sin_cos(turn)
+    let r = (wide + long).to_i32() + 1
+    for j in -r..r + 1 { for i in -r..r + 1 {
+        let (a, b) = (i.to_f32(), j.to_f32())
+        if (a * k - b * s).abs() <= wide && (a * s + b * k).abs() <= long { p.dot(x.to_i32() + i, y.to_i32() + j, c) }
+    } }
+}
+
+fn spot(q: math.Vec3) -> (f32, f32) { (q.x * 5.6 + 700.0, q.z * 5.6 + 700.0) }
+
+fn map(file: str, seed: u32, crooked: f32, seconds: u32) needs { std.sys.Fs } fails { std.sys.IoError, image.Error } {
+    let t = town.town(town.Spec { crooked, seed })
+    let p = town.People { thick: 0.075, seed: 9 }
+    let c = town.Cars { thick: 0.021, seed: 4 }
+    let e = town.Eye { place: math.Vec3.new(8.0, 0.0, 9.0), radius: 0.3 }
+    p.fill(t, e, true)
+    c.fill(t, e, true)
+    for n in 0..60u64 * seconds.to_u64() { let now = n.to_f64() / 60.0; c.step(t, p, now, n, e); p.step(t, c, now, n, e) }
+    let (w, m): (u32, f32) = (1400, 5.6)
+    let o = Paper { w, h: w, px: Vec.filled((w * w * 4).to_u64(), 255u8) }
+    for y in 0..w { for x in 0..w {
+        let q = math.Vec3.new((x.to_f32() - w.to_f32() * 0.5) / m, 0.0, (y.to_f32() - w.to_f32() * 0.5) / m)
+        let c: u32 = 0x55585c
+        if t.block_at(q) is .Some(b) { c = if town.inside(t.blocks[b].line, q) { if t.blocks[b].park { 0x86a86a } else { 0xb8c0a8 } } else { 0xc9c5bc } }
+        o.dot(x.to_i32(), y.to_i32(), c)
+    } }
+    for h in t.houses { let back = math.Vec3.new(std.f32.sin(h.turn), 0.0, std.f32.cos(h.turn)).scale(-h.deep * 0.5); let (x, y) = spot(h.place.add(back)); if x > -99.0 && y > -99.0 && x < 1500.0 && y < 1500.0 { o.box(x, y, h.turn, h.wide() * 0.5 * m - 1.0, h.deep * 0.5 * m - 1.0, match h.kind { .Old => 0xd8b48c, .Plain => 0xcfcfd6, .Brick => 0xb0705a, .Glass => 0x7f9fb8 }) } }
+    for l in t.walks.all { let a = t.walks.places[l.a.to_u64()]; let k: f32 = 0.0; while k < l.long { let (x, y) = spot(a.add(l.way.scale(k))); o.dot(x.to_i32(), y.to_i32(), if l.zebra != town.NONE { 0xffffff } else { 0x8a8478 }); k += 0.3 } }
+    for l in t.lanes { let k: f32 = 0.0; while k < l.long { let (x, y) = spot(l.at(k)); o.dot(x.to_i32(), y.to_i32(), if l.over { 0x808890 } else { 0xe8d060 }); k += 0.5 } }
+    for q in t.posts { let (x, y) = spot(q.place); match q.kind { .Tree => o.box(x, y, 0.0, 5.0, 5.0, 0x3f7a3a), .Lamp => o.box(x, y, 0.0, 1.0, 1.0, 0x202020), .Light => o.box(x, y, 0.0, 2.0, 2.0, 0xc02020), .Parked => o.box(x, y, q.turn, 5.0, 12.0, 0x707884), _ => o.box(x, y, 0.0, 1.0, 1.0, 0x6a5030) } }
+    for a in c.all { let (x, y) = spot(math.Vec3.new(a.x, 0.0, a.z)); o.box(x, y, a.turn, 0.88 * m, 2.15 * m, if a.v < 0.2 { 0xe02020 } else { 0x2050e0 }) }
+    for a in p.all { let (x, y) = spot(math.Vec3.new(a.x, 0.0, a.z)); o.box(x, y, 0.0, 1.6, 1.6, match a.mood { .Walks => 0x101010, .Waits => 0xe08000, .Stands => 0x00a040, _ => 0xff0000 }) }
+    std.sys.Fs.write(file, image.png_encode(image.Image { w, h: w, pixels: o.px })?)?
+}
+
+/// `folk FILE X Y Z TOX TOY TOZ FORM POSE OWN...`: people beside each other.
+fn folk(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio } fails { render.Error, image.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let r = render.Renderer.open()?
+    let items: Vec<render.Item> = []
+    let cube = r.put(asset.shape("cube") ?? asset.Model {})?
+    items.push(render.Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(200.0, 1.0, 200.0))), color: [0.30, 0.30, 0.30], roughness: 0.95, tag: 1 })
+    let (form, pose) = (std.num.parse_u32(args[8])?.to_u64(), std.num.parse_u32(args[9])?.to_u64())
+    for k in 10..args.len() {
+        let own = std.num.parse_u32(args[k])?
+        let t0 = std.perf.now_ns()
+        let f = town.folk(own % town.FOLK)
+        let took = (std.perf.now_ns() - t0) / 1000
+        let m = f.model.clone()
+        let size = f.holds.to_u64() * 12
+        let rows: Vec<f32> = Vec.from_fn(size, { n => f.poses[pose * size + n] })
+        let s: view town.Shape = f.forms[form]
+        if m.figure is .Some(g) {
+            let h = bone.Figure { on: s.on.clone(), by: s.by.clone(), holds: g.holds.clone() }
+            let out: Vec<f32> = s.vertices.clone()
+            h.bend(rows, s.vertices.view_of(), mut out.view_of_mut())
+            m.vertices = move out
+        }
+        m.figure = .None
+        m.indices = s.corners.clone()
+        let triangles: u32 = 0
+        for q in 0..m.parts.len() { let (first, count) = s.parts[q]; triangles += count / 3; m.parts[q] = asset.Part { first, count, material: q.to_u32() } }
+        let c = town.folk_colors(own)
+        for q in 0..4u64 { m.materials[q].color = [town.tone(c[q], 16), town.tone(c[q], 8), town.tone(c[q], 0), 1.0] }
+        m.parts.retain { q => q.count > 0 }
+        asset.measure(mut m)
+        std.sys.Stdio.eprintln("${own}: ${triangles} triangles, ${took} us")
+        let id = r.put(m)?
+        items.push(render.Item { model: id, world: math.Mat4.from_translation(math.Vec3.new((k - 10).to_f32() * 0.95, 0.0, 0.0)).mul(math.Mat4.from_scale(math.Vec3.ONE.scale(town.folk_size(own)))), tag: 2 })
+    }
+    shoot(mut r, args, items)?
+    r.close()
+}
+
+fn look(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let r = render.Renderer.open()?
+    let items: Vec<render.Item> = []
+    let cube = r.put(asset.shape("cube") ?? asset.Model {})?
+    items.push(render.Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(0.0, -0.55, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(200.0, 1.0, 200.0))), color: [0.12, 0.12, 0.12], roughness: 0.95, tag: 1 })
+    let x: f32 = 0.0
+    let paints = town.Paints {}
+    for k in 8..args.len() {
+        let m = town.model_named(args[k], mut paints) ?? asset.Model {}
+        let half = (m.high.x - m.low.x) * 0.5
+        let id = r.put(m)?
+        items.push(render.Item { model: id, world: math.Mat4.from_translation(math.Vec3.new(x + half, 0.0, 0.0)), tag: 2 })
+        x += half * 2.0 + (if half < 3.0 { 1.0 } else { 0.0 })
+    }
+    shoot(mut r, args, items)?
+    r.close()
+}
+
+fn shoot(mut r: render.Renderer, args: Vec<str>, move items: Vec<render.Item>) needs { render.Native, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError, std.Malformed, std.Overflow } {
+    let n: Vec<f32> = []
+    for k in 2..8u64 { n.push(std.num.parse_f32(args[k])?) }
+    let (w, h): (u32, u32) = (1600, 1000)
+    let (eye, to) = (math.Vec3.new(n[0], n[1], n[2]), math.Vec3.new(n[3], n[4], n[5]))
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.9, w.to_f32() / h.to_f32(), 0.05, 2000.0), eye, items, lamps: [render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.55, -0.75, -0.6).normalize_or_zero(), color: [5.0, 4.6, 4.0], shadows: true }] }
+    let bytes: Vec<u8> = []
+    r.draw(f, w, h, mut bytes)?
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    std.sys.Fs.write(args[1], image.png_encode(image.Image { w, h, pixels: out })?)?
+}

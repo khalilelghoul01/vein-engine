@@ -12,6 +12,7 @@ fn dock(e: Editor, mut v: ui.View<Msg>) {
                 tab(e, mut v, .Time, "Time line", 0)
                 tab(e, mut v, .Console, "Console", e.console.unseen)
                 tab(e, mut v, .Activity, "Activity", 0)
+                tab(e, mut v, .Plugins, "Plugins", e.mind.waits.len())
                 if e.wrongs().len() > 0 || e.dock is .Problems { tab(e, mut v, .Problems, "Problems", e.wrongs().len()) }
                 v.space()
                 if e.dock is .Files && !e.sizes.folded {
@@ -19,6 +20,7 @@ fn dock(e: Editor, mut v: ui.View<Msg>) {
                     small_button(k, mut v, "import", "square.and.arrow.down", if e.view_w > 470.0 { "Import" } else { "" }, "Bring in a .glb or .gltf model", .Import)
                 }
                 if e.dock is .Scenes && !e.sizes.folded { small_button(k, mut v, "new", "plus", if e.view_w > 470.0 { "New scene" } else { "" }, "Start another scene", .PaletteOpenOn { command: "scene.create" }) }
+                if e.dock is .Plugins && !e.sizes.folded { small_button(k, mut v, "add", "plus", if e.view_w > 640.0 { "Add a plugin" } else { "" }, "Bring in a folder with a plugin.json", .Plugs { act: .Add }) }
                 if e.dock is .Console && !e.sizes.folded { console_tools(e, mut v) }
                 if e.dock is .Time && !e.sizes.folded { time_tools(e, mut v) }
                 tap(k, mut v, "fold", if e.sizes.folded { "chevron.up" } else { "chevron.down" }, if e.sizes.folded { "Open this panel" } else { "Fold this panel away" }, false, .Fold)
@@ -30,6 +32,7 @@ fn dock(e: Editor, mut v: ui.View<Msg>) {
                 .Time => time_line(e, mut v)
                 .Console => console(e, mut v)
                 .Activity => activity(e, mut v)
+                .Plugins => plugins(e, mut v)
                 .Problems => problems(e, mut v)
             }
         }
@@ -80,7 +83,7 @@ const TILE_GAP: f32 = 8.0
 /// What Files shows: models, prefabs and code, after the search.
 fn Editor.stock_shown(e: Editor, all: bool) -> Vec<Good> {
     let seek = std.text.lower(e.files_filter.trim())
-    let out = e.goods.filter { g => !g.shape && !doc.is_scene(g.what) && (all || seek.len() == 0 || std.text.contains(std.text.lower(model_name(g.what)), seek)) }
+    let out = e.goods.filter { g => !g.shape && !doc.is_scene(g.what) && (all || seek.len() == 0 || std.text.contains(std.text.lower("${model_name(g.what)} ${doc.plugin_of(g.what)}"), seek)) }
     let files: Vec<Good> = []
     for f in e.mind.files { if all || seek.len() == 0 || std.text.contains(std.text.lower("${f.path} ${std.text.join(f.components, " ")}"), seek) { files.push(Good { what: f.path.clone() }) } }
     // The ready things of a new project stay the last ones.
@@ -115,7 +118,8 @@ fn files(e: Editor, mut v: ui.View<Msg>) {
                     })
                     if is_code(what) { v.describe(0, "${what}. A double click opens it in your own editor"); continue }
                     if is_surface(what) { v.describe(0, "${what}. Drop it on a thing, or double click to put it on what is selected"); continue }
-                    v.describe(0, "${if own { model_name(what) } else { good_name(what) }}. Drag it into the view, or double click")
+                    let from = e.origin_of(doc.plugin_of(what))
+                    v.describe(0, "${if own { model_name(what) } else { good_name(what) }}. ${if from.len() > 0 { "${from}. " } else { "" }}Drag it into the view, or double click")
                 }
             }
             line += 1
@@ -127,9 +131,9 @@ fn files(e: Editor, mut v: ui.View<Msg>) {
 fn file_tile(e: Editor, mut v: ui.View<Msg>, g: Good, t: Tiles) {
     let k = e.ink()
     let over = v.hover_within(files_id(g.what, e, t)) && e.tile.len() == 0 && !is_code(g.what)
-    let symbol = if is_code(g.what) { if e.faults_of(g.what) > 0 { "exclamationmark.triangle.fill" } else { "curlybraces" } } else if doc.is_prefab(g.what) { PREFAB } else if g.what == LAMP { "lightbulb" } else { "" }
+    let symbol = if is_code(g.what) { if e.faults_of(g.what) > 0 { "exclamationmark.triangle.fill" } else { "curlybraces" } } else if doc.is_prefab(g.what) { PREFAB } else if g.what == LAMP { "lightbulb" } else if asset.is_sound(g.what) { "speaker.wave.2" } else { "" }
     v.stack(g.what, ui.Box { w: .Fixed(t.w), h: .Fixed(t.h) }) { mut v =>
-        tile(k, mut v, "t", good_name(g.what), symbol, if g.what == LAMP { 0 } else { g.slot }, e.tile_on == g.what, t, .Nothing)
+        tile(k, mut v, "t", good_name(g.what), symbol, if g.what == LAMP { 0 } else { g.shows() }, e.tile_on == g.what, t, .Nothing)
         if over {
             v.row("corner", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
                 let st = v.style(ui.Style { corners: .Circle, bg: .Some(k.text.with_alpha(0.16)), hover_bg: .Some(k.mine) })

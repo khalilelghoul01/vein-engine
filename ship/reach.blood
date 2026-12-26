@@ -1,0 +1,106 @@
+/// What a game needs: everything that can be reached from its first scene. Whatever a scene names goes along, in whichever field it stands: a scene, a
+/// prefab, a model, a picture, a sound, a shader or a material. So a new component that names a file needs nothing here.
+namespace ship
+
+struct Reach {
+    /// Scenes and prefabs, and then files, by their paths in the project.
+    docs: Vec<str> = []
+    files: Vec<str> = []
+    /// What is named somewhere, and is not there.
+    missing: Vec<core.Problem> = []
+    /// Files that are to be looked through, one after the other.
+    waits: Vec<str> = []
+}
+
+/// `there`: all files of the project. `words`: names that the code of the game has in it.
+fn reach(m: mirror.Mirror, root: str, first: str, there: Vec<str>, words: Vec<str>) -> Reach needs { std.sys.Host } fails { core.Refused } {
+    let r = Reach {}
+    r.name(first, "", there)
+    for w in words {
+        // Code that puts the name of a prefab or an effect together from parts may ask for any of them.
+        if w.ends_with("/") { for f in there { if f.starts_with(w) { r.name(doc.doc_of(f) ?? f.clone(), "src", there) } } } else { r.name(w, "", there) }
+    }
+    let at: u64 = 0
+    while at < r.waits.len() {
+        let path = r.waits[at].clone()
+        at += 1
+        let text = if doc.doc_of(path) is .Some(d) { m.tree.write_doc(d) } else {
+            try { std.sys.Fs.read_text("${root}/${path}")? } catch { _ => fail core.Refused.one(path, "cannot be read", "") }
+        }
+        r.look_through(std.json.Value.parse(text) ?? .Null, path, there)
+    }
+    r.docs.sort()
+    r.files.sort()
+    r
+}
+
+/// Everything in it that may be a name.
+fn Reach.look_through(mut r: Reach, v: std.json.Value, by: str, there: Vec<str>) {
+    if v.as_str() is .Some(text) {
+        r.name(text, by, there)
+        // Several in one field stand with commas between them, or each in a line of its own.
+        if text.contains(",") || text.contains("\n") { for part in std.text.split(std.text.replace(text, "\n", ","), ",") { r.name(std.text.trim(part), by, there) } }
+        return
+    }
+    if core.members(v) is .Some(all) { for (_, x) in all { r.look_through(x, by, there) }; return }
+    for i in 0..v.len() { if v.at_view(i) is .Some(x) { r.look_through(x, by, there) } }
+}
+
+fn Reach.name(mut r: Reach, word: str, by: str, there: Vec<str>) {
+    if !word.contains("/") || word.len() > 400 { return }
+    if doc.is_doc(word) {
+        if r.docs.contains(word) { return }
+        let file = doc.file_of(word)
+        if there.contains(file) { r.docs.push(word.clone()); r.waits.push(file); return }
+        if by.len() > 0 { r.lacks(word, by) }
+        return
+    }
+    if r.files.contains(word) { return }
+    if there.contains(word) {
+        r.files.push(word.clone())
+        if word.ends_with(".json") { r.waits.push(word.clone()) }
+    } else if by.len() > 0 && kind_of(word) != Kind.Other && !word.contains(" ") && shade.ready(word) is .None { r.lacks(word, by) }
+}
+
+fn Reach.lacks(mut r: Reach, word: str, by: str) {
+    if r.missing.any({ p => p.at == word }) { return }
+    let plugin = doc.plugin_of(word)
+    r.missing.push(core.Problem { at: word.clone(), reason: if plugin.len() > 0 { "is named in ${by}, and the plugin ${plugin} is switched off or not there" } else { "is named in ${by} and is not in the project" } })
+}
+
+@derive(Copy, Eq)
+enum Kind { Model, Picture, Sound, Text, Other }
+
+/// What a file is, by its ending.
+fn kind_of(path: str) -> Kind {
+    let low = std.text.lower(path)
+    for (ending, kind) in [(".glb", Kind.Model), (".gltf", Kind.Model), (".png", Kind.Picture), (".jpg", Kind.Picture), (".jpeg", Kind.Picture), (".webp", Kind.Picture), (".gif", Kind.Picture), (".hdr", Kind.Picture),
+        (".wav", Kind.Sound), (".mp3", Kind.Sound), (".m4a", Kind.Sound), (".aac", Kind.Sound), (".aif", Kind.Sound), (".aiff", Kind.Sound), (".caf", Kind.Sound), (".flac", Kind.Sound), (".ogg", Kind.Sound),
+        (".shader", Kind.Text), (".cube", Kind.Text), (".json", Kind.Text)] { if low.ends_with(ending) { return kind } }
+    .Other
+}
+
+/// The files of a project that a game could use, by their paths in it, those of its plugins too. Not what the engine keeps for itself, the code, what was
+/// made of it all, and plugins that are switched off.
+fn project_files(m: mirror.Mirror, root: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    let on = doc.plugins_in(m.tree.write_project()).filter({ p => p.on }).map { p => "${doc.PLUGINS}${p.name}/" }
+    walk_files(root, "", 0, mut out)
+    // Scenes and prefabs as the project has them, whatever lies in the folder by now.
+    out.retain { f => doc.doc_of(f) is .None && (!f.starts_with(doc.PLUGINS) || on.any { o => f.starts_with(o) }) }
+    for d in m.scenes() { out.push(doc.file_of(d)) }
+    for d in m.prefabs() { out.push(doc.file_of(d)) }
+    out.sort()
+    out
+}
+fn walk_files(root: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Host } {
+    if depth > 8 { return }
+    for e in std.sys.Fs.list(if dir.len() == 0 { root.clone() } else { "${root}/${dir}" }) ?? [] {
+        if e.name.starts_with(".") { continue }
+        let path = if dir.len() == 0 { e.name.clone() } else { "${dir}/${e.name}" }
+        let plugin = doc.plugin_of("${path}/")
+        if e.kind is .Dir { if path != "src" && path != "build" && (plugin.len() == 0 || path != "${doc.PLUGINS}${plugin}/src") { walk_files(root, path, depth + 1, mut out) } }
+        // What a plugin says of itself is no part of the game.
+        else if e.kind is .File && path.contains("/") && (plugin.len() == 0 || std.text.split(path, "/").len() > 3) { out.push(path) }
+    }
+}
