@@ -20,8 +20,8 @@
   <a href="CONTRIBUTING.md">Contribute</a>
 </p>
 
-![321,500 starlings over a lake at sunset, a falcon has split the flock into two arms](art/pictures/starlings.jpg)
-<p align="center"><sub>321,500 starlings, each one simulated on the graphics card, flee from two falcons. Straight out of the engine: this is second 13.9 of the scene <code>lake</code> in <code>samples/starlings</code>.</sub></p>
+![A stag and two deer in a forest at dawn, the sun breaks through the leaves](art/pictures/dawn.jpg)
+<p align="center"><sub>Not a photo. Straight out of the engine: the scene <code>dawn</code> in <code>samples/forest</code>. Every leaf, fern and hair is grown from numbers.</sub></p>
 
 ## What it is
 
@@ -41,6 +41,9 @@ What makes it different: **an AI agent can do everything that you can do, and yo
 ## See it
 
 Nothing here was painted over. Every picture comes straight out of the engine.
+
+![321,500 starlings over a lake at sunset, a falcon has split the flock into two arms](art/pictures/starlings.jpg)
+<p align="center"><sub>321,500 starlings, each one simulated on the graphics card, flee from two falcons. Straight out of the engine: this is second 13.9 of the scene <code>lake</code> in <code>samples/starlings</code>.</sub></p>
 
 | | |
 |---|---|
