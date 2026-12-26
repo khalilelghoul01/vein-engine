@@ -1,0 +1,52 @@
+namespace stage
+
+/// Another value of the same kind.
+priv fn other(text: str) -> str {
+    if text == "true" { return "false" }
+    if text == "false" { return "true" }
+    if text.starts_with("\"") { return "\"x${text[1..text.len()]}" }
+    if text.starts_with("[") {
+        let out: Vec<str> = []
+        for x in std.text.split("${text[1..text.len() - 1]}", ",") { out.push(other(x)) }
+        return "[${std.text.join(out, ",")}]"
+    }
+    std.json.encode((std.num.parse_f32(text) ?? 0.0) + 0.5)
+}
+
+/// These parts are taken apart by hand in scene.blood, and a field that is forgotten there does nothing without a word.
+test "every field of a model, a light, a camera and the sky gets into the scene" {
+    let types = core.Types.engine()
+    // One of a few words: no other one can be made up.
+    let few: Vec<str> = ["Light.kind", "Camera.edges"]
+    for name in ["Mesh", "Light", "Camera", "Sky"].to_vec() {
+        let m = mirror.Mirror.new()
+        m.tree.write("scenes/s", .Some("true"))
+        m.tree.write(doc.entity_key("scenes/s", "a"), .Some("true"))
+        m.tree.write(doc.component_key("scenes/s", "a", name), .Some("true"))
+        let .Some(t) = types.find(name) else { assert false; continue }
+        let .Object { keys, values } = t.defaults else { assert false; continue }
+        for i in 0..keys.len() {
+            if few.contains("${name}.${keys[i]}") { continue }
+            m.tree.write(doc.field_key("scenes/s", "a", name, keys[i]), .Some(other(std.json.encode(values[i]))))
+        }
+        let p = Scene.of(m, "scenes/s").things[0].parts.clone()
+        let text = match name { "Mesh" => std.json.encode(p.mesh), "Light" => std.json.encode(p.light), "Camera" => std.json.encode(p.camera), _ => std.json.encode(p.sky) }
+        let .Object { keys: names, values: got } = std.json.Value.parse(text) ?? .Null else { assert false; continue }
+        for i in 0..keys.len() {
+            if few.contains("${name}.${keys[i]}") { continue }
+            let now = ""
+            for k in 0..names.len() { if names[k] == keys[i] { now = std.json.encode(got[k]) } }
+            assert "${name} ${keys[i]} ${now}" == "${name} ${keys[i]} ${other(std.json.encode(values[i]))}"
+        }
+    }
+}
+
+test "a camera takes the way of its edges from its word" {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    m.tree.write(doc.entity_key("scenes/s", "a"), .Some("true"))
+    m.tree.write(doc.component_key("scenes/s", "a", "Camera"), .Some("true"))
+    m.tree.write(doc.field_key("scenes/s", "a", "Camera", "edges"), .Some("\"fast\""))
+    let c = Scene.of(m, "scenes/s").things[0].parts.camera ?? core.Camera {}
+    assert c.edges is .Fast
+}

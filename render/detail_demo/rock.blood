@@ -1,0 +1,97 @@
+/// A rock with as many triangles as asked for: six grids blown up to a ball and pushed about by noise. It has seams
+/// between the grids, as real models do.
+namespace detail_demo
+
+@overflow(wrap)
+priv fn random(x: i32, y: i32, z: i32) -> f32 {
+    let h = x.cast_unsigned() * 374761393 + y.cast_unsigned() * 668265263 + z.cast_unsigned() * 2147483647
+    h = (h ^ h >> 13) * 1274126177
+    h ^= h >> 16
+    (h & 0xffffff).to_f32() / 16777215.0 * 2.0 - 1.0
+}
+
+priv fn ease(x: f32) -> f32 { x * x * x * (x * (x * 6.0 - 15.0) + 10.0) }
+
+priv fn noise(p: math.Vec3) -> f32 {
+    let (fx, fy, fz) = (std.f32.floor(p.x), std.f32.floor(p.y), std.f32.floor(p.z))
+    let (u, v, w) = (ease(p.x - fx), ease(p.y - fy), ease(p.z - fz))
+    let (x, y, z) = (fx.to_i32(), fy.to_i32(), fz.to_i32())
+    let sum: f32 = 0.0
+    for i in 0i32..8 {
+        sum += random(x + (i & 1), y + (i >> 1 & 1), z + (i >> 2)) * if i & 1 == 1 { u } else { 1.0 - u } * if i >> 1 & 1 == 1 { v } else { 1.0 - v } * if i >> 2 == 1 { w } else { 1.0 - w }
+    }
+    sum
+}
+
+/// How far the surface is from the middle in this direction.
+priv fn height(d: math.Vec3) -> f32 {
+    let h: f32 = 0.0
+    let a: f32 = 0.22
+    let f: f32 = 1.6
+    for o in 0u32..9 {
+        let n = noise(d.scale(f).add(math.Vec3.new(7.3 * o.to_f32(), 1.7 * o.to_f32(), 0.0)))
+        h += a * if o > 1 { (1.0 - 2.0 * n.abs()) * 0.6 } else { n }
+        a *= 0.52
+        f *= 2.03
+    }
+    1.0 + h
+}
+
+priv fn way(side: u32, s: f32, t: f32) -> math.Vec3 {
+    let a = std.f32.tan(s * 0.7853982)
+    let b = std.f32.tan(t * 0.7853982)
+    let d = match side {
+        0 => math.Vec3.new(1.0, b, -a)
+        1 => math.Vec3.new(-1.0, b, a)
+        2 => math.Vec3.new(a, 1.0, -b)
+        3 => math.Vec3.new(a, -1.0, b)
+        4 => math.Vec3.new(a, b, 1.0)
+        _ => math.Vec3.new(-a, b, -1.0)
+    }
+    let q = d.scale(1.0 / std.f32.sqrt(1.0 + a * a + b * b))
+    // The borders of two grids have to be the same to the last bit.
+    math.Vec3.new(std.f32.floor(q.x * 1048576.0 + 0.5) / 1048576.0, std.f32.floor(q.y * 1048576.0 + 0.5) / 1048576.0, std.f32.floor(q.z * 1048576.0 + 0.5) / 1048576.0)
+}
+
+fn stone() -> asset.Material { asset.Material { color: [0.36, 0.32, 0.27, 1.0], roughness: 0.85 } }
+
+/// `n * n * 12` triangles, about 2 m across.
+fn rock(n: u32) -> asset.Model {
+    let m = asset.Model {}
+    let low = math.Vec3.new(9.0, 9.0, 9.0)
+    let high = low.neg()
+    let e = 1.0 / n.to_f32()
+    for side in 0u32..6 {
+        for j in 0..n + 1 {
+            for i in 0..n + 1 {
+                let d = way(side, 2.0 * i.to_f32() / n.to_f32() - 1.0, 2.0 * j.to_f32() / n.to_f32() - 1.0)
+                let at = d.scale(height(d))
+                low = low.min(at)
+                high = high.max(at)
+                let up = if d.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }
+                let t1 = up.cross(d).normalize_or_zero()
+                let t2 = d.cross(t1)
+                let slope: [math.Vec3; 2] = [math.Vec3.ZERO, math.Vec3.ZERO]
+                for k in 0u64..2 {
+                    let t = if k == 0 { t1 } else { t2 }
+                    let g = d.add(t.scale(e)).normalize_or_zero()
+                    let h = d.sub(t.scale(e)).normalize_or_zero()
+                    slope[k] = g.scale(height(g)).sub(h.scale(height(h)))
+                }
+                let x = slope[0].cross(slope[1]).normalize_or_zero()
+                if x.dot(d) < 0.0 { x = x.neg() }
+                let t = t1.sub(x.scale(t1.dot(x))).normalize_or_zero()
+                m.vertices.append_copy([at.x, at.y, at.z, x.x, x.y, x.z, i.to_f32() / n.to_f32() * 6.0, (1.0 - j.to_f32() / n.to_f32()) * 6.0, t.x, t.y, t.z, 1.0])
+                if i < n && j < n {
+                    let a = side * (n + 1) * (n + 1) + j * (n + 1) + i
+                    m.indices.append_copy([a, a + 1, a + n + 2, a, a + n + 2, a + n + 1])
+                }
+            }
+        }
+    }
+    m.low = low
+    m.high = high
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    m.materials = [stone()]
+    m
+}

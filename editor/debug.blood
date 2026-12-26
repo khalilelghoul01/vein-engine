@@ -1,0 +1,318 @@
+/// For finding faults: slow motion, numbers about the pictures, names over the objects, rays, and values to keep in sight.
+namespace editor
+
+/// A ray somebody asked for, seen in the view for a while.
+pub struct Beam { from: math.Vec3, to: math.Vec3, hits: Vec<(math.Vec3, math.Vec3)>, until: u64 }
+
+pub struct Debug {
+    /// How fast time runs in the game.
+    pub speed: f32 = 1.0
+    pub numbers: bool = false
+    pub names: bool = false
+    /// Says what is under the pointer.
+    pub pointer: bool = false
+    /// Of the running game: the ways of what moves, and how fast things are.
+    pub shapes: bool = false
+    pub rays: bool = false
+    pub ways: bool = false
+    pub speeds: bool = false
+    /// What creatures see and want.
+    pub minds: bool = false
+    pub beams: Vec<Beam> = []
+    /// Values in the console, as they were typed.
+    pub watched: Vec<str> = []
+    /// Microseconds between the latest pictures, the newest last.
+    pub paces: Vec<u32> = []
+    last: u64 = 0
+    counted: u64 = 0
+    /// What the pointer was over, and where.
+    under: Option<stage.Touched> = .None
+    seen_x: f32 = 0.0
+    seen_y: f32 = 0.0
+}
+
+pub enum DebugAct { Turn { what: str }, Speed { to: f32 }, Unwatch { what: str } }
+
+/// What can be shown, and what it is.
+fn debug_words() -> Vec<(str, str, str)> {
+    [
+        ("numbers", "Pictures a second, and how long each takes", "gauge.with.needle"),
+        ("names", "The name of every object, over it", "tag"),
+        ("pointer", "What is under it, how far and how steep", "scope"),
+        ("shapes", "In the game: what things really bump into", "cube.transparent"),
+        ("rays", "In the game: green until it meets something", "line.diagonal"),
+        ("ways", "In the game: where moving things go", "point.topleft.down.to.point.bottomright.curvepath"),
+        ("speeds", "In the game: how fast things fly, as arrows", "speedometer"),
+        ("minds", "In the game: what creatures see and want", "brain"),
+    ]
+}
+
+fn Editor.debug_on(e: Editor, what: str) -> bool { match what { "numbers" => e.debug.numbers, "names" => e.debug.names, "pointer" => e.debug.pointer, "shapes" => e.debug.shapes, "rays" => e.debug.rays, "ways" => e.debug.ways, "speeds" => e.debug.speeds, "minds" => e.debug.minds, _ => false } }
+
+fn Editor.set_debug(mut e: Editor, what: str, on: bool) {
+    match what { "numbers" => e.debug.numbers = on, "names" => e.debug.names = on, "shapes" => e.debug.shapes = on, "rays" => e.debug.rays = on, "ways" => e.debug.ways = on, "speeds" => e.debug.speeds = on, "minds" => e.debug.minds = on, "pointer" => { e.debug.pointer = on; e.debug.under = .None; e.debug.seen_x = 0.0 }, _ => () }
+    e.stale = true
+}
+
+fn Editor.on_debug(mut e: Editor, move act: DebugAct) {
+    match move act {
+        .Turn { what } => { let on = e.debug_on(what); e.set_debug(what, !on) }
+        .Speed { to } => e.debug.speed = to
+        .Unwatch { what } => e.debug.watched = e.debug.watched.filter { w => w != what }
+    }
+}
+
+fn Editor.show_typed(mut e: Editor, on: bool, rest: str) {
+    let what = std.text.lower(rest)
+    let known = debug_words().map { w => w.0.clone() }
+    if !on && (what == "all" || what.len() == 0) { for w in known { e.set_debug(w, false) }; e.debug.beams = []; return }
+    if !known.contains(what) { e.bad("${if on { "show" } else { "hide" }} takes ${std.text.join(known, ", ")}"); return }
+    e.set_debug(what, on)
+}
+
+/// Every watched value with what it is now.
+fn Editor.watched(e: Editor) -> Vec<(str, str)> { let all = e.debug.watched.map { w => (w.clone(), e.value_text(w)) }; all.append_move(e.code_watches()); all }
+
+/// Once per picture: how long it took, what is under the pointer, and rays that have been seen long enough.
+fn Editor.keep_watch(mut e: Editor) {
+    let d = e.debug.beams.len()
+    let now = e.now
+    if d > 0 { e.debug.beams = e.debug.beams.filter { b => b.until > now }; if e.debug.beams.len() != d { e.stale = true } }
+    if e.fresh != e.debug.counted {
+        e.debug.counted = e.fresh
+        let took = ((e.now - e.debug.last) / 1000).to_u32()
+        e.debug.last = e.now
+        // After a rest there is no picture to compare with.
+        if took < 500_000 { e.debug.paces.push(took); if e.debug.paces.len() > PACES * 2 { e.debug.paces = e.debug.paces.slice(PACES, e.debug.paces.len()) } }
+    }
+    if e.debug.pointer && e.run is .None {
+        let (x, y) = (e.pointer_x - e.left_w, e.pointer_y - TOP_H)
+        if e.debug.seen_x != x || e.debug.seen_y != y {
+            e.debug.seen_x = x
+            e.debug.seen_y = y
+            let within = x > 0.0 && y > 0.0 && x < e.view_w && y < e.view_h && e.grab is .None && e.shown.places.len() == e.scenery.things.len()
+            e.debug.under = if within { stage.touch(e.scenery, e.forms, e.shown, e.lens().ray(x * e.scale, y * e.scale), []) } else { .None }
+        }
+    }
+}
+
+const PACES: u64 = 90
+const FREE: [f32; 4] = [0.35, 1.0, 0.55, 1.0]
+const BLOCKED: [f32; 4] = [1.0, 0.3, 0.25, 0.75]
+const PATHS: [f32; 4] = [0.35, 0.65, 1.0, 1.0]
+const AWAY: [f32; 4] = [1.0, 0.85, 0.3, 1.0]
+/// Shapes: what stands still, what moves, what fell asleep, what one walks through.
+const STANDS: [f32; 4] = [0.45, 0.85, 1.0, 0.55]
+const MOVES: [f32; 4] = [0.4, 1.0, 0.5, 1.0]
+const SLEEPS: [f32; 4] = [0.75, 0.78, 0.85, 0.7]
+const GHOSTS: [f32; 4] = [0.85, 0.55, 1.0, 0.8]
+
+/// The lines for finding faults, over everything.
+fn Editor.debug_lines(e: Editor) -> Vec<render.Line> {
+    let out: Vec<render.Line> = []
+    let w = e.scale
+    if e.run is .Some(r) {
+        for l in r.game.lines(play.Look { shapes: e.debug.shapes, rays: e.debug.rays, ways: e.debug.ways, speeds: e.debug.speeds, minds: e.debug.minds }) {
+            let color = match l.kind { .Way => PATHS, .Speed => AWAY, .Free => FREE, .Met => BLOCKED, .Shape => STANDS, .Moving => MOVES, .Asleep => SLEEPS, .Ghost => GHOSTS, .Bump => AWAY, .Drawn => [l.color.x, l.color.y, l.color.z, 1.0] }
+            let thin = l.kind is .Shape || l.kind is .Moving || l.kind is .Asleep || l.kind is .Ghost
+            out.push(render.Line { a: l.a, b: l.b, color, width: if thin { w } else { 2.0 * w }, on_top: true })
+        }
+    }
+    for l in e.mind.rays { out.push(render.Line { a: l.a, b: l.b, color: if l.kind is .Free { FREE } else { BLOCKED }, width: 1.5 * w, on_top: true }) }
+    for b in e.debug.beams {
+        let first = if b.hits.len() > 0 { b.hits[0].0 } else { b.to }
+        out.push(render.Line { a: b.from, b: first, color: FREE, width: 2.0 * w, on_top: true })
+        if b.hits.len() > 0 { out.push(render.Line { a: first, b: b.to, color: BLOCKED, width: 1.5 * w, on_top: true }) }
+        for (at, away) in b.hits {
+            out.push(render.Line { a: at, b: at.add(away.scale(0.4)), color: AWAY, width: 2.0 * w, on_top: true })
+            for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { out.push(render.Line { a: at.sub(axis.scale(0.06)), b: at.add(axis.scale(0.06)), color: AWAY, width: 2.0 * w, on_top: true }) }
+        }
+    }
+    out
+}
+
+/// What floats over the view for finding faults, while editing and while playing.
+fn debugging(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    drawn_words(e, k, mut v)
+    code_bar(e, k, mut v)
+    if e.debug.names { names(e, k, mut v) }
+    if e.debug.pointer && e.run is .None { if e.debug.under is .Some(t) { under(e, k, t, mut v) } }
+    if e.debug.speed != 1.0 && e.run is .Some(_) {
+        v.row("speed", ui.Box { w: .Fill, h: .Hug, justify: .End, pad: ui.Insets.all(14.0) }) { mut v =>
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x101112).with_alpha(0.72)), hover_bg: .Some(rgb(0x101112)), pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("s", ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+                v.on_click(.Debug { act: .Speed { to: 1.0 } })
+                mark(mut v, "i", if e.debug.speed < 1.0 { "tortoise" } else { "hare" }, 12.0, k.mine)
+                let t = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+                v.text("t", "Time at ${number(e.debug.speed.to_f64())}", t)
+            }
+            v.describe(0, "Press for normal time")
+        }
+    }
+    if e.debug.numbers { pace(e, k, mut v) }
+}
+
+fn pace(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let all = e.debug.paces
+    let from = if all.len() > PACES { all.len() - PACES } else { 0 }
+    let sum: u64 = 0
+    let worst: u32 = 0
+    for i in from..all.len() { sum += all[i].to_u64(); worst = std.num.max(worst, all[i]) }
+    let n = all.len() - from
+    v.col("pace", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 54.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 11.0, bg: .Some(rgb(0x101112).with_alpha(0.78)), pad: ui.Insets.xy(13.0, 10.0) })
+        v.col("p", ui.Box { w: .Fixed(PACES.to_f32() * 2.0 + 26.0), h: .Hug, gap: 6.0, style: st }) { mut v =>
+            v.row("a", ui.Box { h: .Hug, align: .End, gap: 6.0 }) { mut v =>
+                let big = words(mut v, 20.0, ui.FACE_SEMIBOLD, k.text)
+                let soft = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+                v.text("n", if n > 5 && sum > 0 { "${n * 1_000_000 / sum}" } else { "" }, big)
+                v.text("t", if n > 5 { "pictures a second" } else { "Pictures are drawn when something changes" }, soft)
+            }
+            // Every picture is a bar. The full height is 16.7 ms, and orange is slower than 120 a second.
+            v.row("bars", ui.Box { h: .Fixed(28.0), align: .End }) { mut v =>
+                for i in from..all.len() {
+                    let ms = all[i].to_f32() / 1000.0
+                    v.col_ix(i - from, ui.Box { w: .Fixed(2.0), h: .Fill, justify: .End }) { mut v =>
+                        let bar = v.style(ui.Style { bg: .Some(if ms > 16.7 { k.bad } else if ms > 8.4 { k.mine } else { k.green }) })
+                        v.rect("b", ui.Box { w: .Fixed(1.5), h: .Fixed(std.f32.clamp(ms / 16.7, 0.04, 1.0) * 28.0), style: bar })
+                    }
+                }
+            }
+            let rows: Vec<(str, str)> = [("Slowest of these", "${ms_of(worst)} ms"), ("Graphics card", "${ms_of(e.took)} ms"), ("Objects", "${e.scenery.things.len()}"), ("Picture", "${(e.view_w * e.scale).round().to_u64()} by ${(e.view_h * e.scale).round().to_u64()}")]
+            if e.mind.plays && e.run is .Some(_) { rows.push(("The game's code", "${ms_of(e.mind.took)} ms")) }
+            for (a, b) in rows {
+                v.row(a, ui.Box { h: .Fixed(16.0), align: .Center }) { mut v =>
+                    let l = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+                    let r = words(mut v, 11.5, ui.FACE_TABULAR_MONO, k.text)
+                    v.text("a", a, l)
+                    v.space()
+                    v.text("b", b, r)
+                }
+            }
+        }
+    }
+}
+
+fn ms_of(us: u32) -> str { let t = (us + 50) / 100; "${t / 10}.${t % 10}" }
+
+/// The nearest objects with a name on the screen, at most 60.
+fn names(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let lens = e.lens()
+    let places: Vec<math.Mat4> = []
+    if e.run is .Some(r) {
+        lens = r.game.view(if r.paused { 1.0 } else { r.left }, e.view_w * e.scale, e.view_h * e.scale)
+        places = r.game.places(if r.paused { 1.0 } else { r.left })
+    } else { places = e.shown.places.clone() }
+    if places.len() != e.scenery.things.len() { return }
+    let gone: Vec<bool> = if e.run is .Some(r) { r.game.gone() } else { [] }
+    let all: Vec<(f32, f32, f32, u64)> = []
+    for i in 0..places.len() {
+        if gone.len() > i && gone[i] { continue }
+        // Parts of something are named by what they belong to, unless that is selected.
+        if e.scenery.parent(i) is .Some(_) && !e.picked.contains(e.scenery.things[i].id) { continue }
+        if lens.place(stage.origin(places[i])) is .Some((x, y, far)) { if x > 0.0 && y > 0.0 && x < e.view_w * e.scale && y < e.view_h * e.scale { all.push((far, x / e.scale, y / e.scale, i)) } }
+    }
+    all.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    if all.len() > 60 { all.truncate(60) }
+    let font = size(11.0, ui.FACE_MEDIUM)
+    let taken: Vec<(f32, f32, f32)> = []
+    for (_, x, y, i) in all {
+        let name = e.scenery.things[i].name.clone()
+        let w = v.measure_text(name, font).ceil() + 14.0
+        let left = std.f32.clamp(x - w * 0.5, 2.0, std.f32.max(2.0, e.view_w - w - 2.0))
+        let top = std.f32.clamp(y - 26.0, 2.0, std.f32.max(2.0, e.view_h - 20.0))
+        // The farther of two that would lie over each other is left out.
+        if taken.any({ t => (t.1 - top).abs() < 19.0 && left < t.0 + t.2 && t.0 < left + w }) { continue }
+        taken.push((left, top, w))
+        v.col(e.scenery.things[i].id, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+            let on = e.picked.contains(e.scenery.things[i].id)
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { k.mine } else { rgb(0x101112).with_alpha(0.68) }), pad: ui.Insets.xy(7.0, 0.0) })
+            v.row("n", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: st }) { mut v => let t = words(mut v, 11.0, ui.FACE_MEDIUM, if on { k.on_mine } else { k.text }); v.text("t", name, t) }
+        }
+    }
+}
+
+fn under(e: Editor, k: Ink, t: stage.Touched, mut v: ui.View<Msg>) {
+    let .Some(i) = e.scenery.find(t.id) else { return }
+    let steep = (std.f32.acos(std.f32.clamp(t.normal.y, -1.0, 1.0)) * 57.29578).round().to_f64()
+    let (x, y) = (e.debug.seen_x, e.debug.seen_y)
+    v.col("under", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.clamp(x + 18.0, 0.0, e.view_w - 190.0), top: std.f32.clamp(y + 18.0, 0.0, e.view_h - 78.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 9.0, bg: .Some(rgb(0x101112).with_alpha(0.82)), pad: ui.Insets.xy(11.0, 8.0) })
+        v.col("u", ui.Box { w: .Hug, h: .Hug, gap: 2.0, style: st }) { mut v =>
+            let a = words(mut v, 12.5, ui.FACE_SEMIBOLD, k.text)
+            let b = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+            v.text("a", e.scenery.things[i].name, a)
+            v.text("b", "${metres(t.point.x)}, ${metres(t.point.y)}, ${metres(t.point.z)}", b)
+            v.text("c", "${metres(t.distance)} m away${if steep > 1.0 { ", ${number(steep)}° steep" } else { ", level" }}", b)
+        }
+    }
+}
+
+/// To the centimetre.
+fn metres(n: f32) -> str { number((n * 100.0).round().to_f64() / 100.0) }
+
+/// A small panel of switches, for finding faults and for the console.
+fn switches(e: Editor, mut v: ui.View<Msg>, x: f32, y: f32, up: bool, rows: Vec<(str, str, str, bool, Msg)>, time: bool) {
+    let k = e.ink()
+    let w: f32 = 352.0
+    let tall = rows.len().to_f32() * 44.0 + 16.0 + (if time { 78.0 } else { 0.0 })
+    let left = std.f32.clamp(x, 8.0, std.f32.max(8.0, e.win_w - w - 8.0))
+    let high = std.f32.clamp(if up { y - tall } else { y }, 8.0, std.f32.max(8.0, e.win_h - tall - 8.0))
+    let cover = v.style(ui.Style { overlay: true })
+    v.col("cover", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left, top: high, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Open { menu: .None })
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        let st = v.style(ui.Style { radius: 13.0, bg: .Some(k.top), pad: ui.Insets.all(8.0), shadow_blur: 36.0, shadow_dy: 12.0, shadow_alpha: 0.5 })
+        v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: st }) { mut v =>
+            v.on_click(.Nothing)
+            for (name, note, symbol, on, msg) in rows {
+                let line = v.style(ui.Style { radius: 8.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(k.top, k.text, 0.07)), pad: ui.Insets.xy(9.0, 0.0) })
+                v.row(name, ui.Box { h: .Fixed(44.0), align: .Center, gap: 11.0, style: line }) { mut v =>
+                    v.on_click(msg.clone())
+                    v.row("i", ui.Box { w: .Fixed(20.0), h: .Fill, align: .Center, justify: .Center }) { mut v => mark(mut v, "m", symbol, 13.0, if on { k.mine } else { k.soft }) }
+                    v.col("t", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+                        let b = words(mut v, 11.0, ui.FACE_REGULAR, k.faint)
+                        v.text_box("a", name, .Fill, .Fixed(16.0), a)
+                        v.text_box("b", note, .Fill, .Fixed(14.0), b)
+                    }
+                    switch(k, mut v, on, msg.clone())
+                }
+            }
+            if time {
+                v.col("time", ui.Box { h: .Fixed(78.0), justify: .Center, gap: 8.0, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+                    let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+                    v.text("a", "Speed of time in the game", a)
+                    let pod = v.style(ui.Style { radius: 8.0, bg: .Some(k.well), pad: ui.Insets.all(3.0) })
+                    v.row("s", ui.Box { h: .Fixed(32.0), align: .Center, gap: 2.0, style: pod }) { mut v =>
+                        for s in [0.1f32, 0.25, 0.5, 1.0, 2.0, 4.0] {
+                            let on = e.debug.speed == s
+                            let b = v.style(ui.Style { radius: 6.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(k.raised) })
+                            v.row(number(s.to_f64()), ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, style: b }) { mut v =>
+                                v.on_click(.Debug { act: .Speed { to: s } })
+                                let t = words(mut v, 12.0, ui.FACE_MEDIUM, if on { k.mine } else { k.soft })
+                                v.text("t", if s == 1.0 { "Normal" } else { number(s.to_f64()) }, t)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn debug_menu(e: Editor, mut v: ui.View<Msg>) {
+    let rows: Vec<(str, str, str, bool, Msg)> = []
+    for w in debug_words() { rows.push((plain(w.0), w.1.clone(), w.2.clone(), e.debug_on(w.0), Msg.Debug { act: .Turn { what: w.0.clone() } })) }
+    switches(e, mut v, e.menu_x - 300.0, TOP_H - 4.0, false, rows, true)
+}
+
+fn console_menu(e: Editor, mut v: ui.View<Msg>) {
+    let c = e.console
+    switches(e, mut v, e.menu_x - 300.0, e.win_h - e.dock_h - 2.0, true, [
+        ("Small things too", "Jumps, landings and bumps", "ellipsis.bubble", c.quiet, .Console { act: .Show { level: .Quiet } }),
+        ("Keep the lines", "When a new game starts", "tray.full", c.keep, .Console { act: .Keep }),
+        ("Pause on an error", "The game stands still where it happened", "pause.circle", c.halt, .Console { act: .Halt }),
+    ], false)
+}

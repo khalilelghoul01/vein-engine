@@ -1,0 +1,56 @@
+/// Grass looked at from above, as the ground under and behind real blades of grass: the colour of a meadow must not end where the last blade does.
+namespace asset
+
+/// Colours, and the relief to them. It repeats without a seam.
+pub fn turf() -> (Picture, Picture) {
+    let w: i32 = 512
+    let n = (w * w).to_u64()
+    let tone: Vec<f32> = Vec.filled<f32>(n, 0.42)
+    let warm: Vec<f32> = Vec.filled<f32>(n, 0.4)
+    let high: Vec<f32> = Vec.filled<f32>(n, 0.0)
+    let s: u32 = 0x1d872b41
+    let blades: u32 = 15000
+    for b in 0..blades {
+        // The later ones lie on top of the others and in the light.
+        let t = b.to_f32() / blades.to_f32()
+        let r: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0u64..6 {
+            s = s.wrapping_mul(1664525).wrapping_add(1013904223)
+            r[k] = (s >> 8).to_f32() / 16777216.0
+        }
+        let (x, y) = (r[0] * w.to_f32(), r[1] * w.to_f32())
+        let (dy, dx) = std.f32.sin_cos(r[2] * 6.2831853)
+        let long = 14.0 + 26.0 * r[3]
+        let bend = (r[4] - 0.5) * 0.05
+        let light = 0.46 + 0.5 * t + 0.22 * (r[5] - 0.5)
+        let old = if r[5] > 0.93 { 0.95 } else { 0.25 + 0.3 * r[4] }
+        for step in 0u32..(long * 1.4).to_u32() {
+            let a = step.to_f32() / 1.4
+            let k = a / long
+            // Across the blade three pixels, fewer at the tip.
+            for side in -1i32..=1 {
+                if side != 0 && k > 0.75 { continue }
+                let px = x + dx * a - dy * (bend * a * a + side.to_f32())
+                let py = y + dy * a + dx * (bend * a * a + side.to_f32())
+                let at = ((std.f32.floor(py).to_i32() & (w - 1)) * w + (std.f32.floor(px).to_i32() & (w - 1))).to_u64()
+                tone[at] = light * (0.72 + 0.4 * k) * (if side == 0 { 1.0 } else { 0.9 })
+                warm[at] = old
+                high[at] = t * 2.2 + 0.9 * k * (1.0 - k) + (if side == 0 { 0.35 } else { 0.0 })
+            }
+        }
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    let relief: Vec<u8> = Vec.with_capacity(n * 4)
+    for y in 0..w {
+        for x in 0..w {
+            let at = (y * w + x).to_u64()
+            let (l, k) = (std.f32.clamp(tone[at], 0.1, 1.2), warm[at])
+            rgba.append_copy([std.f32.clamp(l * (96.0 + 70.0 * k), 0.0, 255.0).to_u8(), std.f32.clamp(l * (142.0 + 12.0 * k), 0.0, 255.0).to_u8(), std.f32.clamp(l * (58.0 + 22.0 * k), 0.0, 255.0).to_u8(), 255])
+            let dx = (high[(y * w + ((x + w - 1) & (w - 1))).to_u64()] - high[(y * w + ((x + 1) & (w - 1))).to_u64()]) * 0.35
+            let dy = (high[(((y + 1) & (w - 1)) * w + x).to_u64()] - high[(((y + w - 1) & (w - 1)) * w + x).to_u64()]) * 0.35
+            let to = 127.0 / (dx * dx + dy * dy + 1.0).sqrt()
+            relief.append_copy([(128.0 + dx * to).to_u8(), (128.0 + dy * to).to_u8(), (128.0 + to).to_u8(), 255])
+        }
+    }
+    (Picture { w: w.to_u32(), h: w.to_u32(), rgba }, Picture { w: w.to_u32(), h: w.to_u32(), rgba: relief })
+}

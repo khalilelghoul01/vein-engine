@@ -1,0 +1,114 @@
+/// A mistake here would only show when somebody has lost their game, or when somebody else has read it.
+namespace keep
+
+priv fn hex(b: [u8]) -> str { let s = ""; for x in b { for n in [x >> 4, x & 15] { let k = n.to_u64(); s.push("0123456789abcdef"[k..k + 1]) } }; s }
+priv fn shelf(name: str) -> Shelf needs { std.sys.Host } {
+    let home = "/tmp/bk-${std.sys.Clock.now()}-${name}"
+    Shelf { folder: "${home}/saves/a-game", keys: "${home}/keys", game: "A game" }
+}
+priv fn clear(s: Shelf) needs { std.sys.Host } { let _ = try std.sys.Fs.remove_tree(s.folder[0..s.folder.len() - 13].clone()) }
+priv fn reason(r: Result<Taken, core.Refused>) -> str { match r { .Ok(_) => "opened", .Err(e) => e.text() } }
+
+test "the keys are those of the standards, worked out a second time by Blood's own functions" {
+    provide { Native } {
+        // RFC 5869 gives the way to the keys, FIPS 197 and SP 800-38A the cipher, RFC 2104 the stamp.
+        let master: Vec<u8> = Vec.filled(32, 7)
+        let salt: Vec<u8> = Vec.filled(32, 9)
+        let about = std.bytes.of_str("what it is")
+        let plain = std.bytes.of_str("Six coins, and the gate stands open. This is longer than one block.")
+        let sealed: Vec<u8> = Vec.filled(plain.len() + TAG, 0)
+        assert Native.seal(master, salt, about, plain, mut sealed) == 1
+        let keys = std.crypto.hkdf_sha256_expand(std.crypto.hkdf_sha256_extract(salt, master), about, 96)?
+        let stamped: Vec<u8> = []
+        for n in [about.len(), plain.len()] { for k in 0..8 { stamped.push(((n >> (k * 8)) & 255).to_u8()) } }
+        stamped.append_copy(about)
+        stamped.append_copy(sealed.slice(0, plain.len()))
+        assert hex(std.crypto.hmac_sha256(keys.slice(32, 64), stamped)) == hex(sealed.slice(plain.len(), sealed.len()))
+        assert hex(sealed.slice(0, plain.len())) != hex(plain)
+        // Worked out with Python's hashlib.
+        let key: Vec<u8> = Vec.filled(32, 0)
+        let word: Vec<u8> = Vec.filled(16, 3)
+        assert Native.password(std.bytes.of_str("three good words"), word, mut key) == 1
+        assert hex(key) == "9fa9f107bd0359132b3db1174bcae9f1dc66a1dbfb46b19adabef847731bf185"
+    }
+}
+
+test "a saved game opens again, for this game, this slot and this key only" {
+    provide { std.sys.Host, Native } {
+        let s = shelf("open")
+        let k = s.key()?
+        let card = Card { slot: "1", title: "Sky garden, 3 of 6 coins", at: 1_798_240_000, played: 74.5 }
+        let data = "{\"points\":3,\"words\":\"gr\u{fc}n\"}"
+        s.put(k, card, data)?
+        let t = s.take(k, "1")?
+        assert t.card == card && t.data == data && t.instead == ""
+        let file = std.sys.Fs.read("${s.folder}/1.save")?
+        assert file.len() == HEAD + BLOCK + TAG
+        // Nothing of it can be read, and the same game saved again is another file from its first key to its last.
+        for words in ["points", "coins", "Sky"] { assert !std.text.contains(std.text.from_utf8_lossy(file), words) }
+        s.put(k, card, data)?
+        let again = std.sys.Fs.read("${s.folder}/1.save")?
+        assert file.slice(28, 60) != again.slice(28, 60) && file.slice(60, 124) != again.slice(60, 124)
+        // Nobody else on this computer may read them.
+        for p in ["${s.folder}/1.save", "${s.keys}/a-game"] { assert std.sys.Fs.stat(p)?.mode & 511 == 384 }
+        assert std.sys.Fs.stat(s.keys)?.mode & 511 == 448
+
+        std.sys.Fs.write("${s.folder}/2.save", again)?
+        assert std.text.contains(reason(try s.take(k, "2")), "another game")
+        let other = Shelf { folder: s.folder.clone(), keys: s.keys.clone(), game: "B game" }
+        assert std.text.contains(reason(try other.take(k, "1")), "another game")
+        assert std.text.contains(reason(try s.take(Key { bytes: Vec.filled(32, 1) }, "1")), "another computer")
+        for bad in ["", "../1", "A", "a/b", "1.save"] { assert std.text.contains(reason(try s.take(k, bad)), "not a name") }
+        clear(s)
+    }
+}
+
+test "one changed bit or a cut end is refused, and the one before is there" {
+    provide { std.sys.Host, Native } {
+        let s = shelf("bits")
+        let k = s.key()?
+        s.put(k, Card { slot: "auto", title: "first" }, "one")?
+        let first = std.sys.Fs.read("${s.folder}/auto.save")?
+        for i in 0..first.len() {
+            if i > 200 && i + 60 < first.len() && i % 37 != 0 { continue }
+            let bad = first.clone()
+            bad[i] = bad[i] ^ (1u8 << (i % 8).to_u8())
+            assert s.open(k, "auto", bad) is .Err
+        }
+        for n in [0u64, 1, HEAD, HEAD + TAG, first.len() - 1, first.len() - BLOCK] { assert s.open(k, "auto", first.slice(0, n)) is .Err }
+
+        s.put(k, Card { slot: "auto", title: "second" }, "two")?
+        assert s.take(k, "auto")?.data == "two"
+        let hurt = std.sys.Fs.read("${s.folder}/auto.save")?
+        hurt[100] = hurt[100] ^ 1
+        std.sys.Fs.write("${s.folder}/auto.save", hurt)?
+        let t = s.take(k, "auto")?
+        assert t.data == "one" && std.text.contains(t.instead, "one before")
+        // A damaged one never pushes the good one out.
+        s.put(k, Card { slot: "auto", title: "third" }, "three")?
+        assert s.take(k, "auto")?.data == "three"
+        std.sys.Fs.remove("${s.folder}/auto.save")?
+        assert s.take(k, "auto")?.data == "one"
+        s.remove("auto")?
+        assert std.text.contains(reason(try s.take(k, "auto")), "no saved game")
+        clear(s)
+    }
+}
+
+test "a password opens it on any computer, and nothing else does" {
+    provide { std.sys.Host, Native } {
+        let s = shelf("word")
+        let k = s.key_of("three good words", "1")?
+        s.put(k, Card { slot: "1", at: 5 }, "secret")?
+        // As on another computer: no key there, only the file.
+        let there = shelf("there")
+        std.sys.Fs.make_dir_all(there.folder)?
+        std.sys.Fs.write("${there.folder}/1.save", std.sys.Fs.read("${s.folder}/1.save")?)?
+        assert there.take(there.key_of("three good words", "1")?, "1")?.data == "secret"
+        assert std.text.contains(reason(try there.take(there.key_of("three good word", "1")?, "1")), "password is wrong")
+        assert std.text.contains(reason(try there.take(there.key()?, "1")), "needs its password")
+        assert there.list(there.key()?).len() == 1 && there.list(there.key()?)[0].title == ""
+        clear(s)
+        clear(there)
+    }
+}

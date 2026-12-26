@@ -1,0 +1,204 @@
+namespace physics
+
+@derive(Copy)
+priv struct Tri {
+    a: math.Vec3
+    b: math.Vec3
+    c: math.Vec3
+    n: math.Vec3
+    /// Which closed part of the surface it belongs to, a table top or a vase, with `n` pointing out of it. 0 for open sheets.
+    shell: u32 = 0
+}
+
+/// The triangles of a `Shape.Surface` around its own middle. The ids in the tree count `tris`.
+priv struct Net {
+    tris: Vec<Tri> = []
+    tree: Tree = Tree {}
+    /// Where it bends or ends, for `World.outline`. Empty when it has more than `FEW` triangles.
+    edges: Vec<(math.Vec3, math.Vec3)> = []
+}
+
+priv const FEW: u64 = 64
+
+/// The edges of a small surface, each once, without those inside a flat part.
+priv fn edges_of(tris: Vec<Tri>) -> Vec<(math.Vec3, math.Vec3)> {
+    let out: Vec<(math.Vec3, math.Vec3)> = []
+    if tris.len() > FEW { return out }
+    for i in 0..tris.len() {
+        let t = tris[i]
+        for (p, q) in [(t.a, t.b), (t.b, t.c), (t.c, t.a)] {
+            let drawn = false
+            for j in 0..tris.len() {
+                let o = tris[j]
+                if j == i || !(p == o.a || p == o.b || p == o.c) || !(q == o.a || q == o.b || q == o.c) { continue }
+                if j < i || dot(o.n, t.n).abs() > 0.9999 { drawn = true }
+            }
+            if !drawn { out.push((p, q)) }
+        }
+    }
+    out
+}
+
+priv fn point_at(points: Vec<f32>, i: u32) -> math.Vec3 {
+    let k = i.to_u64() * 3
+    math.Vec3 { x: points[k], y: points[k + 1], z: points[k + 2] }
+}
+
+priv fn net_of(points: Vec<f32>, corners: Vec<u32>) -> Net {
+    let net = Net {}
+    let many = points.len() / 3
+    let shells = shells_of(points, corners)
+    for i in 0..corners.len() / 3 {
+        if corners[i * 3] >= many || corners[i * 3 + 1] >= many || corners[i * 3 + 2] >= many { continue }
+        let a = point_at(points, corners[i * 3]); let b = point_at(points, corners[i * 3 + 1]); let c = point_at(points, corners[i * 3 + 2])
+        let n = minus(b, a).cross(minus(c, a))
+        let l = size(n)
+        let long = high(high(minus(b, a).length_sq(), minus(c, b).length_sq()), minus(a, c).length_sq())
+        // Lines and points have no side to be on.
+        if !(l > 1.0e-5 * long && l > 1.0e-12) || !std.f32.is_finite(l) { continue }
+        net.tree.leaves.push(Leaf { span: Span { lo: lows(lows(a, b), c), hi: highs(highs(a, b), c) }, id: net.tris.len().to_u32() })
+        let (shell, inward) = shells[i]
+        net.tris.push(if inward { Tri { a, b: c, c: b, n: n.scale(-1.0 / l), shell } } else { Tri { a, b, c, n: n.scale(1.0 / l), shell } })
+    }
+    tree_build(mut net.tree, 4)
+    net.edges = edges_of(net.tris)
+    net
+}
+
+@derive(Copy)
+priv struct Seam { key: u64, back: bool, tri: u32 }
+
+/// For each triangle the number of the closed part it belongs to, 0 for none, and whether its corners go round the wrong way.
+/// Knowing that a thing is closed keeps what gets into it from being pushed about between its two sides.
+priv fn shells_of(points: Vec<f32>, corners: Vec<u32>) -> Vec<(u32, bool)> {
+    let many = points.len() / 3
+    let tris = corners.len() / 3
+    let out: Vec<(u32, bool)> = Vec.filled(tris, (0u32, false))
+    // Points at the same place count as one: files cut surfaces apart where colours or normals change.
+    let order: Vec<u32> = []
+    for i in 0..many { order.push(i.to_u32()) }
+    order.sort_by { x, y =>
+        let p = point_at(points, x); let q = point_at(points, y)
+        if p.x != q.x { if p.x < q.x { Ordering.Less } else { Ordering.Greater } }
+        else if p.y != q.y { if p.y < q.y { Ordering.Less } else { Ordering.Greater } }
+        else if p.z != q.z { if p.z < q.z { Ordering.Less } else { Ordering.Greater } }
+        else { x.cmp(y) }
+    }
+    let same: Vec<u32> = Vec.filled(many, 0)
+    for i in 0..many {
+        let k = order[i]
+        same[k.to_u64()] = if i > 0 && point_at(points, k) == point_at(points, order[i - 1]) { same[order[i - 1].to_u64()] } else { k }
+    }
+    let head: Vec<u32> = []
+    let edges: Vec<Seam> = []
+    for t in 0..tris {
+        head.push(t.to_u32())
+        for k in 0..3u64 {
+            let i = corners[t * 3 + k].to_u64(); let j = corners[t * 3 + (k + 1) % 3].to_u64()
+            if i >= many || j >= many { return out }
+            let a = same[i].to_u64(); let b = same[j].to_u64()
+            if a != b { edges.push(Seam { key: if a < b { (a << 32) | b } else { (b << 32) | a }, back: a > b, tri: t.to_u32() }) }
+        }
+    }
+    edges.sort_by { x, y => x.key.cmp(y.key) }
+    let open: Vec<bool> = Vec.filled(tris, false)
+    let i: u64 = 0
+    while i < edges.len() {
+        let j = i
+        let sum: i64 = 0
+        while j < edges.len() && edges[j].key == edges[i].key {
+            sum += if edges[j].back { -1 } else { 1 }
+            let a = root(mut head, edges[i].tri); let b = root(mut head, edges[j].tri)
+            if a < b { head[b.to_u64()] = a } else { head[a.to_u64()] = b }
+            j += 1
+        }
+        if sum != 0 { for k in i..j { open[edges[k].tri.to_u64()] = true } }
+        i = j
+    }
+    // How much room each part has in it, and whether it has a hole. Both are gathered at its first triangle.
+    let room: Vec<f64> = Vec.filled(tris, 0.0)
+    let skin: Vec<f64> = Vec.filled(tris, 0.0)
+    for t in 0..tris {
+        let r = root(mut head, t.to_u32()).to_u64()
+        let o = point_at(points, corners[r * 3])
+        let a = minus(point_at(points, corners[t * 3]), o); let b = minus(point_at(points, corners[t * 3 + 1]), o); let c = minus(point_at(points, corners[t * 3 + 2]), o)
+        room[r] += dot(a, b.cross(c)).to_f64() / 6.0
+        skin[r] += size(minus(b, a).cross(minus(c, a))).to_f64() * 0.5
+        if open[t] { open[r] = true }
+    }
+    for t in 0..tris {
+        let r = root(mut head, t.to_u32()).to_u64()
+        // Two sheets back to back are closed as well, but there is no inside.
+        if open[r] || room[r].abs() < skin[r] * 0.0005 { continue }
+        out[t] = (r.to_u32() + 1, room[r] < 0.0)
+    }
+    out
+}
+
+/// The box around `s`, seen from a thing that is at `at` and turned by `ax`.
+priv fn span_into(at: math.Vec3, ax: Axes, s: Span) -> Span {
+    let m = into(ax, minus(middle(s.lo, s.hi), at))
+    let h = minus(s.hi, s.lo).scale(0.5)
+    let r = math.Vec3 { x: dot(ax.x.abs(), h), y: dot(ax.y.abs(), h), z: dot(ax.z.abs(), h) }
+    Span { lo: minus(m, r), hi: plus(m, r) }
+}
+
+priv fn span_out(at: math.Vec3, ax: Axes, s: Span) -> Span {
+    let m = plus(at, out_of(ax, middle(s.lo, s.hi)))
+    let h = minus(s.hi, s.lo).scale(0.5)
+    let r = plus(plus(ax.x.abs().scale(h.x), ax.y.abs().scale(h.y)), ax.z.abs().scale(h.z))
+    Span { lo: minus(m, r), hi: plus(m, r) }
+}
+
+@inline
+priv fn tri_out(at: math.Vec3, ax: Axes, t: Tri) -> Solid {
+    triangle_of(plus(at, out_of(ax, t.a)), plus(at, out_of(ax, t.b)), plus(at, out_of(ax, t.c)), out_of(ax, t.n))
+}
+
+/// Whether a point lies inside a closed surface, or inside one closed part of it when `shell` is not 0: a line from it crosses the skin
+/// an odd number of times. The line is a little askew so that it does not run along edges.
+priv fn net_holds(net: Net, p: math.Vec3, shell: u32) -> bool {
+    if net.tree.nodes.len() == 0 { return false }
+    let s = net.tree.nodes[0].span
+    if !meets(s, Span { lo: p, hi: p }) { return false }
+    let way = math.Vec3 { x: 0.0137, y: 1.0, z: 0.0071 }.scale((s.hi.y - p.y) * 1.01 + 0.01)
+    let found: Vec<u32> = []
+    tree_line(net.tree, line_of(p, way, 0.0), 1.0, mut found)
+    let odd = false
+    for i in found {
+        let t = net.tris[i.to_u64()]
+        if (shell == 0 || t.shell == shell) && ray_tri(t, p, way) is .Some(_) { odd = !odd }
+    }
+    odd
+}
+
+/// What was found out about one closed part, so that it is asked only once.
+@derive(Copy)
+priv struct Inside { shell: u32, yes: bool }
+
+/// Whether a triangle has nothing to do with something whose middle is at `p`: it is the far side of a table top, whose near side
+/// already holds it off. From inside, as in a room, all sides count.
+priv fn averted(net: Net, t: Tri, p: math.Vec3, mut known: Vec<Inside>) -> bool {
+    if t.shell == 0 || dot(t.n, minus(p, t.a)) >= 0.0 { return false }
+    for k in known { if k.shell == t.shell { return !k.yes } }
+    let yes = net_holds(net, p, t.shell)
+    known.push(Inside { shell: t.shell, yes })
+    !yes
+}
+
+/// Where along `way`, 0 to 1, a line goes through a triangle.
+priv fn ray_tri(t: Tri, from: math.Vec3, way: math.Vec3) -> Option<f32> {
+    let e = minus(t.b, t.a); let f = minus(t.c, t.a)
+    let h = way.cross(f)
+    let k = dot(e, h)
+    if k.abs() < 1.0e-12 { return .None }
+    let s = minus(from, t.a)
+    let u = dot(s, h) / k
+    if u < -1.0e-5 || u > 1.00001 { return .None }
+    let q = s.cross(e)
+    let v = dot(way, q) / k
+    if v < -1.0e-5 || u + v > 1.00001 { return .None }
+    let x = dot(f, q) / k
+    if x < 0.0 || x > 1.0 { return .None }
+    .Some(x)
+}

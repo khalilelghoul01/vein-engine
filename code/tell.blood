@@ -1,0 +1,221 @@
+/// What goes back and forth between a game and the program of its code. The other side of each message is in `game/run.blood`.
+namespace code
+
+priv const NONE: u32 = 0xffff_ffff
+
+/// A world with nothing in it, to hear which components a program has.
+fn empty_hello() -> Vec<u8> {
+    let to: Vec<u8> = []
+    game.open(mut to, game.HELLO)
+    game.put_yes(mut to, false)
+    for _ in 0..7 { game.put_word(mut to, 0) }
+    for _ in 0..4 { game.put_word(mut to, 0) }
+    game.put_word(mut to, NONE)
+    for _ in 0..3 { game.put_word(mut to, 0) }
+    game.close(mut to)
+    to
+}
+
+/// Everything there is.
+fn Runner.hello(mut r: Runner, g: play.Game, t: play.Told, mut to: Vec<u8>) {
+    let s = g.scene()
+    let used = r.seat[0].known.used.clone()
+    game.open(mut to, game.HELLO)
+    game.put_yes(mut to, !r.begun)
+    game.put_word(mut to, r.chance)
+    game.put_number(mut to, play.RATE.to_f32())
+    game.put_word(mut to, s.things.len().to_u32())
+    for i in 0..s.things.len() { r.thing_line(g, i.to_u32(), used, mut to) }
+    game.put_word(mut to, r.own.len().to_u32())
+    for o in r.own {
+        game.put_text(mut to, o.name)
+        game.put_word(mut to, o.fields.len().to_u32())
+        for f in o.fields { game.put_text(mut to, f) }
+        let all = o.rows.entries()
+        all.sort_by { (a: (u32, Vec<u8>), b: (u32, Vec<u8>)) -> Ordering => a.0.cmp(b.0) }
+        game.put_word(mut to, all.len().to_u32())
+        for (of, bytes) in all { game.put_word(mut to, of); game.put_some(mut to, bytes) }
+    }
+    let pairs: Vec<(u32, u32)> = []
+    for c in t.touches { if !c.begins && !c.ends { pairs.push((c.a, c.b)) } }
+    game.put_word(mut to, pairs.len().to_u32())
+    for (a, b) in pairs { game.put_word(mut to, a); game.put_word(mut to, b) }
+    memory_line(g, mut to)
+    r.shelf_line(mut to)
+    r.status(g, t.input, mut to)
+    game.close(mut to)
+}
+
+fn Runner.thing_line(r: Runner, g: play.Game, of: u32, used: Vec<str>, mut to: Vec<u8>) {
+    let s = g.scene()
+    let i = of.to_u64()
+    let gone = !g.there(of)
+    game.put_text(mut to, s.things[i].name)
+    game.put_word(mut to, if s.parent(i) is .Some(p) { p.to_u32() } else { NONE })
+    game.put_yes(mut to, gone)
+    put_place(mut to, g.place(of))
+    put_vec(mut to, r.homes[i])
+    if gone { game.put_word(mut to, 0); return }
+    let parts: Vec<(str, str)> = []
+    if used.len() > 0 { for (name, json) in s.things[i].parts.list() { if used.contains(name) { parts.push((name.clone(), json.clone())) } } }
+    for (name, json) in r.written_for(g, of) { if !r.is_dropped(name, of) { parts.push((name.clone(), json.clone())) } }
+    game.put_word(mut to, parts.len().to_u32())
+    for (name, json) in parts { game.put_text(mut to, name); game.put_text(mut to, json) }
+}
+
+fn put_place(mut to: Vec<u8>, m: math.Mat4) {
+    for v in [m.w_axis, m.x_axis, m.y_axis, m.z_axis] { game.put_number(mut to, v.x); game.put_number(mut to, v.y); game.put_number(mut to, v.z) }
+}
+
+fn Runner.status(r: Runner, g: play.Game, i: play.Input, mut to: Vec<u8>) {
+    game.put_word(mut to, g.steps.to_u32())
+    game.put_number(mut to, g.points)
+    game.put_number(mut to, g.health)
+    game.put_number(mut to, g.lives)
+    game.put_word(mut to, r.player)
+    game.put_number(mut to, i.right)
+    game.put_number(mut to, i.forward)
+    let bits: u32 = if i.jump { 1 } else { 0 }
+    if i.run { bits += 2 }
+    if i.use { bits += 4 }
+    if i.shoot { bits += 8 }
+    game.put_word(mut to, bits)
+}
+
+/// What is new. After a `HELLO` places and copies are known already, but not what happened.
+fn Runner.step_line(mut r: Runner, t: play.Told, came: Vec<(u32, u32)>, whole: bool, g: play.Game, mut to: Vec<u8>) {
+    game.open(mut to, game.STEP)
+    if whole { for _ in 0..3 { game.put_word(mut to, 0) } } else {
+        game.put_word(mut to, t.moved.len().to_u32())
+        for (of, m) in t.moved { game.put_word(mut to, of); put_place(mut to, m) }
+        let used = r.seat[0].known.used.clone()
+        game.put_word(mut to, came.len().to_u32())
+        for (of, number) in came { game.put_word(mut to, of); game.put_word(mut to, number); r.thing_line(g, of, used, mut to) }
+        game.put_word(mut to, t.went.len().to_u32())
+        for of in t.went { game.put_word(mut to, of) }
+    }
+    let n: u32 = 0
+    for c in t.touches { if c.begins || c.ends { n += 1 } }
+    game.put_word(mut to, n)
+    for c in t.touches {
+        if !c.begins && !c.ends { continue }
+        game.put_word(mut to, c.a); game.put_word(mut to, c.b)
+        game.put_yes(mut to, c.begins); game.put_yes(mut to, c.ends)
+        put_vec(mut to, c.at); put_vec(mut to, c.way)
+        game.put_number(mut to, c.hard)
+    }
+    game.put_word(mut to, t.signals.len().to_u32())
+    for s in t.signals { game.put_text(mut to, s) }
+    game.put_word(mut to, t.news.len().to_u32())
+    for x in t.news { game.put_text(mut to, x.what); game.put_word(mut to, x.of) }
+    game.put_yes(mut to, r.cards_new)
+    if r.cards_new { r.shelf_line(mut to) }
+    r.status(g, t.input, mut to)
+    game.close(mut to)
+}
+fn put_vec(mut to: Vec<u8>, v: math.Vec3) { game.put_number(mut to, v.x); game.put_number(mut to, v.y); game.put_number(mut to, v.z) }
+
+/// The numbers stand for other things. What the code knows about each goes along by its id, unless another scene or a new game began.
+fn Runner.number_again(mut r: Runner, g: play.Game, step: u64) {
+    let s = g.scene()
+    r.take_back()
+    let old = std.mem.take(mut r.ids)
+    let ids: Vec<str> = []
+    r.player = NONE
+    for i in 0..s.things.len() { ids.push(s.things[i].id.clone()); if s.things[i].parts.player is .Some(_) && r.player == NONE { r.player = i.to_u32() } }
+    r.ids = ids
+    let homes = std.mem.take(mut r.homes)
+    for i in 0..s.things.len() { r.homes.push(stage.origin(g.place(i.to_u32()))) }
+    if step <= 1 || r.doc != s.doc {
+        r.doc = s.doc.clone()
+        r.own = []
+        r.made = std.Map.new()
+        r.begun = false
+        r.chance = 1
+        r.note_columns()
+        return
+    }
+    let now: std.Map<str, u32> = std.Map.new()
+    for i in 0..r.ids.len() { now.insert(r.ids[i].clone(), i.to_u32()) }
+    for i in 0..homes.len() { let n = new_number(i.to_u32(), old, now); if n != NONE { r.homes[n.to_u64()] = homes[i] } }
+    for o in 0..r.own.len() {
+        let rows: std.Map<u32, Vec<u8>> = std.Map.new()
+        for (of, bytes) in r.own[o].rows.entries() {
+            let n = new_number(of, old, now)
+            if n == NONE { continue }
+            let mine = bytes.clone()
+            game.renumber(mut mine, |k: u32| -> u32 { new_number(k, old, now) })
+            rows.insert(n, mine)
+        }
+        r.own[o].rows = rows
+        let gone: Vec<u32> = []
+        for of in r.own[o].dropped { let n = new_number(of, old, now); if n != NONE { gone.push(n) } }
+        r.own[o].dropped = gone
+    }
+}
+
+fn new_number(of: u32, old: Vec<str>, now: std.Map<str, u32>) -> u32 { if of.to_u64() < old.len() { now.get(old[of.to_u64()]) ?? NONE } else { NONE } }
+
+/// Notes the copies that came. Each of their things, with the number the code gave it, or `NONE`.
+fn Runner.welcome(mut r: Runner, t: play.Told, g: play.Game) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    let s = g.scene()
+    for c in t.came {
+        let i = c.of.to_u64()
+        let number = NONE
+        let prefab = c.prefab.clone()
+        if c.ticket > 0 && r.seat.len() > 0 && c.ticket.to_u64() <= r.seat[0].tickets.len() {
+            let k = c.ticket.to_u64() - 1
+            number = r.seat[0].tickets[k]
+        }
+        r.made.insert(s.things[i].id.clone(), prefab)
+        for n in i..s.end(i) {
+            while r.ids.len() <= n { r.ids.push(""); r.homes.push(math.Vec3.ZERO) }
+            r.ids[n] = s.things[n].id.clone()
+            r.homes[n] = stage.origin(g.place(n.to_u32()))
+            out.push((n.to_u32(), if n == i { number } else { NONE }))
+            for o in 0..r.own.len() { r.own[o].dropped.retain { d => d != n.to_u32() } }
+        }
+    }
+    out
+}
+/// What the project says about the game's own components of one thing.
+fn Runner.written_for(r: Runner, g: play.Game, of: u32) -> Vec<(str, str)> {
+    let s = g.scene()
+    let id = s.things[of.to_u64()].id.clone()
+    if s.tile_from(id) is .Some((prefab, inner)) {
+        if inner.len() == 0 { for (p, first) in r.firsts { if p == prefab { inner = first.clone() } } }
+        return r.written.get(doc.entity_key(prefab, inner)) ?? []
+    }
+    if r.made.len() > 0 {
+        let (mark, inner) = match doc.split_id(id) { .Some(p) => (p.0, p.1), .None => (id.clone(), "") }
+        if r.made.lookup(mark) is .Some(prefab) {
+            if inner.len() == 0 { for (p, first) in r.firsts { if p == prefab { inner = first.clone() } } }
+            return r.written.get(doc.entity_key(prefab, inner)) ?? []
+        }
+    }
+    r.written.get(doc.entity_key(s.doc, id)) ?? []
+}
+
+fn Runner.row(r: Runner, name: str, of: u32) -> Option<Vec<u8>> {
+    for o in r.own { if o.name == name { return if o.rows.lookup(of) is .Some(b) { .Some(b.clone()) } else { .None } } }
+    .None
+}
+fn Runner.is_dropped(r: Runner, name: str, of: u32) -> bool { r.own.any({ o => o.name == name && o.dropped.contains(of) }) }
+
+/// Room for the values of each component the program has. Values of an older program are put into the new form.
+fn Runner.note_columns(mut r: Runner) {
+    if r.seat.len() == 0 { return }
+    for (name, fields, fresh) in r.seat[0].columns.clone() {
+        match r.own.find_index({ o => o.name == name }) {
+            .None => r.own.push(Own { name: name.clone(), fields: fields.clone(), rows: std.Map.new() })
+            .Some(k) => {
+                if r.own[k].fields == fields { continue }
+                let rows: std.Map<u32, Vec<u8>> = std.Map.new()
+                for (of, bytes) in r.own[k].rows.entries() { rows.insert(of, game.adapt(r.own[k].fields, bytes, fields, fresh)) }
+                r.own[k].fields = fields.clone()
+                r.own[k].rows = rows
+            }
+        }
+    }
+}

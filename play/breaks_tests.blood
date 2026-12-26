@@ -1,0 +1,81 @@
+/// What breaks has to break the same way on every machine, and nobody sees by looking that a wall stands on nothing.
+namespace play
+
+priv fn wall(more: str) -> str { "{\"Transform\":{\"position\":[0,1,-6],\"scale\":[4,2,0.2]},\"Mesh\":{\"model\":\"cube\"},\"Breakable\":{${more}}}" }
+priv fn shot(x: f32, y: f32, z: f32, speed: f32) -> str { "{\"Transform\":{\"position\":[${x},${y},${z}],\"scale\":[0.3,0.3,0.3]},\"Mesh\":{\"model\":\"sphere\"},\"Body\":{\"mass\":20,\"velocity\":[0,0,${-speed}]}}" }
+priv fn fates(g: Game, w: u64) -> (u64, u64) {
+    let (stand, fly) = (0u64, 0u64)
+    for c in g.wrecks[w].chips { if c.fate == .Stands { stand += 1 } else if c.fate == .Flies { fly += 1 } }
+    (stand, fly)
+}
+
+test "a wall breaks where it is hit, what still has a hold stands, and the pieces are cleared away" {
+    provide { std.sys.Host } {
+        let ends: Vec<math.Vec3> = []
+        for _ in 0..2 {
+            let g = start([("floor", FLOOR), ("me", ME), ("wall", wall("\"pieces\":60,\"lasts\":4,\"sends\":\"down\"")), ("ball", shot(1.2, 1.5, -2.0, 25.0)), ("slow", shot(-1.2, 0.5, -4.0, 1.0))])
+            assert g.frags.len() == 1 && g.wrecks.len() == 0
+            go(mut g, 0.6, Input {})
+            assert g.wrecks.len() == 1 && count(g, "broke") == 1 && count(g, "signal") == 1
+            let (stand, fly) = fates(g, 0)
+            assert stand > 25 && fly > 3
+            // It is gone for the game, and still in the picture.
+            assert g.gone[of(g, "wall").to_u64()] && !g.gone()[of(g, "wall").to_u64()]
+            // The far end stands whole, and nothing hangs in the air over the hole.
+            for c in g.wrecks[0].chips { if c.fate == .Stands { assert c.now.place.x < 0.9 || c.now.place.y < 0.6 } else if c.cut == g.frags[0].cut { let one: view physics.Shard = g.cuts[c.cut.to_u64()].all[c.n.to_u64()]; assert one.hull.middle.x > -0.7 } }
+            // The ball went through.
+            assert where_is(g, "ball").z < -6.2
+            let shown = stage.build_at(g.copy, models_of(g.copy), g.view(1.0, 640.0, 360.0), g.places(0.5), g.gone(), stage.Marks {}).frame
+            g.drape(models_of(g.copy), 0.5, mut shown)
+            let seen: u64 = 0
+            for i in shown.items { if i.bent > 0 { seen += 1; let b: view render.Bent = shown.bent[i.bent.to_u64() - 1]; assert b.parts.len() == 2 && b.inside is .Some && b.vertices.len() > 1000 && i.tag == of(g, "wall") + 1 } }
+            assert seen == 1
+            for c in g.wrecks[0].chips { ends.push(c.now.place) }
+            go(mut g, 7.0, Input {})
+            // What still stands stays, except a stump that a falling lump hits, and the rest is cleared away.
+            let (still, left) = fates(g, 0)
+            assert left == 0 && still <= stand && still + 4 > stand
+        }
+        for i in 0..ends.len() / 2 { assert ends[i] == ends[i + ends.len() / 2] }
+    }
+}
+
+test "a crate that falls breaks, a pane splinters, health breaks as well, and a prefab gets its place back" {
+    let crate: Vec<(str, str)> = [("crate", box_at(0.0, 0.0, 0.0, ",\"Body\":{},\"Breakable\":{\"like\":\"wood\",\"lasts\":2}"))]
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME)
+            ("pane", r#"{"Transform":{"position":[3,1,-6],"scale":[1.2,1.8,0.012]},"Mesh":{},"Breakable":{"like":"glass","strength":2}}"#), ("ball", shot(3.2, 1.3, -4.0, 8.0))
+            ("low", box_at(-3.0, 0.5, -6.0, ",\"Body\":{},\"Breakable\":{\"like\":\"wood\"}")), ("vase", box_at(-6.0, 0.5, -6.0, ",\"Health\":{\"points\":1,\"worth\":3},\"Breakable\":{}"))], [("prefabs/crate", crate)])
+        let made = made_now(mut g, "prefabs/crate", math.Vec3.new(0.0, 5.0, -9.0), math.Quat.from_rotation_y(0.5))
+        // Alike things are cut once.
+        assert g.frags.len() == 4 && g.cuts.len() == 4
+        go(mut g, 1.5, Input {})
+        assert g.gone[made] && g.gone[of(g, "pane").to_u64()] && !g.gone[of(g, "low").to_u64()]
+        assert g.wrecks.len() == 2
+        for w in g.wrecks { assert w.standing == 0 && w.chips.len() > 12 }
+        let s = g.copy.clone()
+        assert g.hurt(s, of(g, "vase").to_u64(), 5.0, math.Vec3.X, 0.0, .None)
+        assert g.points == 3.0 && g.gone[of(g, "vase").to_u64()] && g.wrecks.len() == 3
+        go(mut g, 5.0, Input {})
+        assert !g.in_pieces(made, made + 1)
+        assert made_now(mut g, "prefabs/crate", math.Vec3.new(0.0, 5.0, -9.0), math.Quat.IDENTITY) == made
+        go(mut g, 1.5, Input {})
+        assert g.gone[made] && g.in_pieces(made, made + 1)
+    }
+}
+
+test "a blast throws, hurts, breaks what is near, and sets off the next one, but not through a wall" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,-1]},"Player":{},"Health":{"points":100}}"#)
+            ("bomb", box_at(0.0, 0.5, -5.0, ",\"Blast\":{\"signal\":\"bang\",\"reach\":8,\"force\":14,\"harm\":60}")), ("next", box_at(4.0, 0.5, -6.0, ",\"Blast\":{\"signal\":\"other\"}"))
+            ("house", "{\"Transform\":{\"position\":[-3,1,-7],\"scale\":[2,2,0.2]},\"Mesh\":{},\"Breakable\":{}}"), ("crate", box_at(2.0, 0.5, -3.0, ",\"Body\":{}"))
+            ("shield", "{\"Transform\":{\"position\":[0,1.5,-10],\"scale\":[4,3,0.3]},\"Mesh\":{}}"), ("safe", box_at(0.0, 0.5, -11.0, ",\"Health\":{\"points\":5}"))])
+        go(mut g, 0.5, Input {})
+        assert count(g, "exploded") == 0
+        g.send("bang")
+        go(mut g, 0.6, Input {})
+        assert count(g, "exploded") == 2 && g.gone[of(g, "bomb").to_u64()] && g.gone[of(g, "next").to_u64()] && g.gone[of(g, "house").to_u64()]
+        assert g.health < 90.0 && g.health > 20.0 && g.life[of(g, "safe").to_u64()] == 5.0
+        assert where_is(g, "crate").distance(math.Vec3.new(2.0, 0.5, -3.0)) > 1.0 && g.player().0.z > -0.8
+    }
+}

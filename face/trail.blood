@@ -1,0 +1,219 @@
+/// Where the player has been, for maps that stay dark until then.
+namespace face
+
+/// Metres of one square of the ground. 8 by 8 of them are one number, a block.
+const STEP: f32 = 2.0
+const BLOCK: i32 = 8
+/// Seconds until a new place is wholly to be seen, and how often meanwhile it is drawn anew.
+const DAWN: f32 = 0.5
+const DAWNS: f32 = 1.0 / 30.0
+
+/// One scene's.
+struct Trail {
+    scene: str
+    blocks: Map<(i32, i32), u64> = Map.new()
+    /// Changes with everything that a map shows of it.
+    version: u32 = 0
+    /// The latest squares, and how long they are known.
+    young: Vec<(i32, i32, f32)> = []
+    wait: f32 = 0.0
+    /// Where the player was the last time.
+    at: Option<(i32, i32)> = .None
+}
+
+fn square(metres: f32) -> i32 { (metres / STEP).floor().to_i32() }
+
+/// Its block, and which one it is in there.
+priv fn in_block(x: i32, z: i32) -> ((i32, i32), u32) { ((x >> 3, z >> 3), ((z & 7) * BLOCK + (x & 7)).to_u32()) }
+
+fn Trail.known(t: Trail, x: f32, z: f32) -> bool {
+    let (block, bit) = in_block(square(x), square(z))
+    ((t.blocks.get_cloned(block) ?? 0) >> bit) & 1 == 1
+}
+
+/// The player stands here and knows what is `far` metres around.
+fn Trail.walk(mut t: Trail, x: f32, z: f32, far: f32) {
+    let (hx, hz) = (square(x), square(z))
+    if t.at is .Some((ax, az)) { if ax == hx && az == hz { return } }
+    t.at = .Some((hx, hz))
+    let r = (far / STEP).ceil().to_i32()
+    // Where a game begins is known at once.
+    let first = t.blocks.len() == 0
+    let most = far * far / (STEP * STEP)
+    let any = false
+    for bz in ((hz - r) >> 3)..((hz + r) >> 3) + 1 { for bx in ((hx - r) >> 3)..((hx + r) >> 3) + 1 {
+        let was = t.blocks.get_cloned((bx, bz)) ?? 0
+        let now = was
+        for k in 0..64i32 {
+            let (px, pz) = (bx * BLOCK + (k & 7), bz * BLOCK + (k >> 3))
+            let (dx, dz) = (px - hx, pz - hz)
+            if (dx * dx + dz * dz).to_f32() > most || (was >> k.to_u32()) & 1 == 1 { continue }
+            now = now | (1u64 << k.to_u32())
+            if !first { t.young.push((px, pz, 0.0)) }
+        }
+        if now != was { t.blocks.insert((bx, bz), now); any = true }
+    } }
+    if any { t.version += 1 }
+}
+
+fn Trail.pass(mut t: Trail, dt: f32) {
+    if t.young.len() == 0 { return }
+    t.wait += dt
+    if t.wait < DAWNS { return }
+    let rest: Vec<(i32, i32, f32)> = []
+    for (x, z, age) in t.young { if age + t.wait < DAWN { rest.push((x, z, age + t.wait)) } }
+    t.young = move rest
+    t.wait = 0.0
+    t.version += 1
+}
+
+/// What is known lies between these, in metres, x and z.
+fn Trail.reach(t: Trail) -> Option<((f32, f32), (f32, f32))> {
+    let out: Option<((f32, f32), (f32, f32))> = .None
+    let one = STEP * BLOCK.to_f32()
+    for (x, z) in t.blocks.keys() {
+        let (a, b) = (x.to_f32() * one, z.to_f32() * one)
+        out = if out is .Some((l, h)) { .Some(((std.num.min(l.0, a), std.num.min(l.1, b)), (std.num.max(h.0, a + one), std.num.max(h.1, b + one)))) } else { .Some(((a, b), (a + one, b + one))) }
+    }
+    out
+}
+
+priv fn round_down(n: i32, to: i32) -> i32 { let r = n % to; if r < 0 { n - r - to } else { n - r } }
+
+/// The ground as a small picture for the painter: 255 is known. Its first pixel lies at the square `x`, `z`, and each stands for `by` by `by` squares.
+struct Veil { scene: str = "", version: u32 = 0, x: i32 = 0, z: i32 = 0, by: i32 = 1, n: i32 = 0, stamp: u32 = 0, pixels: Vec<u8> = [] }
+
+/// The most pixels it has to a side.
+const VEIL: i32 = 160
+
+/// What lies between `low` and `high`, in metres of the world, x and z. The same one as before when that shows the same.
+fn Trail.veil(t: Trail, low: (f32, f32), high: (f32, f32), mut v: Veil) {
+    let by: i32 = 1
+    let wide = std.num.max(high.0 - low.0, high.1 - low.1) / STEP
+    while wide / by.to_f32() > (VEIL - 16).to_f32() && by < 4096 { by *= 2 }
+    // It begins at a round number, so that it is the same picture as long as the player does not go far, with some room for the soft edge.
+    let grid = by * 4
+    let x0 = round_down(square(low.0) - by * 2, grid)
+    let z0 = round_down(square(low.1) - by * 2, grid)
+    let n = std.num.clamp(((wide / by.to_f32()).ceil().to_i32() + 15) / 8 * 8, 16, VEIL)
+    if v.n == n && v.x == x0 && v.z == z0 && v.by == by && v.version == t.version && v.scene == t.scene { return }
+    let much = Vec.filled((n * n).to_u64(), 0.0f32)
+    let one = 1.0 / (by * by).to_f32()
+    let put = n * by
+    for bz in (z0 >> 3)..((z0 + put) >> 3) + 1 { for bx in (x0 >> 3)..((x0 + put) >> 3) + 1 {
+        let bits = t.blocks.get_cloned((bx, bz)) ?? 0
+        if bits == 0 { continue }
+        for k in 0..64i32 {
+            if (bits >> k.to_u32()) & 1 == 0 { continue }
+            let (x, z) = (bx * BLOCK + (k & 7) - x0, bz * BLOCK + (k >> 3) - z0)
+            if x < 0 || z < 0 || x >= put || z >= put { continue }
+            much[((z / by) * n + x / by).to_u64()] += one
+        }
+    } }
+    for (sx, sz, age) in t.young {
+        let (x, z) = (sx - x0, sz - z0)
+        if x < 0 || z < 0 || x >= put || z >= put { continue }
+        let k = age / DAWN
+        much[((z / by) * n + x / by).to_u64()] -= one * (1.0 - k * k * (3.0 - 2.0 * k))
+    }
+    // Softened, or one would see the squares.
+    let soft = Vec.filled((n * n).to_u64(), 0.0f32)
+    for _k in 0..2u32 { soften(much, n, 1, n, mut soft); soften(soft, n, n, 1, mut much) }
+    v.pixels.clear()
+    for m in much { v.pixels.push((std.num.clamp(m, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+    v.scene = t.scene.clone()
+    v.version = t.version
+    v.x = x0; v.z = z0; v.by = by; v.n = n
+    v.stamp += 1
+}
+
+/// Each number with its two neighbours, along `step`. `line` is what leads from one row of these to the next.
+priv fn soften(from: Vec<f32>, n: i32, step: i32, line: i32, mut to: Vec<f32>) {
+    for a in 0..n { for b in 0..n {
+        let i = a * line + b * step
+        let before = from[(if b > 0 { i - step } else { i }).to_u64()]
+        let after = from[(if b + 1 < n { i + step } else { i }).to_u64()]
+        to[i.to_u64()] = from[i.to_u64()] * 0.5 + (before + after) * 0.25
+    } }
+}
+
+/// This scene's, begun when there is none yet.
+priv fn Face.here(mut f: Face, s: stage.Scene) -> u64 {
+    if f.trails.find_index({ t => t.scene == s.doc }) is .Some(i) { return i }
+    f.trails.push(Trail { scene: s.doc.clone() })
+    f.trails.len() - 1
+}
+
+/// After a step: the player knows this place now.
+fn Face.tread(mut f: Face, s: stage.Scene) {
+    if f.sees <= 0.0 { return }
+    let i = f.here(s)
+    let at = f.m.feet
+    f.trails[i].walk(at.x, at.z, f.sees)
+}
+
+/// Whether a map that shows only what is known shows this place.
+fn Face.known(f: Face, s: stage.Scene, at: math.Vec3) -> bool {
+    if f.bare { return true }
+    for t in f.trails { if t.scene == s.doc { return t.known(at.x, at.z) } }
+    false
+}
+
+/// Covers a map where nobody has been.
+fn Face.veil_over(mut f: Face, s: stage.Scene, g: Ground, a: Area, round: f32, mut l: List) {
+    if f.bare { return }
+    let i = f.here(s)
+    let .Some(m) = g.back() else { return }
+    // From the middle of the map to the ground: what of the ground can be on it.
+    let (low, high) = ((1.0e9f32, 1.0e9f32), (-1.0e9f32, -1.0e9f32))
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (-1.0, 1.0), (1.0, 1.0)] {
+        let p = m.mul_vec3(math.Vec3.new(x, y, 1.0))
+        if p.z <= 0.0001 { continue }
+        let (px, pz) = (g.feet.x + p.x / p.z, g.feet.z + p.y / p.z)
+        low = (std.num.min(low.0, px), std.num.min(low.1, pz))
+        high = (std.num.max(high.0, px), std.num.max(high.1, pz))
+    }
+    if low.0 > high.0 { return }
+    f.trails[i].veil(low, high, mut f.veil)
+    let v: view Veil = f.veil
+    let k = 1.0 / (STEP * (v.by * v.n).to_f32())
+    let (ox, oz) = (g.feet.x * k - v.x.to_f32() / (v.by * v.n).to_f32(), g.feet.z * k - v.z.to_f32() / (v.by * v.n).to_f32())
+    // On from there to the picture of what is known, 1 is all of it.
+    let to = math.Mat3.from_cols(math.Vec3.new(k, 0.0, 0.0), math.Vec3.new(0.0, k, 0.0), math.Vec3.new(ox, oz, 1.0)).mul(m)
+    let (x, y, z) = (to.x_axis, to.y_axis, to.z_axis)
+    l.pieces.push(Piece { kind: .Veil, x: a.x, y: a.y, w: a.w, h: a.h, color: [x.z, y.z, z.z, 1.0], more: [round, x.x, y.x, z.x], other: [x.y, y.y, z.y, 0.0], id: l.veils.len().to_u32() })
+    l.veils.push(f.veil.clone())
+}
+
+// For saved games.
+
+/// Where the player has been, as text to be kept with a saved game. Empty when no map needs it.
+pub fn Face.trodden(f: Face) -> str {
+    let out: Vec<str> = []
+    for t in f.trails {
+        if t.blocks.len() == 0 || t.scene.contains("\n") { continue }
+        let all: Vec<str> = []
+        for (x, z) in t.blocks.keys() { all.push("${x} ${z} ${t.blocks.get_cloned((x, z)) ?? 0}") }
+        out.push(t.scene.clone())
+        out.push(std.text.join(all, ";"))
+    }
+    std.text.join(out, "\n")
+}
+
+/// Takes that back. What is not to be read is left out: then the map is dark there.
+pub fn Face.recall(mut f: Face, text: str) {
+    f.trails.clear()
+    let lines = std.text.split(text, "\n")
+    let i: u64 = 0
+    while i + 1 < lines.len() {
+        let t = Trail { scene: lines[i].clone(), version: 1 }
+        for one in std.text.split(lines[i + 1], ";") {
+            let p = std.text.split(one, " ")
+            if p.len() != 3 { continue }
+            let bits = std.num.parse_u64(p[2]) ?? 0
+            if bits != 0 { t.blocks.insert((std.num.parse_i32(p[0]) ?? 0, std.num.parse_i32(p[1]) ?? 0), bits) }
+        }
+        f.trails.push(move t)
+        i += 2
+    }
+}

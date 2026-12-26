@@ -1,0 +1,59 @@
+/// What one bumps into of plants and of everybody in a Scatter that is `solid`: trunks, rocks and whole models. The same places, sizes and turns as in
+/// the picture: `many_planted` and `many_turn` in many.metal.
+namespace stage
+
+@derive(Copy, Eq)
+pub enum PostForm {
+    /// Round and upright, `half.x` its radius.
+    Trunk
+    /// As wide, high and deep as twice `half`, with everything rounded off.
+    Boulder
+    Box
+}
+
+/// One of them. `place` is its middle, in the world.
+@derive(Copy)
+pub struct Post { pub form: PostForm, pub place: math.Vec3, pub half: math.Vec3, pub turn: math.Quat }
+
+/// Everything solid that this entity planted. `at` is its place in the world. Known without a renderer, as soon as `Models.read` was there.
+pub fn Models.posts(m: Models, t: Thing, at: math.Mat4) -> Vec<Post> {
+    let out: Vec<Post> = []
+    if t.parts.plant is .Some(p) {
+        if p.solid {
+            let size = at.transform_vector3(math.Vec3.Y).length()
+            let front = at.transform_vector3(math.Vec3.Z)
+            if post_of(.Plant(p), math.Aabb.EMPTY, "", origin(at), size, turn_by(front.x.atan2(front.z), 0.0, 0.0)) is .Some(one) { out.push(one) }
+        }
+    }
+    let .Some(k) = t.parts.scatter else { return out }
+    if !k.solid { return out }
+    let .Some(x) = m.sown.get_view(t.id) else { return out }
+    let (seed, differs) = (seed_of(k.seed), std.num.clamp(k.differs, 0.0, 1.0))
+    for row in x.rows {
+        let .Some(q) = m.seedlings.get_view(row.model) else { continue }
+        for p in row.members {
+            let own = own_of(p.number, seed)
+            let size = std.num.max(k.scale, 0.0) * (1.0 + differs * (share_of(own, 3) * 2.0 - 1.0)) * p.share
+            if post_of(q.of, q.box, row.model, x.place.add(p.place), size, turn_by(share_of(own, 11) * 6.2831853, p.rise[0], p.rise[1])) is .Some(one) { out.push(one) }
+        }
+    }
+    out
+}
+
+/// `foot` is where it stands.
+fn post_of(of: Growing, box: math.Aabb, model: str, foot: math.Vec3, size: f32, turn: math.Quat) -> Option<Post> {
+    let (form, half, middle): (PostForm, math.Vec3, math.Vec3) = match of {
+        .Grass => { return .None }
+        .Plant(p) => { let b = grow.bump(p); (if b.round { .Trunk } else { .Boulder }, if b.round { b.half } else { b.half.scale(1.1) }, b.middle) }
+        .Model => (if model == "cylinder" { .Trunk } else if model == "sphere" { .Boulder } else { .Box }, box.max.sub(box.min).scale(0.5), box.center())
+    }
+    if !(half.x * size > 0.005 && half.y * size > 0.005 && half.z * size > 0.0) { return .None }
+    .Some(Post { form, place: foot.add(turn.mul_vec3(middle.scale(size))), half: half.scale(size), turn })
+}
+
+/// Turned around itself, and then across a slope that rises this much along x and z.
+fn turn_by(yaw: f32, rise_x: f32, rise_z: f32) -> math.Quat {
+    let n = math.Vec3.new(-rise_x, 1.0, -rise_z).normalize_or_zero()
+    let lean = math.Quat.from_xyzw(n.z, 0.0, -n.x, 1.0 + n.y).normalize_or_identity()
+    lean.mul(math.Quat.from_xyzw(0.0, (yaw * 0.5).sin(), 0.0, (yaw * 0.5).cos()))
+}

@@ -1,0 +1,278 @@
+/// What came to rest. Things that lie against each other go to sleep together, in a bundle with everything the next step after they wake
+/// needs to know. A bundle costs nothing until something wakes it, however many there are.
+namespace physics
+
+priv struct Nap {
+    things: Vec<u32> = []
+    /// What they touch, in order, and what pushed there.
+    pairs: Vec<Pair> = []
+    kept: Vec<Kept> = []
+    /// The same as it is told to others, each two tags once.
+    met: Vec<Bump> = []
+}
+
+/// Two tags that touch in some bundles, and in how many.
+@derive(Copy)
+priv struct Quiet { key: u64, n: u32 }
+
+/// Which tree a thing is in.
+@derive(Copy, Eq)
+priv enum Home { None, Fixed, Resting, Moving }
+
+priv fn settle(mut w: World, i: u64) {
+    let t = w.all[i]
+    let k = i.to_u32()
+    w.all[i].home = if t.kind == .Still { .Fixed } else if t.kind == .Falling && !t.asleep { .Moving } else { .Resting }
+    w.all[i].twig = match w.all[i].home { .Fixed => enter(mut w.fixed, t.span, k), .Moving => enter(mut w.moving, t.span, k), _ => enter(mut w.resting, t.span, k) }
+}
+
+priv fn uproot(mut w: World, i: u64) {
+    let t = w.all[i]
+    match t.home { .Fixed => leave(mut w.fixed, t.twig), .Moving => leave(mut w.moving, t.twig), .Resting => leave(mut w.resting, t.twig), .None => {} }
+    w.all[i].home = .None
+}
+
+/// Plants one of the trees anew, with `more` things in it. What has another home by now is left out.
+priv fn plant_all(mut w: World, home: Home, more: Vec<u32>) {
+    let g = match home { .Fixed => std.mem.replace(mut w.fixed, Grove {}), .Moving => std.mem.replace(mut w.moving, Grove {}), _ => std.mem.replace(mut w.resting, Grove {}) }
+    let seeds: Vec<Seed> = Vec.with_capacity(g.many + more.len())
+    for t in g.all { if t.id != NOBODY && w.all[t.id.to_u64()].home == home { seeds.push(seed_of(w, t.id)) } }
+    for i in more { seeds.push(seed_of(w, i)) }
+    plant(mut g, mut seeds)
+    for k in 0..g.all.len() { if g.all[k].id != NOBODY { w.all[g.all[k].id.to_u64()].twig = k.to_u32() } }
+    match home {
+        .Fixed => { w.fixed = move g }
+        .Moving => { w.moving = move g }
+        _ => { w.resting = move g }
+    }
+}
+priv fn seed_of(w: World, i: u32) -> Seed { let s = w.all[i.to_u64()].span; Seed { lo: four(s.lo), hi: four(s.hi), id: i } }
+
+/// After every step what is awake is somewhere else. Mostly the boxes only have to be fitted anew.
+priv fn follow(mut w: World) {
+    if w.moving.many == 0 { return }
+    if !w.moving.tidy || w.steps % 8 == 0 { plant_all(mut w, .Moving, []); return }
+    let k = w.moving.all.len()
+    while k > 0 {
+        k -= 1
+        let t = w.moving.all[k]
+        if t.left == NOBODY {
+            let s = w.all[t.id.to_u64()].span
+            w.moving.all[k].lo = four(s.lo)
+            w.moving.all[k].hi = four(s.hi)
+        } else {
+            let l = w.moving.all[t.left.to_u64()]; let r = w.moving.all[t.right.to_u64()]
+            w.moving.all[k].lo = lesser(l.lo, r.lo)
+            w.moving.all[k].hi = greater(l.hi, r.hi)
+        }
+    }
+}
+
+/// A tree that things entered one after the other is not as good as one that was planted as a whole.
+priv fn tend(mut w: World) {
+    if w.fixed.fresh > 64 && w.fixed.fresh * 2 > w.fixed.many { plant_all(mut w, .Fixed, []) }
+    if w.resting.fresh > 64 && w.resting.fresh * 2 > w.resting.many { plant_all(mut w, .Resting, []) }
+}
+
+/// Moves many things to another tree at once. One by one is quicker for a few, planting anew for many.
+priv fn rehome(mut w: World, things: Vec<u32>, to: Home) {
+    if things.len() * 8 < w.resting.many + w.moving.many + 64 {
+        for k in things { uproot(mut w, k.to_u64()); settle(mut w, k.to_u64()) }
+        return
+    }
+    for k in things { w.all[k.to_u64()].home = to }
+    // Out of the one first, then into the other.
+    if to == .Moving { plant_all(mut w, .Resting, []); plant_all(mut w, .Moving, things) } else { plant_all(mut w, .Moving, []); plant_all(mut w, .Resting, things) }
+}
+
+/// Wakes a thing, and everything that sleeps in the same bundle.
+priv fn wake(mut w: World, i: u64) {
+    if w.all[i].kind != .Falling { return }
+    w.all[i].calm = 0.0
+    if !w.all[i].asleep { return }
+    let n = w.all[i].nap
+    let nap = std.mem.replace(mut w.naps[n.to_u64()], Nap {})
+    w.empty_naps.push(n)
+    for k in nap.things { w.all[k.to_u64()].asleep = false; w.all[k.to_u64()].calm = 0.0; w.awake.push(k) }
+    w.mixed = true
+    rehome(mut w, nap.things, .Moving)
+    let from = w.kept.len().to_u32()
+    for p in nap.pairs { w.pairs.push(Pair { first: p.first + from, ..p }) }
+    for k in nap.kept { w.kept.push(k) }
+    // What touched goes on touching, unless the next step finds that it does not any more.
+    for b in nap.met { w.met.push(b); w.woke.push(tags_of(b)) }
+}
+
+/// Puts groups that came to rest to sleep. Things belong together when one pushes the other.
+priv fn rest(mut w: World) {
+    let head: Vec<u32> = []
+    for i in 0..w.movers.len() { head.push(i.to_u32()) }
+    for c in w.contacts {
+        if c.ma == 0 || c.mb == 0 || w.movers[c.ma.to_u64()].falls == 0.0 { continue }
+        if w.movers[c.mb.to_u64()].falls == 0.0 {
+            // On something that moves nobody sleeps.
+            w.all[c.a.to_u64()].calm = 0.0
+            continue
+        }
+        join_up(mut head, c.ma, c.mb)
+    }
+    for t in w.ties {
+        if t.ma == 0 || t.mb == 0 { continue }
+        if w.movers[t.mb.to_u64()].falls == 0.0 { w.all[w.links[t.link.to_u64()].a.to_u64()].calm = 0.0; continue }
+        join_up(mut head, t.ma, t.mb)
+    }
+    for t in w.treads {
+        if t.mb == 0 { continue }
+        if w.movers[t.mb.to_u64()].falls == 0.0 { w.all[w.carts[t.cart.to_u64()].body.to_u64()].calm = 0.0; continue }
+        join_up(mut head, t.ma, t.mb)
+    }
+    let calm: Vec<f32> = Vec.filled(w.movers.len(), 1000.0)
+    for k in w.awake {
+        let t = w.all[k.to_u64()]
+        let r = root(mut head, t.mover).to_u64()
+        calm[r] = low(calm[r], t.calm)
+    }
+    // In which bundle each group ends up, `NOBODY` for those that stay awake.
+    let bed: Vec<u32> = Vec.filled(w.movers.len(), NOBODY)
+    let any = false
+    for k in w.awake {
+        let r = root(mut head, w.all[k.to_u64()].mover).to_u64()
+        if calm[r] < DROWSY || bed[r] != NOBODY { continue }
+        any = true
+        if w.empty_naps.len() > 0 { bed[r] = w.empty_naps[w.empty_naps.len() - 1]; w.empty_naps.truncate(w.empty_naps.len() - 1) }
+        else { bed[r] = w.naps.len().to_u32(); w.naps.push(Nap {}) }
+    }
+    if !any { return }
+    // What comes to rest against sleepers sleeps with them, so that both are woken together.
+    let near: Vec<(u32, u32)> = []
+    for c in w.contacts { if (c.ma == 0) != (c.mb == 0) { near.push(if c.ma == 0 { (c.mb, c.a) } else { (c.ma, c.b) }) } }
+    for t in w.treads { if t.mb == 0 { near.push((t.ma, w.carts[t.cart.to_u64()].wheels[t.wheel.to_u64()].under)) } }
+    for (m, other) in near {
+        let o = w.all[other.to_u64()]
+        if !o.asleep || w.movers[m.to_u64()].falls == 0.0 { continue }
+        let mine = bed[root(mut head, m).to_u64()]
+        if mine == NOBODY || mine == o.nap { continue }
+        let (big, small) = if w.naps[mine.to_u64()].things.len() > w.naps[o.nap.to_u64()].things.len() { (mine, o.nap) } else { (o.nap, mine) }
+        for b in mut bed { if b == small { b = big } }
+        move_in(mut w, small, big)
+    }
+    let sleepers: Vec<u32> = []
+    for k in w.awake {
+        let i = k.to_u64()
+        let n = bed[root(mut head, w.all[i].mover).to_u64()]
+        if n == NOBODY { continue }
+        w.all[i].asleep = true
+        w.all[i].nap = n
+        w.all[i].mover = 0
+        w.all[i].linear = math.Vec3.ZERO
+        w.all[i].turning = math.Vec3.ZERO
+        w.naps[n.to_u64()].things.push(k)
+        sleepers.push(k)
+    }
+    w.awake.retain { k => !w.all[k.to_u64()].asleep }
+    rehome(mut w, sleepers, .Resting)
+    // Their touches go along.
+    let mixed: Vec<u32> = []
+    let pairs = std.mem.replace(mut w.pairs, [])
+    for p in pairs {
+        let a = w.all[p.a.to_u64()]; let b = w.all[p.b.to_u64()]
+        if bed_of(a, b) == NOBODY { w.pairs.push(p); continue }
+        let n = a.nap.to_u64()
+        let first = w.naps[n].kept.len().to_u32()
+        for q in p.first.to_u64()..(p.first + p.n).to_u64() { w.naps[n].kept.push(w.kept[q]) }
+        let last = w.naps[n].pairs.len()
+        if last > 0 && w.naps[n].pairs[last - 1].key > p.key && !mixed.contains(a.nap) { mixed.push(a.nap) }
+        w.naps[n].pairs.push(Pair { first, ..p })
+    }
+    for n in mixed { w.naps[n.to_u64()].pairs.sort_by { x, y => x.key.cmp(y.key) } }
+}
+
+/// Everything of the bundle `small` goes into the bundle `big`.
+priv fn move_in(mut w: World, small: u32, big: u32) {
+    let s = std.mem.replace(mut w.naps[small.to_u64()], Nap {})
+    w.empty_naps.push(small)
+    let b = big.to_u64()
+    for k in s.things { w.all[k.to_u64()].nap = big; w.naps[b].things.push(k) }
+    let from = w.naps[b].kept.len().to_u32()
+    for p in s.pairs { w.naps[b].pairs.push(Pair { first: p.first + from, ..p }) }
+    for k in s.kept { w.naps[b].kept.push(k) }
+    w.naps[b].pairs.sort_by { x, y => x.key.cmp(y.key) }
+    // Two tags that touched in both are told once from now on.
+    let met = std.mem.replace(mut w.naps[b].met, [])
+    for m in met { w.woke.push(tags_of(m)) }
+    for m in s.met { met.push(m); w.woke.push(tags_of(m)) }
+    met.sort_by { x, y => tags_of(x).cmp(tags_of(y)) }
+    for m in met {
+        let last = w.naps[b].met.len()
+        if last > 0 && tags_of(w.naps[b].met[last - 1]) == tags_of(m) { continue }
+        w.naps[b].met.push(m)
+        w.slept.push(tags_of(m))
+    }
+}
+
+priv fn join_up(mut head: Vec<u32>, a: u32, b: u32) {
+    let x = root(mut head, a); let y = root(mut head, b)
+    if x < y { head[y.to_u64()] = x } else { head[x.to_u64()] = y }
+}
+
+priv fn root(mut head: Vec<u32>, i: u32) -> u32 {
+    let k = i
+    while head[k.to_u64()] != k {
+        head[k.to_u64()] = head[head[k.to_u64()].to_u64()]
+        k = head[k.to_u64()]
+    }
+    k
+}
+
+/// Takes in which tags came to rest and which woke.
+priv fn count_quiet(mut w: World) {
+    if w.slept.len() == 0 && w.woke.len() == 0 { return }
+    let come = std.mem.replace(mut w.slept, [])
+    let gone = std.mem.replace(mut w.woke, [])
+    come.sort()
+    gone.sort()
+    let old = std.mem.replace(mut w.quiet, [])
+    let c: u64 = 0; let g: u64 = 0; let o: u64 = 0
+    while c < come.len() || o < old.len() {
+        let key = if o >= old.len() || (c < come.len() && come[c] < old[o].key) { come[c] } else { old[o].key }
+        let n: u32 = 0
+        if o < old.len() && old[o].key == key { n = old[o].n; o += 1 }
+        while c < come.len() && come[c] == key { n += 1; c += 1 }
+        while g < gone.len() && gone[g] < key { g += 1 }
+        while g < gone.len() && gone[g] == key { if n > 0 { n -= 1 }; g += 1 }
+        if n > 0 { w.quiet.push(Quiet { key, n }) }
+    }
+}
+
+priv fn is_quiet(w: World, key: u64) -> bool {
+    let lo: u64 = 0
+    let hi = w.quiet.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if w.quiet[m].key < key { lo = m + 1 } else { hi = m }
+    }
+    lo < w.quiet.len() && w.quiet[lo].key == key
+}
+
+/// Moves the whole world by so many metres, without waking anybody: everything keeps its speed, its sleep, its touches and its joints. Far
+/// from the middle numbers get coarse, 20 km away a step is already 2 mm. So when the player is more than about a kilometre away, move
+/// everything back, by whole multiples of 256 metres, which loses nothing. The caller moves its own places in the same moment, also the
+/// `feet` of walkers, and does it between two steps.
+pub fn World.shift(mut w: World, by: math.Vec3) {
+    if !by.is_finite() || by == math.Vec3.ZERO { return }
+    for t in mut w.all {
+        t.place = plus(t.place, by)
+        t.goal = plus(t.goal, by)
+        t.span = Span { lo: plus(t.span.lo, by), hi: plus(t.span.hi, by) }
+    }
+    let far = four(by)
+    for t in mut w.fixed.all { t.lo = t.lo + far; t.hi = t.hi + far }
+    for t in mut w.resting.all { t.lo = t.lo + far; t.hi = t.hi + far }
+    for t in mut w.moving.all { t.lo = t.lo + far; t.hi = t.hi + far }
+    for l in mut w.links { if l.b == NOBODY { l.on_b = plus(l.on_b, by) } }
+    for l in mut w.limps { shift_limp(mut l, by) }
+    for b in mut w.felt { b.at = plus(b.at, by) }
+    for b in mut w.met { b.at = plus(b.at, by) }
+    for b in mut w.told { b.at = plus(b.at, by) }
+    for n in mut w.naps { for b in mut n.met { b.at = plus(b.at, by) } }
+}

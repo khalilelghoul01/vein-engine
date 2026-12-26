@@ -1,0 +1,141 @@
+/// Health, harm and lives.
+namespace play
+
+/// Somebody hurt by something, for as long as the touch lasts.
+@derive(Copy)
+struct Sore { by: u64, who: u64, last: u64, seen: u64 }
+
+/// Where the player comes back to after losing a life.
+@derive(Copy)
+struct Back {
+    /// The Checkpoint, or none for the beginning.
+    of: Option<u64> = .None
+    /// Where its feet stood, seen from the Checkpoint, which may move. In the world without one.
+    at: math.Vec3 = math.Vec3.ZERO
+    yaw: f32 = 0.0
+    stood: bool = false
+}
+
+/// Everything with a Harm hurts who touches it and has a Health.
+fn Game.sting(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>, met: Vec<u64>) {
+    if g.played is .Some(p) { for i in met { g.sting_one(s, i, p); g.sting_one(s, p, i) } }
+    for (a, b) in pairs { g.sting_one(s, a, b); g.sting_one(s, b, a) }
+    g.sores.retain { x => x.seen == g.steps }
+}
+
+fn Game.sting_one(mut g: Game, s: stage.Scene, by: u64, to: u64) {
+    if g.prize[by] == NONE || g.frail[to] == NONE { return }
+    let (by, who) = (g.prize[by].to_u64(), g.frail[to].to_u64())
+    let .Some(h) = s.things[by].parts.harm else { return }
+    // Two that both hurt leave each other alone, or a crowd of enemies would do the player's work.
+    if g.gone[who] || (s.things[who].parts.harm is .Some && g.played != Option.Some(who)) || (who >= by && who < s.end(by)) { return }
+    let n = g.sores.find_index { x => x.by == by && x.who == who }
+    if n is .Some(n) {
+        g.sores[n].seen = g.steps
+        if g.steps - g.sores[n].last < steps_of(h.every) { return }
+    }
+    let way = stage.origin(g.now[who]).sub(stage.origin(g.now[by]))
+    if !g.hurt(s, who, h.points, way, h.push, .Some(by)) { return }
+    if n is .Some(n) { if n < g.sores.len() { g.sores[n].last = g.steps } } else { g.sores.push(Sore { by, who, last: g.steps, seen: g.steps }) }
+}
+
+/// Takes points from a Health and pushes its owner away. `false` when it has none, or was hurt a moment ago.
+fn Game.hurt(mut g: Game, s: stage.Scene, who: u64, points: f32, way: math.Vec3, push: f32, by: Option<u64>) -> bool {
+    let .Some(h) = s.things[who].parts.health else { return false }
+    let me = g.played == Option.Some(who)
+    if g.gone[who] || points <= 0.0 || g.steps < g.calm[who] || (me && (g.state != .Playing || g.film is .Some)) { return false }
+    g.life[who] -= points
+    g.calm[who] = g.steps + steps_of(h.rest)
+    g.was_hit(who, by)
+    g.flinch(s, who)
+    if push != 0.0 { g.shove(who, flat(way).normalize_or_zero().scale(push).add(math.Vec3.Y.scale(std.num.min(push.abs() * 0.5, 4.0)))) }
+    g.tell(s, .Some(who), News { what: "hurt", points, strength: points, word: if by is .Some(i) { s.things[i].name.clone() } else { "" } })
+    if g.life[who] > 0.0001 { return true }
+    if me { g.perish(s, if by is .Some(i) { "${s.things[i].name} hurt you too often" } else { "You were hurt too often" }, by) } else {
+        g.points += h.worth
+        if g.fall_apart(s, who, h.worth) { return true }
+        g.tell(s, .Some(who), News { what: "broke", points: h.worth })
+        g.take_out(s, who)
+    }
+    true
+}
+
+fn Game.heal(mut g: Game, s: stage.Scene, points: f32) {
+    let .Some(p) = g.played else { return }
+    let .Some(h) = s.things[p].parts.health else { return }
+    let more = std.num.min(points, h.points - g.life[p])
+    if more <= 0.0 { return }
+    g.life[p] += more
+    g.tell(s, .Some(p), News { what: "healed", points: more, strength: more })
+}
+
+/// Gives something a speed in the world, on top of its own: a push, a jump pad, a blast.
+fn Game.shove(mut g: Game, i: u64, speed: math.Vec3) {
+    match g.role[i] {
+        .Played => { g.pace = flat(speed); g.toss = std.num.max(speed.y, 0.0); g.thrown = 14 }
+        .Hunts { n } => { g.hunters[n].pace = g.hunters[n].pace.add(flat(speed)); g.hunters[n].toss = std.num.max(speed.y, 0.0) }
+        .Falls { n } => {
+            let (linear, turning) = g.world.velocity(g.fallers[n].body)
+            g.world.set_velocity(g.fallers[n].body, linear.add(speed), turning)
+        }
+        _ => ()
+    }
+}
+
+/// A life is gone. With the last one the game is lost, else the player goes on at the last Checkpoint.
+fn Game.perish(mut g: Game, s: stage.Scene, why: str, by: Option<u64>) {
+    // Who only watches comes to no harm.
+    if g.film is .Some { return }
+    if g.state != .Playing { return }
+    g.lives = std.num.max(g.lives - 1.0, 0.0)
+    if g.lives < 1.0 { g.end(s, .Lost, why, by); return }
+    g.tell(s, by, News { what: "died", points: g.lives, word: why.clone() })
+    let back = g.back
+    if back.of is .Some(i) { back.at = g.now[i].transform_point3(back.at) }
+    let seat = g.seat
+    g.seat = .None
+    g.arrive(s, back.at, back.yaw)
+    if seat is .Some(k) { g.after_a_life(s, k) }
+    g.harm = 0.0
+    if g.played is .Some(p) {
+        if s.things[p].parts.health is .Some(h) { g.life[p] = h.points }
+        // A moment to look around in.
+        g.calm[p] = g.steps + RATE
+    }
+    // Whoever hunted goes home as well, or it would wait where the player comes back.
+    // A friend comes along instead.
+    for n in 0..g.hunters.len() {
+        if !g.hunts(g.hunters[n]) { continue }
+        let p: view stage.Parts = s.things[g.hunters[n].of].parts
+        let friend = p.chaser is .None && p.hazard is .None && p.harm is .None && g.hunters[n].whom == .Player
+        g.hunters[n].walker.feet = if friend { g.walker.feet.add(math.Vec3.Y.scale(if g.hunters[n].ghost { g.hunters[n].over } else { 0.0 })) } else { g.hunters[n].feet }
+        g.hunters[n].walker.velocity = math.Vec3.ZERO
+        g.hunters[n].pace = math.Vec3.ZERO
+        g.hunters[n].turned = 0.0
+    }
+    g.forget_all()
+    g.settle(s)
+    for h in g.hunters { if g.hunts(h) { for i in h.of..s.end(h.of) { g.before[i] = g.now[i] } } }
+}
+
+/// The player is somewhere else at once, and stands there.
+fn Game.arrive(mut g: Game, s: stage.Scene, feet: math.Vec3, yaw: f32) {
+    g.walker.feet = feet
+    g.walker.velocity = math.Vec3.ZERO
+    g.walker.on_ground = false
+    g.walker.under = physics.BodyId {}
+    g.pace = math.Vec3.ZERO
+    g.toss = 0.0
+    g.thrown = 0
+    g.leapt = false
+    g.airborne = 0
+    g.top = feet.y
+    g.facing = yaw
+    g.look.feet = feet
+    g.look.lag = 0.0
+    g.look.yaw = yaw
+    g.earlier = g.look
+    g.jumps += 1
+    g.settle(s)
+    if g.played is .Some(p) { for i in p..s.end(p) { g.before[i] = g.now[i] } }
+}

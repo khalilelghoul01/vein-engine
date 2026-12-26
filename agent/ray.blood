@@ -1,0 +1,28 @@
+/// The tool that asks what stands between two places.
+namespace agent
+
+const RAY: str = """
+    Follow a straight line through a scene, and see what it meets, the nearest first: the distance, the point, and which way the
+    surface looks (`normal`, `[0, 1, 0]` is a floor). Use it to check that something stands on the ground (`way` `0,-1,0`), that a
+    path or a view is free (`free`), or how much room there is. It takes the scene as it is saved, not a game that runs.
+    """
+
+fn ray_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("ray", tidy(RAY), mcp.Schema.from_value(core.Shape.shape<stage.RayArgs>())?) }
+
+fn Desk.ray(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { std.sys.Host } {
+    d.sign("")
+    try {
+        let args = std.json.decode<stage.RayArgs>(arguments) catch {
+            std.json.Bad { field, expected, .. } => {
+                let why = if expected == "a known field" { "is not something this tool takes" } else { "should be ${expected}" }
+                fail core.Refused.one(field ?? "arguments", why, "It takes `from`, `to`, `way` and `scene` as text, and `far` and `most` as numbers")
+            }
+        }
+        let reply = d.ask("tree", "{\"since\":0}")?
+        if !reply.ok { return tell(reply) }
+        let m = mirror.Mirror.new()
+        m.take(reply.result)?
+        reply.result = std.json.encode(stage.ray(m, d.link.root, args)?)
+        tell(reply)
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}

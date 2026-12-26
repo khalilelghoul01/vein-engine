@@ -1,0 +1,273 @@
+/// A wood with a path through it: oaks, birches and pines of several ages, and what grows below them. For pictures of plants, light and mist.
+namespace grow_demo
+
+/// Chance that is the same every time.
+priv struct Dice { s: u32 }
+priv fn Dice.one(mut d: Dice) -> f32 {
+    d.s = d.s.wrapping_mul(1664525).wrapping_add(1013904223)
+    let x = (d.s ^ (d.s >> 15)).wrapping_mul(0x7feb352d)
+    ((x ^ (x >> 14)) >> 8).to_f32() * 0.000000059604645
+}
+priv fn Dice.between(mut d: Dice, a: f32, b: f32) -> f32 { a + (b - a) * d.one() }
+
+/// Where the path's middle is.
+fn path_at(z: f32) -> f32 { std.f32.sin(z * 0.085) * 2.6 + std.f32.sin(z * 0.031 + 1.0) * 3.0 - 2.5 }
+
+/// The ground without its trees: low waves, and lower on the path.
+fn ground_at(x: f32, z: f32) -> f32 {
+    let off = (x - path_at(z)).abs()
+    let side = std.f32.clamp((off - 1.0) / 2.5, 0.0, 1.0)
+    let bank = side * side * (3.0 - 2.0 * side)
+    std.f32.sin(x * 0.21 + 0.7) * std.f32.sin(z * 0.17) * 0.45 * bank + std.f32.sin(x * 0.07) * 0.7 * bank + std.f32.sin(z * 0.05) * 0.5 + 0.22 * bank
+        + (std.f32.sin(x * 1.9 + std.f32.sin(z * 1.3) * 1.4) * std.f32.sin(z * 2.1 + 0.4) * 0.05 + std.f32.sin(x * 0.83 + z * 0.6) * 0.09) * bank
+}
+
+/// The ground with a hump around every trunk, where roots lift it and leaves gather.
+priv struct Land { trunks: Map<i32, Vec<(f32, f32)>> }
+
+priv fn cell(x: f32, z: f32) -> i32 { ((x + 200.0) / 4.0).to_i32() * 1000 + ((z + 200.0) / 4.0).to_i32() }
+
+priv fn Land.add(mut l: Land, x: f32, z: f32) {
+    for i in -1..2i32 { for j in -1..2i32 {
+        let k = cell(x + i.to_f32() * 4.0, z + j.to_f32() * 4.0)
+        let list = l.trunks.get(k) ?? []
+        list.push((x, z))
+        l.trunks.insert(k, list)
+    } }
+}
+
+priv fn Land.at(l: Land, x: f32, z: f32) -> f32 {
+    let up: f32 = 0.0
+    if l.trunks.get_view(cell(x, z)) is .Some(list) {
+        for i in 0..list.len() { let (tx, tz) = list[i]; let q = ((x - tx) * (x - tx) + (z - tz) * (z - tz)) / 1.7; if q < 6.0 { up = up.max(0.26 * std.f32.exp(0.0 - q)) } }
+    }
+    ground_at(x, z) + up
+}
+
+/// The path, or the ground on both sides of it.
+priv fn land(l: Land, path: bool) -> asset.Model {
+    let m = asset.Model {}
+    let k = grow.floor(path)
+    m.pictures = [k.color.clone(), k.relief.clone()]
+    m.materials = [asset.Material { name: "floor", roughness: 0.95, color_map: .Some(0), normal_map: .Some(1) }]
+    let (across, along): (u32, u32) = if path { (14, 420) } else { (440, 440) }
+    for j in 0..=along {
+        for i in 0..=across {
+            let v = j.to_f32() / along.to_f32()
+            let z = if path { -90.0 + 120.0 * v } else { -165.0 + 190.0 * v }
+            let t = i.to_f32() / across.to_f32() * 2.0 - 1.0
+            // Closer together near the path.
+            let x = if path { path_at(z) + t * (1.05 + 0.22 * std.f32.sin(z * 1.7 + t * 2.0) + 0.10 * std.f32.sin(z * 5.1)) } else { t * (30.0 + 80.0 * t * t) }
+            // The path lies a little above the ground in its middle and dips below it at its edges.
+            let y = l.at(x, z) + (if path { 0.035 - 0.06 * t * t * t * t } else { 0.0 })
+            let n = math.Vec3.new(l.at(x - 0.2, z) - l.at(x + 0.2, z), 0.4, l.at(x, z - 0.2) - l.at(x, z + 0.2)).normalize_or_zero()
+            m.vertices.append_copy([x, y, z, n.x, n.y, n.z, x / 2.5, z / 2.5, 1.0, 0.0, 0.0, -1.0])
+            if i == across || j == along { continue }
+            let a = j * (across + 1) + i
+            m.indices.append_copy([a, a + across + 1, a + 1, a + 1, a + across + 1, a + across + 2])
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+/// One plant. The slow way: a plain model for near, less near and far, each with up to how many metres it is used. The fast way, as in a game:
+/// one plant of which the graphics card draws as many as there are, with all its leaves.
+priv struct Stand { near: Vec<(render.ModelId, f32)> = [], many: render.ModelId = render.ModelId {}, members: Vec<render.Planted> = [], kind: core.PlantKind = .Oak }
+
+priv fn stand(mut r: render.Renderer, k: grow.Skins, p: core.Plant, tree: bool, fast: bool, like: render.ModelId) -> Stand needs { render.Native, asset.Cook } fails { render.Error } {
+    let f = grow.plant_forms(p, k)
+    let m = grow.dressed(p, k)
+    if fast {
+        let id = r.put_plant(move m, asset.packed(move f), like, 16384)?
+        let _ = r.send(0)?
+        return Stand { many: id, kind: p.kind }
+    }
+    let out = Stand { kind: p.kind }
+    // Form, shape, one leaf of so many, twigs, and up to which distance.
+    let steps: Vec<(u64, u64, u64, bool, f32)> = if tree { [(0, 0, 1, true, 7.0), (1, 2, 1, true, 24.0), (2, 3, 3, false, 45.0), (3, 3, 10, false, 1000.0)] } else { [(0, 0, 1, true, 3.5), (1, 1, 1, true, 9.0), (2, 2, 2, false, 24.0), (3, 3, 4, false, 1000.0)] }
+    for (form, shape, part, twigs, far) in steps {
+        let q = grow.whole(m, f, form, shape, f.leaves.len() / part, twigs)
+        for i in 1..q.materials.len() { q.materials[i].cutoff = 0.02 }
+        out.near.push((r.put(q)?, far))
+    }
+    out
+}
+
+/// Several of a kind, each with its number and its height.
+priv fn stands(mut r: render.Renderer, kind: core.PlantKind, all: Vec<(f32, f32)>, leaves: f32, tree: bool, fast: bool, mut to: Vec<Stand>) needs { render.Native, asset.Cook } fails { render.Error } {
+    let k = grow.skins(kind)
+    let like = render.ModelId {}
+    for (seed, height) in all {
+        let q = stand(mut r, k, core.Plant { kind, seed, height, leaves }, tree, fast, like)?
+        if like.n == 0 { like = q.many }
+        to.push(q)
+    }
+}
+
+/// Where some plants stand: at least `apart` metres from each other, `free` metres beside the path, and not further than `wide` from it.
+@derive(Copy)
+priv struct Bed { count: u32, apart: f32, free: f32, wide: f32, near: f32 = 12.0, deep: f32 = -88.0, size: f32 = 1.0 }
+
+priv fn places(mut d: Dice, b: Bed, mut taken: Vec<(f32, f32, f32)>) -> Vec<(f32, f32)> {
+    let out: Vec<(f32, f32)> = []
+    for _ in 0..b.count * 12 {
+        if out.len().to_u32() == b.count { break }
+        let z = d.between(b.deep, b.near)
+        let off = d.between(-b.wide, b.wide)
+        let x = path_at(z) + off
+        if off.abs() < b.free { continue }
+        let ok = true
+        for (tx, tz, tr) in taken { let (dx, dz) = (tx - x, tz - z); let l = b.apart.max(tr); if dx * dx + dz * dz < l * l { ok = false; break } }
+        if !ok { continue }
+        if b.apart > 0.0 { taken.push((x, z, 0.0)) }
+        out.push((x, z))
+    }
+    out
+}
+
+priv fn plant(mut d: Dice, l: Land, mut kinds: Vec<Stand>, where: Vec<(f32, f32)>) {
+    for (x, z) in where {
+        let which = (d.one() * kinds.len().to_f32()).to_u64()
+        // Size, turn and colour follow from its number.
+        kinds[which].members.push(render.Planted { place: math.Vec3.new(x, l.at(x, z), z), rise: [(l.at(x + 0.2, z) - l.at(x - 0.2, z)) * 2.5, (l.at(x, z + 0.2) - l.at(x, z - 0.2)) * 2.5], number: kinds[which].members.len().to_u32() + 1 })
+    }
+}
+
+/// How much the plants of one kind differ in size, and the second of the two colours they are mixed from.
+const DIFFERS: f32 = 0.2
+const OTHER: [f32; 3] = [0.9, 1.0, 0.86]
+
+/// Puts them into the picture.
+priv fn hand(mut r: render.Renderer, mut f: render.Frame, kinds: Vec<Stand>, size: f32, wind: f32) needs { render.Native } fails { render.Error } {
+    for q in kinds {
+        if q.members.len() == 0 { continue }
+        if q.near.len() == 0 {
+            let planted = r.plant(render.PlantedId {}, q.members)?
+            f.many.push(render.Many { model: q.many, planted, scale: size, differs: DIFFERS, wind, time: 4.0, tag: 100000 + f.many.len().to_u32(), other: OTHER })
+            continue
+        }
+        for p in q.members {
+            let far = p.place.sub(f.eye).length()
+            let id = q.near[0].0
+            for (m, most) in q.near { id = m; if far < most { break } }
+            let (world, color) = member(p, size)
+            f.items.push(render.Item { model: id, world, color, tag: f.items.len().to_u32() + 2 })
+        }
+    }
+}
+
+/// How the graphics card puts a member there, worked out as it does it (render/many.metal), so that both ways show the same wood and can be
+/// compared pixel by pixel.
+priv fn member(p: render.Planted, size: f32) -> (math.Mat4, [f32; 3]) {
+    let own = mixed(p.number ^ mixed(1))
+    let large = size * (1.0 + DIFFERS * (chance(own, 3) * 2.0 - 1.0))
+    let up = math.Vec3.new(-p.rise[0], 1.0, -p.rise[1]).normalize_or_zero()
+    let lean = math.Quat { x: up.z, y: 0.0, z: -up.x, w: 1.0 + up.y }
+    let world = math.Mat4.from_translation(p.place).mul(math.Mat4.from_quat(lean.normalize_or_identity())).mul(math.Mat4.from_rotation_y(chance(own, 11) * 6.2831853)).mul(math.Mat4.from_scale(math.Vec3.new(large, large, large)))
+    let (mix, tone) = (chance(own, 9), 0.85 + 0.3 * chance(own, 12))
+    (world, [tone * (1.0 + (OTHER[0] - 1.0) * mix), tone * (1.0 + (OTHER[1] - 1.0) * mix), tone * (1.0 + (OTHER[2] - 1.0) * mix)])
+}
+
+priv fn mixed(x: u32) -> u32 {
+    let a = (x ^ (x >> 16)).wrapping_mul(0x7feb352d)
+    let b = (a ^ (a >> 15)).wrapping_mul(0x846ca68b)
+    b ^ (b >> 16)
+}
+
+priv fn chance(own: u32, n: u32) -> f32 { (mixed(own.wrapping_add(n.wrapping_mul(0x9e3779b9))) >> 8).to_f32() / 16777216.0 }
+
+/// The wood, seen from the path at the height of the eyes. `thick`: 1 is an old forest. `fast`: with the renderer's own way for plants,
+/// else with plain triangles. `without`: a kind that is left out,
+/// to see what it costs, or `trees` or `floor`. Everything that a picture needs is in the frame, so others can add their own to it.
+pub fn forest(mut r: render.Renderer, w: u32, h: u32, thick: f32, fast: bool, without: str) -> render.Frame needs { render.Native, asset.Cook } fails { render.Error } {
+    let ez: f32 = 6.0
+    let ex = path_at(ez) + 0.25
+    let eye = math.Vec3.new(ex, ground_at(ex, ez) + 1.65, ez)
+    let tz: f32 = -14.0
+    let to = math.Vec3.new(path_at(tz) + 0.8, ground_at(path_at(tz), tz) + 2.6, tz)
+    // The sun stands ahead and to the left, behind the crowns.
+    let sun = math.Vec3.new(0.52, -0.62, 0.59).normalize_or_zero()
+    let f = render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y)
+        projection: math.Mat4.perspective_rh_zo(1.0, w.to_f32() / h.to_f32(), 0.05, 600.0)
+        eye
+        lamps: [render.Lamp { kind: .Sun, direction: sun, color: [4.6, 4.0, 3.1], shadows: true }]
+        around: render.Surroundings { fog: 0.0 }
+    }
+    let d = Dice { s: 11 }
+    let trees: Vec<Stand> = []
+    stands(mut r, .Oak, [(1.0, 12.5), (2.0, 11.0), (5.0, 7.0)], 0.8, true, fast, mut trees)?
+    stands(mut r, .Birch, [(1.0, 14.0), (4.0, 11.0)], 0.8, true, fast, mut trees)?
+    stands(mut r, .Pine, [(1.0, 16.0), (3.0, 13.0), (6.0, 6.0)], 0.8, true, fast, mut trees)?
+    let taken: Vec<(f32, f32, f32)> = []
+    let wood = Bed { count: (190.0 * thick).to_u32(), apart: 3.3, free: 2.7, wide: 46.0 }
+    let near = places(mut d, wood, mut taken)
+    // Behind them more rows, so that nobody looks out of the wood.
+    let behind = Bed { count: (420.0 * thick).to_u32(), apart: 3.0, free: 6.0, wide: 88.0, near: 4.0, deep: -158.0 }
+    let more = places(mut d, behind, mut taken)
+    let l = Land { trunks: Map.new() }
+    for (x, z) in near { l.add(x, z) }
+    for (x, z) in more { if z > -70.0 && x.abs() < 40.0 { l.add(x, z) } }
+    for path in [false, true] { if without != "floor" { f.items.push(render.Item { model: r.put(land(l, path))?, world: math.Mat4.IDENTITY, tag: 1, ground: true }) } }
+    plant(mut d, l, mut trees, near)
+    plant(mut d, l, mut trees, more)
+    if without != "trees" { hand(mut r, mut f, trees, 1.0, 0.3)? }
+    // Trunks keep their feet free.
+    for k in 0..taken.len() { taken[k].2 = 0.55 }
+    let low = [
+        (core.PlantKind.Rock, 3u32, Bed { count: 46, apart: 0.9, free: 1.7, wide: 30.0 })
+        (.Bush, 3, Bed { count: 260, apart: 1.1, free: 2.3, wide: 60.0, deep: -120.0 })
+        (.Fern, 4, Bed { count: 1000, apart: 0.42, free: 1.35, wide: 22.0 })
+        (.Tuft, 4, Bed { count: 2200, apart: 0.17, free: 0.95, wide: 16.0 })
+        (.Moss, 4, Bed { count: 1500, apart: 0.0, free: 1.0, wide: 9.0, near: 6.0, deep: -30.0, size: 1.25 })
+        (.Litter, 3, Bed { count: 1100, apart: 0.0, free: 0.0, wide: 12.0, near: 6.0, deep: -40.0 })
+        (.Flower, 5, Bed { count: 160, apart: 0.2, free: 1.1, wide: 12.0 })
+    ]
+    for (kind, seeds, bed) in low {
+        let some: Vec<Stand> = []
+        let all: Vec<(f32, f32)> = []
+        for seed in 1..=seeds { all.push((seed.to_f32(), if kind == .Rock { 0.35 + 0.3 * seed.to_f32() } else { 0.0 })) }
+        stands(mut r, kind, all, 0.8, false, fast, mut some)?
+        let where = places(mut d, Bed { count: (bed.count.to_f32() * thick).to_u32(), ..bed }, mut taken)
+        plant(mut d, l, mut some, where)
+        if without != grow.word_of(kind) { hand(mut r, mut f, some, bed.size, 0.3)? }
+        if bed.apart > 0.0 { for k in 0..taken.len() { if taken[k].2 == 0.0 { taken[k].2 = bed.apart * 0.6 } } }
+    }
+    f
+}
+
+/// How `roof` looks: how far one sees in the mist, where the sun stands, how many metres away the first tree is, and how full the crowns are.
+/// Rays come through small holes, so trees with few leaves have more of them.
+@derive(Copy)
+pub struct Roof { pub mist: f32 = 180.0, pub off: f32 = 0.1, pub near: f32 = 4.6, pub leaves: f32 = 0.35 }
+
+/// Under maples, straight up to the sun: the leaves between it and the eye glow, those further out are dark.
+pub fn roof(mut r: render.Renderer, w: u32, h: u32, fast: bool, look: Roof) -> render.Frame needs { render.Native, asset.Cook } fails { render.Error } {
+    let eye = math.Vec3.new(0.0, 1.6, 0.0)
+    // The sun stands where the gap is.
+    let sun = math.Vec3.new(-0.10 + look.off, -1.0, 0.16).normalize_or_zero()
+    let f = render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, eye.sub(sun).add(math.Vec3.new(0.05, 0.0, 0.10)), math.Vec3.Z.neg())
+        projection: math.Mat4.perspective_rh_zo(1.05, w.to_f32() / h.to_f32(), 0.05, 400.0)
+        eye
+        lamps: [render.Lamp { kind: .Sun, direction: sun, color: [5.2, 4.7, 3.8], shadows: true }]
+        around: render.Surroundings { fog: 0.0 }
+    }
+    if look.mist > 0.0 { f.air = [render.Air { thick: look.mist, sun: 1.9, color: [0.92, 1.0, 0.8] }] }
+    f.items.push(render.Item { model: r.put(ground())?, world: math.Mat4.from_scale(math.Vec3.new(400.0, 1.0, 400.0)), tag: 1, ground: true })
+    f.film.bright = 1.5
+    let trees: Vec<Stand> = []
+    stands(mut r, .Maple, [(1.0, 13.0), (2.0, 12.0), (3.0, 14.0)], look.leaves, true, fast, mut trees)?
+    let d = Dice { s: 5 }
+    let flat = Land { trunks: Map.new() }
+    for i in 0u32..9 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.399 + 0.4)
+        let far = look.near + 0.75 * i.to_f32()
+        plant(mut d, flat, mut trees, [(c * far, s * far)])
+    }
+    // No wind: the slow way knows none.
+    hand(mut r, mut f, trees, 1.0, 0.0)?
+    f
+}

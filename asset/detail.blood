@@ -1,0 +1,187 @@
+/// Heavy models in pieces, each in finer and coarser forms, so that a picture only costs what can be seen in it.
+///
+/// A model is cut into clusters of up to 128 triangles. Clusters next to each other form a group, and every group also
+/// exists as about half as many triangles, cut into clusters again, and so on up to a few. Every form says how far it is
+/// from the original at most, in metres. Where a group is too coarse and what it was made into is not, that is what
+/// gets drawn. Neighbours of different forms always meet without a gap, since the points between them are never touched.
+namespace asset
+
+/// Below this a model is drawn whole, which is faster than choosing.
+pub const HEAVY: u64 = 20_000
+
+/// Numbers per cluster. 0 to 3: the ball around it. 4 to 7: the ball its error is measured from. 8: its error, 0 for the
+/// original. 9: the axis its triangles face as three signed bytes, then how wide they spread, 127 for all ways.
+/// 10: first in `vertices`. 11: first in `triangles`. 12: its triangles, and its vertices times 65536. 13: its part.
+pub const CLUSTER: u64 = 16
+/// Numbers per group. 0 to 3: the ball around it. 4 to 7: the ball of the error. 8: the error of the coarser form that
+/// takes its place, or `ENDLESS`. 9: first cluster. 10: how many, up to 32. 11: the round it was made in.
+pub const GROUP: u64 = 12
+pub const ENDLESS: f32 = 1.0e30
+
+/// Empty for models that are not heavy.
+pub struct Detail {
+    /// The model is heavy and nobody has made its forms yet. `prepare` does.
+    pub missing: bool = false
+    /// For every cluster its vertices, as places in `Model.vertices`. All forms use vertices of the original.
+    pub vertices: Vec<u32> = []
+    /// Three places in the cluster's vertices per triangle, in the lowest three bytes.
+    pub triangles: Vec<u32> = []
+    /// Numbers with a point are here as their bits.
+    pub clusters: Vec<u32> = []
+    pub groups: Vec<u32> = []
+}
+
+pub fn Detail.is_empty(d: Detail) -> bool { d.groups.len() == 0 }
+
+fn Detail.words(d: Detail) -> u64 { d.vertices.len() + d.triangles.len() + d.clusters.len() + d.groups.len() }
+
+/// The number work, in detail.c.
+pub extern service Cook {
+    fn make(vertices: [f32], indices: [u32], parts: [u32]) -> u64 = "asset_detail_make"
+    fn forms(vertices: [f32], indices: [u32], parts: [u32]) -> u64 = "asset_forms_make"
+    fn afar(vertices: [f32], indices: [u32], parts: [u32], looks: [f32], mut out: [f32]) -> u32 = "asset_afar"
+    fn size(made: u64, what: u32) -> u64 = "asset_detail_size"
+    fn take(made: u64, what: u32, mut out: [u32]) = "asset_detail_take"
+    fn free(made: u64) = "asset_detail_free"
+    fn check(vertices: [f32], indices: [u32], parts: [u32], refs: [u32], triangles: [u32], clusters: [u32], groups: [u32]) -> u32 = "asset_detail_check"
+}
+
+/// The parts that can be drawn in pieces: see-through ones are sorted by distance as a whole, so they count as empty.
+priv fn solid_parts(m: Model) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for p in m.parts {
+        let through = if m.materials.get_view(p.material.to_u64()) is .Some(k) { k.see_through } else { false }
+        out.append_copy([p.first, if through { 0u32 } else { p.count }])
+    }
+    out
+}
+
+/// Makes the forms of a heavy model and compares them with it. Empty when it is not heavy, or when they came out wrong,
+/// in which case the model is drawn whole.
+pub fn detail_of(m: Model) -> Detail needs { Cook } {
+    if m.triangles() < HEAVY { return Detail {} }
+    let parts = solid_parts(m)
+    let made = Cook.make(m.vertices, m.indices, parts)
+    if made == 0 { return Detail {} }
+    let d = Detail { vertices: list_of(made, 0), triangles: list_of(made, 1), clusters: list_of(made, 2), groups: list_of(made, 3) }
+    Cook.free(made)
+    if !d.fits(m) || Cook.check(m.vertices, m.indices, parts, d.vertices, d.triangles, d.clusters, d.groups) != 0 { return Detail {} }
+    d
+}
+
+priv fn list_of(made: u64, what: u32) -> Vec<u32> needs { Cook } {
+    let out = Vec.filled<u32>(Cook.size(made, what), 0)
+    Cook.take(made, what, mut out)
+    out
+}
+
+/// Whether every number points to something that is there.
+fn Detail.fits(d: Detail, m: Model) -> bool {
+    let vertices = m.vertices.len() / STRIDE
+    if d.clusters.len() % CLUSTER != 0 || d.groups.len() % GROUP != 0 { return false }
+    for v in d.vertices { if v.to_u64() >= vertices { return false } }
+    let count = d.clusters.len() / CLUSTER
+    for i in 0..count {
+        let c = i * CLUSTER
+        let own = d.clusters[c + 12] / 65536
+        let (from, some) = (d.clusters[c + 11].to_u64(), (d.clusters[c + 12] % 65536).to_u64())
+        if some > 128 || own > 256 || from + some > d.triangles.len() || d.clusters[c + 10].to_u64() + own.to_u64() > d.vertices.len() { return false }
+        if d.clusters[c + 13].to_u64() >= m.parts.len() { return false }
+        for t in from..from + some {
+            let n = d.triangles[t]
+            if n & 255 >= own || n >> 8 & 255 >= own || n >> 16 & 255 >= own { return false }
+        }
+    }
+    for i in 0..d.groups.len() / GROUP {
+        let some = d.groups[i * GROUP + 10].to_u64()
+        if some == 0 || some > 32 || d.groups[i * GROUP + 9].to_u64() + some > count { return false }
+    }
+    true
+}
+
+/// The clusters of the form with at most this error.
+fn Detail.pick(d: Detail, error: f32) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..d.groups.len() / GROUP {
+        if std.f32.from_bits(d.groups[i * GROUP + 8]) <= error { continue }
+        let first = d.groups[i * GROUP + 9].to_u64()
+        for c in first..first + d.groups[i * GROUP + 10].to_u64() { if std.f32.from_bits(d.clusters[c * CLUSTER + 8]) <= error { out.push(c) } }
+    }
+    out
+}
+
+fn Detail.count(d: Detail, clusters: Vec<u64>) -> u64 { clusters.fold(0, { n, c => n + (d.clusters[c * CLUSTER + 12] % 65536).to_u64() }) }
+
+/// The same model with about `triangles` triangles or fewer, for work that needs no detail, such as light and bumping into
+/// things. It has no pictures, and see-through parts are left out. A model that is not heavy comes back as it is.
+pub fn coarse(m: Model, triangles: u64) -> Model {
+    let d = m.detail
+    if d.is_empty() { return m.clone() }
+    let list = d.pick(0.0)
+    if d.count(list) > triangles {
+        let low: f32 = 0.0
+        let high = m.high.sub(m.low).length()
+        for _ in 0..24 {
+            let middle = (low + high) * 0.5
+            if d.count(d.pick(middle)) > triangles { low = middle } else { high = middle }
+        }
+        list = d.pick(high)
+    }
+    let out = Model { low: m.low, high: m.high }
+    let place: Vec<u32> = Vec.filled(m.vertices.len() / STRIDE, std.u32.MAX)
+    for p in 0..m.parts.len() {
+        let first = out.indices.len().to_u32()
+        for c in list {
+            let at = c * CLUSTER
+            if d.clusters[at + 13].to_u64() != p { continue }
+            let (refs, from) = (d.clusters[at + 10].to_u64(), d.clusters[at + 11].to_u64())
+            for t in from..from + (d.clusters[at + 12] % 65536).to_u64() {
+                for k in 0u32..3 {
+                    let v = d.vertices[refs + (d.triangles[t] >> (k * 8) & 255).to_u64()].to_u64()
+                    if place[v] == std.u32.MAX {
+                        place[v] = (out.vertices.len() / STRIDE).to_u32()
+                        out.vertices.append_copy(m.vertices.slice(v * STRIDE, (v + 1) * STRIDE))
+                    }
+                    out.indices.push(place[v])
+                }
+            }
+        }
+        out.parts.push(Part { first, count: out.indices.len().to_u32() - first, material: m.parts[p].material })
+    }
+    for k in m.materials {
+        let plain = k.clone()
+        plain.color_map = .None
+        plain.normal_map = .None
+        plain.orm_map = .None
+        plain.glow_map = .None
+        out.materials.push(move plain)
+    }
+    out
+}
+
+/// What can be touched of a model, with about `triangles` triangles: three numbers per corner, and three corners per triangle.
+/// Unlike `coarse` it also has the see-through parts, whole, so that nobody walks through a window.
+pub fn touchable(m: Model, triangles: u64) -> (Vec<f32>, Vec<u32>) {
+    let light = coarse(m, triangles)
+    let points: Vec<f32> = []
+    let corners: Vec<u32> = []
+    push_form(mut points, mut corners, light, 0, light.indices.len())
+    if m.detail.is_empty() { return (points, corners) }
+    let cut: Vec<bool> = Vec.filled(m.parts.len(), false)
+    for c in 0..m.detail.clusters.len() / CLUSTER { cut[m.detail.clusters[c * CLUSTER + 13].to_u64()] = true }
+    for p in 0..m.parts.len() { if !cut[p] { push_form(mut points, mut corners, m, m.parts[p].first.to_u64(), m.parts[p].count.to_u64()) } }
+    (points, corners)
+}
+
+/// Adds triangles of `m`, with only the points that they use.
+fn push_form(mut points: Vec<f32>, mut corners: Vec<u32>, m: Model, first: u64, count: u64) {
+    let place: Vec<u32> = Vec.filled(m.vertices.len() / STRIDE, std.u32.MAX)
+    for i in first..first + count {
+        let v = m.indices[i].to_u64()
+        if place[v] == std.u32.MAX {
+            place[v] = (points.len() / 3).to_u32()
+            for k in 0..3 { points.push(m.vertices[v * STRIDE + k]) }
+        }
+        corners.push(place[v])
+    }
+}

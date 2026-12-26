@@ -1,0 +1,510 @@
+/// The world of a game while it plays, for the code of that game.
+namespace game
+
+/// What is held down on the keyboard, the mouse or a gamepad.
+@derive(Copy, Eq)
+pub struct Keys {
+    /// From -1 to 1: A and D, the arrow keys, the left stick.
+    pub right: f32 = 0.0
+    pub forward: f32 = 0.0
+    pub jump: bool = false
+    pub run: bool = false
+    pub use: bool = false
+    pub shoot: bool = false
+}
+
+/// Something that began to touch.
+@derive(Copy)
+pub struct Touch {
+    pub who: Entity
+    pub at: Vec3
+    /// The direction of the push, away from the other one.
+    pub way: Vec3
+    /// Metres per second with which they met.
+    pub hard: f32
+}
+
+/// What a look along a line found.
+@derive(Copy)
+pub struct Hit {
+    pub who: Entity
+    pub at: Vec3
+    /// Which way the surface looks.
+    pub side: Vec3
+    pub far: f32
+}
+
+/// How `line`, `arrow`, `ball` and `text` draw. It is a fresh one for every function that the engine calls.
+@derive(Copy)
+pub struct Pen {
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.8, z: 0.1 }
+    /// 0 is this step only.
+    pub seconds: f32 = 0.0
+}
+
+/// Something that happened: `collected`, `jumped`, `landed`, `hurt`, `won` and others.
+pub struct News { pub what: str, pub who: Entity }
+
+struct Thing {
+    name: str
+    /// Its number in the engine. `NONE` until the engine has made it.
+    of: u32
+    parent: u32 = NONE
+    gone: bool = false
+    /// It gets a new place at the end of this step.
+    put: bool = false
+    /// Its code waits for an answer of the engine.
+    waits: bool = false
+    place: Place = Place {}
+    /// Where it was when it came.
+    home: Vec3 = Vec3 {}
+    /// The components with which it came, as the scene has them: name and JSON.
+    parts: Vec<(str, str)> = []
+    touches: Vec<u32> = []
+    fresh: Vec<Touch> = []
+    /// What the code wished for it before the engine had made it.
+    late: Vec<u8> = []
+}
+
+/// All values of one component. The engine keeps a copy, so a new program goes on with them.
+struct Table {
+    name: str
+    fields: Vec<str>
+    /// The game's own, not one of the engine.
+    own: bool
+    fresh: Vec<u8>
+    rows: Vec<Row> = []
+    /// Row of each thing, plus one.
+    at: Vec<u32> = []
+}
+
+struct Row {
+    who: u32
+    started: bool = false
+    /// Straight from a file, not yet in the words of its type.
+    raw: bool = false
+    bytes: Vec<u8> = []
+}
+
+const NONE: u32 = 4294967295
+
+pub struct Scene {
+    /// The entity with a Player.
+    pub player: Entity = NOBODY
+    /// Seconds since the scene began.
+    pub time: f32 = 0.0
+    /// How long one step lasts, in seconds.
+    pub step: f32 = 0.016666668
+    /// What is held down now.
+    pub keys: Keys = Keys {}
+    /// What was pressed down in this very step.
+    pub pressed: Keys = Keys {}
+    pub points: f32 = 0.0
+    pub health: f32 = 0.0
+    pub lives: f32 = 0.0
+    pub news: Vec<News> = []
+    pub pen: Pen = Pen {}
+    priv things: Vec<Thing> = []
+    /// Our number for each of the engine's.
+    priv ours: Vec<u32> = []
+    priv tables: Vec<Table> = []
+    /// Things with new contacts, and things that got a new place, in this step.
+    priv met: Vec<u32> = []
+    priv moved: Vec<u32> = []
+    priv calls: Vec<str> = []
+    priv out: Vec<u8> = []
+    priv scratch: Vec<u8> = []
+    priv steps: u64 = 0
+    priv chance: u64 = 1
+    /// When this step began.
+    priv since: u64 = 0
+    priv said: Vec<str> = []
+    /// The component that runs now, and its entity.
+    priv busy_table: u64 = 0
+    priv busy: u32 = NONE
+    priv first: bool = false
+    /// The next step is the first one of the scene.
+    priv opening: bool = false
+    priv about: Vec<str> = []
+    /// Values that remember an entity which the engine had not made yet: table and entity.
+    priv early: Vec<(u32, u32)> = []
+    /// Columns of the program before this one, until the components are known.
+    priv before: Vec<Before> = []
+    /// What the game keeps for the next time, and its saved games.
+    priv memory: Vec<(str, Vec<u8>)> = []
+    priv shelf: Vec<SavedGame> = []
+    priv line: Vec<u8> = []
+    priv turn: Turn
+}
+
+/// Looking along a line needs the engine, and the code of a game must not have to know that. So its functions run as if they knew all answers:
+/// one that asks something new is undone, waits until the others have run, and runs again with the answer. One question to the engine
+/// carries those of all entities, and the code stays free of everything outside of the game: it cannot open files or the network.
+struct Turn {
+    /// How often the step was gone through.
+    round: u32 = 0
+    /// Counts the functions in the order of the program.
+    site: u32 = 0
+    todo: Vec<(u32, u32)> = []
+    aside: Vec<(u32, u32)> = []
+    /// The beginning of the game waits, so everything does.
+    halt: bool = false
+    /// Asked by the function that runs now, and by all of this round.
+    asked: Vec<Vec<u8>> = []
+    open: Vec<Vec<u8>> = []
+    known: std.Map<u64, u32>
+    answers: Vec<(Vec<u8>, Vec<Hit>)> = []
+    undo: Vec<Undo> = []
+    mark: Mark = Mark {}
+}
+
+struct Mark { out: u64 = 0, things: u64 = 0, moved: u64 = 0, said: u64 = 0, early: u64 = 0, chance: u64 = 0, points: f32 = 0.0 }
+
+enum Undo {
+    Place { who: u64, place: Place, put: bool }
+    Row { table: u64, who: u32, old: Option<Row> }
+    Gone { who: u64 }
+    Late { who: u64, long: u64 }
+    Memory { name: str, old: Option<Vec<u8>> }
+}
+
+struct Before { name: str, fields: Vec<str>, rows: Vec<Row> }
+
+/// The number of the thing that the engine calls `of`.
+fn Scene.our(s: Scene, of: u32) -> u32 { if of.to_u64() < s.ours.len() { s.ours[of.to_u64()] } else { NONE } }
+fn Scene.is(s: Scene, who: Entity) -> bool { who.number.to_u64() < s.things.len() && !s.things[who.number.to_u64()].gone }
+
+// Finding.
+
+/// The entity with this name. Nothing is wrong with asking something of an entity that is not there: it stands at 0, 0, 0 and what it is told
+/// does nothing. That the name is missing is said once among the messages.
+pub fn Scene.find(mut s: Scene, name: str) -> Entity {
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].name == name { return Entity { number: i.to_u32() } } }
+    s.once("There is nothing called \"${name}\" in this scene.")
+    NOBODY
+}
+/// Everything with this name. Copies of a prefab all have its name.
+pub fn Scene.all(s: Scene, name: str) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].name == name { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+/// Everything with this component: `s.with<game.Pickup>()`.
+pub fn Scene.with<T: Component>(mut s: Scene) -> Vec<Entity> {
+    let t = s.table<T>()
+    let out: Vec<Entity> = []
+    for r in s.tables[t].rows { if !s.things[r.who.to_u64()].gone { out.push(Entity { number: r.who }) } }
+    out
+}
+/// Everything whose middle is this near, in metres.
+pub fn Scene.near(s: Scene, place: Vec3, radius: f32) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].place.at.sub(place).long() <= radius { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+pub fn Scene.there(s: Scene, who: Entity) -> bool { s.is(who) }
+pub fn Scene.name(s: Scene, who: Entity) -> str { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].name.clone() } else { "" } }
+pub fn Scene.parent(s: Scene, who: Entity) -> Entity {
+    if !s.is(who) { return NOBODY }
+    let p = s.things[who.number.to_u64()].parent
+    Entity { number: p }
+}
+pub fn Scene.children(s: Scene, who: Entity) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    if !s.is(who) { return out }
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].parent == who.number { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+
+// Places. All in the world, in metres.
+
+pub fn Scene.at(s: Scene, who: Entity) -> Vec3 { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].place.at } else { Vec3 {} } }
+/// Where it stood when the scene began, or where it was made.
+pub fn Scene.home(s: Scene, who: Entity) -> Vec3 { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].home } else { Vec3 {} } }
+/// How far apart the two are.
+pub fn Scene.far(s: Scene, a: Entity, b: Entity) -> f32 { s.at(a).sub(s.at(b)).long() }
+/// The direction it looks, length 1.
+pub fn Scene.front(s: Scene, who: Entity) -> Vec3 {
+    if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].place.back.times(-1.0).unit() } else { Vec3 { x: 0.0, y: 0.0, z: -1.0 } }
+}
+/// Puts it somewhere else at once.
+pub fn Scene.put(mut s: Scene, who: Entity, place: Vec3) {
+    if !s.is(who) { return }
+    s.stir(who.number)
+    s.things[who.number.to_u64()].place.at = place
+}
+/// Goes straight to a place, in metres per second. True when it is there.
+pub fn Scene.go(mut s: Scene, who: Entity, to: Vec3, speed: f32) -> bool {
+    let way = to.sub(s.at(who))
+    let step = speed * s.step
+    let there = way.long() <= step
+    s.put(who, if there { to } else { s.at(who).add(way.unit().times(step)) })
+    there
+}
+/// Goes to a place over the ground and looks there. Its height stays. True when it is there. Like `go` it does not mind walls: what should bump
+/// needs a Body and `speed`.
+pub fn Scene.walk(mut s: Scene, who: Entity, to: Vec3, speed: f32) -> bool {
+    let level = Vec3 { x: to.x, y: s.at(who).y, z: to.z }
+    s.face(who, level)
+    s.go(who, level, speed)
+}
+/// Goes on with this speed, in metres per second, for this step.
+pub fn Scene.drift(mut s: Scene, who: Entity, speed: Vec3) { s.put(who, s.at(who).add(speed.times(s.step))) }
+/// Turns it, standing upright, so that it looks at this place.
+pub fn Scene.face(mut s: Scene, who: Entity, to: Vec3) {
+    if !s.is(who) { return }
+    let i = who.number.to_u64()
+    let way = to.sub(s.things[i].place.at).flat().unit()
+    if way.long() < 0.5 { return }
+    let p = s.things[i].place
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let back = way.times(-1.0)
+    s.stir(who.number)
+    s.things[i].place = Place { at: p.at, right: up.cross(back).times(p.right.long()), up: up.times(p.up.long()), back: back.times(p.back.long()) }
+}
+/// Turns it around the upright axis, in degrees per second. More than 0 is to the left.
+pub fn Scene.turn(mut s: Scene, who: Entity, speed: f32) {
+    if !s.is(who) { return }
+    let i = who.number.to_u64()
+    let a = speed * s.step * 3.14159265 / 180.0
+    let p = s.things[i].place
+    s.stir(who.number)
+    s.things[i].place = Place { at: p.at, right: around(p.right, a), up: around(p.up, a), back: around(p.back, a) }
+}
+fn around(v: Vec3, a: f32) -> Vec3 { let (s, c) = (a.sin(), a.cos()); Vec3 { x: v.x * c + v.z * s, y: v.y, z: v.z * c - v.x * s } }
+/// Before it gets another place.
+fn Scene.stir(mut s: Scene, i: u32) {
+    let k = i.to_u64()
+    s.turn.undo.push(.Place { who: k, place: s.things[k].place, put: s.things[k].put })
+    if !s.things[k].put { s.things[k].put = true; s.moved.push(i) }
+}
+/// Gives a falling Body this speed, in metres per second.
+pub fn Scene.speed(mut s: Scene, who: Entity, speed: Vec3) { if s.wish(SPEED, who) { spot(mut s.scratch, speed); s.wished(who) } }
+/// Makes a falling Body, the player or a Chaser faster by this much, in metres per second.
+pub fn Scene.push(mut s: Scene, who: Entity, push: Vec3) { if s.wish(PUSH, who) { spot(mut s.scratch, push); s.wished(who) } }
+
+// Touching and looking.
+
+/// Everything that touches it now.
+pub fn Scene.touches(s: Scene, who: Entity) -> Vec<Entity> {
+    if !s.is(who) { return [] }
+    s.things[who.number.to_u64()].touches.map { t => Entity { number: t } }
+}
+/// What began to touch it in this step.
+pub fn Scene.touched(s: Scene, who: Entity) -> Vec<Touch> { if s.is(who) { s.things[who.number.to_u64()].fresh.clone() } else { [] } }
+pub fn Scene.touch(s: Scene, a: Entity, b: Entity) -> bool { s.is(a) && s.things[a.number.to_u64()].touches.contains(b.number) }
+/// The first thing along a line, up to `far` metres. The entity whose code asks is not in the way of its own ray, nor is what hangs under it.
+pub fn Scene.ray(mut s: Scene, from: Vec3, way: Vec3, far: f32) -> Option<Hit> { first_of(s.cast(from, way, far, "", 1)) }
+/// The same for only some groups, as a Body has them: `s.ray_in("enemy wall", from, way, 20.0)`. All others are not in the way.
+pub fn Scene.ray_in(mut s: Scene, groups: str, from: Vec3, way: Vec3, far: f32) -> Option<Hit> { first_of(s.cast(from, way, far, groups, 1)) }
+/// Everything along a line, the nearest first, as if each were made of glass.
+pub fn Scene.ray_all(mut s: Scene, from: Vec3, way: Vec3, far: f32) -> Vec<Hit> { s.cast(from, way, far, "", 64) }
+
+fn first_of(all: Vec<Hit>) -> Option<Hit> { if all.len() > 0 { .Some(all[0]) } else { .None } }
+fn Scene.cast(mut s: Scene, from: Vec3, way: Vec3, far: f32, groups: str, most: u32) -> Vec<Hit> {
+    let q: Vec<u8> = [RAY]
+    spot(mut q, from); spot(mut q, way.unit()); put_number(mut q, far)
+    word32(mut q, s.busy_of())
+    word32(mut q, most)
+    words(mut q, groups)
+    s.learnt(q)
+}
+/// Tells questions apart.
+fn mark_of(q: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in q { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+/// Nothing stands between the two. For a Player and a Chaser this goes from the height of the chest.
+pub fn Scene.sees(mut s: Scene, a: Entity, b: Entity) -> bool {
+    if !s.is(a) || !s.is(b) { return false }
+    let q: Vec<u8> = [SEES]
+    word32(mut q, s.things[a.number.to_u64()].of)
+    word32(mut q, s.things[b.number.to_u64()].of)
+    s.learnt(q).len() > 0
+}
+/// The answer to a question, if the engine gave it in this step. If not it is asked, and the function that wants to know runs again.
+fn Scene.learnt(mut s: Scene, q: Vec<u8>) -> Vec<Hit> {
+    let n = (s.turn.known.get(mark_of(q)) ?? NONE).to_u64()
+    if n < s.turn.answers.len() {
+        if std.bytes.eq(s.turn.answers[n].0[0..s.turn.answers[n].0.len()], q[0..q.len()]) { return s.turn.answers[n].1.clone() }
+    }
+    if s.turn.round < 40 { s.turn.asked.push(q.clone()) }
+    []
+}
+
+// Components.
+
+pub fn Scene.has<T: Component>(mut s: Scene, who: Entity) -> bool { let t = s.table<T>(); s.is(who) && s.tables[t].row(who.number) is .Some }
+/// The component of this entity, if it has one: `if s.get<Lamp>(who) is .Some(lamp) { .. }`. Change it with `s.set` or `s.change`.
+pub fn Scene.get<T: Component>(mut s: Scene, who: Entity) -> Option<T> {
+    let t = s.table<T>()
+    if !s.is(who) { return .None }
+    match s.tables[t].row(who.number) {
+        .Some(r) => { let at: u64 = 0; .Some(T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)) }
+        .None => .None
+    }
+}
+/// Gives it this component, or these values if it has one.
+pub fn Scene.set<T: Component>(mut s: Scene, who: Entity, value: T) {
+    let t = s.table<T>()
+    if !s.is(who) { return }
+    if s.busy == who.number && s.busy_table == t {
+        s.once("${T.title()}.step cannot use s.set on its own ${T.title()}: change the value it was given.")
+        return
+    }
+    s.hold<T>(t, who.number, value)
+}
+/// Changes some fields: `s.change<game.Light>(lamp) { mut l => l.power = 0.0 }`. Does nothing when it has no such component.
+pub fn Scene.change<T: Component>(mut s: Scene, who: Entity, how: |mut T| -> ()) {
+    if s.get<T>(who) is .Some(v) {
+        let now = v
+        how(mut now)
+        s.set<T>(who, now)
+    }
+}
+/// Takes the component away.
+pub fn Scene.take<T: Component>(mut s: Scene, who: Entity) {
+    let t = s.table<T>()
+    if !s.is(who) || s.tables[t].row(who.number) is .None { return }
+    s.remember(t, who.number)
+    s.tables[t].lose(who.number)
+    if s.wish(if s.tables[t].own { DROP } else { TAKE }, who) { words(mut s.scratch, T.title()); s.wished(who) }
+}
+
+// Making and removing.
+
+/// Puts a copy of a prefab into the scene: `s.make("prefabs/coin", place)`.
+pub fn Scene.make(mut s: Scene, prefab: str, place: Vec3) -> Entity {
+    let i = s.things.len().to_u32()
+    let from = match try std.text.rfind(prefab, "/") { .Ok(k) => k + 1, .Err(_) => 0 }
+    let name = prefab[from..prefab.len()].clone()
+    s.things.push(Thing { name, of: NONE, place: Place { at: place }, home: place })
+    s.out.push(MAKE)
+    word32(mut s.out, i)
+    words(mut s.out, prefab)
+    spot(mut s.out, place)
+    Entity { number: i }
+}
+pub fn Scene.remove(mut s: Scene, who: Entity) {
+    if !s.is(who) { return }
+    if s.wish(REMOVE, who) { s.wished(who) }
+    s.turn.undo.push(.Gone { who: who.number.to_u64() })
+    s.things[who.number.to_u64()].gone = true
+}
+
+// Signals, time and chance.
+
+pub fn Scene.send(mut s: Scene, signal: str) { s.out.push(SEND); words(mut s.out, signal) }
+/// Somebody sent this signal in the last step: a Switch, a Button, or code.
+pub fn Scene.heard(s: Scene, signal: str) -> bool { s.calls.contains(signal) }
+pub fn Scene.signals(s: Scene) -> Vec<str> { s.calls.clone() }
+/// Shows a key at this thing with what it does: `s.ask(door, "Open", "e")`. `s.answered(door)` tells that it was pressed. It asks until
+/// `s.take<game.Prompt>(door)`. How near one has to be, a title and more are fields of `game.Prompt`.
+pub fn Scene.ask(mut s: Scene, who: Entity, words: str, key: str) {
+    let old = s.get<Prompt>(who)
+    if old is .Some(p) { if p.words == words && p.key == key { return } }
+    let p = old ?? Prompt { once: false }
+    p.words = words.clone()
+    p.key = key.clone()
+    s.set<Prompt>(who, p)
+}
+/// The key that stands at this thing was pressed, or held for as long as it asks.
+pub fn Scene.answered(s: Scene, who: Entity) -> bool { s.met_with("answered", who) }
+/// Somebody clicked on it.
+pub fn Scene.clicked(s: Scene, who: Entity) -> bool { s.met_with("clicked", who) }
+fn Scene.met_with(s: Scene, what: str, who: Entity) -> bool { s.news.any { n => n.what == what && n.who.number == who.number } }
+/// True once every so many seconds.
+pub fn Scene.every(s: Scene, seconds: f32) -> bool {
+    let n = (seconds / s.step + 0.5).to_u64()
+    n < 2 || s.steps % n == 0
+}
+/// Between 0 and 1. The same game gives the same numbers again.
+pub fn Scene.random(mut s: Scene) -> f32 {
+    s.chance = s.chance ^ (s.chance << 13)
+    s.chance = s.chance ^ (s.chance >> 7)
+    s.chance = s.chance ^ (s.chance << 17)
+    (s.chance >> 40).to_f32() / 16777216.0
+}
+pub fn Scene.between(mut s: Scene, low: f32, high: f32) -> f32 { low + (high - low) * s.random() }
+
+// The game.
+
+pub fn Scene.score(mut s: Scene, points: f32) { s.points += points; s.out.push(SCORE); put_number(mut s.out, points) }
+/// Takes points from a Health: `s.hurt(s.player, 10.0)`. Less than 0 heals.
+pub fn Scene.hurt(mut s: Scene, who: Entity, points: f32) { if s.wish(HURT, who) { put_number(mut s.scratch, points); s.wished(who) } }
+pub fn Scene.win(mut s: Scene, why: str) { s.out.push(WIN); words(mut s.out, why) }
+pub fn Scene.lose(mut s: Scene, why: str) { s.out.push(LOSE); words(mut s.out, why) }
+/// Goes to another scene: `s.enter("scenes/cellar")`.
+pub fn Scene.enter(mut s: Scene, name: str) { s.out.push(GO); words(mut s.out, name) }
+/// Shows a line to the player for a moment.
+pub fn Scene.say(mut s: Scene, text: str) { s.out.push(SAY); words(mut s.out, text) }
+/// Particles where the entity is, once: `s.burst(me, "explosion")`. The names are the kinds of a Particles, such as `sparks`, `dust`, `splash` or `confetti`. When it has
+/// a Particles itself, that one's size, amount, color and speed count.
+pub fn Scene.burst(mut s: Scene, who: Entity, kind: str) { if s.wish(BURST, who) { put_text(mut s.scratch, kind); s.wished(who) } }
+/// Plays a sound from where the entity is whose code runs: a file such as `assets/bell.wav`, or a built-in one such as `coin`. The code of the whole
+/// game plays it in the ears.
+pub fn Scene.sound(mut s: Scene, name: str) { s.out.push(SOUND); word32(mut s.out, s.busy_of()); words(mut s.out, name) }
+
+// For whoever makes the game. The player sees none of this.
+
+/// Writes a line into the console: `s.log("so fast: ${speed}")`, `s.log(place)`. The file, the line and the entity stand beside it.
+pub fn Scene.log<T: std.Show>(mut s: Scene, value: T) { s.write_line(NOTE, 0, "${value}") }
+pub fn Scene.warn<T: std.Show>(mut s: Scene, value: T) { s.write_line(WARNING, 0, "${value}") }
+pub fn Scene.error<T: std.Show>(mut s: Scene, value: T) { s.write_line(ERROR, 0, "${value}") }
+/// What the three above become when the engine builds the code: with the number of the place.
+pub fn Scene.log_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(NOTE, place, "${value}") }
+pub fn Scene.warn_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(WARNING, place, "${value}") }
+pub fn Scene.error_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(ERROR, place, "${value}") }
+/// Shows the newest value under a name instead of a line in every step: `s.watch("speed", speed)`. Each entity has its own.
+pub fn Scene.watch<T: std.Show>(mut s: Scene, name: str, value: T) {
+    s.out.push(WATCH)
+    word32(mut s.out, s.busy_of())
+    words(mut s.out, name)
+    words(mut s.out, "${value}")
+}
+
+/// Draws into the scene while debugging, for this step, or for as long as `s.pen` says: `s.pen.seconds = 2.0`.
+pub fn Scene.line(mut s: Scene, from: Vec3, to: Vec3) { s.draw(LINE, from, to, 0.0, "") }
+pub fn Scene.arrow(mut s: Scene, from: Vec3, to: Vec3) { s.draw(ARROW, from, to, 0.0, "") }
+pub fn Scene.ball(mut s: Scene, at: Vec3, radius: f32) { s.draw(BALL, at, at, radius, "") }
+pub fn Scene.text<T: std.Show>(mut s: Scene, at: Vec3, value: T) { s.draw(WORDS, at, at, 0.0, "${value}") }
+
+fn Scene.draw(mut s: Scene, shape: u8, a: Vec3, b: Vec3, radius: f32, text: str) {
+    s.out.push(DRAW); s.out.push(shape)
+    spot(mut s.out, s.pen.color); put_number(mut s.out, s.pen.seconds)
+    spot(mut s.out, a); spot(mut s.out, b); put_number(mut s.out, radius)
+    words(mut s.out, text)
+}
+fn Scene.busy_of(s: Scene) -> u32 { if s.busy == NONE { NONE } else { s.things[s.busy.to_u64()].of } }
+fn Scene.write_line(mut s: Scene, level: u8, place: u32, text: str) {
+    s.out.push(LOG); s.out.push(level)
+    word32(mut s.out, place)
+    word32(mut s.out, s.busy_of())
+    words(mut s.out, text)
+}
+/// Something is wrong with how the game is put together. Said only once.
+fn Scene.once(mut s: Scene, text: str) {
+    if s.said.contains(text) || s.said.len() > 100 { return }
+    s.said.push(text.clone())
+    s.write_line(WARNING, 0, text)
+}
+
+/// Begins a wish for one entity in `scratch`. For something that the engine has not made yet it waits.
+fn Scene.wish(mut s: Scene, kind: u8, who: Entity) -> bool {
+    if !s.is(who) { return false }
+    s.scratch.clear()
+    s.scratch.push(kind)
+    word32(mut s.scratch, s.things[who.number.to_u64()].of)
+    true
+}
+fn Scene.wished(mut s: Scene, who: Entity) {
+    let i = who.number.to_u64()
+    let n = s.scratch.len()
+    if s.things[i].of == NONE {
+        s.turn.undo.push(.Late { who: i, long: s.things[i].late.len() })
+        word32(mut s.things[i].late, n.to_u32())
+        s.things[i].late.push_bytes(s.scratch[0..n])
+    } else { s.out.push_bytes(s.scratch[0..n]) }
+}

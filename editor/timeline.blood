@@ -1,0 +1,238 @@
+/// How the time line looks: names on the left, seconds above, and on every line what happens when. See times.blood for what it does.
+namespace editor
+
+/// Its buttons, in the row of tabs.
+fn time_tools(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let t = e.time
+    if t.of.len() == 0 { return }
+    tap(k, mut v, "start", "backward.end.fill", "To the beginning", false, .Time { act: .Start })
+    tap(k, mut v, "go", if t.plays { "pause.fill" } else { "play.fill" }, if t.plays { "Stop here (Space)" } else { "Play it here, without starting the game (Space)" }, t.plays, .Time { act: .Play })
+    let n = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_MEDIUM, .Center), color: .Some(k.text) })
+    v.text_box("now", "${exact(t.at)} of ${exact(t.long)}", .Fixed(104.0), .Fixed(17.0), n)
+    tap(k, mut v, "rec", if t.records { "record.circle.fill" } else { "record.circle" }, if t.records { "Stop recording" } else { "Record: what you move or change now gets a key where the line stands" }, t.records, .Time { act: .Record })
+    if t.film {
+        tap(k, mut v, "eye", "video", if t.through { "Look around freely" } else { "Look through the film's camera" }, t.through, .Time { act: .Through })
+        small_button(k, mut v, "shot", "plus", if e.view_w > 700.0 { "Shot" } else { "" }, "A new camera where you look from now, shown from where the line stands", .Time { act: .Shot })
+    } else { tap(k, mut v, "key", "diamond", "Set a key for every line, where the line stands", false, .Time { act: .KeyHere }) }
+    small_button(k, mut v, "track", "plus", if e.view_w > 700.0 { "Value" } else { "" }, "Another value to change over time", .Open { menu: .Track })
+    gap(mut v, "g", 4.0)
+}
+
+/// `4.25`, or `1:04.25`.
+fn exact(t: f32) -> str {
+    let all = (t.to_f64() * 100.0).round().to_u64()
+    let (m, s, c) = (all / 6000, (all / 100) % 60, all % 100)
+    if m > 0 { "${m}:${two(s)}.${two(c)}" } else { "${s}.${two(c)}" }
+}
+
+/// What the numbers above are apart, so that they never touch.
+fn step_between(span: f32, w: f32) -> f32 {
+    let least = 64.0 * span / w
+    for s in [0.1f32, 0.2, 0.5, 1.0, 2.0, 5.0, 10.0, 15.0, 30.0, 60.0, 120.0, 300.0, 600.0] { if s >= least { return s } }
+    1800.0
+}
+
+fn time_line(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let t = e.time
+    if t.of.len() == 0 { nothing_moves(e, mut v); return }
+    let (w, span) = (e.time_w(), e.time_span())
+    v.stack("time", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            v.row("above", ui.Box { h: .Fixed(RULER_H), align: .Center }) { mut v =>
+                v.row("name", ui.Box { w: .Fixed(NAMES_W), h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                    let a = words(mut v, 12.0, ui.FACE_SEMIBOLD, k.text)
+                    v.text_box("t", e.copy.tree.name(e.scene, t.of), .Fill, .Fixed(17.0), a)
+                }
+                ruler(k, mut v, t.from, span, w)
+                v.on_input(|move i| match i.kind {
+                    .Down { .. } => .Send(Msg.Time { act: .Grab { x: i.x } })
+                    .Move => .Send(Msg.Time { act: .Pull { x: i.x } })
+                    .Up { .. } => .Send(Msg.Time { act: .Drop })
+                    .Cancel => .Send(Msg.Time { act: .Drop })
+                    .Wheel { dx, dy, precise: _ } => .Send(if i.mods.cmd || i.mods.opt { Msg.Time { act: .Zoom { x: i.x, by: dy } } } else { Msg.Time { act: .Slide { by: -(dx + dy) } } })
+                    _ => .Pass
+                })
+            }
+            v.scroll("lanes", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 8.0 } }) { mut v =>
+                for l in 0..t.lanes.len() { lane(e, mut v, l) }
+                if t.lanes.len() == 0 {
+                    v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(14.0, 0.0) }) { mut v =>
+                        let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+                        v.text("t", "Nothing changes yet. Press Value, or record and move something", b)
+                    }
+                }
+            }
+        }
+        // The line itself, over everything, and never in the way of the pointer.
+        let x = e.point_of(t.at)
+        if x >= -1.0 && x <= w + 12.0 {
+            let ghost = v.style(ui.Style {})
+            v.row("now", ui.Box { w: .Fill, h: .Fill, style: ghost, pad: ui.Insets { left: NAMES_W + x - 5.0, top: 3.0, right: 0.0, bottom: 6.0 } }) { mut v =>
+                v.col("line", ui.Box { w: .Fixed(10.0), h: .Fill, align: .Center, style: ghost }) { mut v =>
+                    let c = if t.records { k.bad } else { k.mine }
+                    let head = v.style(ui.Style { radius: 3.0, bg: .Some(c) })
+                    let body = v.style(ui.Style { bg: .Some(c) })
+                    v.rect("head", ui.Box { w: .Fixed(9.0), h: .Fixed(12.0), style: head })
+                    v.rect("body", ui.Box { w: .Fixed(1.5), h: .Fill, style: body })
+                }
+            }
+        }
+    }
+}
+
+fn ruler(k: Ink, mut v: ui.View<Msg>, from: f32, span: f32, w: f32) {
+    let step = step_between(span, w)
+    let cut = v.style(ui.Style { clip_children: true })
+    v.stack("ruler", ui.Box { w: .Fixed(w + 14.0), h: .Fixed(RULER_H), style: cut }) { mut v =>
+        let first = (from / step).floor().to_u64()
+        for n in first..first + (span / step).ceil().to_u64() + 2 {
+            let x = (n.to_f32() * step - from) * w / span
+            if x < 0.0 || x > w { continue }
+            v.row_ix(n, ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 5.0, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let tick = v.style(ui.Style { bg: .Some(k.text.with_alpha(0.16)) })
+                v.rect("t", ui.Box { w: .Fixed(1.0), h: .Fixed(8.0), style: tick })
+                let c = words(mut v, 10.5, ui.FACE_REGULAR, k.faint)
+                v.text("n", short_second(n.to_f32() * step), c)
+            }
+        }
+    }
+}
+
+fn short_second(t: f32) -> str {
+    if t >= 60.0 { let s = t.round().to_u64(); return "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}" }
+    "${number(t.to_f64())} s"
+}
+
+fn lane(e: Editor, mut v: ui.View<Msg>, l: u64) {
+    let k = e.ink()
+    let one: view Lane = e.time.lanes[l]
+    let w = e.time_w()
+    let chosen: Option<u64> = if e.time.chosen is .Some((at, n)) { if at == l { .Some(n) } else { .None } } else { .None }
+    v.row_ix(l, ui.Box { h: .Fixed(LANE_H), align: .Center }) { mut v =>
+        v.row("name", ui.Box { w: .Fixed(NAMES_W), h: .Fill, align: .Center, gap: 6.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+            let a = words(mut v, 12.0, ui.FACE_MEDIUM, if chosen is .Some { k.text } else { k.soft })
+            let b = words(mut v, 11.5, ui.FACE_REGULAR, k.faint)
+            if one.note.len() == 0 { v.text_box("a", one.name, .Fill, .Fixed(17.0), a) } else {
+                // The value is what tells the lines of one thing apart, so the name gives way.
+                let wide = std.f32.min(v.measure_text(one.note, size(11.5, ui.FACE_REGULAR)).ceil() + 2.0, NAMES_W - 74.0)
+                v.text_box("a", one.name, .Fill, .Fixed(17.0), a)
+                v.text_box("b", one.note, .Fixed(wide), .Fixed(16.0), b)
+            }
+        }
+        let back = v.style(ui.Style { radius: 6.0, bg: .Some(k.panel), clip_children: true })
+        v.stack("line", ui.Box { w: .Fixed(w + 12.0), h: .Fixed(LANE_H - 4.0), style: back }) { mut v => if one.kind is .Track { keys(e, k, mut v, one, chosen) } else { blocks(e, k, mut v, one, chosen) } }
+        v.on_input(|move i| match i.kind {
+            .Down { button, clicks } => if button is .Left { .Send(Msg.Time { act: .Press { lane: l, x: i.x, clicks } }) } else { .Pass }
+            .Move => .Send(Msg.Time { act: .Pull { x: i.x } })
+            .Up { .. } => .Send(Msg.Time { act: .Drop })
+            .Cancel => .Send(Msg.Time { act: .Drop })
+            .Wheel { dx, dy, precise: _ } => if i.mods.cmd || i.mods.opt { .Send(Msg.Time { act: .Zoom { x: i.x, by: dy } }) } else if dx.abs() > dy.abs() { .Send(Msg.Time { act: .Slide { by: -dx } }) } else { .Pass }
+            _ => .Pass
+        })
+    }
+}
+
+/// Something at a place on a line, `x` points from its left.
+fn at_point(mut v: ui.View<Msg>, i: u64, x: f32, body: |mut ui.View<Msg>| -> ()) {
+    v.row_ix(i, ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: x, top: 0.0, right: 0.0, bottom: 0.0 } }, body)
+}
+
+/// Diamonds, with a soft bar between two of them where the value is on its way.
+fn keys(e: Editor, k: Ink, mut v: ui.View<Msg>, one: Lane, chosen: Option<u64>) {
+    let w = e.time_w()
+    let bar = v.style(ui.Style { radius: 2.0, bg: .Some(k.mine.with_alpha(0.32)) })
+    for i in 0..one.marks.len() {
+        if i + 1 >= one.marks.len() || one.marks[i].rests { continue }
+        let (a, b) = (std.f32.max(0.0, e.point_of(one.marks[i].at)), std.f32.min(w + 12.0, e.point_of(one.marks[i + 1].at)))
+        if b <= a { continue }
+        at_point(mut v, 1000 + i, a) { mut v => v.rect("b", ui.Box { w: .Fixed(b - a), h: .Fixed(4.0), style: bar }) }
+    }
+    for m in one.marks {
+        let x = e.point_of(m.at)
+        if x < -8.0 || x > w + 8.0 { continue }
+        let on = chosen == Option.Some(m.n)
+        // A diamond is cut off at the very beginning, so everything before 0 stands on the edge.
+        at_point(mut v, m.n, std.f32.max(0.0, x - 8.0)) { mut v => mark(mut v, "k", "diamond.fill", if on { 13.0 } else { 11.0 }, if on { k.mine } else { k.text.with_alpha(0.78) }) }
+    }
+}
+
+/// Cameras, or what is said, as blocks from one to the next.
+fn blocks(e: Editor, k: Ink, mut v: ui.View<Msg>, one: Lane, chosen: Option<u64>) {
+    let w = e.time_w()
+    for m in one.marks {
+        let (a, b) = (std.f32.max(0.0, e.point_of(m.at)), std.f32.min(w + 12.0, e.point_of(m.until)))
+        if b - a < 3.0 { continue }
+        let on = chosen == Option.Some(m.n)
+        let base = if on { k.mine } else { ui.Color.over_srgb(k.panel, k.text, if one.kind is .Cameras { 0.17 } else { 0.1 }) }
+        let st = v.style(ui.Style { radius: 5.0, bg: .Some(base), clip_children: true })
+        at_point(mut v, m.n, a) { mut v =>
+            v.stack("b", ui.Box { w: .Fixed(b - a - 2.0), h: .Fill, style: st }) { mut v =>
+                // The way from the camera before, in another shade.
+                let g = std.f32.min(b - a - 2.0, e.point_of(m.at + m.glide) - e.point_of(m.at))
+                if g > 1.0 { let way = v.style(ui.Style { bg: .Some(k.mine.with_alpha(if on { 0.0 } else { 0.34 })) }); v.rect("g", ui.Box { w: .Fixed(g), h: .Fill, style: way }) }
+                v.row("w", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                    let c = words(mut v, 11.5, ui.FACE_MEDIUM, if on { k.on_mine } else { k.text })
+                    v.text_box("t", m.word, .Fill, .Fixed(16.0), c)
+                }
+            }
+        }
+    }
+}
+
+/// Nothing selected that moves: how it begins.
+fn nothing_moves(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let one = e.last_picked()
+    if one.len() == 0 { teach(k, mut v, "Nothing moves here yet", "Select something to let it move, or add a cut scene with the plus on the left"); return }
+    v.col("teach", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 10.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 18.0 } }) { mut v =>
+        let a = words(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+        v.text("a", "${e.copy.tree.name(e.scene, one)} stands still", a)
+        press(k, mut v, "go", "Let it move", "", true, .Time { act: .Begin })
+        v.describe(0, "Then move it, and it goes there in the second where the line stands")
+    }
+}
+
+/// The values of what is selected that can change over time.
+fn Editor.for_track(e: Editor) -> Vec<Entry> {
+    let out: Vec<Entry> = []
+    let one = if e.last_picked().len() > 0 { e.last_picked() } else { e.time.of.clone() }
+    let of = e.reel_for(one)
+    if of.len() == 0 { return [Entry { name: "Select what should change", symbol: "", msg: .Open { menu: .None } }] }
+    let a = e.reel_of(of)
+    for kind in e.copy.tree.components(e.scene, one) {
+        if kind == "Animation" || kind == "Cutscene" { continue }
+        let first = true
+        for (name, value) in core.members(e.copy.tree.full(e.copy.types, e.scene, one, kind)) ?? [] {
+            let field = "${kind}.${name}"
+            if key_of_value(value) is .None || core.is_coming(field) { continue }
+            if a.tracks.any({ t => t.field == field && e.thing_of(of, t.of) == one }) { continue }
+            out.push(Entry { name: field_label(kind, name), symbol: if first { kind_symbol(kind) } else { "" }, note: if first { spaced(kind) } else { "" }, msg: .Time { act: .Add { of: one.clone(), field } }, apart: first && out.len() > 0 })
+            first = false
+        }
+    }
+    out
+}
+
+/// The bars and the words of the film, over the view, as the game shows them.
+fn film_over(e: Editor, mut v: ui.View<Msg>) {
+    let Option.Some(m) = e.time.moment.clone() else { return }
+    if !e.looks_through() { return }
+    let bars = e.plot_of(e.time.of).bars
+    let h = if bars { std.f32.clamp((e.view_h - e.view_w / 2.35) * 0.5, e.view_h * 0.07, e.view_h * 0.122).round() } else { e.view_h * 0.12 }
+    let ghost = v.style(ui.Style {})
+    let black = v.style(ui.Style { bg: .Some(if bars { rgb(0x000000) } else { ui.Color.clear() }) })
+    v.col("film", ui.Box { w: .Fill, h: .Fill, style: ghost }) { mut v =>
+        v.rect("top", ui.Box { w: .Fill, h: .Fixed(h), style: black })
+        v.rect("mid", ui.Box { w: .Fill, h: .Fill, style: ghost })
+        v.col("low", ui.Box { w: .Fill, h: .Fixed(h), align: .Center, justify: .Center, gap: 2.0, style: black }) { mut v =>
+            if m.who.len() > 0 { let a = words(mut v, 11.5, ui.FACE_SEMIBOLD, k_words()); v.text("w", m.who, a) }
+            if m.says.len() > 0 { let b = words(mut v, 14.0, ui.FACE_MEDIUM, rgb(0xFFFFFF)); v.text("s", m.says, b) }
+        }
+    }
+}
+
+fn k_words() -> ui.Color { rgb(0xFFC24B) }
+
+fn two(n: u64) -> str { if n < 10 { "0${n}" } else { "${n}" } }

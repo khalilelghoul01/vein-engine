@@ -1,0 +1,175 @@
+/// Heavy models: which of their clusters a view may need. The graphics card decides one by one, see detail.metal; here
+/// whole blocks of groups are left out that are too fine or too coarse for where the model stands.
+namespace render
+
+/// Groups that are looked through together: up to 64 next to each other, all of one round.
+@derive(Copy)
+priv struct Block { first: u32, count: u32, most: f32, least: f32 }
+
+/// What the renderer keeps of `asset.Detail`.
+priv struct Fine {
+    id: u32
+    blocks: Vec<Block>
+    /// The parts of the model. Clusters name theirs.
+    count: u32
+    /// A ball around the middle that holds everything errors are measured from.
+    reach: f32
+}
+
+/// A place that sees the scene: the camera, or a light.
+@derive(Copy)
+priv struct Looker {
+    sides: [math.Vec4; 6]
+    /// Of `sides`, from the first.
+    count: u64
+    /// w is 1 for a place, and 0 for the direction towards a flat view.
+    eye: math.Vec4
+    /// Pixels per metre, at a distance of 1 m unless the view is flat.
+    pixels: f32
+    /// The error that is allowed, in those pixels.
+    allowed: f32
+    near: f32
+    /// Triangles that face away are not drawn.
+    front: bool
+    /// Things may be left out because others cover them.
+    hide: bool
+}
+
+/// The largest error that is drawn, in pixels of the view.
+const SEEN_ERROR: f32 = 1.0
+/// The same for shadows, whose edges are soft over several pixels of the shadow picture.
+const SHADOW_ERROR: f32 = 2.0
+
+fn Lens.looker(l: Lens, sides: [math.Vec4; 6], h: u32) -> Looker {
+    let eye = if l.flat { l.forward.neg().extend(0.0) } else { l.eye.extend(1.0) }
+    Looker { sides, count: 6, eye, pixels: h.to_f32() * 0.5 / l.high, allowed: SEEN_ERROR, near: l.near.max(1.0e-4), front: true, hide: true }
+}
+
+/// `texel`: the size of a pixel of the shadow picture, at 1 m for a lamp. `lamp`: its place and nearest distance, none for the sun.
+fn Looker.light(sides: [math.Vec4; 6], count: u64, texel: f32, dir: math.Vec3, lamp: Option<math.Vec4>) -> Looker {
+    let out = Looker { sides, count, eye: dir.neg().extend(0.0), pixels: 1.0 / texel, allowed: SHADOW_ERROR, near: 1.0e-4, front: false, hide: false }
+    if lamp is .Some(l) {
+        out.eye = l.truncate().extend(1.0)
+        out.near = l.w.max(1.0e-4)
+    }
+    out
+}
+
+/// Copies the forms of a model to the graphics card. None when it has none, or when they were not made for it.
+fn Renderer.fine(r: Renderer, m: asset.Model) -> Option<Fine> needs { Native } fails { Error } {
+    let d = m.detail
+    if d.is_empty() { return .None }
+    let sided: Vec<u32> = []
+    for p in m.parts { sided.push(if m.materials.get_view(p.material.to_u64()) is .Some(k) { if k.two_sided { 1u32 } else { 0u32 } } else { 0u32 }) }
+    let first: [u32; 1] = [0]
+    let id = Native.detail_put(r.gpu, m.vertices, d.vertices, d.triangles, d.clusters, d.groups, sided, mut first)
+    if id == 0 { fail problem() }
+    let out = Fine { id, blocks: [], count: m.parts.len().to_u32(), reach: 0.0 }
+    let middle = m.low.add(m.high).scale(0.5)
+    let round: u32 = std.u32.MAX
+    for i in 0..d.groups.len() / asset.GROUP {
+        let g = i * asset.GROUP
+        if d.groups[g + 11] != round || out.blocks[out.blocks.len() - 1].count == 64 {
+            round = d.groups[g + 11]
+            out.blocks.push(Block { first: first[0] + i.to_u32(), count: 0, most: 0.0, least: asset.ENDLESS })
+        }
+        let last = out.blocks.len() - 1
+        out.blocks[last].count += 1
+        out.blocks[last].most = out.blocks[last].most.max(std.f32.from_bits(d.groups[g + 8]))
+        out.reach = out.reach.max(ball(d.groups, g, middle)).max(ball(d.groups, g + 4, middle))
+        let from = d.groups[g + 9].to_u64()
+        for c in from..from + d.groups[g + 10].to_u64() {
+            out.blocks[last].least = out.blocks[last].least.min(std.f32.from_bits(d.clusters[c * asset.CLUSTER + 8]))
+            out.reach = out.reach.max(ball(d.clusters, c * asset.CLUSTER + 4, middle))
+        }
+    }
+    .Some(out)
+}
+
+/// How far from `middle` the ball at `at` reaches.
+priv fn ball(list: Vec<u32>, at: u64, middle: math.Vec3) -> f32 {
+    let c = math.Vec3.new(std.f32.from_bits(list[at]), std.f32.from_bits(list[at + 1]), std.f32.from_bits(list[at + 2]))
+    c.sub(middle).length() + std.f32.from_bits(list[at + 3])
+}
+
+/// What stands in for a heavy model where no detail is needed, such as for the rays of bounced light. Its see-through
+/// parts are whole: they are sorted by distance and drawn from here.
+priv fn stand_in(m: asset.Model) -> asset.Model {
+    let out = asset.coarse(m, 20000)
+    let place: Vec<u32> = []
+    for n in 0..m.parts.len() {
+        let p = m.parts[n]
+        let through = if m.materials.get_view(p.material.to_u64()) is .Some(k) { k.see_through } else { false }
+        if !through || p.first.to_u64() + p.count.to_u64() > m.indices.len() { continue }
+        if place.len() == 0 { place = Vec.filled<u32>(m.vertices.len() / asset.STRIDE, std.u32.MAX) }
+        let first = out.indices.len().to_u32()
+        for i in p.first.to_u64()..p.first.to_u64() + p.count.to_u64() {
+            let v = m.indices[i].to_u64()
+            if v >= place.len() { continue }
+            if place[v] == std.u32.MAX {
+                place[v] = (out.vertices.len() / asset.STRIDE).to_u32()
+                out.vertices.append_copy(m.vertices.slice(v * asset.STRIDE, (v + 1) * asset.STRIDE))
+            }
+            out.indices.push(place[v])
+        }
+        out.parts[n] = asset.Part { first, count: out.indices.len().to_u32() - first, material: p.material }
+    }
+    out
+}
+
+/// One more view for the graphics card to look through. Returns its number.
+fn Plan.looker(mut p: Plan, l: Looker) -> u32 {
+    let n = (p.lookers.len() / 36).to_u32()
+    for s in l.sides {
+        let q = s.scale(1.0 / s.truncate().length().max(1.0e-12))
+        p.lookers.append_copy([q.x, q.y, q.z, q.w])
+    }
+    let how = if l.front { 1u32 } else { 0u32 } | if l.hide { 2u32 } else { 0u32 }
+    p.lookers.append_copy([l.eye.x, l.eye.y, l.eye.z, l.eye.w, l.pixels, l.allowed, l.near, 0.0, std.f32.from_bits(l.count.to_u32()), std.f32.from_bits(how), 0.0, 0.0])
+    n
+}
+
+/// Asks for the items `order[from..]` of one heavy model as seen by `l`, and returns the first of the lists they end up
+/// in: one per part, or a single one for all parts.
+fn Plan.ask(mut p: Plan, h: Held, d: Fine, l: Looker, view: u32, from: u64, together: bool) -> u32 {
+    let bin = p.bins
+    p.bins += if together { 1 } else { d.count }
+    let one = if together { 0x80000000u32 } else { 0u32 }
+    for k in from..p.order.len() {
+        let item = p.order[k]
+        let at = (item & 0x3fffffff).to_u64() * 28
+        let i: [f32] = p.instances[at..at + 12]
+        // As `detail_scale` in detail.metal.
+        let ab = (i[0] * i[1] + i[4] * i[5] + i[8] * i[9]).abs()
+        let bc = (i[1] * i[2] + i[5] * i[6] + i[9] * i[10]).abs()
+        let ca = (i[2] * i[0] + i[6] * i[4] + i[10] * i[8]).abs()
+        let scale = std.f32.sqrt((i[0] * i[0] + i[4] * i[4] + i[8] * i[8] + ab + ca).max(i[1] * i[1] + i[5] * i[5] + i[9] * i[9] + ab + bc)
+            .max(i[2] * i[2] + i[6] * i[6] + i[10] * i[10] + bc + ca))
+        let near: f32 = 1.0
+        let far: f32 = 1.0
+        if l.eye.w > 0.0 {
+            let m = h.middle
+            let to = math.Vec3.new(i[0] * m.x + i[1] * m.y + i[2] * m.z + i[3] - l.eye.x, i[4] * m.x + i[5] * m.y + i[6] * m.z + i[7] - l.eye.y,
+                i[8] * m.x + i[9] * m.y + i[10] * m.z + i[11] - l.eye.z)
+            let d0 = to.length()
+            // A little wider than it is, against rounding.
+            near = (d0 * 0.999 - d.reach * scale * 1.001).max(l.near)
+            far = (d0 * 1.001 + d.reach * scale * 1.001).max(l.near)
+        }
+        let seen = scale * l.pixels / l.allowed
+        for b in d.blocks {
+            if b.most * seen <= near || b.least * seen > far { continue }
+            p.jobs.append_copy([item, b.first, bin, view | b.count << 8 | one])
+        }
+    }
+    bin
+}
+
+/// The draw records for what `ask` finds. They have the number of a list where others have their first index.
+/// `unlit`: without the parts that are a lamp themselves.
+fn Plan.record_fine(mut p: Plan, h: Held, list: u32, turn: u32, unlit: bool) {
+    for q in h.pieces {
+        if q.through || unlit && q.lamp * 2 >= q.count { continue }
+        p.draws.append_copy([q.kind | turn | DETAIL, 0, list + q.part, 1, q.material, 0, 1, 0])
+    }
+}

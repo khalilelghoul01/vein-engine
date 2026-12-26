@@ -1,0 +1,350 @@
+/// Pictures, times and proofs of the finished picture, without a window.
+///
+/// `film_demo still SCENE FILE.png [name=value ..]` draws one picture. `film_demo move SCENE MOVE FOLDER [name=value ..]` lets `Renderer.live` run and holds each
+/// of the last pictures against the truth, which is put together from many looks. Names: w, h, t (seconds), speed, count, truth (looks), and those in `film_of`.
+namespace film_demo
+
+pub extern service Card {
+    fn listen() = "film_clock_listen"
+    fn picture(k: u32) = "film_clock_picture"
+    fn read(first: u32, mut out: [f32]) = "film_clock_read"
+    fn parts() = "film_clock_parts"
+    fn split(first: u32, every: u32, mut out: [f32]) = "film_clock_split"
+}
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, Card } {
+            if args.len() >= 3 && args[0] == "still" { still(args)? }
+            else if args.len() >= 4 && args[0] == "move" { moving(args)? }
+            else if args.len() >= 3 && args[0] == "cost" { cost(args)? }
+            else if args.len() >= 3 && args[0] == "lens" { through(args)? }
+            else if args.len() == 1 && args[0] == "eye" { if eye()? > 0 { return 1 } }
+            else { std.sys.Stdio.eprintln("usage: film_demo still SCENE FILE.png [name=value ..] | move SCENE MOVE FOLDER [name=value ..]"); return 2 }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn number(args: Vec<str>, name: str, other: f32) -> f32 {
+    for a in args {
+        let head = "${name}="
+        if a.starts_with(head) { let rest = a[head.len()..]; return (std.num.parse_f64(rest) ?? other.to_f64()).to_f32() }
+    }
+    other
+}
+
+fn film_of(args: Vec<str>) -> render.Film {
+    let edges = number(args, "edges", 0.0)
+    render.Film {
+        edges: if edges == 1.0 { .Fast } else if edges == 2.0 { .None } else { .Best }
+        detail: number(args, "detail", 1.0), looks: number(args, "looks", 0.0).to_u32(), shutter: number(args, "shutter", 0.0), bright: number(args, "bright", 1.0), raw: number(args, "raw", 0.0) == 1.0
+        length: number(args, "length", 0.0) / 1000.0, opening: number(args, "opening", 1.8), focus: number(args, "focus", 0.0), blades: number(args, "blades", 0.0), squeeze: number(args, "squeeze", 1.0)
+    }
+}
+
+/// Blue green red alpha as a PNG.
+fn png(bgra: [u8], w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(bgra.len())
+    for i in 0..bgra.len() / 4 { rgba.append_copy([bgra[i * 4 + 2], bgra[i * 4 + 1], bgra[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: rgba })?
+}
+
+fn still(args: Vec<str>) needs { render.Native, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let k = Kit.load(mut r)?
+    let w = number(args, "w", 1600.0).to_u32()
+    let h = number(args, "h", 1000.0).to_u32()
+    let t = number(args, "t", 0.0)
+    let f = build(args[1], k, eye_of(args[1], "still", t, 1.0), t, w.to_f32() / h.to_f32())
+    f.film = film_of(args)
+    let out: Vec<u8> = []
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(args[2], png(out, w, h)?)?
+    r.close()
+}
+
+/// How far a picture is from the truth, in steps of 255. `crawl`: how much of what changes from one picture to the next should not have. `sharp`: how strong its
+/// edges are compared with those of the truth.
+@derive(Copy)
+struct Fault { off: f64 = 0.0, crawl: f64 = 0.0, sharp: f64 = 0.0, truly: f64 = 0.0, n: f64 = 0.0, m: f64 = 0.0 }
+
+fn apart(a: u8, b: u8) -> f64 { a.to_f64() - b.to_f64() }
+
+fn Fault.add(mut f: Fault, a: Vec<u8>, b: Vec<u8>, last_a: Vec<u8>, last_b: Vec<u8>, w: u64) {
+    let i: u64 = 0
+    let row = w * 4
+    let before = last_a.len() == a.len()
+    while i + 4 + row < a.len() {
+        for c in i..i + 3 {
+            let off = apart(a[c], b[c])
+            f.off += off * off
+            f.sharp += apart(a[c], a[c + 4]).abs() + apart(a[c], a[c + row]).abs()
+            f.truly += apart(b[c], b[c + 4]).abs() + apart(b[c], b[c + row]).abs()
+            if before { let d = apart(a[c], last_a[c]) - apart(b[c], last_b[c]); f.crawl += d * d }
+        }
+        f.n += 3.0
+        if before { f.m += 3.0 }
+        i += 4
+    }
+}
+
+const STEP: f32 = 1.0 / 120.0
+
+fn mean(pixels: Vec<u8>) -> f32 {
+    let sum: u64 = 0
+    for i in 0..pixels.len() / 4 { sum += pixels[i * 4 + 1].to_u64() }
+    (sum.to_f64() / (pixels.len() / 4).to_f64()).to_f32()
+}
+
+/// Does the brightness follow like an eye, brighter in 1.5 seconds and darker in 0.6, and is it right at once after a cut? `film_demo eye` says how many are wrong.
+fn eye() -> u32 needs { render.Native, std.sys.Stdio, std.sys.Clock } fails { render.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let k = Kit.load(mut r)?
+    let pixels: Vec<u8> = []
+    let wrong: u32 = 0
+    let dark = Eye { from: v3(0.0, 1.6, 2.2), to: v3(0.0, 1.2, -3.0) }
+    let bright = Eye { from: v3(0.0, 1.6, 2.2), to: v3(0.0, 1.2, 12.0) }
+    let far = Eye { from: v3(0.0, 1.6, 40.0), to: v3(0.0, 1.2, 50.0) }
+    // How bright the picture is at every quarter of a stop.
+    let known: Vec<Vec<f32>> = []
+    for e in [dark, bright, far] {
+        let row: Vec<f32> = []
+        for n in 0u32..21 {
+            let f = build("door", k, e, 0.0, 1.6)
+            f.film.bright = std.f32.pow(2.0, n.to_f32() * 0.25 - 1.5)
+            r.draw(f, 480, 300, mut pixels)?
+            row.push(mean(pixels))
+        }
+        known.push(row)
+    }
+    // From, to, a cut is said, other things, seconds until it is there (0: at once).
+    let ways: Vec<(str, Eye, Eye, u64, bool, bool, f32)> = [("turns from dark to bright", dark, bright, 1, false, false, 0.6), ("turns from bright to dark", bright, dark, 0, false, false, 1.5),
+        ("cut to bright", dark, bright, 1, true, false, 0.0), ("cut to dark", bright, dark, 0, true, false, 0.0), ("jumps outside", dark, far, 2, false, false, 0.0), ("another scene", bright, dark, 0, false, true, 0.0)]
+    for (name, a, b, row, cut, others, time) in ways {
+        let line = "${name}:"
+        let seen: Vec<f32> = []
+        let begun: u64 = 0
+        for n in 0u32..70 {
+            let after = n >= 30
+            let f = build("door", k, if after { b } else { a }, 0.0, 1.6)
+            if others && after { for i in 0..f.items.len() { f.items[i].tag += 1000 } }
+            f.film.cut = cut && n == 30
+            // Something always moves, or the eye would be done early.
+            f.items[f.items.len() - 1].world = at(0.0, 0.5, 14.0 + n.to_f32() * 0.01)
+            if n == 30 { begun = std.perf.now_ns() }
+            let _ = r.live(f, 480, 300)?
+            std.time.sleep(std.time.millis(if n == 30 { 5 } else { 50 }))
+            if n == 30 { std.time.sleep(std.time.millis(45)) }
+            if !after { continue }
+            let _ = r.live_picture(mut pixels)?
+            let m = mean(pixels)
+            let stops: f32 = 3.5
+            for q in 1..known[row].len() { if known[row][q] >= m { let (x, y) = (known[row][q - 1], known[row][q]); stops = (q - 1).to_f32() * 0.25 - 1.5 + 0.25 * std.num.clamp((m - x) / std.num.max(y - x, 0.01), 0.0, 1.0); break } }
+            seen.push(stops)
+            line = "${line} ${(stops * 100.0).round() / 100.0}"
+            if n == 69 {
+                let step = (std.perf.now_ns() - begun).to_f32() / 1.0e9 / 39.0
+                let last = seen[seen.len() - 1]
+                // On a busy card it takes a while until the first picture after the change is handed out.
+                let first: u64 = 0
+                while first + 1 < seen.len() && (seen[first] - seen[0]).abs() < 0.005 { first += 1 }
+                let all = (seen[first] - last).abs()
+                let there = 0.0f32
+                for q in first..seen.len() { if (seen[q] - last).abs() > 0.3 { there = (q + 1 - first).to_f32() * step } }
+                let good = if time == 0.0 { all < 0.3 } else { there <= time * 1.3 && there >= time * 0.3 }
+                if !good { wrong += 1 }
+                line = "${line}\n    ${if good { "good" } else { "WRONG" }}: there within 0.3 stops after ${(there * 100.0).round() / 100.0} s, ends at ${(last * 100.0).round() / 100.0}"
+            }
+        }
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+    r.close()
+    wrong
+}
+
+const PARTS: Vec<str> = ["movement", "settling", "motion blur", "lens", "eye and glow", "finish"]
+
+/// What each part costs, on a Mac that others use too. `film_demo cost SCENE MOVE [name=value ..]`.
+fn cost(args: Vec<str>) needs { render.Native, Card, std.sys.Stdio, std.sys.Clock } fails { render.Error, std.sys.IoError } {
+    let w = number(args, "w", 1600.0).to_u32()
+    let h = number(args, "h", 1000.0).to_u32()
+    let count = number(args, "count", 240.0).to_u64()
+    Card.listen()
+    let r = render.Renderer.open()?
+    let k = Kit.load(mut r)?
+    let film = film_of(args)
+    film.passed = STEP
+    let picture: u32 = 0
+    for part in 1u32..7 {
+        if part == 3 && film.shutter == 0.0 || part == 4 && film.length == 0.0 { continue }
+        let first = picture
+        for n in 0..count {
+            let t = n.to_f32() * STEP * 0.5
+            let f = build(args[1], k, eye_of(args[1], args[2], t, number(args, "speed", 1.0)), if args[2] == "still" { 0.0 } else { t }, w.to_f32() / h.to_f32())
+            f.film = film
+            if picture % 4 == 3 { f.film.again = part }
+            Card.picture(picture)
+            picture += 1
+            let _ = r.live(f, w, h)?
+            std.time.sleep(std.time.millis(6))
+        }
+        std.time.sleep(std.time.millis(100))
+        let took: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+        Card.split(first + 12, 4, mut took)
+        std.sys.Stdio.write_out("${PARTS[part.to_u64() - 1]}: ${took[0].round()} (fastest tenth) ${took[1].round()} (fastest third) ${took[2].round()} (middle) microseconds; whole picture ${took[3].round()}\n")?
+    }
+    r.close()
+}
+
+/// The light of many moments put together, as a film does while the shutter is open. Everything in and out is the root of `light / (1 + the strongest colour)`.
+@derive(Copy)
+struct Light { b: f32 = 0.0, g: f32 = 0.0, r: f32 = 0.0 }
+
+fn Light.add(mut l: Light, b: u8, g: u8, r: u8) {
+    let x = b.to_f32() / 255.0
+    let y = g.to_f32() / 255.0
+    let z = r.to_f32() / 255.0
+    let most = std.num.max(x * x, std.num.max(y * y, z * z))
+    let up = 1.0 / std.num.max(1.0 - most, 1.0 / 64.0)
+    l.b += x * x * up
+    l.g += y * y * up
+    l.r += z * z * up
+}
+
+fn byte(x: f32) -> u8 { (std.f32.sqrt(x) * 255.0 + 0.5).to_u8() }
+
+fn Light.bytes(l: Light, n: f32, mut out: Vec<u8>, at: u64) {
+    let down = 1.0 / (n + std.num.max(l.b, std.num.max(l.g, l.r)))
+    out[at] = byte(l.b * down)
+    out[at + 1] = byte(l.g * down)
+    out[at + 2] = byte(l.r * down)
+}
+
+/// `film_demo lens SCENE FOLDER length=85 opening=1.8 focus=3 [eyes=300]`: what the lens makes of a picture beside the truth, which are pictures from so many places in
+/// the opening of the lens, all aimed so that what lies at the distance of the focus stays where it is. No formula for the blur is used in them.
+fn through(args: Vec<str>) needs { render.Native, std.sys.Fs, std.sys.Stdio } fails { render.Error, image.Error, std.sys.IoError } {
+    let w = number(args, "w", 1200.0).to_u32()
+    let h = number(args, "h", 750.0).to_u32()
+    let eyes = number(args, "eyes", 300.0).to_u64()
+    let r = render.Renderer.open()?
+    let k = Kit.load(mut r)?
+    let film = film_of(args)
+    film.raw = true
+    film.looks = 16
+    let e = eye_of(args[1], "still", 0.0, 1.0)
+    e.fov = 2.0 * std.f32.atan(film.sensor * 0.5 / film.length)
+    let aspect = w.to_f32() / h.to_f32()
+    let f = build(args[1], k, e, 0.0, aspect)
+    let sharp: Vec<u8> = []
+    f.film = film
+    f.film.length = 0.0
+    r.draw(f, w, h, mut sharp)?
+    let ours: Vec<u8> = []
+    f.film = film
+    r.draw(f, w, h, mut ours)?
+    let sum: Vec<Light> = Vec.filled<Light>(w.to_u64() * h.to_u64(), Light {})
+    let pixels: Vec<u8> = []
+    let forward = e.to.sub(e.from).normalize_or_zero()
+    let right = forward.cross(math.Vec3.Y).normalize_or_zero()
+    let up = right.cross(forward)
+    // The opening as it counts at this focus: the nearer it is, the farther the glass is from the sensor.
+    let wide = film.length / (2.0 * film.opening) / (1.0 - film.length / film.focus)
+    for n in 0..eyes {
+        let far = std.f32.sqrt((n.to_f32() + 0.5) / eyes.to_f32())
+        let turn = n.to_f32() * 2.3999632
+        let (x, y) = (std.f32.cos(turn) * far * wide, std.f32.sin(turn) * far * wide)
+        let by = right.scale(x).add(up.scale(y))
+        let one = build(args[1], k, Eye { from: e.from.add(by), to: e.to.add(by), fov: e.fov }, 0.0, aspect)
+        one.projection.z_axis.x -= one.projection.x_axis.x * x / film.focus
+        one.projection.z_axis.y -= one.projection.y_axis.y * y / film.focus
+        one.film = film
+        one.film.length = 0.0
+        one.film.looks = 2
+        r.draw(one, w, h, mut pixels)?
+        for i in 0..sum.len() { sum[i].add(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2]) }
+    }
+    for i in 0..sum.len() { sum[i].bytes(eyes.to_f32(), mut pixels, i * 4) }
+    let (a, b) = (Fault {}, Fault {})
+    a.add(ours, pixels, [], [], w.to_u64())
+    b.add(sharp, pixels, [], [], w.to_u64())
+    std.sys.Stdio.write_out("${args[1]} ${thousandths((film.length * 1000.0).to_f64())} mm f/${film.opening} at ${film.focus} m: off ${thousandths(std.f64.sqrt(a.off / a.n))}, without a lens ${thousandths(std.f64.sqrt(b.off / b.n))}\n")?
+    std.sys.Fs.write("${args[2]}/ours.png", png(ours, w, h)?)?
+    std.sys.Fs.write("${args[2]}/truth.png", png(pixels, w, h)?)?
+    std.sys.Fs.write("${args[2]}/sharp.png", png(sharp, w, h)?)?
+    r.close()
+}
+
+fn thousandths(x: f64) -> f64 { (x * 1000.0).round() / 1000.0 }
+
+fn moving(args: Vec<str>) needs { render.Native, Card, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let scene = args[1].clone()
+    let way = args[2].clone()
+    let folder = args[3].clone()
+    let w = number(args, "w", 1600.0).to_u32()
+    let h = number(args, "h", 1000.0).to_u32()
+    let count = number(args, "count", 60.0).to_u64()
+    let truth = number(args, "truth", 0.0).to_u32()
+    let kept = number(args, "kept", 6.0).to_u64()
+    let speed = number(args, "speed", 1.0)
+    let parts = number(args, "parts", 32.0).to_u64()
+    Card.listen()
+    let r = render.Renderer.open()?
+    let k = Kit.load(mut r)?
+    let film = film_of(args)
+    film.passed = STEP
+    let aspect = w.to_f32() / h.to_f32()
+    let pictures: Vec<Vec<u8>> = []
+    let pixels: Vec<u8> = []
+    // Each call begins one picture and hands out the newest finished one. With enough time in between that is always the one before.
+    for n in 0..count + 1 {
+        let t = std.num.min(n, count - 1).to_f32() * STEP
+        let f = build(scene, k, eye_of(scene, way, t, speed), if way == "still" { 0.0 } else { t }, aspect)
+        f.film = film
+        Card.picture(if n < count { n.to_u32() } else { 39_999 })
+        let begun = std.perf.now_ns()
+        let _ = r.live(f, w, h)?
+        if n + kept > count { let _ = r.live_picture(mut pixels)?; pictures.push(pixels.clone()) }
+        let gone = std.perf.now_ns() - begun
+        let rest: u64 = if truth == 0 { 8_333_000 } else if n + kept + 2 > count { 250_000_000 } else { 90_000_000 }
+        if gone < rest { std.time.sleep(std.time.nanos(rest - gone)) }
+    }
+    let took: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    Card.read((count / 4).to_u32(), mut took)
+    std.sys.Stdio.write_out("${scene} ${way} ${w}x${h}: card fast ${took[1].round()} middle ${took[2].round()} slow ${took[3].round()} microseconds")?
+    std.sys.Fs.write("${folder}/last.png", png(pictures[pictures.len() - 1], w, h)?)?
+    if truth > 0 {
+        let fault = Fault {}
+        let last_a: Vec<u8> = []
+        let last_b: Vec<u8> = []
+        for n in 0..pictures.len() {
+            let t = (count - pictures.len() + n).to_f32() * STEP
+            let f = build(scene, k, eye_of(scene, way, t, speed), if way == "still" { 0.0 } else { t }, aspect)
+            f.film = film
+            f.film.looks = truth
+            if film.shutter > 0.0 && film.raw {
+                let sum: Vec<Light> = Vec.filled<Light>(w.to_u64() * h.to_u64(), Light {})
+                for part in 0..parts {
+                    let at = t + ((part.to_f32() + 0.5) / parts.to_f32() - 0.5) * film.shutter
+                    let one = build(scene, k, eye_of(scene, way, at, speed), if way == "still" { 0.0 } else { at }, aspect)
+                    one.film = f.film
+                    r.draw(one, w, h, mut pixels)?
+                    for i in 0..sum.len() { sum[i].add(pixels[i * 4], pixels[i * 4 + 1], pixels[i * 4 + 2]) }
+                }
+                for i in 0..sum.len() { sum[i].bytes(parts.to_f32(), mut pixels, i * 4) }
+            } else { r.draw(f, w, h, mut pixels)? }
+            fault.add(pictures[n], pixels, last_a, last_b, w.to_u64())
+            last_a = pictures[n].clone()
+            last_b = pixels.clone()
+        }
+        std.sys.Fs.write("${folder}/truth.png", png(pixels, w, h)?)?
+        std.sys.Stdio.write_out("; off ${thousandths(std.f64.sqrt(fault.off / fault.n))} crawl ${thousandths(std.f64.sqrt(fault.crawl / fault.m.max(1.0)))} sharp ${thousandths(fault.sharp / fault.truly)}")?
+    }
+    std.sys.Stdio.write_out("\n")?
+    Card.parts()
+    r.close()
+}

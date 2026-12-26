@@ -1,0 +1,155 @@
+/// Swarms of up to a million: `many_demo live SCENE FOLDER [WIDTH HEIGHT [PICTURES]]` walks through one as a game does and says what a picture
+/// costs, `many_demo shot SCENE FILE [WIDTH HEIGHT SECONDS]` draws one moment.
+namespace many_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, asset.Cook } {
+            let w = if args.len() > 4 { std.num.parse_u32(args[3])? } else { 1920 }
+            let h = if args.len() > 4 { std.num.parse_u32(args[4])? } else { 1080 }
+            if args.len() == 1 && args[0] == "forms" {
+                for (name, m) in [("sphere", asset.shape("sphere") ?? asset.Model {}), ("stone", stone()), ("bird", bird()), ("tree", tree())] {
+                    let f = asset.forms_of(m)
+                    let n: Vec<u32> = []
+                    for k in 0..f.errors.len() { n.push(0); for i in 0..m.parts.len() { n[k] += f.parts[(k * m.parts.len() + i) * 2 + 1] / 3 } }
+                    std.sys.Stdio.write_out("${name}: triangles ${n}, metres away ${f.errors}, area ${f.area[0]} ${f.area[1]} ${f.area[2]}, color ${f.color[0]} ${f.color[1]} ${f.color[2]}, open ${f.open}\n")?
+                }
+            } else if args.len() >= 3 && args[0] == "live" {
+                live(args[1], args[2], w, h, if args.len() > 5 { std.num.parse_u32(args[5])?.to_u64() } else { 240 }, args.len() > 6)?
+            } else if args.len() >= 3 && args[0] == "shot" {
+                shot(args[1], args[2], w, h, if args.len() > 5 { std.num.parse_u32(args[5])?.to_f64() } else { 4.0 })?
+            } else if args.len() >= 3 && args[0] == "play" {
+                play(args[1], args[2], w, h)?
+            } else {
+                std.sys.Stdio.eprintln("usage: many_demo live ${std.text.join(names(), "|")} FOLDER [WIDTH HEIGHT [PICTURES [whole]]] | shot SCENE FILE [WIDTH HEIGHT SECONDS] | play SCENE FOLDER")
+                return 2
+            }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+fn shot(scene: str, file: str, w: u32, h: u32, seconds: f64) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let out: Vec<u8> = []
+    let f = build(scene, kit, w.to_f32() / h.to_f32(), seconds, 0.0)
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(file, png(out, w, h)?)?
+    let again: Vec<u8> = []
+    r.draw(f, w, h, mut again)?
+    let other: u64 = 0
+    for i in 0..out.len() / 4 { if out[i * 4] != again[i * 4] || out[i * 4 + 1] != again[i * 4 + 1] || out[i * 4 + 2] != again[i * 4 + 2] { other += 1 } }
+    let least: u64 = 0xffffffff
+    for _ in 0u32..5 {
+        let a = std.perf.now_ns()
+        r.draw(f, w, h, mut again)?
+        let b = std.perf.now_ns() - a
+        if b < least { least = b }
+    }
+    let ids: Vec<u32> = []
+    r.tags(f, w, h, mut ids)?
+    let mine: u64 = 0
+    for k in ids { if k == 7 { mine += 1 } }
+    std.sys.Stdio.write_out("${scene}: ${other} pixels differ when drawn again; ${mine} pixels answer to the swarm; a drawing takes ${least / 1000} us\n")?
+    r.close()
+}
+
+/// Plays six seconds without a window, twice, and says what was touched and whether both were the same.
+fn play(scene: str, folder: str, w: u32, h: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let had: [Vec<(u32, u32, u32, f32)>; 2] = [[], []]
+    let shown: [Vec<u8>; 2] = [[], []]
+    let took: u64 = 0
+    let off: f32 = 0.0
+    let compared: u32 = 0
+    for turn in 0u64..2 {
+        for n in 0u32..=360 {
+            let t = n.to_f64() / 60.0
+            let f = build(scene, kit, w.to_f32() / h.to_f32(), t, t.to_f32())
+            let a = std.perf.now_ns()
+            r.step(f)?
+            took += std.perf.now_ns() - a
+            for q in r.touched() {
+                had[turn].push((n, q.member, q.count, q.place.x + q.place.z))
+                if f.many[0].moves is .Still && q.member != u32.MAX {
+                    let at = f.many[0].stood(q.member).place
+                    compared += 1
+                    off = off.max((at.x - q.place.x).abs()).max((at.z - q.place.z).abs())
+                }
+            }
+        }
+        let out: Vec<u8> = []
+        r.draw(build(scene, kit, w.to_f32() / h.to_f32(), 6.0, 6.0), w, h, mut out)?
+        shown[turn] = move out
+    }
+    had[0].sort()
+    had[1].sort()
+    let count: u32 = 0
+    for q in had[0] { count += q.2 }
+    let per: [Vec<u32>; 2] = [Vec.filled<u32>(361, 0), Vec.filled<u32>(361, 0)]
+    for turn in 0u64..2 { for q in had[turn] { per[turn][q.0.to_u64()] += q.2 } }
+    let other: u64 = 0
+    for i in 0..shown[0].len() / 4 { if shown[0][i * 4] != shown[1][i * 4] || shown[0][i * 4 + 1] != shown[1][i * 4 + 1] { other += 1 } }
+    let same = had[0].len() == had[1].len()
+    if same { for k in 0..had[0].len() { let (a, b) = (had[0][k], had[1][k]); if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 || a.3 != b.3 { same = false } } }
+    std.sys.Stdio.write_out("${scene}: ${count} touched in ${had[0].len()} reports, ${if same { "the same ones" } else { "others" }} the second time, ${if per[0] == per[1] { "as many" } else { "NOT AS MANY" }} in every step; ${other} pixels differ at the end; a step takes ${took / 722000} us${if compared > 0 { "; `stood` is at most ${off * 1000.0} mm away for ${compared} members" } else { "" }}\n")?
+    std.sys.Fs.write("${folder}/${scene}.played.png", png(shown[0], w, h)?)?
+    r.close()
+}
+
+/// As a window would: a picture every 120th of a second, the camera walking. The first pictures are told apart, as a scene has to begin
+/// without a jerk.
+fn live(scene: str, folder: str, w: u32, h: u32, pictures: u64, whole: bool) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let t0 = std.perf.now_ns()
+    let kit = Kit.load(mut r)?
+    let t1 = std.perf.now_ns()
+    // Enough time for all pixels, to see what they cost.
+    if whole { r.pace(1_000_000) }
+    let took: Vec<u32> = []
+    let own: Vec<u64> = []
+    let share: u32 = 0
+    let touched: u32 = 0
+    let first_touch: u64 = 0
+    for n in 0..pictures {
+        let t = n.to_f64() / 120.0
+        let f = build(scene, kit, w.to_f32() / h.to_f32(), 4.0 + t, t.to_f32())
+        let a = std.perf.now_ns()
+        let got = r.live(f, w, h)?
+        for q in r.touched() { touched += q.count; if first_touch == 0 { first_touch = n } }
+        let ms = (std.perf.now_ns() - a) / 1000
+        own.push(ms)
+        took.push(got.took)
+        share = got.share
+        let due = a + 8333333
+        let now = std.perf.now_ns()
+        if now < due { std.time.sleep(std.time.nanos(due - now)) }
+    }
+    let pixels: Vec<u8> = []
+    let (pw, ph) = r.live_picture(mut pixels)?
+    std.sys.Fs.write("${folder}/${scene}.live.png", png(pixels, pw, ph)?)?
+    let first = own.slice(0, 12)
+    let slowest: u32 = 0
+    for k in took { if k > slowest { slowest = k } }
+    let sorted = took.slice(took.len() / 2, took.len())
+    sorted.sort()
+    let calls = own.slice(own.len() / 2, own.len())
+    calls.sort()
+    std.sys.Stdio.write_out("${scene} ${w}x${h}: preparing ${(t1 - t0) / 1000000} ms; microseconds of the graphics card, middle ${sorted[sorted.len() / 2]}, slow ${sorted[sorted.len() * 19 / 20]}, slowest of all ${slowest}; calls, middle ${calls[calls.len() / 2]}, first twelve ${first}; pixels ${share} of 1000 each way; ${touched} touched, the first in picture ${first_touch}\n")?
+    let f = build(scene, kit, w.to_f32() / h.to_f32(), 4.0 + (pictures - 1).to_f64() / 120.0, (pictures - 1).to_f32() / 120.0)
+    r.draw(f, w, h, mut pixels)?
+    std.sys.Fs.write("${folder}/${scene}.drawn.png", png(pixels, w, h)?)?
+    r.close()
+}

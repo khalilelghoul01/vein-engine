@@ -1,0 +1,36 @@
+/// A lamp that does not come on in the evening after a saved game was loaded is noticed by nobody but the player.
+namespace play
+
+priv fn street(more: str) -> Game needs { std.sys.Host } {
+    let s = scene([("floor", FLOOR), ("me", ME), ("day", "{\"Daytime\":{${more}}}"), ("lamp", r#"{"Transform":{"position":[0,3,-5]},"Light":{"kind":"point"},"Countdown":{"signal":"sunset","seconds":9}}"#)])
+    Game.start(s, models_of(s))
+}
+priv fn words(g: Game) -> Vec<str> { (g.news.filter { n => n.what == "signal" }).map { n => n.word.clone() } }
+
+test "a day passes, says when its hours come, goes on in a saved game, and stands still if nobody makes it run" {
+    // A second is an hour.
+    let g = provide { std.sys.Host } { street("\"hour\":17.9,\"minutes\":0.4") }
+    go(mut g, 0.05, Input {})
+    assert words(g).len() == 0
+    go(mut g, 0.2, Input {})
+    assert words(g) == ["sunset"] && g.clocks[0].on
+    let hour = g.hour() ?? 0.0
+    let day = g.copy.find("day") ?? 0
+    assert (hour - 18.15).abs() < 0.03 && (g.copy.things[day].parts.daytime.clone() ?? core.Daytime {}).hour == hour
+    provide { std.sys.Host } {
+        let models = models_of(g.copy)
+        let n = Game.start(g.copy, models)
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        go(mut n, 6.0, Input {})
+        go(mut g, 6.0, Input {})
+        assert n.hour() == g.hour() && (n.hour() ?? 9.0) < 0.3 && words(g) == ["sunset", "midnight"] && words(n) == ["midnight"]
+        // Somebody sets it.
+        g.copy.things[day].parts.daytime = .Some(core.Daytime { hour: 30.0 })
+        go(mut g, 1.0, Input {})
+        assert g.hour() == Option.Some(6.0f32)
+        // It is dark from the beginning.
+        let still = street("\"hour\":22")
+        go(mut still, 1.0, Input {})
+        assert still.hour() == Option.Some(22.0f32) && words(still) == ["sunset"]
+    }
+}

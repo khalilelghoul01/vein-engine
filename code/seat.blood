@@ -1,0 +1,113 @@
+/// The line to a running program: whole messages, one there and one back.
+namespace code
+
+/// The first start of a new program: macOS looks through it once.
+priv const START_NS: u64 = 20_000_000_000
+/// So long nobody asks why there is no answer.
+priv const SILENT_NS: u64 = 1_000_000_000
+priv const BUSY_NS: u64 = 30_000_000_000
+
+fn Seat.send(mut s: Seat, line: Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError } {
+    s.child.write_all(line[0..line.len()])?
+    s.since = std.sys.Clock.now()
+    s.look = s.since + SILENT_NS
+    s.ran = .None
+}
+
+/// Whether it has had its two seconds, and what to say then. On a busy Mac the clock on the wall runs while the program waits for its turn, so after a
+/// moment of silence only the time counts that the processor gave it.
+fn Seat.spent(mut s: Seat) -> Option<str> needs { std.sys.Host } {
+    let now = std.sys.Clock.now()
+    if now < s.look { return .None }
+    s.look = now + SILENT_NS / 4
+    let ran = processor_time(s.child.pid())
+    if ran is .None && now < s.since + 2 * SILENT_NS { return .None }
+    let before = s.ran ?? ran ?? 0.0
+    s.ran = .Some(before)
+    if ran is .None || (ran ?? 0.0) - before >= SILENT_NS.to_f64() / 1.0e9 { return .Some("the code did not come to an end within 2 seconds") }
+    if now > s.since + BUSY_NS { return .Some("the code got no answer out within ${BUSY_NS / 1_000_000_000} seconds, because the computer had hardly any time for it") }
+    .None
+}
+
+/// Seconds of all processors together that this program had since it began. Asked only when it is silent, since it takes some milliseconds.
+fn processor_time(pid: u32) -> Option<f64> needs { std.sys.Host } {
+    let cmd = std.sys.command("/bin/ps")
+    cmd.timeout_ns = SILENT_NS
+    cmd.args = ["-o", "cputime=", "-p", "${pid}"]
+    let .Ok(o) = try std.sys.Process.run_status(cmd) else { return .None }
+    let sum: f64 = 0.0
+    let text = std.text.trim(o.stdout)
+    if text.len() == 0 { return .None }
+    for part in std.text.split(text, ":") { sum = sum * 60.0 + ((try std.num.parse_f64(part)).ok() ?? 0.0) }
+    .Some(sum)
+}
+
+/// The next whole message, or `.None` when it is not there in time. Fails when the program is gone.
+fn Seat.hear(mut s: Seat, wait_ns: u64) -> Option<Vec<u8>> needs { std.sys.Host } fails { std.sys.IoError } {
+    let until = std.sys.Clock.now() + wait_ns
+    loop {
+        if s.got.len() >= 4 {
+            let need = 4 + s.got.byte(0).to_u64() + (s.got.byte(1).to_u64() << 8) + (s.got.byte(2).to_u64() << 16) + (s.got.byte(3).to_u64() << 24)
+            if s.got.len() >= need { return .Some(std.mem.replace(mut s.got, std.bytes.Bytes.with_capacity(65536)).into_vec()) }
+        }
+        let now = std.sys.Clock.now()
+        match try s.child.read_stdout_within(mut s.got, if until > now { until - now } else { 0 }) {
+            .Ok(n) => if n == 0 { fail std.sys.IoError { kind: .BrokenPipe, path: "" } }
+            .Err(e) => { if e.kind is .TimedOut { return .None }; fail e }
+        }
+    }
+}
+
+/// Tells the program everything from the beginning, and hears which components it has.
+fn Seat.greet(mut s: Seat, line: Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError } {
+    s.send(line)?
+    let .Some(m) = s.hear(START_NS)? else { fail std.sys.IoError { kind: .TimedOut, path: "" } }
+    s.presented(m)?
+}
+
+/// A program that runs, and has said which components it has.
+fn seated(known: Built) -> Seat needs { std.sys.Host } fails { core.Refused } {
+    let s = Seat { child: launch(known.program)?, known: known.clone(), got: std.bytes.Bytes.with_capacity(65536) }
+    if (try s.greet(empty_hello())) is .Err(_) { fail core.Refused { problems: [s.fell()] } }
+    s
+}
+/// Starts a program with empty hands: it gets a line to the engine and nothing else, not even the names in the environment.
+fn launch(program: str) -> std.sys.IoChild needs { std.sys.Host } fails { core.Refused } {
+    let cmd = std.sys.command(program)
+    cmd.env = .Some([])
+    try { std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Capture, own_group: true, reset_sigpipe: true, detached: false })? } catch {
+        std.sys.IoError { kind, .. } => fail core.Refused.one(program, "cannot be started: ${kind.message()}", "")
+    }
+}
+
+/// The answer to `HELLO`.
+fn Seat.presented(mut s: Seat, m: Vec<u8>) fails { std.sys.IoError } {
+    s.since = 0
+    let r = game.Reader.of(m.clone())
+    r.at = 4
+    if r.byte() != game.READY || r.word() != game.LINES { fail std.sys.IoError { kind: .Invalid, path: "" } }
+    s.columns = []
+    let n = r.word()
+    for _ in 0..n {
+        let name = r.text()
+        let fields: Vec<str> = []
+        let count = r.word()
+        for _ in 0..count { fields.push(r.text()) }
+        s.columns.push((name, fields, r.some()))
+    }
+    s.about = r.text()
+}
+
+/// Ends it, whatever it does.
+fn Seat.end(move s: Seat) needs { std.sys.Host } { let Seat { child, .. } = move s; std.sys.IoChild.abort(move child) }
+
+/// Why it is gone.
+fn Seat.fell(move s: Seat) -> core.Problem needs { std.sys.Host } {
+    let Seat { child, .. } = move s
+    let over = match try child.wait_within(500_000_000) { .Ok(x) => x is .Some(_), .Err(_) => false }
+    if !over { std.sys.IoChild.abort(move child); return core.Problem { at: "src", reason: "the code stopped answering", fix: "The game holds still. It goes on when the code is changed" } }
+    match try std.sys.IoChild.close(move child) {
+        .Ok(o) => last_words(o.stderr, o.status)
+        .Err(e) => core.Problem { at: "src", reason: "the code fell over: ${e.kind.message()}", fix: "The game holds still. It goes on when the code is changed" }
+    }
+}

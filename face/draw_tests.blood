@@ -1,0 +1,42 @@
+namespace face
+
+priv fn light(b: u8) -> f32 { let x = b.to_f32() / 255.0; if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) } }
+priv fn stored(x: f32) -> f32 { 255.0 * (if x <= 0.0031308 { x * 12.92 } else { 1.055 * std.f32.pow(x, 1.0 / 2.4) - 0.055 }) }
+
+/// The largest difference between the see-through picture laid over grey, as the window does it, and the same drawn over grey in memory.
+priv fn apart(mut p: Painter, l: List, w: u32, h: u32) -> f32 needs { Native } {
+    let models = stage.Models.new("")
+    let over = Vec.filled<u8>(w.to_u64() * h.to_u64() * 4, 120)
+    let sheet = over.clone()
+    let ok = (try p.onto(l, models, w, h, mut over)) is .Ok(_)
+    let made = (try p.layer(l, models, w, h, true)) is .Ok(k) && k.settled && k.texture != 0
+    if !ok || !made || Native.seen(p.gpu, mut sheet) == 0 { return 999.0 }
+    let worst: f32 = 0.0
+    for i in 0..over.len() / 4 {
+        let a = sheet[4 * i + 3].to_f32() / 255.0
+        for c in 0u64..3 { worst = std.num.max(worst, (stored(light(sheet[4 * i + c]) + light(120) * (1.0 - a)) - over[4 * i + c].to_f32()).abs()) }
+    }
+    worst
+}
+
+test "a window shows the same as a picture in memory, in every size" {
+    provide { Native } {
+        let s = scene(MENU)
+        let f = Face.new(s)
+        f.step(s, Moment { points: 3.0, most: 6.0, health: 2.0, most_health: 3.0 })
+        let p = Painter.open("")?
+        for (w, h) in [(640u32, 360u32), (300u32, 500u32), (640u32, 360u32)] {
+            let l = f.list(s, view(w.to_f32(), h.to_f32()), [], [])
+            assert l.pieces.len() > 3
+            // Rounding only: 1.2 when this was written.
+            assert apart(mut p, l, w, h) < 2.0
+        }
+        let models = stage.Models.new("")
+        assert p.layer(empty(), models, 640, 360, false)?.texture == 0
+        // After an empty screen the picture from before does not come back for a moment.
+        let l = f.list(s, view(640.0, 360.0), [], [])
+        let k = p.layer(l, models, 640, 360, false)?
+        assert k.texture == 0 || k.settled
+        p.close()
+    }
+}

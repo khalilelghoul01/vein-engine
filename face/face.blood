@@ -1,0 +1,765 @@
+/// The interface of a game: the Panels, Texts, Buttons, Bars and Minimaps of the scene, and what every game has without any of them: points,
+/// hearts, time, hints, words that somebody says, the end, and the cover between two scenes.
+///
+/// A `Face` belongs to one game that runs. It knows nothing of how the game works: after every step it is told what is new with `step`, and for
+/// every picture `pass` moves on what moves and answers with what was pressed. Then `list` says what is to be drawn, and a `Painter`
+/// draws it. While `holds` is true, the game should not take a step: somebody reads a menu.
+namespace face
+
+@derive(Copy, Eq, Show)
+pub enum Ends { Playing, Won, Lost }
+
+/// Something that happened in the game: the words of `play.News.what`, and what belongs to them.
+pub struct Event { pub what: str, pub points: f32 = 0.0, pub word: str = "" }
+
+/// Words that somebody says.
+@derive(Eq)
+pub struct Said {
+    pub text: str
+    /// Empty is nobody.
+    pub who: str = ""
+    /// The use key turns to a next page.
+    pub more: bool = false
+}
+
+/// A cut scene that is running.
+@derive(Copy, Eq)
+pub struct Film { pub bars: bool = true, pub skip: bool = true }
+
+/// What the game is like after a step. Whatever a game does not have stays at its default.
+pub struct Moment {
+    pub state: Ends = .Playing
+    /// Why it ended.
+    pub reason: str = ""
+    pub points: f32 = 0.0
+    /// All points there are. 0 shows no points as long as nobody has any.
+    pub most: f32 = 0.0
+    pub health: f32 = 0.0
+    /// 0 is a player without a Health.
+    pub most_health: f32 = 0.0
+    pub lives: f32 = 1.0
+    pub most_lives: f32 = 1.0
+    pub seconds: f32 = 0.0
+    /// What is left of a Countdown, and what it began with. `clock` shows it although the scene has no part that does.
+    pub left: Option<f32> = .None
+    pub whole: f32 = 0.0
+    pub clock: bool = false
+    /// The words on the keys the player has.
+    pub keys: Vec<str> = []
+    /// The words that were sent in this step, by whatever.
+    pub signals: Vec<str> = []
+    pub news: Vec<Event> = []
+    pub says: Option<Said> = .None
+    pub film: Option<Film> = .None
+    /// What the use key would do now, such as `Open` or `Take`. Empty is nothing.
+    pub can: str = ""
+    /// What stands at things in the picture: the one that asks for a key, and small points at others that would.
+    pub asks: Vec<Ask> = []
+    /// A small point in the middle, for a game that is seen through the eyes. `true` while it is on something that can be used.
+    pub dot: Option<bool> = .None
+    /// The answer to `Face.aims`: something is in the way.
+    pub covered: bool = false
+    /// Answers to `Face.overs`.
+    pub overs: Vec<Over> = []
+    /// The feet of the player, how tall it is, and which way it looks.
+    pub feet: math.Vec3 = math.Vec3.ZERO
+    pub tall: f32 = 1.7
+    pub ahead: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    /// The picture is seen through the player's eyes.
+    pub eyes: bool = false
+    /// Answers to `Face.wants`, in the same order. None is something that is gone.
+    pub given: Vec<Option<f32>> = []
+    /// The numbers of the entities stand for others now.
+    pub anew: bool = false
+}
+
+/// A number the game should tell with every step, for a Bar: a field as `Health.points`, of an entity.
+@derive(Eq, Show)
+pub struct Want { pub of: u32, pub field: str }
+
+/// What the person does, as it is held down at this moment. The pointer is in pixels of the picture.
+@derive(Copy)
+pub struct Hands {
+    pub up: bool = false
+    pub down: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    /// Enter, or the lower button of a gamepad.
+    pub ok: bool = false
+    /// Space presses too, where a menu is in front.
+    pub space: bool = false
+    /// The pointer can be seen, where it is, and its button.
+    pub mouse: bool = false
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub press: bool = false
+    /// The use key, for a button on a screen in the scene.
+    pub take: bool = false
+    /// How far the wheel turned since the last time, up is above 0: about 1 for one notch.
+    pub wheel: f32 = 0.0
+    /// The letters that are down, by their place on the keyboard: A is bit 0.
+    pub letters: u32 = 0
+}
+
+/// What was pressed, for whoever runs the game.
+@derive(Eq, Show)
+pub enum Deed {
+    /// Send this signal into the game.
+    Send { signal: str }
+    /// Begin again.
+    Again
+    /// Save the game in this slot, or go back to it. Empty is by itself, and the newest.
+    Save { slot: str }
+    Load { slot: str }
+    /// To another scene.
+    Go { scene: str }
+    /// End the game.
+    Quit
+    /// End the cut scene.
+    Skip
+    /// What was typed when the game asked for its password. It comes once, and is kept nowhere here: answer with `let_in` or `wrong_password`, and never write it down.
+    Unlock { word: str }
+}
+
+enum Act { Send { signal: str }, Close { panel: u32 }, Again, Save { slot: str }, Load { slot: str }, Go { scene: str }, Quit, Word, Alone }
+
+const NONE: u32 = 0xffff_ffff
+/// The engine's own buttons, counted from here.
+const OWN: u32 = 0xffff_0000
+
+@derive(Copy, Eq)
+enum Sort { Panel, Text, Button, Bar, Minimap }
+
+/// An entity that belongs to the interface.
+struct Part {
+    of: u32
+    sort: Sort
+    /// The Panel around it, as a number in `parts`, always smaller than its own.
+    up: Option<u64> = .None
+    kids: Vec<u64> = []
+}
+
+/// Whether a Panel is open, and how far it has come.
+@derive(Copy)
+struct Curtain { part: u64, open: bool, t: f32 }
+
+/// What a Bar shows.
+@derive(Copy)
+struct Level {
+    part: u64
+    /// Its place in `wants`.
+    want: Option<u64> = .None
+    /// From 0 to 1: what is so, what is drawn, and what it was a moment ago.
+    real: f32 = 1.0
+    now: f32 = 1.0
+    late: f32 = 1.0
+    /// Seconds since it fell.
+    fell: f32 = 10.0
+    /// Nothing was shown yet, so that it does not begin with a movement.
+    fresh: bool = true
+    /// The first value, for a Bar that does not say when it is full.
+    first: Option<f32> = .None
+}
+
+/// Words on their way.
+struct Talk { said: Said, letters: f32 = 0.0, all: f32 = 0.0, t: f32 = 0.0, over: bool = false }
+
+/// A few words for a moment.
+struct Note { text: str, coin: bool = false, age: f32 = 0.0 }
+
+@derive(Copy)
+/// The cover between two scenes. `t` goes from 0 to 1 while it closes, and to 2 while it opens.
+struct Cover { how: core.Transition, seconds: f32, color: core.Vec3, t: f32 = 0.0, opens: bool = false }
+
+pub struct Face {
+    /// The word on the second button at the end, such as `Stop` or `Quit`. Empty leaves it out.
+    pub leave: str = ""
+    /// There is a saved game, so that somebody who lost can go back to it.
+    pub kept: bool = false
+    /// The letter of the use key.
+    pub use_key: str = "E"
+    /// What is printed on the keys from A to Z, by their place on the keyboard. Empty is the same letters.
+    pub letters: Vec<str> = []
+    parts: Vec<Part> = []
+    /// So many entities were read.
+    count: u64 = 0
+    m: Moment = Moment {}
+    /// What stands at things, also while it goes away.
+    floats: Vec<Float> = []
+    /// The Panels over things, and how many steps were told.
+    hung: Vec<Hung> = []
+    round: u64 = 0
+    /// The Panels that stand in the scene, what the pointer is on, whether something is in the way, the button under it, and the one that was pressed last: 1 when it happens, then down to 0.
+    slates: Vec<Slate> = []
+    had_slates: bool = false
+    has_player: bool = false
+    aim: Option<Aim> = .None
+    blocked: bool = false
+    under: u32 = NONE
+    pushed: u32 = NONE
+    push_t: f32 = 0.0
+    /// The point in the middle: how much of it is there, and how much it has grown.
+    dot_t: f32 = 0.0
+    dot_on: f32 = 0.0
+    /// When `list` was asked last.
+    drawn: f32 = 0.0
+    curtains: Vec<Curtain> = []
+    levels: Vec<Level> = []
+    wanted: Vec<Want> = []
+    /// Shown by the scene's own parts, so that it is not on the screen twice.
+    has_points: bool = false
+    has_health: bool = false
+    has_lives: bool = false
+    has_time: bool = false
+    /// Only the scene's parts, as in the editor.
+    bare: bool = false
+    age: f32 = 0.0
+
+    /// Where everything was after the latest step, for the small map: it follows whole steps and not every picture, so most pictures need no new drawing.
+    stand: Vec<math.Mat4> = []
+    stepped: bool = true
+    /// Where the player has been, and how many metres around the player become known: 0 when no map of this scene is dark at first.
+    trails: Vec<Trail> = []
+    sees: f32 = 0.0
+    veil: Veil = Veil {}
+    /// The map over the whole picture, while it is open or on its way, and where the small one was drawn.
+    large: Option<Large> = .None
+    small: Area = Area {}
+    /// The size of the last picture.
+    size: Area = Area {}
+
+    /// What could be pressed in the last picture.
+    spots: Vec<Spot> = []
+    chosen: u32 = NONE
+    /// How bright each button is, from 0 to 1.
+    lit: Vec<(u32, f32)> = []
+    /// The mouse went down on this one.
+    held: u32 = NONE
+    before: Hands = Hands {}
+    /// Keys that were down when a menu came do not count until they were let go.
+    wary: bool = false
+    /// Without a menu, Enter lights the first button and presses it the second time. Seconds until the light goes out.
+    lamp: f32 = 0.0
+    /// Seconds until a key that is held moves the choice again.
+    again: f32 = 0.0
+    /// The menu in front: a panel's entity, or OWN for the end.
+    front: u32 = NONE
+    /// Signals of its own buttons, which come back with the next step.
+    sent: Vec<str> = []
+
+    /// Movements that die away: 1 when it happens, then down to 0.
+    pop: f32 = 0.0
+    hurt: f32 = 0.0
+    healed: f32 = 0.0
+    note: Option<Note> = .None
+    talk: Option<Talk> = .None
+    hints: Vec<(str, str)> = []
+    hint_left: f32 = 0.0
+    hint_t: f32 = 0.0
+    /// Where the strip of keys begins, as a share of the height, in the picture before. 1 without one.
+    floor: f32 = 1.0
+    can_t: f32 = 0.0
+    can: str = ""
+    film_t: f32 = 0.0
+    film_age: f32 = 0.0
+    /// Seconds since the end, and whether a Panel of the scene shows it.
+    over: f32 = 0.0
+    own_end: bool = true
+    /// How much of the engine's own display is to be seen, from 0 to 1.
+    calm: f32 = 1.0
+    cover: Option<Cover> = .None
+    /// The question for the password, and whether it was asked in this game.
+    secret: Option<Secret> = .None
+    asked: bool = false
+}
+
+/// For a scene that is about to play. A cover that is closed opens over it.
+pub fn Face.new(s: stage.Scene) -> Face { let f = Face {}; f.start(s); f }
+
+/// Another scene, or the same one again.
+pub fn Face.start(mut f: Face, s: stage.Scene) {
+    let old = std.mem.replace(mut f, Face {})
+    f.leave = old.leave
+    f.kept = old.kept
+    f.use_key = old.use_key
+    f.letters = old.letters
+    f.bare = old.bare
+    f.hints = old.hints
+    f.hint_left = old.hint_left
+    f.cover = old.cover
+    f.trails = old.trails
+    f.veil = old.veil
+    f.size = old.size
+    f.secret = old.secret
+    f.asked = old.asked
+    f.had_slates = old.had_slates || old.slates.len() > 0
+    if f.cover is .Some(c) { f.cover = .Some(Cover { how: c.how, seconds: c.seconds, color: c.color, t: std.num.max(c.t, 1.0), opens: true }) }
+    f.scan(s)
+    for i in 0..f.curtains.len() { if f.curtains[i].open { f.curtains[i].t = 1.0 } }
+}
+
+/// Which keys do what, shown for a while at the beginning, such as `W A S D` and `Walk`.
+pub fn Face.hint(mut f: Face, keys: Vec<(str, str)>, seconds: f32) { f.hints = keys.clone(); f.hint_left = seconds }
+
+/// The project was changed while the game runs. What was open stays so.
+pub fn Face.renew(mut f: Face, s: stage.Scene) { f.scan(s); f.stepped = true }
+
+/// Finds the parts of the interface in the scene.
+fn Face.scan(mut f: Face, s: stage.Scene) {
+    let was = std.mem.take(mut f.curtains)
+    let open: Vec<(u32, Curtain)> = []
+    for c in was { open.push((f.parts[c.part].of, c)) }
+    let levels = std.mem.take(mut f.levels)
+    let hung = std.mem.take(mut f.hung)
+    f.slates.clear()
+    f.aim = .None
+    f.has_player = find(s, "") != NONE
+    f.parts.clear()
+    f.wanted.clear()
+    f.count = s.things.len()
+    f.has_points = false
+    f.has_health = false
+    f.has_lives = false
+    f.has_time = false
+    f.sees = 0.0
+    let part_of: Vec<u32> = []
+    for i in 0..s.things.len() {
+        let p: view stage.Parts = s.things[i].parts
+        let up: Option<u64> = .None
+        // The number of the innermost panel around each entity goes down the tree with it.
+        let around = if s.parent(i) is .Some(u) { part_of[u] } else { NONE }
+        if around != NONE { up = .Some(around.to_u64()) }
+        let own = around
+        if p.panel is .Some(k) {
+            own = f.parts.len().to_u32()
+            f.add(i, .Panel, up)
+            let c = Curtain { part: own.to_u64(), open: k.signal.len() == 0, t: 0.0 }
+            for (of, o) in open { if of == i.to_u32() { c.open = o.open; c.t = o.t } }
+            f.curtains.push(c)
+            if k.place == .Over && up is .None { f.hang(s, i, own.to_u64(), hung) }
+            if k.place == .World && up is .None { f.slates.push(Slate { part: own.to_u64(), of: i.to_u32() }) }
+        }
+        part_of.push(own)
+        // What a board in the scene shows is not on the screen.
+        let far = if own != NONE { f.is_board(f.root(own.to_u64())) } else { false }
+        // A Panel can say something itself.
+        let into: Option<u64> = if own != NONE { .Some(own.to_u64()) } else { .None }
+        if p.text is .Some(t) {
+            if t.place == .Screen || into is .Some {
+                f.add(i, .Text, into)
+                if !far {
+                    if t.text.contains("{points}") { f.has_points = true }
+                    if t.text.contains("{health}") { f.has_health = true }
+                    if t.text.contains("{lives}") { f.has_lives = true }
+                    if t.text.contains("{time}") { f.has_time = true }
+                }
+            }
+        }
+        if p.button is .Some { f.add(i, .Button, into) }
+        if p.bar is .Some(b) {
+            let l = Level { part: f.parts.len() }
+            f.add(i, .Bar, into)
+            let over: Option<u64> = if into is .Some(x) { f.hung_at(x) } else { .None }
+            if b.of.len() == 0 && b.shows == "health" && over is .None && !far { f.has_health = true }
+            if b.of.len() == 0 && b.shows == "points" && !far { f.has_points = true }
+            if b.of.len() == 0 && b.shows == "time" && !far { f.has_time = true }
+            if b.of.len() > 0 || b.shows.contains(".") || (over is .Some && b.shows == "health") {
+                let of = if b.of.len() > 0 { find(s, b.of) } else if over is .Some(n) { alive_at(s, f.hung[n].of.to_u64()).to_u32() } else { find(s, "") }
+                l.want = .Some(f.wanted.len())
+                f.wanted.push(Want { of, field: if b.shows.contains(".") { b.shows.clone() } else if b.shows == "health" { "Health.points" } else { b.shows.clone() } })
+            }
+            for o in levels { if o.part == l.part { l.now = o.now; l.late = o.late; l.real = o.real; l.first = o.first; l.fresh = o.fresh } }
+            f.levels.push(l)
+        }
+        if p.minimap is .Some(k) {
+            f.add(i, .Minimap, into)
+            if k.discover { f.sees = std.num.max(f.sees, std.num.clamp(k.reach * 0.5, 4.0, 60.0)) }
+        }
+    }
+    for i in 0..f.parts.len() {
+        if f.parts[i].kids.len() < 2 { continue }
+        let .Some(k) = s.things[f.parts[i].of.to_u64()].parts.panel else { continue }
+        if k.order == .Free { continue }
+        let kids: Vec<(f32, u64, str, u64)> = []
+        for n in f.parts[i].kids {
+            let of = f.parts[n].of.to_u64()
+            let at = place_of(s, of)
+            kids.push((if k.order == .Column { -at.y } else { at.x }, rank(s, f.parts[n], k.order == .Row), s.things[of].name.clone(), n))
+        }
+        kids.sort_by { a, b => before(a, b) }
+        f.parts[i].kids = kids.map { x => x.3 }
+    }
+}
+
+/// What lies in a column or a row goes by its place: the highest first, or the one furthest to the left. Where nobody gave places, words come
+/// first, then bars, then other panels, then buttons with the way out as the last, and equals by their names as the scene's list shows them.
+fn before(a: (f32, u64, str, u64), b: (f32, u64, str, u64)) -> std.Ordering {
+    if a.0 != b.0 { return if a.0 < b.0 { .Less } else { .Greater } }
+    if a.1 != b.1 { return if a.1 < b.1 { .Less } else { .Greater } }
+    let (ha, na) = tail(a.2)
+    let (hb, nb) = tail(b.2)
+    if ha == hb && na != nb { return if na < nb { .Less } else { .Greater } }
+    let order = std.Ord.cmp(a.2, b.2)
+    if order == .Equal { std.Ord.cmp(a.3, b.3) } else { order }
+}
+
+/// A name and the number at its end.
+fn tail(s: str) -> (str, u64) {
+    let at = s.len()
+    while at > 0 && s.byte(at - 1) >= '0' && s.byte(at - 1) <= '9' { at -= 1 }
+    (s[0..at].clone(), std.num.parse_u64(s[at..s.len()]) ?? 0)
+}
+
+fn rank(s: stage.Scene, p: Part, row: bool) -> u64 {
+    let parts: view stage.Parts = s.things[p.of.to_u64()].parts
+    match p.sort {
+        // The largest words are the title.
+        .Text => if parts.text is .Some(t) { 100 - std.num.clamp(t.size, 0.0, 99.0).to_u64() } else { 100 }
+        .Bar => 101, .Minimap => 102, .Panel => 103
+        .Button => if parts.button is .Some(b) { match b.does { .Close => if row { 106 } else { 104 }, .Signal | .Scene | .Save | .Load => 105, .Restart => 107, .Quit => 108 } } else { 108 }
+    }
+}
+
+fn Face.add(mut f: Face, i: u64, sort: Sort, up: Option<u64>) {
+    if up is .Some(u) { let n = f.parts.len(); f.parts[u].kids.push(n) }
+    f.parts.push(Part { of: i.to_u32(), sort, up })
+}
+
+/// The entity with this name, or the player.
+fn find(s: stage.Scene, name: str) -> u32 {
+    for i in 0..s.things.len() {
+        if name.len() == 0 { if s.things[i].parts.player is .Some { return i.to_u32() } } else if s.things[i].name == name || s.things[i].id == name { return i.to_u32() }
+    }
+    NONE
+}
+
+/// What the Bars of this scene show that only the game knows. Ask after `new`, `start`, and a step with `anew`.
+pub fn Face.wants(f: Face) -> Vec<Want> { f.wanted.clone() }
+
+/// After every step of the game: what is new. `s` is the scene as the game has it.
+pub fn Face.step(mut f: Face, s: stage.Scene, move m: Moment) {
+    f.stepped = true
+    f.round += 1
+    for o in m.overs { let n = o.n.to_u64(); if n < f.hung.len() { f.hung[n].low = o.low; f.hung[n].high = o.high; f.hung[n].seen = o.seen; f.hung[n].asked = true } }
+    if m.anew || s.things.len() != f.count { f.scan(s) }
+    let sent = std.mem.take(mut f.sent)
+    for word in m.signals { if !sent.contains(word) { f.hear(s, word) } }
+    if m.points > f.m.points { f.pop = 1.0 }
+    if m.health > f.m.health + 0.01 && f.m.most_health > 0.0 { f.healed = 1.0 }
+    for e in m.news {
+        match e.what {
+            "too_early" => { f.pop = 1.0; f.say_shortly("You need ${number(e.points)} more", true) }
+            "locked" => if !f.refuse() { f.say_shortly(if std.text.lower(e.word).contains("key") { "You need the ${e.word}" } else { "You need the ${e.word} key" }, false) }
+            "checkpoint" => f.say_shortly("Checkpoint", false)
+            "saved" => f.say_shortly("Saved", false)
+            "hurt" | "died" => { if m.health < f.m.health - 0.01 || e.what == "died" { f.hurt = 1.0 } }
+            _ => ()
+        }
+    }
+    if m.state != .Playing && f.m.state == .Playing {
+        f.over = 0.0
+        f.own_end = !f.hear(s, if m.state == .Won { "won" } else { "lost" })
+        f.note = .None
+    }
+    f.gather(m)
+    f.listen(m.says)
+    f.blocked = m.covered
+    f.m = move m
+    f.tread(s)
+}
+
+/// The same words again only stay longer.
+fn Face.say_shortly(mut f: Face, text: str, coin: bool) {
+    let age: f32 = if f.note is .Some(n) { if n.text == text { std.num.min(n.age, 0.2) } else { 0.0 } } else { 0.0 }
+    f.note = .Some(Note { text: text.clone(), coin, age })
+}
+
+/// A signal opens the Panels that wait for it, or closes them again. `won` and `lost` are heard at the end of every game. `true` when there was one.
+fn Face.hear(mut f: Face, s: stage.Scene, word: str) -> bool {
+    let any = false
+    for i in 0..f.curtains.len() {
+        let .Some(k) = s.things[f.parts[f.curtains[i].part].of.to_u64()].parts.panel else { continue }
+        if k.signal != word { continue }
+        f.curtains[i].open = !f.curtains[i].open
+        any = true
+    }
+    any
+}
+
+/// The game should stand still.
+pub fn Face.holds(f: Face, s: stage.Scene) -> bool {
+    if f.large is .Some(o) { if o.open { return true } }
+    if f.asks_password() { return true }
+    for c in f.curtains { if c.open && f.reaches(c.part) && !f.is_board(f.root(c.part)) { if s.things[f.parts[c.part].of.to_u64()].parts.panel is .Some(k) { if k.holds { return true } } } }
+    f.closing()
+}
+
+/// A menu is in front: the arrow keys and the pointer belong to it, and not to the game.
+pub fn Face.menu(f: Face, s: stage.Scene) -> bool { f.holds(s) || (f.m.state != .Playing && f.over > 0.4) }
+
+/// Whether everything around a panel is open too.
+fn Face.reaches(f: Face, part: u64) -> bool {
+    let at = f.parts[part].up
+    while at is .Some(u) {
+        for c in f.curtains { if c.part == u && !c.open { return false } }
+        at = f.parts[u].up
+    }
+    true
+}
+
+/// `rate` is how quickly, about one over seconds.
+fn ease(from: f32, to: f32, rate: f32, dt: f32) -> f32 { let r = from + (to - from) * (1.0 - std.f32.exp(-rate * dt)); if (r - to).abs() < 0.001 { to } else { r } }
+fn toward(from: f32, to: f32, by: f32) -> f32 { if to > from { std.num.min(from + by, to) } else { std.num.max(from - by, to) } }
+
+/// Moves everything on by `dt` seconds, also while the game stands still, and does what the person does. Call it once for every picture, or in a
+/// run without a window once for every step.
+pub fn Face.pass(mut f: Face, s: stage.Scene, dt: f32, h: Hands) -> Vec<Deed> {
+    // While a password is typed, letters, Space and Enter are no keys of the game.
+    let h = if f.asks_password() { Hands { mouse: h.mouse, x: h.x, y: h.y, press: h.press } } else { h }
+    f.age += dt
+    for i in 0..f.curtains.len() { let c = f.curtains[i]; f.curtains[i].t = toward(c.t, if c.open { 1.0 } else { 0.0 }, dt / if c.open { 0.22 } else { 0.14 }) }
+    for i in 0..f.levels.len() { f.fill(s, i, dt) }
+    f.pop = toward(f.pop, 0.0, dt / 0.45)
+    f.hurt = toward(f.hurt, 0.0, dt / 0.6)
+    f.healed = toward(f.healed, 0.0, dt / 0.6)
+    if std.mem.replace(mut f.note, .None) is .Some(n) { if n.age + dt < NOTE { f.note = .Some(Note { text: n.text.clone(), coin: n.coin, age: n.age + dt }) } }
+    f.come(dt)
+    f.speak(dt)
+    for i in 0..f.trails.len() { f.trails[i].pass(dt) }
+    f.wander(s, dt, h, f.before)
+    // Hints go when somebody has read them, and wait behind a menu and behind what somebody says.
+    let menu = f.menu(s)
+    let quiet = menu || f.talk is .Some
+    if !quiet { f.hint_left = std.num.max(f.hint_left - dt, 0.0) }
+    f.hint_t = toward(f.hint_t, if f.hint_left > 0.0 && !quiet && f.m.state == .Playing { 1.0 } else { 0.0 }, dt / 0.3)
+    if f.m.can.len() > 0 { f.can = f.m.can.clone() }
+    f.can_t = toward(f.can_t, if f.m.can.len() > 0 && !menu && f.talk is .None && f.m.state == .Playing { 1.0 } else { 0.0 }, dt / 0.15)
+    f.film_age = if f.m.film is .Some { f.film_age + dt } else { 0.0 }
+    f.film_t = toward(f.film_t, if f.m.film is .Some(k) { if k.bars { 1.0 } else { 0.0 } } else { 0.0 }, dt / 0.6)
+    if f.m.state != .Playing { f.over += dt }
+    f.calm = toward(f.calm, if f.holds(s) || f.m.film is .Some { 0.0 } else { 1.0 }, dt / 0.2)
+    if f.cover is .Some(c) {
+        let by = dt / (std.num.max(c.seconds, 0.02) * 0.5)
+        let t = if c.opens { c.t + by } else { std.num.min(c.t + by, 1.0) }
+        f.cover = if t >= 2.0 { .None } else { .Some(Cover { how: c.how, seconds: c.seconds, color: c.color, t, opens: c.opens }) }
+    }
+    for i in 0..f.lit.len() { let (key, t) = f.lit[i]; f.lit[i] = (key, toward(t, if key == f.chosen || key == f.under { 1.0 } else { 0.0 }, dt / 0.12)) }
+    f.push_t = toward(f.push_t, 0.0, dt / 0.16)
+    let deeds: Vec<Deed> = []
+    f.mind_word(dt, mut deeds)
+    let was = f.before
+    f.touch(s, h, was, menu, mut deeds)
+    deeds.append_move(f.handle(s, dt, h, menu))
+    deeds
+}
+
+/// What a Bar shows now.
+fn Face.fill(mut f: Face, s: stage.Scene, i: u64, dt: f32) {
+    let l = f.levels[i]
+    let .Some(b) = s.things[f.parts[l.part].of.to_u64()].parts.bar else { return }
+    let (value, full): (f32, f32) = if l.want is .Some(n) { (if n < f.m.given.len() { f.m.given[n] ?? 0.0 } else { 0.0 }, 0.0) } else {
+        match b.shows {
+            "points" => (f.m.points, f.m.most)
+            "time" => if f.m.left is .Some(left) { (left, f.m.whole) } else { (f.m.seconds, 0.0) }
+            _ => if f.m.most_health > 0.0 { (f.m.health, f.m.most_health) } else { (f.m.lives, f.m.most_lives) }
+        }
+    }
+    if l.want is .Some(n) { let w: view Want = f.wanted[n]; if w.field == "Health.points" && w.of != NONE { if s.things[w.of.to_u64()].parts.health is .Some(h) { full = h.points } } }
+    if b.full > 0.0 { full = b.full }
+    if full <= 0.0 {
+        if l.first is .None && value > 0.0 { l.first = .Some(value) }
+        full = l.first ?? 1.0
+    }
+    if f.bare { value = full }
+    let real = std.num.clamp(value / full, 0.0, 1.0)
+    if l.fresh { l.fresh = false; l.real = real; l.now = real; l.late = real }
+    if real < l.real - 0.002 { l.fell = 0.0 }
+    l.real = real
+    l.fell += dt
+    l.now = ease(l.now, real, 16.0, dt)
+    // What was lost stays to be seen for a moment, then it goes.
+    if l.late < l.now { l.late = l.now }
+    if l.fell > 0.35 { l.late = ease(l.late, l.now, 7.0, dt) }
+    f.levels[i] = l
+}
+
+/// Brings everything that moves to its end: for a picture that shows how things are and not how they come.
+pub fn Face.settle(mut f: Face, s: stage.Scene) {
+    for i in 0..f.curtains.len() { f.curtains[i].t = if f.curtains[i].open { 1.0 } else { 0.0 } }
+    for i in 0..f.levels.len() { f.fill(s, i, 0.0); f.levels[i].now = f.levels[i].real; f.levels[i].late = f.levels[i].real }
+    f.come(100.0)
+    for i in 0..f.trails.len() { f.trails[i].pass(100.0) }
+    if f.large is .Some(o) { f.large = if o.open { .Some(Large { t: 1.0, ..o }) } else { .None } }
+    if move f.secret.take() is .Some(q) { q.t = if q.open { 1.0 } else { 0.0 }; q.tap = 0.0; q.shake = 0.0; f.secret = .Some(q) }
+    f.pop = 0.0
+    f.hurt = 0.0
+    f.healed = 0.0
+    if std.mem.replace(mut f.talk, .None) is .Some(t) { if !t.over { f.talk = .Some(Talk { said: t.said.clone(), letters: 100000.0, all: t.all, t: 1.0 }) } }
+    f.hint_t = if f.hint_left > 0.0 && f.m.state == .Playing { 1.0 } else { 0.0 }
+    f.can_t = if f.m.can.len() > 0 && f.m.state == .Playing { 1.0 } else { 0.0 }
+    f.can = f.m.can.clone()
+    if f.cover is .Some(c) { if c.opens { f.cover = .None } }
+    if f.m.state != .Playing { f.over = std.num.max(f.over, 10.0) }
+    f.calm = if f.holds(s) || f.m.film is .Some { 0.0 } else { 1.0 }
+    f.film_t = if f.m.film is .Some(k) { if k.bars { 1.0 } else { 0.0 } } else { 0.0 }
+    for i in 0..f.lit.len() { let (key, _) = f.lit[i]; f.lit[i] = (key, if key == f.chosen { 1.0 } else { 0.0 }) }
+}
+
+/// For a picture without a window: the list with everything at its end, and with the button lit that Enter would press.
+pub fn Face.shown(mut f: Face, s: stage.Scene, v: stage.View, places: Vec<math.Mat4>, gone: Vec<bool>) -> List needs { Native } {
+    f.settle(s)
+    let _ = f.list(s, v, places, gone)
+    let same = f.before
+    let _ = f.pass(s, 0.0, same)
+    f.settle(s)
+    f.list(s, v, places, gone)
+}
+
+// Pressing.
+
+fn Face.handle(mut f: Face, s: stage.Scene, dt: f32, h: Hands, menu: bool) -> Vec<Deed> {
+    let deeds: Vec<Deed> = []
+    let was = f.before
+    f.before = h
+    let front = f.front_now(s)
+    if front != f.front {
+        f.front = front
+        f.chosen = NONE
+        f.held = NONE
+        f.wary = true
+    }
+    for x in f.spots { if !(f.lit.any { y => y.0 == x.key }) && x.key != NONE { f.lit.push((x.key, 0.0)) } }
+    if f.closing() { return deeds }
+    let open = f.spots.filter { x => x.key != NONE }
+    if open.len() == 0 { f.chosen = NONE; f.held = NONE; return deeds }
+    // In a menu one button is always chosen. Elsewhere the keys belong to the game, so only the pointer chooses, and Enter.
+    f.lamp = std.num.max(f.lamp - dt, 0.0)
+    let over = h.mouse && (open.any { x => x.key == f.chosen && x.area.holds(h.x, h.y) })
+    if !(open.any { x => x.key == f.chosen }) || (!menu && !over && f.lamp <= 0.0) { f.chosen = if menu { open[0].key } else { NONE } }
+    // The pointer chooses when it moves, and the keys when they are used: whichever came last.
+    if h.mouse && (h.x != was.x || h.y != was.y || !was.mouse || (h.press && !was.press)) {
+        for x in open { if x.area.holds(h.x, h.y) { f.chosen = x.key } }
+    }
+    if h.mouse && h.press && !was.press { f.held = NONE; for x in open { if x.area.holds(h.x, h.y) { f.held = x.key } } }
+    let pressed: u32 = NONE
+    if !h.press && was.press {
+        for x in open { if x.key == f.held && x.area.grown(4.0).holds(h.x, h.y) { pressed = x.key } }
+        f.held = NONE
+    }
+    let any = h.up || h.down || h.left || h.right || h.ok || h.space
+    if f.wary { if !any { f.wary = false } } else {
+        let ok = (h.ok && !was.ok) || (menu && h.space && !was.space)
+        if ok { if f.chosen != NONE { pressed = f.chosen } else { f.chosen = open[0].key; f.lamp = 3.0 } }
+        if menu {
+            let (x, y): (f32, f32) = (if h.right { 1.0 } else if h.left { -1.0 } else { 0.0 }, if h.down { 1.0 } else if h.up { -1.0 } else { 0.0 })
+            let fresh = (h.up && !was.up) || (h.down && !was.down) || (h.left && !was.left) || (h.right && !was.right)
+            f.again -= dt
+            if (x != 0.0 || y != 0.0) && (fresh || f.again <= 0.0) { f.again = if fresh { 0.38 } else { 0.11 }; f.choose(open, x, y) }
+        }
+    }
+    if pressed != NONE { for x in open { if x.key == pressed { f.press_spot(s, x, mut deeds) } } }
+    deeds
+}
+
+/// The menu that takes the keys: the end of the game, else the frontmost Panel that holds the game.
+fn Face.front_now(f: Face, s: stage.Scene) -> u32 {
+    if f.asks_password() { return ASKS }
+    if f.m.state != .Playing && f.own_end { return OWN }
+    let front = NONE
+    for c in f.curtains {
+        if !c.open || !f.reaches(c.part) || f.is_board(f.root(c.part)) { continue }
+        if s.things[f.parts[c.part].of.to_u64()].parts.panel is .Some(k) { if k.holds { front = f.parts[f.root(c.part)].of } }
+    }
+    front
+}
+
+/// The outermost panel around a part.
+fn Face.root(f: Face, part: u64) -> u64 { let at = part; while f.parts[at].up is .Some(u) { at = u }; at }
+
+/// The next button in a direction: near, and not far to the side. At the end it goes on at the other side.
+fn Face.choose(mut f: Face, open: Vec<Spot>, x: f32, y: f32) {
+    let from = Area {}
+    for a in open { if a.key == f.chosen { from = a.area } }
+    let (cx, cy) = (from.x + from.w * 0.5, from.y + from.h * 0.5)
+    for round in 0..2u64 {
+        let best: Option<(f32, u32)> = .None
+        for a in open {
+            if a.key == f.chosen { continue }
+            let (dx, dy) = (a.area.x + a.area.w * 0.5 - cx, a.area.y + a.area.h * 0.5 - cy)
+            let along = dx * x + dy * y
+            let aside = (dx * y).abs() + (dy * x).abs()
+            // The second time round: from the far side.
+            if round == 1 && aside > (if x != 0.0 { from.h } else { from.w }) { continue }
+            if round == 0 && along <= 1.0 { continue }
+            let cost = along + aside * 2.5
+            if best is .Some((least, _)) { if cost >= least { continue } }
+            best = .Some((cost, a.key))
+        }
+        if best is .Some((_, key)) { f.chosen = key; return }
+    }
+}
+
+fn Face.press_spot(mut f: Face, s: stage.Scene, x: Spot, mut deeds: Vec<Deed>) {
+    match x.act {
+        .Send { signal } => {
+            if signal.len() == 0 { return }
+            // Panels hear it at once: the game may be standing still.
+            let _ = f.hear(s, signal)
+            f.sent.push(signal.clone())
+            deeds.push(.Send { signal: signal.clone() })
+        }
+        .Close { panel } => { for i in 0..f.curtains.len() { if f.parts[f.curtains[i].part].of == panel { f.curtains[i].open = false } } }
+        .Again => deeds.push(.Again)
+        .Save { slot } => deeds.push(.Save { slot: slot.clone() })
+        .Load { slot } => deeds.push(.Load { slot: slot.clone() })
+        .Go { scene } => deeds.push(.Go { scene: scene.clone() })
+        .Quit => deeds.push(.Quit)
+        .Word => f.give_word(mut deeds)
+        .Alone => f.without_word()
+    }
+    f.wary = true
+}
+
+/// Escape, or the button for back. Closes the menu in front if it can be closed, or ends a cut scene. `false` when there is nothing to do for it here.
+pub fn Face.back(mut f: Face, s: stage.Scene, mut deeds: Vec<Deed>) -> bool {
+    if f.asks_password() { f.without_word(); return true }
+    if f.m.film is .Some(k) { if k.skip { deeds.push(.Skip); return true } }
+    if f.large is .Some(o) { if o.open { return f.unfold(s) } }
+    let i = f.curtains.len()
+    while i > 0 {
+        i -= 1
+        let c = f.curtains[i]
+        if !c.open || !f.reaches(c.part) || f.is_board(f.root(c.part)) { continue }
+        let of = f.parts[c.part].of
+        let .Some(k) = s.things[of.to_u64()].parts.panel else { continue }
+        let closes = f.spots.any { x => x.act is .Close { panel } && panel == of }
+        if closes || (k.holds && k.signal.len() > 0) { f.curtains[i].open = false; return true }
+    }
+    false
+}
+
+/// What can be pressed now, by the words on it.
+pub fn Face.buttons(f: Face) -> Vec<str> { let all = f.spots.filter { x => x.key != NONE }; all.append_move(f.near_spots()); all.map { x => x.words.clone() } }
+
+/// Presses the button with these words, as a hand would. Call `list` before, so that it is known what is there.
+pub fn Face.press(mut f: Face, s: stage.Scene, words: str) -> Vec<Deed> fails { core.Refused } {
+    let deeds: Vec<Deed> = []
+    let want = std.text.lower(words.trim())
+    for x in f.spots.clone() { if x.key != NONE && std.text.lower(x.words.trim()) == want { f.chosen = x.key; f.press_spot(s, x, mut deeds); return deeds } }
+    for x in f.near_spots() { if std.text.lower(x.words.trim()) == want { f.pushed = x.key; f.push_t = 1.0; f.press_spot(s, x, mut deeds); return deeds } }
+    if want == "map" && f.unfold(s) { return deeds }
+    let there = f.buttons()
+    if f.opening(s) is .Some { there.push("Map") }
+    fail core.Refused { problems: [core.Problem { at: "press ${core.quoted(words)}", reason: "there is no such button on the screen now", fix: if there.len() == 0 { "No button is there now" } else { "There are: ${std.text.join(there, ", ")}" } }] }
+}
+
+// The cover between two scenes.
+
+/// Begins to cover the picture, as a Passage says. When `covered` is true, start the other scene and call `start` with it: the cover opens again.
+pub fn Face.go(mut f: Face, how: core.Transition, seconds: f32, color: core.Vec3) { f.cover = .Some(Cover { how, seconds: if how == .None { 0.0 } else { std.num.clamp(seconds, 0.0, 10.0) }, color, t: if how == .None { 1.0 } else { 0.0 } }) }
+
+/// Nothing of the old scene is to be seen any more.
+pub fn Face.covered(f: Face) -> bool { if f.cover is .Some(c) { !c.opens && c.t >= 1.0 } else { false } }
+
+/// A scene is being left.
+pub fn Face.closing(f: Face) -> bool { if f.cover is .Some(c) { !c.opens } else { false } }

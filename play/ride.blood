@@ -1,0 +1,383 @@
+/// Vehicles: wheels under what falls, getting in and out, and driving. What a wheel does is in physics/cars.blood.
+namespace play
+
+@derive(Copy)
+struct Wagon {
+    of: u64
+    /// Which of the fallers it is.
+    n: u64
+    car: physics.CarId = physics.CarId {}
+    /// Half of its body, and how high the middle of it is above the ground.
+    half: math.Vec3 = math.Vec3.ONE
+    stands: f32 = 1.0
+    /// Its wheels, which stand next to each other in `rims`.
+    first: u64
+    count: u64
+    /// Steps it has lain on its roof.
+    over: u64 = 0
+}
+
+/// One of its wheels. That is no body: it feels for the ground, and the picture goes where physics has it.
+@derive(Copy)
+struct Rim {
+    /// `GONE` for one that nobody sees, under a model that has its wheels inside.
+    of: u64
+    wagon: u64
+    radius: f32
+    /// Where it and its middle were when it was put there, and where physics has it now.
+    start: math.Mat4
+    middle: math.Vec3
+    pose: Pose
+}
+
+/// Where the player sits.
+@derive(Copy)
+struct Seat {
+    wagon: u64
+    /// Steps since the player looked around. After a while the camera looks again where it drives.
+    calm: u64 = 1000
+}
+
+/// From how far one gets in, in metres.
+const BY_THE_DOOR: f32 = 1.7
+/// Steps on its roof until it is put upright.
+const ROOFED: u64 = 180
+/// Degrees the camera looks down at it.
+const OVER_CAR: f32 = -9.0
+
+/// Kilograms, when no Body says something else.
+fn weight_of(k: core.VehicleKind) -> f32 { match k { .Car => 1200.0, .Bike => 180.0, .Boat => 900.0, .Plane => 1500.0, .Helicopter => 1800.0, .Tank => 9000.0 } }
+
+/// Its Body, as heavy as something of this kind is.
+fn Game.wagon_body(g: Game, s: stage.Scene, w: u64, b: core.Body) -> core.Body {
+    let .Some(v) = s.things[g.wagons[w].of].parts.vehicle else { return b.clone() }
+    let out = b.clone()
+    if !(out.mass > 0.0) { out.mass = weight_of(v.kind) }
+    if out.shape == .Exact { out.shape = .Auto }
+    out
+}
+
+/// Whether it goes on wheels. The others do not go yet.
+fn rolls(k: core.VehicleKind) -> bool { k == .Car || k == .Bike || k == .Tank }
+
+/// The things under a Vehicle that are its wheels: those that are named, or everything with `wheel` in its name.
+fn wheels_of(s: stage.Scene, i: u64, v: core.Vehicle) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if !rolls(v.kind) { return out }
+    let words: Vec<str> = []
+    for w in std.text.split(v.wheels, " ") { if w.len() > 0 { words.push(std.text.lower(w)) } }
+    let n = i + 1
+    while n < s.end(i) {
+        let name = std.text.lower(s.things[n].name)
+        let fits = if words.len() > 0 { words.contains(name) || words.contains(std.text.lower(s.things[n].id)) } else { name.contains("wheel") }
+        // What is under a wheel belongs to it.
+        if fits { out.push(n); n = s.end(n) } else { n += 1 }
+    }
+    out
+}
+
+/// Notes a Vehicle with its wheels. A model without any gets four that nobody sees, or two under a bike.
+fn Game.add_wagon(mut g: Game, s: stage.Scene, i: u64, n: u64, v: core.Vehicle) {
+    let (w, first) = (g.wagons.len(), g.rims.len())
+    for of in wheels_of(s, i, v) {
+        let box = math.Aabb.EMPTY
+        for k in of..s.end(of) { box = join(box, g.box_of(s, k, Pose {})) }
+        let middle = if box.is_empty() { stage.origin(g.now[of]) } else { box.center() }
+        let radius = if box.is_empty() { 0.35 } else { std.num.max((box.max.y - box.min.y) * 0.5, 0.05) }
+        g.rims.push(Rim { of, wagon: w, radius, start: g.now[of], middle, pose: Pose { place: middle } })
+    }
+    if rolls(v.kind) && g.rims.len() == first {
+        let me = pose_of(g.now[i])
+        let b = math.Aabb.EMPTY
+        for k in i..s.end(i) { b = join(b, g.box_of(s, k, me)) }
+        if b.is_empty() { b = NOTHING_SEEN }
+        let size = b.max.sub(b.min)
+        let radius = std.num.clamp(std.num.min(size.y * 0.25, size.z * 0.12), 0.05, 1.0)
+        let wide = std.num.max(size.x * 0.5 - radius * 0.3, 0.1)
+        let long = std.num.max(size.z * 0.5 - radius * 1.3, radius)
+        let places: Vec<(f32, f32)> = if v.kind == .Bike { [(0.0, -long), (0.0, long)] } else { [(-wide, -long), (wide, -long), (-wide, long), (wide, long)] }
+        for (x, z) in places {
+            let middle = me.place.add(me.turn.mul_vec3(b.center().add(math.Vec3.new(x, radius - size.y * 0.5, z))))
+            g.rims.push(Rim { of: GONE, wagon: w, radius, start: math.Mat4.IDENTITY, middle, pose: Pose { place: middle } })
+        }
+    }
+    g.wagons.push(Wagon { of: i, n, first, count: g.rims.len() - first })
+}
+
+/// As large as a small car.
+const NOTHING_SEEN: math.Aabb = math.Aabb { min: math.Vec3 { x: -0.9, y: 0.0, z: -2.0 }, max: math.Vec3 { x: 0.9, y: 1.4, z: 2.0 } }
+
+fn Game.wagon_of(g: Game, i: u64) -> Option<u64> { g.wagons.find_index { w => w.of == i } }
+
+/// The box that becomes the body of a Vehicle, seen from the Vehicle. It ends above the ground, so that only the wheels touch that.
+fn Game.wagon_box(mut g: Game, w: u64, box: math.Aabb) -> math.Aabb {
+    let k = g.wagons[w]
+    let me = pose_of(g.now[k.of])
+    let b = if box.is_empty() { NOTHING_SEEN } else { box }
+    let (floor, ground) = (b.min.y, b.min.y)
+    if k.count > 0 {
+        let axle: f32 = 1.0e9
+        ground = 1.0e9
+        for n in k.first..k.first + k.count { let r = g.rims[n]; let y = me.from(r.middle).y; axle = std.num.min(axle, y); ground = std.num.min(ground, y - r.radius) }
+        floor = std.num.clamp(axle, b.min.y, b.min.y + (b.max.y - b.min.y) * 0.6)
+    }
+    let out = math.Aabb.new(math.Vec3.new(b.min.x, floor, b.min.z), b.max)
+    g.wagons[w].half = out.max.sub(out.min).scale(0.5)
+    g.wagons[w].stands = out.center().y - ground
+    out
+}
+
+/// Puts the wheels under it, where everything is now.
+fn Game.put_on_wheels(mut g: Game, s: stage.Scene, w: u64) {
+    let k = g.wagons[w]
+    let .Some(v) = s.things[k.of].parts.vehicle.clone() else { return }
+    if !rolls(v.kind) || g.fallers[k.n].lost { return }
+    let ahead = flat(g.now[k.of].transform_vector3(math.Vec3.NEG_Z)).try_normalize() ?? math.Vec3.NEG_Z
+    if k.count == 0 { return }
+    let middle: f32 = 0.0
+    for n in k.first..k.first + k.count { middle += g.rims[n].middle.dot(ahead) / k.count.to_f32() }
+    let wheels: Vec<physics.Wheel> = []
+    for n in k.first..k.first + k.count {
+        let r = g.rims[n]
+        let front = r.middle.dot(ahead) > middle + 0.05
+        wheels.push(physics.Wheel { at: r.middle, radius: r.radius, steers: front && v.kind != .Tank, drives: !front || v.kind == .Tank })
+    }
+    g.wagons[w].car = g.world.add_car(physics.Car { body: g.fallers[k.n].body, wheels, ahead, fast: std.num.clamp(v.fast, 1.0, 540.0) / 3.6, pull: v.pull, grip: v.grip, hard: v.hard })
+    g.world.steer(g.wagons[w].car, physics.Drive { hand: true })
+}
+
+/// Code changed it: the same wheels again, from where they are now.
+fn Game.renew_wagon(mut g: Game, s: stage.Scene, w: u64) {
+    g.world.remove_car(g.wagons[w].car)
+    for n in g.wagons[w].first..g.wagons[w].first + g.wagons[w].count {
+        let r = g.rims[n]
+        g.rims[n] = Rim { start: if r.of == GONE { r.start } else { g.now[r.of] }, middle: r.pose.place, pose: Pose { place: r.pose.place }, ..r }
+    }
+    g.put_on_wheels(s, w)
+}
+
+/// After a step: where every wheel is now.
+fn Game.turn_wheels(mut g: Game) {
+    for w in 0..g.wagons.len() {
+        let k = g.wagons[w]
+        if k.count == 0 || g.gone[k.of] { continue }
+        let all = g.world.wheels(k.car)
+        for n in 0..std.num.min(all.len(), k.count) { g.rims[k.first + n].pose = Pose { place: all[n].place, turn: all[n].turn } }
+    }
+}
+
+fn Rim.now(r: Rim) -> math.Mat4 { math.Mat4.from_rotation_translation(r.pose.turn, r.pose.place).mul(math.Mat4.from_translation(r.middle.neg())).mul(r.start) }
+
+/// What the player is for everything that is touched: its own body, or what it sits in.
+fn Game.body_tag(g: Game) -> u32 { if g.seat is .Some(k) { g.wagons[k.wagon].of.to_u32() + 1 } else { PLAYER } }
+
+/// How far it is from the side of a Vehicle, in metres.
+fn Game.far_from_wagon(g: Game, w: u64, p: math.Vec3) -> f32 {
+    let k = g.wagons[w]
+    let at = g.fallers[k.n].pose
+    p.distance(at.place.add(at.turn.mul_vec3(at.from(p).clamp(k.half.neg(), k.half))))
+}
+
+/// The Vehicle one could get into, for `offers_in`.
+fn Game.rides_near(g: Game, s: stage.Scene, me: math.Vec3) -> Vec<(f32, u64)> {
+    let out: Vec<(f32, u64)> = []
+    for w in 0..g.wagons.len() {
+        let k = g.wagons[w]
+        // First by its place alone.
+        if k.of == GONE || g.gone[k.of] || g.fallers[k.n].lost || me.distance(g.fallers[k.n].pose.place) > k.half.length() + BY_THE_DOOR + 1.0 { continue }
+        if s.things[k.of].parts.vehicle is .Some(v) { if !rolls(v.kind) { continue } } else { continue }
+        let far = g.far_from_wagon(w, me)
+        if far < BY_THE_DOOR { out.push((far, k.of)) }
+    }
+    out
+}
+
+fn Game.get_in(mut g: Game, s: stage.Scene, w: u64) {
+    if g.carries is .Some(c) { g.let_loose(c) }
+    g.climbing = .None
+    g.thrown = 0
+    g.toss = 0.0
+    g.wagons[w].over = 0
+    let (eye, wide) = (g.lens_at(s), g.lens(s))
+    g.seat = .Some(Seat { wagon: w })
+    g.sit()
+    g.glide_from(s, eye, wide)
+    g.tell(s, .Some(g.wagons[w].of), News { what: "got_in" })
+}
+
+/// Where the camera is.
+priv fn Game.lens_at(g: Game, s: stage.Scene) -> math.Vec3 { g.head(g.look).sub(way_of(g.look.yaw, tilt_of_view(g.who(s).view, g.look)).scale(g.look.boom)) }
+
+/// The camera goes to where it belongs now, and does not jump there.
+priv fn Game.glide_from(mut g: Game, s: stage.Scene, eye: math.Vec3, wide: f32) {
+    let v = g.who(s).view
+    if v is .First | .Side { g.look.boom = g.boom_most(v) }
+    g.look.aside = g.look.aside.add(eye.sub(g.lens_at(s)))
+    g.look.wide += wide - g.lens(s)
+    g.earlier = g.look
+}
+
+/// Out at the left, or wherever there is room.
+fn Game.get_out(mut g: Game, s: stage.Scene) {
+    let .Some(k) = g.seat else { return }
+    let w = g.wagons[k.wagon]
+    let at = g.fallers[w.n].pose
+    let (eye, wide) = (g.lens_at(s), g.lens(s))
+    let (speed, _) = g.world.velocity(g.fallers[w.n].body)
+    g.world.steer(w.car, physics.Drive { hand: true })
+    let yaw = yaw_of(g.now[w.of])
+    let (ahead, right) = (way_of(yaw, 0.0), way_of(yaw - 90.0, 0.0))
+    let r = g.walker.radius + 0.15
+    let feet = at.place.add(math.Vec3.Y.scale(w.half.length() + 0.1))
+    for (x, z) in [(-1.0f32, 0.0f32), (1.0, 0.0), (-1.0, -0.6), (1.0, -0.6), (0.0, -1.0), (0.0, 1.0)] {
+        let p = at.place.add(right.scale(x * (w.half.x + r))).add(ahead.scale(if x == 0.0 { z * (w.half.z + r) } else { z * w.half.z }))
+        // Not through a wall, and not into the depth.
+        if g.world.cast(at.place, p.sub(at.place).normalize_or_zero(), p.distance(at.place), [w.of.to_u32() + 1]) is .Some { continue }
+        let .Some(hit) = g.world.cast(p, math.Vec3.NEG_Y, w.stands + 1.5, [w.of.to_u32() + 1]) else { continue }
+        let there = hit.point.add(math.Vec3.Y.scale(0.03))
+        if hit.normal.y > 0.6 && g.world.room(there, g.walker.radius, g.walker.height) { feet = there; break }
+    }
+    g.seat = .None
+    g.walker.feet = feet
+    g.walker.velocity = math.Vec3.ZERO
+    g.walker.on_ground = false
+    g.walker.under = physics.BodyId {}
+    g.pace = toward(math.Vec3.ZERO, flat(speed), 9.0)
+    g.airborne = 0
+    g.wished = 1000
+    g.leapt = false
+    g.top = feet.y
+    g.facing = yaw
+    g.look.feet = feet
+    g.look.lag = 0.0
+    g.glide_from(s, eye, wide)
+    g.tell(s, .Some(w.of), News { what: "got_out" })
+}
+
+/// What the keys do in the seat, instead of `walk`.
+fn Game.drive_on(mut g: Game, s: stage.Scene, who: core.Player, i: Input) {
+    let .Some(k) = g.seat else { return }
+    let w = g.wagons[k.wagon]
+    // Code took it away.
+    if g.gone[w.of] || g.fallers[w.n].lost { g.get_out(s); return }
+    let look = g.look
+    look.yaw = if who.view == .Side { 0.0 } else { rest_of(look.yaw - i.turn) }
+    look.pitch = std.num.clamp(look.pitch + i.tilt, -75.0, 35.0)
+    k.calm = if i.turn != 0.0 || i.tilt != 0.0 { 0 } else { std.num.min(k.calm + 1, 1000) }
+    let playing = g.state == .Playing
+    g.world.steer(w.car, physics.Drive { gas: std.num.clamp(i.forward, -1.0, 1.0), steer: std.num.clamp(i.right, -1.0, 1.0), hand: i.jump || !playing })
+    g.gas = if playing { std.num.clamp(i.forward, -1.0, 1.0) } else { 0.0 }
+    let speed = g.world.car_speed(w.car)
+    if k.calm > 50 && speed.abs() > 1.5 && who.view == .Behind {
+        let how = std.num.min((k.calm.to_f32() - 50.0) / 60.0, 1.0)
+        look.yaw = rest_of(look.yaw + rest_of(yaw_of(g.now[w.of]) - look.yaw) * 0.07 * how)
+        look.pitch += (OVER_CAR - look.pitch) * 0.04 * how
+    }
+    // A little wider when it is fast, which feels faster still.
+    let fast = if s.things[w.of].parts.vehicle is .Some(v) { std.num.max(v.fast, 1.0) / 3.6 } else { 30.0 }
+    look.aside = look.aside.scale(0.88)
+    look.wide += (std.num.clamp(speed.abs() / fast, 0.0, 1.0) * 14.0 - look.wide) * 0.05
+    g.look = look
+    g.seat = .Some(k)
+    g.held = i.jump
+    // On its roof for a while: back on its wheels, a little higher.
+    let body = g.fallers[w.n].body
+    let up = g.fallers[w.n].pose.turn.mul(g.fallers[w.n].first.turn.conjugate()).mul_vec3(math.Vec3.Y)
+    let (v, _) = g.world.velocity(body)
+    let lies = up.y < 0.35 && v.length() < 1.5
+    g.wagons[k.wagon].over = if lies { w.over + 1 } else { 0 }
+    if w.over >= ROOFED { g.set_wagon(k.wagon, g.fallers[w.n].pose.place.add(math.Vec3.Y.scale(0.8)), yaw_of(g.now[w.of])) }
+}
+
+/// Where each gear ends, as a part of the highest speed.
+const GEARS: Vec<f32> = [0.0, 0.17, 0.32, 0.5, 0.72, 1.0]
+
+/// What is heard of the motor of the car that the player drives.
+fn Game.motors(g: Game) -> Vec<sound.Motor> {
+    let .Some(k) = g.seat else { return [] }
+    let w = g.wagons[k.wagon]
+    let .Some(v) = g.copy.things[w.of].parts.vehicle else { return [] }
+    if w.count == 0 || g.gone[w.of] { return [] }
+    let fast = std.num.clamp(g.world.car_speed(w.car).abs() / (std.num.clamp(v.fast, 1.0, 540.0) / 3.6), 0.0, 1.1)
+    let n = 1u64
+    while n + 1 < GEARS.len() && fast > GEARS[n] { n += 1 }
+    // It turns faster up to the end of a gear, and falls back in the next one.
+    let turns = std.num.clamp(fast / GEARS[n], 0.0, 1.1) * (if n == 1 { 1.0 } else { 0.96 })
+    let work = std.num.clamp(g.gas.abs(), 0.0, 1.0)
+    [sound.Motor { of: w.of.to_u32(), turns: std.num.max(turns, work * 0.18), work, large: std.num.clamp(weight_of(v.kind) / 1200.0, 0.3, 4.0) }]
+}
+
+/// Puts it somewhere at once, standing, with the middle of its body at `place`.
+fn Game.set_wagon(mut g: Game, w: u64, place: math.Vec3, yaw: f32) {
+    let k = g.wagons[w]
+    let f = g.fallers[k.n]
+    let turn = math.Quat.from_rotation_y((yaw - yaw_of(f.start)) * TURN).mul(f.first.turn).normalize_or_identity()
+    g.wagons[w].over = 0
+    g.world.put(f.body, place, turn)
+    g.world.set_velocity(f.body, math.Vec3.ZERO, math.Vec3.ZERO)
+    g.fallers[k.n].pose = Pose { place, turn }
+}
+
+/// What the player drove is lost with a life. It stands again where it stood in the beginning, or takes the player along when the game begins in it.
+fn Game.after_a_life(mut g: Game, s: stage.Scene, k: Seat) {
+    let w = g.wagons[k.wagon]
+    let stays = if s.things[w.of].parts.vehicle is .Some(v) { v.driver == "player" } else { false }
+    if stays {
+        g.set_wagon(k.wagon, g.walker.feet.add(math.Vec3.Y.scale(w.stands + 0.1)), g.look.yaw)
+        g.seat = .Some(k)
+        g.sit()
+        g.earlier = g.look
+    } else { g.go_home(k.wagon) }
+}
+
+fn Game.go_home(mut g: Game, w: u64) { let f = g.fallers[g.wagons[w].n]; g.set_wagon(w, f.first.place, yaw_of(f.start)) }
+
+/// The player is where its Vehicle is.
+fn Game.sit(mut g: Game) {
+    let .Some(k) = g.seat else { return }
+    let w = g.wagons[k.wagon]
+    let at = g.fallers[w.n].pose
+    let (speed, _) = g.world.velocity(g.fallers[w.n].body)
+    let was = g.walker.feet
+    g.walker.feet = at.place.sub(math.Vec3.Y.scale(w.stands))
+    g.walker.velocity = speed
+    g.walker.on_ground = g.world.wheels(w.car).any({ r => r.on_ground })
+    g.walker.under = physics.BodyId {}
+    g.pace = flat(speed)
+    g.airborne = 0
+    g.top = g.walker.feet.y
+    let yaw = yaw_of(g.fallers[w.n].now())
+    // Through a Portal: the camera is there as well.
+    if far_off(was, g.walker.feet) { g.earlier.feet = g.walker.feet; g.look.yaw = rest_of(g.look.yaw + yaw - g.facing); g.earlier.yaw = g.look.yaw }
+    g.facing = yaw
+    g.look.feet = g.walker.feet
+    // Over its roof.
+    let high = w.stands + w.half.y + 0.35 - g.walker.height * 0.93
+    g.look.lag += (high - g.look.lag) * 0.12
+}
+
+/// Whoever begins the game in it sits there from the first picture on.
+fn Game.begin_seated(mut g: Game, s: stage.Scene) {
+    for w in 0..g.wagons.len() {
+        let of = g.wagons[w].of
+        let sits = if s.things[of].parts.vehicle is .Some(v) { std.text.lower(v.driver.trim()) == "player" && rolls(v.kind) } else { false }
+        if !sits { continue }
+        g.seat = .Some(Seat { wagon: w })
+        for _n in 0..60 { g.sit() }
+        let yaw = yaw_of(g.now[of])
+        let who = g.who(s)
+        g.look = Sight { feet: g.walker.feet, lag: g.look.lag, yaw: if who.view == .Side { 0.0 } else { yaw }, pitch: OVER_CAR, boom: g.boom_most(who.view) }
+        for _n in 0..60 { g.watch(who) }
+        g.back = Back { at: g.walker.feet, yaw }
+        g.earlier = g.look
+        g.hide(s, who.view)
+        return
+    }
+}
+
+/// How far behind the player the camera is when nothing is in the way.
+fn Game.boom_most(g: Game, v: core.PlayerView) -> f32 {
+    let .Some(k) = g.seat else { return boom_of(v) }
+    let long = g.wagons[k.wagon].half.z * 2.0
+    match v { .Above => boom_of(v) + long * 1.5, .Side => boom_of(v) + long, _ => 2.2 + long * 1.05 }
+}

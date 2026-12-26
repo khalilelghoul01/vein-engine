@@ -1,0 +1,685 @@
+/// A game that is kept and goes on another day. Everything that can still change after the first step has to be in here: whoever gives Game,
+/// or something in it, a new field that lives from step to step adds it to `kept` and `take_back`.
+///
+/// Things are known by their id, so a saved game also works in a scene that was changed since: what is new begins as it stands there, and what
+/// is no longer there is left out and named.
+namespace play
+
+@derive(Copy, Eq, std.Json)
+pub struct Turn { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0, pub w: f32 = 1.0 }
+
+/// Somebody who walks: the player or a hunter.
+@derive(Eq, std.Json)
+pub struct SavedWalk {
+    pub feet: core.Vec3 = core.Vec3 {}
+    pub speed: core.Vec3 = core.Vec3 {}
+    pub pace: core.Vec3 = core.Vec3 {}
+    pub turned: f32 = 0.0
+    /// What it stands on, which takes it along.
+    @std.Json(omit_empty: true) pub on: str = ""
+    pub stands: bool = true
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct SavedWay { pub along: f32 = 0.0, pub back: bool = false, pub wait: u64 = 0, pub begun: bool = false }
+
+@derive(Copy, Eq, std.Json)
+pub struct SavedDriver {
+    pub turned: Turn = Turn {}
+    pub aim: Turn = Turn {}
+    /// Its Mover, its Swing and its Path, as far as it has them.
+    @std.Json(omit_empty: true) pub go: Option<SavedWay> = .None
+    @std.Json(omit_empty: true) pub sway: Option<SavedWay> = .None
+    @std.Json(omit_empty: true) pub trail: Option<SavedTrail> = .None
+    pub on: bool = false
+}
+
+@derive(Copy, Eq, std.Json)
+pub struct SavedTrail {
+    pub from: u64 = 0
+    pub to: u64 = 1
+    pub far: f32 = 0.0
+    pub back: bool = false
+    pub wait: u64 = 0
+    pub begun: bool = false
+    pub done: bool = false
+}
+
+/// A shot on its way, and the Shooter it came from.
+@derive(Eq, std.Json)
+pub struct SavedShot { pub of: str = "", pub gun: str = "", pub place: core.Vec3 = core.Vec3 {}, pub speed: core.Vec3 = core.Vec3 {}, pub full: core.Vec3 = core.Vec3 {}, pub left: f32 = 0.0, pub flown: f32 = 0.0, pub harm: f32 = 0.0, pub falls: f32 = 0.0 }
+
+/// Where a hunter goes home to and how it stood there, when it is only a hunter because code made it one.
+@derive(Eq, std.Json)
+pub struct SavedHome { pub start: Vec<f32> = [], pub feet: core.Vec3 = core.Vec3 {}, pub over: f32 = 0.0 }
+
+/// How far a Countdown is, in steps.
+@derive(Copy, Eq, std.Json)
+pub struct SavedClock { pub on: bool = false, pub done: bool = false, pub age: u64 = 0 }
+
+/// How far a Spawner is. How many it has out there is counted again.
+@derive(Copy, Eq, std.Json)
+pub struct SavedNest { pub begun: bool = false, pub due: f32 = 1.0, pub made: u64 = 0, pub found: u64 = 0 }
+
+/// How far an Animation is, in seconds of its time line. One that waits for its signal is not named.
+@derive(Copy, Eq, std.Json)
+pub struct SavedReel { pub at: f32 = 0.0, pub back: bool = false, pub ended: bool = false }
+
+/// The cut scene that runs.
+@derive(Eq, std.Json)
+pub struct SavedFilm { pub of: str = "", pub age: u64 = 0, pub spoke: bool = false }
+
+/// A copy of a prefab that was made while it played. They are made again in the same order, and so get the same numbers and ids.
+@derive(Eq, std.Json)
+pub struct SavedCopy {
+    pub of: str = ""
+    /// The number of its first thing, which its ids begin with.
+    pub first: u64 = 0
+    pub place: core.Vec3 = core.Vec3 {}
+    pub turn: Turn = Turn {}
+    @std.Json(omit_empty: true) pub name: str = ""
+    /// The Spawner that made it.
+    @std.Json(omit_empty: true) pub by: str = ""
+    /// It is gone, and only keeps its place for another one.
+    pub gone: bool = false
+}
+
+/// A copy that is gone, by its place in the list, and since when.
+@derive(Copy, Eq, std.Json)
+pub struct SavedRest { pub copy: u64 = 0, pub since: u64 = 0 }
+
+/// Something between two things, or a thing and the player, and when: in which step it was seen last, and when it counted last.
+@derive(Eq, std.Json)
+pub struct SavedTouch { pub who: str = "", pub by: str = "", pub seen: u64 = 0, pub last: u64 = 0 }
+
+/// The words on the screen.
+@derive(Eq, std.Json)
+pub struct SavedWords { pub text: str = "", pub who: str = "", pub page: u64 = 1, pub pages: u64 = 1, pub sign: str = "", pub until: u64 = 0 }
+
+@derive(Copy, Eq, std.Json)
+pub struct SavedBody { pub place: core.Vec3 = core.Vec3 {}, pub turn: Turn = Turn {}, pub speed: core.Vec3 = core.Vec3 {}, pub turning: core.Vec3 = core.Vec3 {} }
+
+/// A component that is no longer as it is in the project, because code changed it. Without values it was taken away.
+@derive(Eq, std.Json)
+pub struct SavedPart { pub name: str = "", pub values: str = "" }
+
+/// What is no longer as it was in the beginning.
+@derive(std.Json)
+pub struct SavedThing {
+    pub id: str = ""
+    /// `gone`, and `found` when it was collected; `down` and `done` for its Switch, which is pressed, or has worked once and for all; `reached`
+    /// when its Goal has sent its signal; `open` and `shut` for its Sign, which is being read, or was read to the end; `busy` when its Ray
+    /// notices somebody.
+    @std.Json(omit_empty: true) pub is: Vec<str> = []
+    @std.Json(omit_empty: true) pub body: Option<SavedBody> = .None
+    @std.Json(omit_empty: true) pub walk: Option<SavedWalk> = .None
+    @std.Json(omit_empty: true) pub driver: Option<SavedDriver> = .None
+    @std.Json(omit_empty: true) pub home: Option<SavedHome> = .None
+    @std.Json(omit_empty: true) pub nest: Option<SavedNest> = .None
+    @std.Json(omit_empty: true) pub reel: Option<SavedReel> = .None
+    /// Its place beside its parent, when code put it somewhere: the sixteen numbers of its matrix, so that nothing is rounded.
+    @std.Json(omit_empty: true) pub local: Vec<f32> = []
+    @std.Json(omit_empty: true) pub life: Option<f32> = .None
+    /// Steps until something can hurt it again, and since the player bumped into it.
+    @std.Json(omit_empty: true) pub calm: Option<u64> = .None
+    @std.Json(omit_empty: true) pub bumped: Option<u64> = .None
+    /// Its Ray, when a signal turned it on or off, whom it notices, and steps since it hurt somebody.
+    @std.Json(omit_empty: true) pub shines: Option<bool> = .None
+    @std.Json(omit_empty: true) pub sees: str = ""
+    @std.Json(omit_empty: true) pub hurt: Option<u64> = .None
+    /// Steps until its Shooter may shoot again.
+    @std.Json(omit_empty: true) pub loads: Option<f32> = .None
+    /// Its Joint, when it broke or was made while playing, and how far its Countdown is.
+    @std.Json(omit_empty: true) pub tie: Option<SavedTie> = .None
+    @std.Json(omit_empty: true) pub clock: Option<SavedClock> = .None
+    /// Steps until its Blast goes off, or 0 when it only was in somebody's hands.
+    @std.Json(omit_empty: true) pub burns: Option<u64> = .None
+    /// The page its Sign is at.
+    @std.Json(omit_empty: true) pub page: Option<u64> = .None
+    @std.Json(omit_empty: true) pub parts: Vec<SavedPart> = []
+    /// What its Creature knows and wants, and for the maps whether it lies still.
+    @std.Json(omit_empty: true) pub mind: Option<SavedMind> = .None
+    @std.Json(omit_empty: true) pub lies: Option<SavedLie> = .None
+}
+
+/// Something that game code keeps under a name of its own, as JSON.
+@derive(Eq, std.Json)
+pub struct Kept { pub name: str = "", pub value: str = "" }
+
+@derive(std.Json)
+pub struct Saved {
+    /// Changes when a saved game can no longer be read as before.
+    pub form: u32 = 1
+    pub scene: str = ""
+    pub steps: u64 = 0
+    pub points: f32 = 0.0
+    pub lives: f32 = 1.0
+    pub health: f32 = 0.0
+    pub keys: Vec<str> = []
+    pub harm: f32 = 0.0
+    /// Signals on their way.
+    pub sent: Vec<str> = []
+    pub player: SavedWalk = SavedWalk {}
+    pub airborne: u64 = 0
+    /// Thrown by something for so many steps, carried by wind, and in the air by its own jump.
+    pub thrown: u64 = 0
+    pub blown: core.Vec3 = core.Vec3 {}
+    pub leapt: bool = false
+    pub top: f32 = 0.0
+    pub yaw: f32 = 0.0
+    pub pitch: f32 = 0.0
+    pub boom: f32 = 0.0
+    /// How far its eyes are behind its feet, and how far the camera is over its head.
+    pub lag: f32 = 0.0
+    pub rise: f32 = 0.0
+    /// Steps since jump was pressed, whether it still is, and whether the use key is.
+    pub wished: u64 = 1000
+    pub held: bool = false
+    pub using: bool = false
+    pub parried: bool = false
+    pub sprung: u64 = 0
+    pub toss: f32 = 0.0
+    pub stride: f32 = 0.0
+    /// The Ladder it is on, until which step it does not take hold again, and when it was in water last.
+    @std.Json(omit_empty: true) pub climbing: str = ""
+    pub let_go: u64 = 0
+    pub rung: f32 = 0.0
+    pub wet: u64 = 0
+    /// When it last stood at a Goal without the points.
+    pub refused: u64 = 0
+    /// The Checkpoint it comes back to.
+    pub back: str = ""
+    pub back_at: core.Vec3 = core.Vec3 {}
+    pub back_yaw: f32 = 0.0
+    pub back_stood: bool = false
+    /// Who came out of which Portal and still stands in it, who was thrown by a Launcher, and what is just hurting whom.
+    @std.Json(omit_empty: true) pub passes: Vec<SavedTouch> = []
+    @std.Json(omit_empty: true) pub tossed: Vec<SavedTouch> = []
+    @std.Json(omit_empty: true) pub sores: Vec<SavedTouch> = []
+    /// What is in its hands and since when, and what has just left them and passes through it until then.
+    @std.Json(omit_empty: true) pub holds: str = ""
+    pub holds_since: u64 = 0
+    @std.Json(omit_empty: true) pub leaving: Vec<SavedTouch> = []
+    @std.Json(omit_empty: true) pub says: Option<SavedWords> = .None
+    @std.Json(omit_empty: true) pub film: Option<SavedFilm> = .None
+    @std.Json(omit_empty: true) pub hour: Option<f64> = .None
+    /// Where the dice of the game are, as text, because not every reader of JSON knows such large numbers.
+    pub chance: str = ""
+    @std.Json(omit_empty: true) pub copies: Vec<SavedCopy> = []
+    /// Which copies that are gone may be used again, the last one first, and which have to rest, since when.
+    @std.Json(omit_empty: true) pub free: Vec<u64> = []
+    @std.Json(omit_empty: true) pub shots: Vec<SavedShot> = []
+    @std.Json(omit_empty: true) pub resting: Vec<SavedRest> = []
+    pub things: Vec<SavedThing> = []
+    /// The scene it is just leaving for, and what the player brought into this one.
+    @std.Json(omit_empty: true) pub next: Option<Onward> = .None
+    pub brought: Luggage = Luggage {}
+    /// Passages that are open or that the player stands in: `by` is `open`, and `last` is 1 when it has to leave first.
+    @std.Json(omit_empty: true) pub ways: Vec<SavedTouch> = []
+    /// The Vehicle the player sits in, and how long the camera is left alone.
+    @std.Json(omit_empty: true) pub seat: str = ""
+    pub calm: u64 = 0
+    pub aside: core.Vec3 = core.Vec3 {}
+    pub wide: f32 = 0.0
+    /// Vehicles on their roofs, for how many steps.
+    @std.Json(omit_empty: true) pub over: Vec<SavedTouch> = []
+    /// What code wished for and what happens in the next step.
+    @std.Json(omit_empty: true) pub wishes: Vec<SavedWish> = []
+    /// The form of what bends.
+    @std.Json(omit_empty: true) pub softs: Vec<SavedSoft> = []
+    /// The maps that creatures walk on.
+    @std.Json(omit_empty: true) pub life: Option<SavedLife> = .None
+    /// The waves in pools, and what is in the water.
+    @std.Json(omit_empty: true) pub water: Option<SavedWater> = .None
+    pub kept: Vec<Kept> = []
+    /// Whatever the game's own code wants to have back, as it gave it.
+    pub code: str = ""
+    /// The parts of the map that the player has discovered, as the interface writes them down.
+    @std.Json(omit_empty: true) pub map: str = ""
+}
+
+/// Farther out than this nothing is kept or believed.
+const FAR_OUT: f32 = 10_000_000.0
+/// The longest count of steps that is believed: a week.
+const LONG: u64 = 36_000_000
+
+fn sound_number(x: f32) -> f32 { if x.is_finite() { std.num.clamp(x, -FAR_OUT, FAR_OUT) } else { 0.0 } }
+fn put3(v: math.Vec3) -> core.Vec3 { core.Vec3 { x: v.x, y: v.y, z: v.z } }
+fn get3(v: core.Vec3) -> math.Vec3 { math.Vec3.new(sound_number(v.x), sound_number(v.y), sound_number(v.z)) }
+fn put4(q: math.Quat) -> Turn { Turn { x: q.x, y: q.y, z: q.z, w: q.w } }
+fn get4(t: Turn) -> math.Quat {
+    let q = math.Quat.from_xyzw(sound_number(t.x), sound_number(t.y), sound_number(t.z), sound_number(t.w))
+    // One that is as it should be stays exactly as it was.
+    if (q.x * q.x + q.y * q.y + q.z * q.z + q.w * q.w - 1.0).abs() < 0.00001 { q } else { q.normalize_or_identity() }
+}
+fn put16(m: math.Mat4) -> Vec<f32> {
+    let out: Vec<f32> = Vec.with_capacity(16)
+    for a in [m.x_axis, m.y_axis, m.z_axis, m.w_axis] { out.push(a.x); out.push(a.y); out.push(a.z); out.push(a.w) }
+    out
+}
+/// Nothing when it is no place that something can have.
+fn get16(n: Vec<f32>) -> Option<math.Mat4> {
+    if n.len() != 16 || n.any({ x => !x.is_finite() || x.abs() > FAR_OUT }) { return .None }
+    if n[3] != 0.0 || n[7] != 0.0 || n[11] != 0.0 || n[15] != 1.0 { return .None }
+    .Some(math.Mat4.from_cols(math.Vec4.new(n[0], n[1], n[2], n[3]), math.Vec4.new(n[4], n[5], n[6], n[7]), math.Vec4.new(n[8], n[9], n[10], n[11]), math.Vec4.new(n[12], n[13], n[14], n[15])))
+}
+fn put_way(w: Way) -> SavedWay { SavedWay { along: w.along, back: w.back, wait: w.wait, begun: w.begun } }
+fn get_way(w: SavedWay) -> Way { Way { along: std.num.clamp(sound_number(w.along), 0.0, 1.0), back: w.back, wait: std.num.min(w.wait, LONG), begun: w.begun } }
+
+/// Where something was in the beginning, beside its parent.
+fn Game.first_local(g: Game, i: u64) -> math.Mat4 {
+    if i < g.base { return g.made[i].place }
+    let c: view Copied = g.copies[g.part_of[i - g.base].to_u64()]
+    if i == c.first { return g.moulds[c.mould].first_place(c.at) }
+    g.copy.kits[c.mould].things[i - c.first].local
+}
+
+fn Game.id_of(g: Game, i: u64) -> str { if i < g.copy.things.len() { g.copy.things[i].id.clone() } else { "" } }
+
+/// The id of whatever a body belongs to.
+priv fn Game.id_under(g: Game, b: physics.BodyId) -> str { if b.n == 0 { "" } else { g.id_of(g.whose(b)) } }
+
+/// The body of a thing, for standing on.
+priv fn Game.body_under(g: Game, i: u64) -> physics.BodyId {
+    if g.role[i] is .Falls { n } { return g.fallers[n].body }
+    if g.solid[i] != NONE { g.solids[g.solid[i].to_u64()].body } else { physics.BodyId {} }
+}
+
+/// What code changed about something, compared with what the project says.
+priv fn changes(was: stage.Parts, now: stage.Parts) -> Vec<SavedPart> {
+    let out: Vec<SavedPart> = []
+    if was == now { return out }
+    let (a, b) = (was.list(), now.list())
+    for (name, values) in b { if !a.any({ x => x.0 == name && x.1 == values }) { out.push(SavedPart { name: name.clone(), values: values.clone() }) } }
+    for (name, _) in a { if !b.any({ x => x.0 == name }) { out.push(SavedPart { name: name.clone() }) } }
+    out
+}
+
+/// The notes on one thing, new ones when there are none yet.
+priv fn Saved.about(mut k: Saved, mut where_: Vec<u32>, g: Game, i: u64) -> u64 {
+    if where_[i] == NONE { where_[i] = k.things.len().to_u32(); k.things.push(SavedThing { id: g.id_of(i) }) }
+    where_[i].to_u64()
+}
+
+/// Everything that is worth keeping. Only for a game that still goes on.
+pub fn Game.kept(g: Game) -> Saved {
+    let out = Saved {
+        scene: g.copy.doc.clone(), map: g.map.clone(), steps: g.steps, points: g.points, lives: g.lives, health: g.health, keys: g.keys.clone(), harm: g.harm, sent: g.sent.clone()
+        player: SavedWalk { feet: put3(g.walker.feet), speed: put3(g.walker.velocity), pace: put3(g.pace), turned: g.facing, on: g.id_under(g.walker.under), stands: g.walker.on_ground }
+        airborne: g.airborne, thrown: g.thrown, blown: put3(g.blown), leapt: g.leapt, top: g.top, yaw: g.look.yaw, pitch: g.look.pitch, boom: g.look.boom, lag: g.look.lag, rise: g.look.rise
+        wished: std.num.min(g.wished, 1000), held: g.held, using: g.using, parried: g.parried, sprung: g.sprung, toss: g.toss, stride: g.stride, let_go: g.let_go, rung: g.rung, wet: g.wet, refused: g.refused
+        back_at: put3(g.back.at), back_yaw: g.back.yaw, back_stood: g.back.stood, kept: g.memory.clone(), chance: "${g.chance.state}"
+        next: g.next.clone(), brought: g.brought.clone(), aside: put3(g.look.aside), wide: g.look.wide
+    }
+    for w in g.exits { if w.open || w.held || w.inside > 0 { out.ways.push(SavedTouch { who: g.id_of(w.of), by: if w.open { "open" } else { "" }, seen: w.inside, last: if w.held { 1 } else { 0 } }) } }
+    if g.seat is .Some(k) { out.seat = g.id_of(g.wagons[k.wagon].of); out.calm = k.calm }
+    for w in g.wagons { if w.over > 0 && w.of != GONE { out.over.push(SavedTouch { who: g.id_of(w.of), seen: w.over }) } }
+    for a in g.asked { if g.put_wish(a) is .Some(w) { out.wishes.push(w) } }
+    if g.day is .Some(d) { out.hour = .Some(d.hour) }
+    out.softs = g.softs_kept()
+    let lives = g.life_of_all.begun
+    if lives { out.life = .Some(g.kept_life()) }
+    out.water = g.kept_water()
+    if g.back.of is .Some(i) { out.back = g.id_of(i) }
+    if g.climbing is .Some(i) { out.climbing = g.id_of(i) }
+    for x in g.passes { out.passes.push(SavedTouch { who: g.id_of(x.who), by: g.id_of(x.by), seen: x.seen }) }
+    for (who, step) in g.tossed { out.tossed.push(SavedTouch { who: g.id_of(who), seen: step }) }
+    for x in g.sores { out.sores.push(SavedTouch { who: g.id_of(x.who), by: g.id_of(x.by), seen: x.seen, last: x.last }) }
+    if g.carries is .Some(c) { out.holds = g.id_of(g.fallers[c.n].of); out.holds_since = c.since }
+    for (c, until) in g.leaving { out.leaving.push(SavedTouch { who: g.id_of(g.fallers[c.n].of), seen: until, last: c.since }) }
+    if g.film is .Some(f) { out.film = .Some(SavedFilm { of: g.id_of(f.of), age: f.age, spoke: f.spoke }) }
+    if g.says is .Some(w) { out.says = .Some(SavedWords { text: w.text.clone(), who: w.who.clone(), page: w.page, pages: w.pages, sign: if w.sign == NOBODY { "" } else { g.id_of(w.sign.to_u64()) }, until: w.until }) }
+    for c in g.copies {
+        out.copies.push(SavedCopy {
+            of: g.copy.kits[c.mould].name.clone(), first: c.first, place: put3(c.at.place), turn: put4(c.at.turn), gone: g.gone[c.first]
+            name: if g.copy.things[c.first].name == g.copy.kits[c.mould].things[0].name { "" } else { g.copy.things[c.first].name.clone() }
+            by: if c.by is .Some(n) { g.id_of(g.nests[n].of) } else { "" }
+        })
+    }
+    for m in g.moulds { for k in m.free { out.free.push(k) } }
+    for x in g.shots { out.shots.push(SavedShot { of: g.id_of(x.of), gun: g.id_of(g.guns[x.gun].of), place: put3(stage.origin(g.now[x.of])), speed: put3(x.speed), full: put3(x.full), left: x.left, flown: x.flown, harm: x.harm, falls: x.falls }) }
+    for (copy, since) in g.resting { out.resting.push(SavedRest { copy, since }) }
+
+    let where_: Vec<u32> = Vec.filled(g.now.len(), NONE)
+    for i in 0..g.now.len() {
+        let t = SavedThing {}
+        let tells = false
+        if g.gone[i] {
+            // The rest of a copy that is gone is gone as well.
+            if i >= g.base { if g.gone[g.copies[g.part_of[i - g.base].to_u64()].first] { continue } }
+            t.is.push("gone")
+            tells = true
+        } else {
+            match g.role[i] {
+                .Falls { n } => {
+                    let f = g.fallers[n]
+                    let (speed, turning) = g.world.velocity(f.body)
+                    if f.pose != f.first || speed.length() + turning.length() > 0.0001 { t.body = .Some(SavedBody { place: put3(f.pose.place), turn: put4(f.pose.turn), speed: put3(speed), turning: put3(turning) }); tells = true }
+                }
+                .Hunts { n } => {
+                    let h: view Hunter = g.hunters[n]
+                    t.walk = .Some(SavedWalk { feet: put3(h.walker.feet), speed: put3(h.walker.velocity), pace: put3(h.pace), turned: h.turned, on: g.id_under(h.walker.under), stands: h.walker.on_ground })
+                    // Only what code made a hunter began somewhere else than the scene says.
+                    if h.start != g.made_place(i) { t.home = .Some(SavedHome { start: put16(h.start), feet: put3(h.feet), over: h.over }) }
+                    tells = true
+                }
+                .Driven { n } => {
+                    let d = g.drivers[n]
+                    let p: view stage.Parts = g.copy.things[i].parts
+                    t.driver = .Some(SavedDriver {
+                        turned: put4(d.turned), aim: put4(d.aim), on: d.on, go: if p.mover is .Some { .Some(put_way(d.go)) } else { .None }, sway: if p.swing is .Some { .Some(put_way(d.sway)) } else { .None }
+                        trail: if p.path is .Some { .Some(SavedTrail { from: d.trail.from, to: d.trail.to, far: d.trail.far, back: d.trail.back, wait: d.trail.wait, begun: d.trail.begun, done: d.trail.done }) } else { .None }
+                    })
+                    tells = true
+                }
+                .Rides | .Rolls { .. } => ()
+                .Played => ()
+            }
+            if g.role[i] != .Played && g.copy.things[i].local != g.first_local(i) { t.local = put16(g.copy.things[i].local); tells = true }
+            if i < g.base { if g.altered.contains(i) { t.parts = changes(g.given[i], g.copy.things[i].parts) } } else {
+                let c: view Copied = g.copies[g.part_of[i - g.base].to_u64()]
+                if c.changed { t.parts = changes(g.copy.kits[c.mould].things[i - c.first].parts, g.copy.things[i].parts) }
+            }
+            if t.parts.len() > 0 { tells = true }
+            if g.frail[i] == i.to_u32() {
+                let whole = if g.copy.things[i].parts.health is .Some(h) { h.points } else { 0.0 }
+                if g.life[i] != whole { t.life = .Some(g.life[i]); tells = true }
+                if g.calm[i] > g.steps { t.calm = .Some(g.calm[i] - g.steps); tells = true }
+            }
+            if lives {
+                t.mind = g.kept_mind(i)
+                t.lies = g.kept_lie(i)
+                if t.mind is .Some || t.lies is .Some { tells = true }
+            }
+            if g.bumped[i] > 0 && g.steps - g.bumped[i] <= 30 { t.bumped = .Some(g.steps - g.bumped[i]); tells = true }
+        }
+        if tells { t.id = g.id_of(i); where_[i] = out.things.len().to_u32(); out.things.push(move t) }
+    }
+    for i in g.found { let n = out.about(mut where_, g, i); out.things[n].is.push("found") }
+    for i in g.reached { if !g.gone[i] { let n = out.about(mut where_, g, i); out.things[n].is.push("reached") } }
+    for i in g.called { if !g.gone[i.to_u64()] { let n = out.about(mut where_, g, i.to_u64()); out.things[n].is.push("called") } }
+    for k in g.knobs {
+        if !(k.down || k.done) || g.gone[k.of] { continue }
+        let n = out.about(mut where_, g, k.of)
+        if k.down { out.things[n].is.push("down") }
+        if k.done { out.things[n].is.push("done") }
+    }
+    for b in g.effects.burning { if !g.gone[b.of] { let n = out.about(mut where_, g, b.of); out.things[n].is.push("burns") } }
+    for q in g.questions {
+        if !(q.done || q.clicked) || g.gone[q.of] { continue }
+        let n = out.about(mut where_, g, q.of)
+        if q.done { out.things[n].is.push("answered") }
+        if q.clicked { out.things[n].is.push("clicked") }
+    }
+    for b in g.boards {
+        if !(b.open || b.shut || b.page > 0) || g.gone[b.spot.of] { continue }
+        let n = out.about(mut where_, g, b.spot.of)
+        if b.open { out.things[n].is.push("open") }
+        if b.shut { out.things[n].is.push("shut") }
+        if b.page > 0 { out.things[n].page = .Some(b.page) }
+    }
+    for e in g.eyes {
+        if g.gone[e.of] { continue }
+        let n = out.about(mut where_, g, e.of)
+        out.things[n].shines = .Some(e.on)
+        if e.busy { out.things[n].is.push("busy") }
+        if e.sees is .Some(i) { out.things[n].sees = g.id_of(i) }
+        if e.hurt > 0 { out.things[n].hurt = .Some(g.steps - e.hurt) }
+    }
+    for u in g.guns { if u.wait != 0.0 && !g.gone[u.of] { let n = out.about(mut where_, g, u.of); out.things[n].loads = .Some(u.wait) } }
+    for t in g.ties { if g.gone[t.of] { continue }; if t.kept() is .Some(x) { let n = out.about(mut where_, g, t.of); out.things[n].tie = .Some(x) } }
+    for b in g.bombs { if (b.held || b.due > 0) && !g.gone[b.of] { let n = out.about(mut where_, g, b.of); out.things[n].burns = .Some(if b.due > g.steps { b.due - g.steps } else if b.due > 0 { 1 } else { 0 }) } }
+    for c in g.clocks { if (c.on || c.done) && !g.gone[c.of] { let n = out.about(mut where_, g, c.of); out.things[n].clock = .Some(SavedClock { on: c.on, done: c.done, age: c.age }) } }
+    for x in g.nests {
+        if g.gone[x.of] && (x.found == 0 || x.of >= g.base) { continue }
+        let n = out.about(mut where_, g, x.of)
+        out.things[n].nest = .Some(SavedNest { begun: x.begun, due: x.due, made: x.made, found: x.found })
+    }
+    for p in g.plots { if p.begun && !g.gone[p.of] { let n = out.about(mut where_, g, p.of); out.things[n].is.push("shown") } }
+    for x in g.reels {
+        if !x.begun || g.gone[x.of] { continue }
+        let n = out.about(mut where_, g, x.of)
+        out.things[n].reel = .Some(SavedReel { at: x.at, back: x.back, ended: x.ended })
+    }
+    out
+}
+
+/// Goes on where `k` stopped, in the scene this game began with. Says what could not be brought back, in sentences for a person.
+pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> fails { core.Refused } {
+    if k.form != 1 { fail core.Refused.one("saved game", "was kept by a newer version", "Get the newest version of the game") }
+    if k.scene != g.copy.doc { fail core.Refused.one("saved game", "belongs to ${k.scene}, and this is ${g.copy.doc}", "Open that scene first") }
+    let s = g.copy.clone()
+    s.cut(g.base)
+    for i in 0..s.things.len() { s.things[i].parts = g.given[i].clone(); s.things[i].local = g.made[i].place }
+    let n = build(s, models)
+    n.steps = std.num.min(k.steps, 5_184_000_000)
+    let now = n.steps
+    // `min` with `now`, here and below: a moment that has passed cannot be later. It would be a mistake in the file, and nothing may come of it.
+    n.points = sound_number(k.points)
+    n.map = k.map.clone()
+    n.lives = std.num.clamp(sound_number(k.lives), 1.0, 1000.0)
+    n.harm = sound_number(k.harm)
+    n.keys = k.keys.clone()
+    n.sent = k.sent.clone()
+    n.memory = k.kept.clone()
+    n.settle_up(s, k.brought)
+    n.next = k.next.clone()
+    n.saved_at = now
+    let dice = std.num.parse_u64(k.chance) ?? 0
+    // From nothing the dice would never roll again.
+    if dice != 0 { n.chance.state = dice }
+    n.walker.feet = get3(k.player.feet)
+    n.walker.velocity = get3(k.player.speed)
+    n.walker.on_ground = k.player.stands
+    n.pace = get3(k.player.pace)
+    n.facing = sound_number(k.player.turned)
+    n.airborne = std.num.min(k.airborne, LONG)
+    n.thrown = std.num.min(k.thrown, LONG)
+    n.blown = get3(k.blown)
+    n.leapt = k.leapt
+    n.top = sound_number(k.top)
+    n.look = Sight { feet: n.walker.feet, lag: sound_number(k.lag), yaw: sound_number(k.yaw), pitch: std.num.clamp(sound_number(k.pitch), -89.0, 89.0), boom: std.num.clamp(sound_number(k.boom), 0.0, 100.0), rise: std.num.clamp(sound_number(k.rise), -89.0, 89.0), aside: get3(k.aside), wide: std.num.clamp(sound_number(k.wide), -60.0, 60.0) }
+    n.earlier = n.look
+    n.wished = std.num.min(k.wished, 1000)
+    n.held = k.held
+    n.using = k.using
+    n.keys_were = 0xffff_ffff
+    n.parried = k.parried
+    n.sprung = std.num.min(k.sprung, LONG)
+    n.toss = sound_number(k.toss)
+    n.stride = sound_number(k.stride)
+    n.let_go = std.num.min(k.let_go, now + 60)
+    n.rung = sound_number(k.rung)
+    n.wet = std.num.min(k.wet, now)
+    n.refused = std.num.min(k.refused, now)
+
+    let lost: u64 = 0
+    let at: Map<str, u64> = Map.new()
+    for i in 0..n.made.len() { at.insert(n.made[i].id.clone(), i) }
+    // What was made comes first, so that everything has its number again.
+    let copy_at: Vec<Option<u64>> = Vec.with_capacity(k.copies.len())
+    for c in k.copies {
+        let me = n.copies.len()
+        let first: Option<u64> = if s.kit(c.of) is .Some(kit) { n.make(mut s, kit, Pose { place: get3(c.place), turn: get4(c.turn) }, c.name, 0, .None) } else { .None }
+        let .Some(i) = first else { if !c.gone { lost += 1 }; copy_at.push(.None); continue }
+        copy_at.push(.Some(me))
+        if c.gone { continue }
+        let (new, old) = (s.things[i].id.len(), "~${c.first}")
+        for x in i..s.end(i) { at.insert("${old}${s.things[x].id[new..s.things[x].id.len()]}", x) }
+    }
+    for a in 0..k.copies.len() {
+        let .Some(me) = copy_at[a] else { continue }
+        if k.copies[a].gone { n.take_out(s, n.copies[me].first); continue }
+        if k.copies[a].by.len() == 0 { continue }
+        let .Some(of) = at.get_cloned(k.copies[a].by) else { continue }
+        if n.nests.find_index({ x => x.of == of }) is .Some(nest) { n.copies[me].by = .Some(nest); n.nests[nest].there += 1 }
+    }
+    // The places that are free, in the same order. One that the notes forget is free too, and none is given out twice.
+    n.resting.clear()
+    let given: Vec<bool> = Vec.filled(n.copies.len(), false)
+    for x in k.resting {
+        if x.copy >= copy_at.len() { continue }
+        if copy_at[x.copy] is .Some(me) { if !given[me] && n.gone[n.copies[me].first] { given[me] = true; n.resting.push((me, std.num.min(x.since, now))) } }
+    }
+    for a in k.free {
+        if a >= copy_at.len() { continue }
+        if copy_at[a] is .Some(me) { if !given[me] && n.gone[n.copies[me].first] { given[me] = true; let m = n.copies[me].mould; n.moulds[m].free.push(me) } }
+    }
+    for me in 0..n.copies.len() { if !given[me] && n.gone[n.copies[me].first] { n.resting.push((me, now)) } }
+
+    // Then the places that code gave them, then what it changed about them, because that decides what the rest means. Something that began or
+    // stopped to move by that gets its place again.
+    n.put_back(mut s, k, at)
+    for t in k.things {
+        let .Some(i) = at.get_cloned(t.id) else { continue }
+        for p in t.parts { n.asked.push(if p.values.len() == 0 { .Take { of: i.to_u32(), component: p.name.clone() } } else { .Give { of: i.to_u32(), component: p.name.clone(), values: p.values.clone() } }) }
+    }
+    if n.asked.len() > 0 { n.answer(mut s); n.put_back(mut s, k, at) }
+    n.asked = []
+
+    let (knobs, boards, eyes, nests): (Map<u64, u64>, Map<u64, u64>, Map<u64, u64>, Map<u64, u64>) = (Map.new(), Map.new(), Map.new(), Map.new())
+    for a in 0..n.knobs.len() { knobs.insert(n.knobs[a].of, a) }
+    let asks: Map<u64, u64> = Map.new()
+    for a in 0..n.questions.len() { asks.insert(n.questions[a].of, a) }
+    for a in 0..n.boards.len() { boards.insert(n.boards[a].spot.of, a) }
+    for a in 0..n.eyes.len() { eyes.insert(n.eyes[a].of, a) }
+    for a in 0..n.nests.len() { nests.insert(n.nests[a].of, a) }
+    let guns: Map<u64, u64> = Map.new()
+    for a in 0..n.guns.len() { guns.insert(n.guns[a].of, a) }
+    let reels: Map<u64, u64> = Map.new()
+    for a in 0..n.reels.len() { reels.insert(n.reels[a].of, a) }
+    for t in k.things {
+        let .Some(i) = at.get_cloned(t.id) else { lost += 1; continue }
+        if t.life is .Some(life) { if n.frail[i] == i.to_u32() { n.life[i] = sound_number(life) } }
+        if t.calm is .Some(calm) { n.calm[i] = now + std.num.min(calm, LONG) }
+        if t.bumped is .Some(ago) { n.bumped[i] = now - std.num.min(ago, now) }
+        if t.is.contains("found") && is_pickup(s, i) && i < n.base && !n.found.contains(i) { n.found.push(i); if n.to_find > 0 { n.to_find -= 1 } }
+        if t.is.contains("reached") && !n.reached.contains(i) { n.reached.push(i) }
+        if t.is.contains("called") && !n.called.contains(i.to_u32()) { n.called.push(i.to_u32()) }
+        if t.is.contains("burns") && s.things[i].parts.particles is .Some { n.effects.burning.push(Burning { of: i, began: 0 }) }
+        if knobs.get_cloned(i) is .Some(a) { n.knobs[a].down = t.is.contains("down"); n.knobs[a].done = t.is.contains("done") }
+        if asks.get_cloned(i) is .Some(a) { n.questions[a].done = t.is.contains("answered"); n.questions[a].clicked = t.is.contains("clicked") }
+        if boards.get_cloned(i) is .Some(a) { n.boards[a].shut = t.is.contains("shut"); n.boards[a].open = t.is.contains("open"); n.boards[a].page = std.num.min(t.page ?? 0, 10000) }
+        if eyes.get_cloned(i) is .Some(a) {
+            if t.shines is .Some(on) { n.eyes[a].on = on }
+            n.eyes[a].busy = t.is.contains("busy")
+            n.eyes[a].sees = at.get_cloned(t.sees)
+            if t.hurt is .Some(ago) { n.eyes[a].hurt = now - std.num.min(ago, now) }
+        }
+        if guns.get_cloned(i) is .Some(a) { if t.loads is .Some(wait) { n.guns[a].wait = std.num.clamp(sound_number(wait), -1.0, 6_000_000.0) } }
+        if t.burns is .Some(x) { if n.bombs.find_index({ b => b.of == i }) is .Some(a) { n.bombs[a] = Bomb { of: i, due: if x > 0 { now + std.num.min(x, 36000 * RATE) } else { 0 }, held: true } } }
+        if t.clock is .Some(x) { if n.clocks.find_index({ c => c.of == i }) is .Some(a) { n.clocks[a] = Clock { of: i, on: x.on, done: x.done, age: std.num.min(x.age, now) } } }
+        if nests.get_cloned(i) is .Some(a) {
+            if t.nest is .Some(x) {
+                n.nests[a] = Nest { begun: x.begun, due: std.num.clamp(sound_number(x.due), 0.0, 1000.0), made: std.num.min(x.made, 1_000_000_000), found: std.num.min(x.found, 1_000_000_000), ..n.nests[a] }
+                n.to_find -= std.num.min(n.nests[a].found, n.to_find)
+            }
+        }
+        if t.is.contains("shown") { for a in 0..n.plots.len() { if n.plots[a].of == i { n.plots[a].begun = true } } }
+        if reels.get_cloned(i) is .Some(a) {
+            if t.reel is .Some(x) { n.reels[a] = Reel { at: std.num.clamp(sound_number(x.at), 0.0, n.tapes[n.reels[a].tape].long), back: x.back, begun: true, ended: x.ended, ..n.reels[a] } }
+        }
+        if t.is.contains("gone") {
+            n.take_out_at(i)
+            continue
+        }
+        match n.role[i] {
+            .Falls { n: a } => {
+                if t.body is .Some(b) {
+                    let p = Pose { place: get3(b.place), turn: get4(b.turn) }
+                    n.fallers[a].pose = p
+                    n.world.put(n.fallers[a].body, p.place, p.turn)
+                    n.world.set_velocity(n.fallers[a].body, get3(b.speed), get3(b.turning))
+                }
+            }
+            .Hunts { n: a } => {
+                if t.home is .Some(h) { if get16(h.start) is .Some(m) { n.hunters[a].start = m; n.hunters[a].feet = get3(h.feet); n.hunters[a].over = sound_number(h.over) } }
+                if t.walk is .Some(w) {
+                    n.hunters[a].walker.feet = get3(w.feet)
+                    n.hunters[a].walker.velocity = get3(w.speed)
+                    n.hunters[a].walker.on_ground = w.stands
+                    n.hunters[a].turned = sound_number(w.turned)
+                    n.hunters[a].pace = get3(w.pace)
+                }
+            }
+            .Driven { n: a } => {
+                if t.driver is .Some(d) {
+                    // A path may have fewer points now than it had then.
+                    let most = if s.things[i].parts.path is .Some(p) { p.points.len() } else { 0 }
+                    let trail = n.drivers[a].trail
+                    if d.trail is .Some(x) { if x.from <= most && x.to <= most { trail = Trail { from: x.from, to: x.to, far: std.num.max(sound_number(x.far), 0.0), back: x.back, wait: std.num.min(x.wait, LONG), begun: x.begun, done: x.done } } }
+                    n.drivers[a] = Driver { turned: get4(d.turned), aim: get4(d.aim), go: get_way(d.go ?? SavedWay {}), sway: get_way(d.sway ?? SavedWay {}), trail, on: d.on, changed: true, ..n.drivers[a] }
+                }
+            }
+            .Rides | .Rolls { .. } => ()
+            .Played => ()
+        }
+    }
+    if k.film is .Some(f) { if at.get_cloned(f.of) is .Some(i) { if s.things[i].parts.cutscene is .Some { n.film_again(s, i, std.num.min(f.age, LONG), f.spoke) } } }
+    if at.get_cloned(k.back) is .Some(i) { n.back = Back { of: .Some(i), at: get3(k.back_at), yaw: sound_number(k.back_yaw), stood: k.back_stood } }
+    if n.played is .Some(p) { n.health = std.num.max(n.life[p], 0.0) }
+    if k.climbing.len() > 0 { n.climbing = at.get_cloned(k.climbing) }
+    for x in k.passes { if at.get_cloned(x.who) is .Some(who) { if at.get_cloned(x.by) is .Some(by) { n.passes.push(Pass { who, by, seen: std.num.min(x.seen, now) }) } } }
+    for x in k.sores { if at.get_cloned(x.who) is .Some(who) { if at.get_cloned(x.by) is .Some(by) { n.sores.push(Sore { by, who, last: std.num.min(x.last, now), seen: std.num.min(x.seen, now) }) } } }
+    for x in k.tossed { if at.get_cloned(x.who) is .Some(who) { n.tossed.push((who, std.num.min(x.seen, now))) } }
+    if k.says is .Some(w) {
+        n.says = .Some(Words { text: w.text.clone(), who: w.who.clone(), page: w.page, pages: w.pages, sign: if at.get_cloned(w.sign) is .Some(i) { i.to_u32() } else { NOBODY }, until: std.num.min(w.until, now + LONG) })
+    }
+    for a in 0..n.drivers.len() { n.place_driver(s, a) }
+    n.settle(s)
+    for x in n.solids {
+        if !x.carried || x.of == GONE { continue }
+        let p = pose_of(n.now[x.of]).then(x.at)
+        n.world.put(x.body, p.place, p.turn)
+    }
+    for x in k.leaving {
+        let .Some(i) = at.get_cloned(x.who) else { continue }
+        if n.role[i] is .Falls { n: a } { if !n.gone[i] { n.take_hold(s, a); if n.carries is .Some(c) { n.leaving.push((Carried { since: std.num.min(x.last, now), ..c }, std.num.min(x.seen, now + 20))) } } }
+    }
+    n.shots_back(k.shots, at)
+    n.ties_back(s, k, at)
+    n.softs_back(k.softs, at)
+    n.carries = .None
+    if at.get_cloned(k.holds) is .Some(i) { if n.role[i] is .Falls { n: a } { if !n.gone[i] { n.take_hold(s, a); if n.carries is .Some(c) { n.carries = .Some(Carried { since: std.num.min(k.holds_since, now), ..c }) } } } }
+    if at.get_cloned(k.player.on) is .Some(i) { n.walker.under = n.body_under(i) }
+    for t in k.things {
+        let .Some(w) = t.walk else { continue }
+        let (.Some(i), .Some(on)) = (at.get_cloned(t.id), at.get_cloned(w.on)) else { continue }
+        if n.role[i] is .Hunts { n: a } { n.hunters[a].walker.under = n.body_under(on) }
+    }
+    for w in k.ways {
+        let .Some(i) = at.get_cloned(w.who) else { continue }
+        for a in 0..n.exits.len() { if n.exits[a].of == i { n.exits[a] = Exit { of: i, open: w.by == "open", held: w.last == 1, inside: std.num.min(w.seen, now) } } }
+    }
+    n.seat = .None
+    if at.get_cloned(k.seat) is .Some(i) { if n.wagon_of(i) is .Some(w) { if !n.gone[i] { n.seat = .Some(Seat { wagon: w, calm: std.num.min(k.calm, 1000) }) } } }
+    for x in k.over { if at.get_cloned(x.who) is .Some(i) { if n.wagon_of(i) is .Some(w) { n.wagons[w].over = std.num.min(x.seen, ROOFED) } } }
+    n.turn_wheels()
+    n.live_again(s, k, at)
+    if k.water is .Some(w) { n.water_again(s, w, at) }
+    for w in k.wishes { if get_wish(w, at) is .Some(a) { n.asked.push(a) } }
+    if k.hour is .Some(h) { n.set_hour(mut s, h) }
+    n.before = n.now.clone()
+    for i in n.moving { n.stirred[i] = false }
+    n.fresh = []
+    n.news = []
+    n.came.clear()
+    n.went.clear()
+    n.copy = move s
+    n.given = g.given.clone()
+    n.anew = true
+    g = move n
+    if lost > 0 { [if lost == 1 { "One thing of the saved game is no longer in the scene" } else { "${lost} things of the saved game are no longer in the scene" }] } else { [] }
+}
+
+/// Everything that code put somewhere, beside its parent.
+priv fn Game.put_back(mut g: Game, mut s: stage.Scene, k: Saved, at: Map<str, u64>) {
+    for t in k.things {
+        if t.local.len() == 0 { continue }
+        let .Some(i) = at.get_cloned(t.id) else { continue }
+        let .Some(m) = get16(t.local) else { continue }
+        s.put(i, m)
+        if g.there(i.to_u32()) { g.replace(s, i) }
+    }
+    if g.placed.len() > 0 || g.grown { g.catch_up(s) }
+}

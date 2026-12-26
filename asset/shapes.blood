@@ -1,0 +1,143 @@
+/// The built-in shapes: 1 metre, middle at the origin, front faces counter-clockwise.
+namespace asset
+
+const AROUND: u32 = 96
+const RINGS: u32 = 40
+
+/// `cube`, `sphere`, `plane`, `cylinder`; `man` or `woman`, or one of many others with a number (`man-12`), who stand on the origin; `person`, a doll of
+/// 1.75 metres; or an animal of `bone.beast_names`.
+pub fn shape(name: str) -> Option<Model> {
+    if name == "person" { return .Some(person()) }
+    if bone.person_of(name) is .Some(p) { return .Some(somebody(p)) }
+    if bone.beast_doll(name) is .Some(d) { return .Some(animal(name, d)) }
+    let m = Model { materials: [Material {}] }
+    match name {
+        "cube" => cube(mut m)
+        "sphere" => sphere(mut m)
+        "plane" => square(mut m, math.Vec3.ZERO, math.Vec3.X, math.Vec3.NEG_Z)
+        "cylinder" => cylinder(mut m)
+        _ => return .None
+    }
+    m.parts = [Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    measure(mut m)
+    .Some(m)
+}
+
+pub fn shape_names() -> Vec<str> { ["cube", "sphere", "plane", "cylinder", "man", "woman", "person", "wolf", "dog", "deer", "stag"] }
+
+/// The doll with all joints: a light body, and dark where it bends.
+priv fn person() -> Model {
+    let d = bone.doll()
+    // The picture coordinate of a corner says how far it is inside a joint, so the edge between the two is sharp although the corners are far apart.
+    let colors = Picture { w: 64, h: 1, rgba: [] }
+    let surface = Picture { w: 64, h: 1, rgba: [] }
+    for x in 0..64u64 {
+        let dark = x >= 32
+        colors.rgba.append_copy(if dark { [52u8, 54, 60, 255] } else { [255u8, 255, 255, 255] })
+        surface.rgba.append_copy(if dark { [255u8, 190, 0, 255] } else { [255u8, 118, 0, 255] })
+    }
+    let m = Model { vertices: move d.vertices, indices: move d.indices, pictures: [move colors, move surface], materials: [Material { name: "Doll", color_map: .Some(0), orm_map: .Some(1) }], figure: .Some(move d.figure) }
+    m.parts = [Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    measure(mut m)
+    m
+}
+
+/// Sets `low` and `high` from the vertices.
+pub fn measure(mut m: Model) {
+    if m.vertices.len() < STRIDE { return }
+    let low = math.Vec3.new(m.vertices[0], m.vertices[1], m.vertices[2])
+    let high = low
+    let at: u64 = 0
+    while at < m.vertices.len() {
+        let p = math.Vec3.new(m.vertices[at], m.vertices[at + 1], m.vertices[at + 2])
+        low = low.min(p)
+        high = high.max(p)
+        at += STRIDE
+    }
+    m.low = low
+    m.high = high
+}
+
+priv fn vertex(mut m: Model, p: math.Vec3, n: math.Vec3, u: f32, v: f32, t: math.Vec3) {
+    m.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, u, v, t.x, t.y, t.z, 1.0])
+}
+
+/// Two triangles from four corners: top left, bottom left, bottom right, top right.
+priv fn two(mut m: Model, a: u32, b: u32, c: u32, d: u32) {
+    m.indices.append_copy([a, b, c, a, c, d])
+}
+
+/// One metre wide, seen from the side that `right` and `up` leave it facing.
+priv fn square(mut m: Model, middle: math.Vec3, right: math.Vec3, up: math.Vec3) {
+    let n = right.cross(up)
+    let first = (m.vertices.len() / STRIDE).to_u32()
+    let corners: [(f32, f32); 4] = [(0.0, 0.0), (0.0, 1.0), (1.0, 1.0), (1.0, 0.0)]
+    for (u, v) in corners {
+        vertex(mut m, middle.add(right.scale(u - 0.5)).add(up.scale(0.5 - v)), n, u, v, right)
+    }
+    two(mut m, first, first + 1, first + 2, first + 3)
+}
+
+priv fn cube(mut m: Model) {
+    let x = math.Vec3.X
+    let y = math.Vec3.Y
+    let z = math.Vec3.Z
+    let sides: [(math.Vec3, math.Vec3); 6] = [(x, y), (x.neg(), y), (z.neg(), y), (z, y), (x, z.neg()), (x, z)]
+    for (right, up) in sides { square(mut m, right.cross(up).scale(0.5), right, up) }
+}
+
+/// Angle number `i` of the circle as (sine, cosine). The last one is the first one again, to the bit.
+priv fn turn(i: u32) -> (f32, f32) { std.f32.sin_cos((i % AROUND).to_f32() * std.f32.TAU / AROUND.to_f32()) }
+
+priv fn sphere(mut m: Model) {
+    for ring in 0..=RINGS {
+        let (down, up) = std.f32.sin_cos(ring.to_f32() * std.f32.PI / RINGS.to_f32())
+        let pole = ring == 0 || ring == RINGS
+        let r: f32 = if pole { 0.0 } else { down }
+        for i in 0..=AROUND {
+            let (s, c) = turn(i)
+            let n = math.Vec3.new(s * r, up, c * r)
+            // At a pole every triangle has its own vertex, in the middle of its strip of the picture.
+            let u = (i.to_f32() + if pole { 0.5 } else { 0.0 }) / AROUND.to_f32()
+            vertex(mut m, n.scale(0.5), n, u, ring.to_f32() / RINGS.to_f32(), math.Vec3.new(c, 0.0, -s))
+        }
+    }
+    let row = AROUND + 1
+    for ring in 0..RINGS {
+        for i in 0..AROUND {
+            let a = ring * row + i
+            let b = a + row
+            if ring == 0 { m.indices.append_copy([a, b, b + 1]) }
+            else if ring + 1 == RINGS { m.indices.append_copy([a, b, a + 1]) }
+            else { two(mut m, a, b, b + 1, a + 1) }
+        }
+    }
+}
+
+priv fn cylinder(mut m: Model) {
+    for i in 0..=AROUND {
+        let (s, c) = turn(i)
+        let n = math.Vec3.new(s, 0.0, c)
+        let u = i.to_f32() / AROUND.to_f32()
+        for v in 0..2 {
+            let y: f32 = if v == 0 { 0.5 } else { -0.5 }
+            vertex(mut m, math.Vec3.new(s * 0.5, y, c * 0.5), n, u, 0.5 - y, math.Vec3.new(c, 0.0, -s))
+        }
+    }
+    for i in 0..AROUND { two(mut m, i * 2, i * 2 + 1, i * 2 + 3, i * 2 + 2) }
+    for side in 0..2 {
+        let y: f32 = if side == 0 { 0.5 } else { -0.5 }
+        let n = math.Vec3.new(0.0, y * 2.0, 0.0)
+        let middle = (m.vertices.len() / STRIDE).to_u32()
+        vertex(mut m, math.Vec3.new(0.0, y, 0.0), n, 0.5, 0.5, math.Vec3.X)
+        for i in 0..AROUND {
+            let (s, c) = turn(i)
+            vertex(mut m, math.Vec3.new(s * 0.5, y, c * 0.5), n, 0.5 + s * 0.5, 0.5 + c * y, math.Vec3.X)
+        }
+        for i in 0..AROUND {
+            let a = middle + 1 + i
+            let b = middle + 1 + (i + 1) % AROUND
+            if side == 0 { m.indices.append_copy([middle, a, b]) } else { m.indices.append_copy([middle, b, a]) }
+        }
+    }
+}

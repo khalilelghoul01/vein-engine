@@ -1,0 +1,478 @@
+/// Everything the window shows. Drawing only reads it, `on` only changes it, and the loop in run.blood does the rest.
+namespace editor
+
+/// How a field is edited.
+@derive(Eq, Show)
+pub enum Control { Number, Vector, Color, Switch, Choice { of: Vec<str> }, Text, Model, File { folder: str }, Json, Line }
+
+pub struct Field {
+    pub name: str
+    pub label: str
+    pub control: Control
+    /// JSON text.
+    pub value: str
+    /// The numbers in it, for numbers, vectors and colours.
+    pub numbers: Vec<f64>
+    pub note: str
+    /// `m`, `°` or `s`, where the schema names one.
+    pub unit: str = ""
+    /// Natural limits, for a slider. The same twice means none.
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    /// Set on this entity itself, so it differs from its prefab or the default.
+    pub own: bool
+}
+
+pub struct Section { pub kind: str, pub note: str = "", pub fields: Vec<Field>, pub from_prefab: bool, pub shut: bool }
+
+/// A box somebody types in. Its text wins over the project's value until it is left or confirmed.
+pub struct Typing { pub at: str, pub text: str, pub touched: bool = false }
+
+/// One line of Activity: a change, or several of the same thing that one person made in a row.
+pub struct Event {
+    /// Newest first.
+    pub revisions: Vec<u64>
+    pub by: str
+    pub mine: bool
+    /// What it did, in a few words.
+    pub what: str
+    /// The places it changed, as the project names them. Empty where more changed than it lists.
+    pub places: Vec<str> = []
+    /// From which value to which, when it changed one.
+    pub values: str = ""
+    /// Milliseconds since 1970, of the latest one.
+    pub at: i64 = 0
+    pub undone: bool
+    /// Who took it back, if that was somebody else.
+    pub undone_by: str = ""
+}
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Select, Move, Turn, Scale }
+
+@derive(Copy, Eq, Show)
+pub enum Dock { Files, Scenes, Time, Console, Activity, Problems }
+
+@derive(Copy, Eq, Show)
+pub enum Grab { None, Orbit, Pan, Fly, Gizmo, Box, Front }
+
+/// Work for the loop, since drawing and `on` cannot reach the outside.
+pub enum Ask {
+    /// Commands as JSON, and a label for the history. `picks`: select what they make. `form`: from the command list.
+    Apply { commands: str, label: str, picks: bool, form: bool }
+    History { action: str, revision: Option<u64> }
+    /// Undoes these one after the other, and stops where somebody changed the same thing later.
+    TakeBack { revisions: Vec<u64> }
+    /// No files: ask for them.
+    Import { files: Vec<str> }
+}
+
+pub struct Editor {
+    pub copy: mirror.Mirror
+    pub me: str
+    pub root: str
+    /// Keys of the project that changed since the scene was last read.
+    pub news: Vec<str> = []
+    pub project: str = ""
+    pub scene: str = ""
+    pub picked: Vec<str> = []
+    /// The things of the scene, and the lines of the list on the left. See outline.blood.
+    pub items: Vec<Item> = []
+    pub rows: Vec<Row> = []
+    /// How high all lines are together.
+    rows_all: f32 = 0.0
+    /// The same without what the running game made.
+    rows_own: u64 = 0
+    rows_own_all: f32 = 0.0
+    life: Life
+    orders: std.Map<u32, Vec<u32>>
+    list_due: bool = true
+    /// The selection that is noted on the lines.
+    marked: Vec<str> = []
+    /// What this person hides, and what cannot be picked in the view.
+    eyes: Own
+    locks: Own
+    /// What was taken out of the scene to hide it, by its number.
+    veils: Vec<(u64, stage.Parts)> = []
+    veil_due: bool = false
+    /// The filters under the search: chosen, and to choose from.
+    pub chips: Vec<str> = []
+    chips_there: Vec<str> = []
+    /// The search is in use, also before the first letter.
+    seeking: bool = false
+    /// The line the arrow keys go on from, and the one a range begins at.
+    cursor: str = ""
+    anchor: str = ""
+    pub sections: Vec<Section> = []
+    pub open: std.Set<str>
+    pub shut_sections: std.Set<str>
+    pub filter: str = ""
+    pub events: Vec<Event> = []
+    /// The value before and after, of changes that touched one value. A change never changes, so once is enough.
+    pub told: std.Map<u64, (str, str)>
+    /// The time on the wall, in milliseconds since 1970.
+    pub wall: i64 = 0
+    pub problems: Vec<core.Problem> = []
+    /// What the host said last about the files of the project.
+    host_problems: Vec<core.Problem> = []
+    /// What is wrong with shaders and materials, as far as it was said already.
+    pub odd_surfaces: Vec<core.Problem> = []
+    /// Work on material files, and what can be taken back of it.
+    pub brush: Vec<Brush> = []
+    pub trail: Trail = Trail {}
+    /// A setting is being dragged, so the renderer needs new numbers before the next picture.
+    pub new_look: bool = false
+    /// The files in `shaders` and `materials`, and how many of them were read when the rows were made.
+    pub surfaces: Vec<str> = []
+    pub surfaces_read: u32 = 0
+    pub tool: Tool = .Move
+    pub dock: Dock = .Files
+    pub local_axes: bool = false
+    pub snap: bool = false
+    pub grid: bool = true
+    pub typing: Option<Typing> = .None
+    pub renaming: str = ""
+    /// Somebody else's latest change per entity: who, and until when it is marked.
+    pub touched: Vec<(str, str, u64)> = []
+    /// Set while taking in what somebody else did.
+    pub by_others: str = ""
+    /// A number is being dragged.
+    pub sliding: bool = false
+    pub toast: str = ""
+    pub toast_bad: bool = false
+    pub toast_until: u64 = 0
+    pub grab: Grab = .None
+    pub px: f32 = 0.0
+    pub py: f32 = 0.0
+    /// The size of the viewport in points, as last drawn.
+    pub view_w: f32 = 900.0
+    pub view_h: f32 = 560.0
+    pub win_w: f32 = 1440.0
+    pub win_h: f32 = 900.0
+    /// The room each panel has now, worked out by `share_room`.
+    pub left_w: f32 = 248.0
+    pub right_w: f32 = 312.0
+    pub dock_h: f32 = 206.0
+    /// What the person chose for them, and what the file already knows.
+    pub sizes: Sizes = Sizes {}
+    pub kept: Sizes = Sizes {}
+    pub sizes_due: u64 = 0
+    /// The edge in the hand.
+    pub edge: Edge = .None
+    /// All panels are hidden.
+    pub bare: bool = false
+    /// What the pointer rests on, for its few words.
+    pub rest: Rest = Rest {}
+    /// The interface as it was drawn last, where its parts are, and whether there is any.
+    front: face.List
+    fronted: bool = false
+    front_took: u32 = 0
+    /// The part in the hand, and where everything was before.
+    front_from: Option<(u32, face.List)> = .None
+    pub menu: Menu = .None
+    /// What is typed in the search box of an open list, and which line the arrow keys are on.
+    pub seek: str = ""
+    pub seek_at: u64 = 0
+    /// What is searched for in Files.
+    pub files_filter: str = ""
+    /// The slider in the hand.
+    pub held_bar: str = ""
+    /// The tree should show the selected row. The loop keeps how far it is scrolled, and how much of it shows.
+    reveal: bool = false
+    rows_from: f32 = 0.0
+    /// Where the lines are in the window.
+    rows_box: ui.Rect = ui.Rect { x: 0.0, y: 94.0, w: 248.0, h: 600.0 }
+    /// The list is on its way there.
+    rows_to: Option<f32> = .None
+    rows_going: bool = false
+    /// Where this left it, to see when a hand scrolled.
+    rows_set: f32 = 0.0
+    rows_time: u64 = 0
+    /// What `keep_own` has not written yet.
+    own_changed: bool = false
+    own_due: u64 = 0
+    /// The compass is in the hand, and where it was taken.
+    compass: Option<(f32, f32)> = .None
+    compass_moved: bool = false
+    cover_due: u64 = 0
+    /// Something changed since the last one.
+    cover_old: bool = false
+    /// Where a list of choices opens.
+    pub py_menu: f32 = 0.0
+    pub menu_x: f32 = 0.0
+    pub console: Console = Console {}
+    pub debug: Debug = Debug {}
+    /// See times.blood.
+    pub time: TimeLine = TimeLine {}
+    /// The project's own code. See code.blood.
+    pub mind: Mind = Mind {}
+    /// Model files of the project.
+    pub models: Vec<str> = []
+    pub palette: Palette = Palette {}
+    pub asks: Vec<Ask> = []
+    /// What follows from answers, before the next of `asks`.
+    queue: Vec<Question> = []
+    /// What the host is working on, and since when.
+    on_way: Option<Question> = .None
+    asked_at: u64 = 0
+    /// New names that the project has not confirmed yet.
+    hoped: Vec<(str, str)> = []
+    /// Files to import, and models that need their coarser forms (`true`), one after another.
+    pub to_read: Vec<(str, bool)> = []
+    pub asked_forms: Vec<str> = []
+    /// The 3D picture has to be drawn again.
+    pub stale: bool = true
+    /// The picture still gets better with every further one.
+    pub settling: bool = false
+    /// Seconds that particles have been moving while one builds, and when their next picture is due.
+    pub flow: f64 = 0.0
+    pub flow_due: u64 = 0
+    /// How long the graphics card took for the last one, in microseconds.
+    pub took: u32 = 0
+    /// How many of the pixels it drew, in thousandths each way: fewer when the card is slow. And the pace to ask for while something is measured, 0 to leave it alone.
+    pub share: u32 = 0
+    pub pace: u32 = 0
+    /// The last picture from the graphics card, and how many different ones came. Only for measuring.
+    pub texture: u64 = 0
+    pub fresh: u64 = 0
+    pub now: u64 = 0
+    pub pointer_x: f32 = 0.0
+    pub pointer_y: f32 = 0.0
+    /// The camera has been put in front of this scene once.
+    pub framed: bool = false
+    /// Select what the next change makes.
+    pub pick_made: bool = false
+    /// And step back until all of it is in the view, as soon as it is there.
+    pub show_made: bool = false
+    pub show_picked: bool = false
+    pub form_sent: bool = false
+    pub scenery: stage.Scene
+    pub forms: stage.Models
+    pub eye: stage.Eye = stage.Eye {}
+    pub glide: Option<Glide> = .None
+    /// The latest picture, as it was described to the renderer.
+    pub shown: stage.Shown
+    pub gizmo: Option<stage.Gizmo> = .None
+    /// The handle under the pointer, or in the hand.
+    pub hot: u32 = 0
+    pub drag: Option<stage.Drag> = .None
+    /// Places in the world that the project does not have yet.
+    pub over: Vec<(str, math.Mat4)> = []
+    /// What is said at the pointer during a drag.
+    pub note: str = ""
+    pub click: Option<Click> = .None
+    /// Pixels per point.
+    pub scale: f32 = 2.0
+    /// Where the press began, in points of the viewport.
+    pub from_x: f32 = 0.0
+    pub from_y: f32 = 0.0
+    pub moved: bool = false
+    pub pressed: u32 = 0
+    pub deep: bool = false
+    /// Shift was held: adds to the selection.
+    pub boxed: bool = false
+    pub held_at: math.Vec3 = math.Vec3.ZERO
+    pub last_time: u64 = 0
+    /// The line that was pressed in the list, and where. It is being dragged once it moved.
+    pub carried: str = ""
+    pub dragging_row: bool = false
+    /// What is in the hand then, as in `3 things`.
+    carried_what: str = ""
+    row_from: f32 = 0.0
+    /// Where it lands.
+    lands: Option<Lands> = .None
+    /// Eyes or locks are being switched, all the same way, by dragging over them.
+    sweep: Option<(bool, bool)> = .None
+    /// The object's place while a handle is being dragged, for the inspector.
+    pub live: Option<core.Transform> = .None
+    /// The colour in the picker as hue, saturation and brightness from 0 to 1. Grey has no hue of its own, so it is kept here.
+    pub tint: math.Vec3 = math.Vec3.ZERO
+    /// Which part of the picker is held.
+    pub tint_part: str = ""
+    /// The scene shows a value the project does not have.
+    pub previewed: bool = false
+    /// Models and prefabs, with their pictures.
+    pub goods: Vec<Good> = []
+    /// The tile that was clicked in Files.
+    pub tile_on: str = ""
+    /// What is being dragged out of Files, and where, in points of the window.
+    pub tile: str = ""
+    pub tile_x: f32 = 0.0
+    pub tile_y: f32 = 0.0
+    pub tile_moved: bool = false
+    /// The pressed row was already selected with others: letting go without moving selects it alone.
+    pub alone_on_up: bool = false
+    /// When the wide picture behind the sharp one is due, 0 when it is good. It shows while the window grows.
+    pub wide_due: u64 = 0
+    /// The picture that is made beside those of the window, see shelf.blood.
+    aside: Option<Aside> = .None
+    /// For checks: keep everything as it was drawn while the window changes, as when its edge is dragged.
+    pub frozen: bool = false
+    /// The scene is being played.
+    pub run: Option<Playing> = .None
+    /// The keys that are down, by their place on the keyboard. For playing and flying.
+    pub pad: pad.Held = pad.Held {}
+    /// The letters on those keys, which depend on the person's keyboard.
+    pub walk_keys: str = "W A S D"
+    /// What is printed on the keys from A to Z.
+    pub letters: Vec<str> = []
+    pub lift_keys: str = "Q E"
+    /// How many games were started in this window.
+    pub rounds: u64 = 0
+    /// Saved games: who keeps them, what is wanted, games that were left and want saving, and the round whose rules were read.
+    keeper: Option<play.Keeper> = .None
+    wishes: Vec<Wish> = []
+    left: Vec<play.Game> = []
+    kept_round: u64 = 0
+    /// For checks: a script moves everything, and nobody watches or listens.
+    pub script_on: bool = false
+    /// For checks: keys held by a script instead of a hand.
+    pub script_pad: Option<pad.Held> = .None
+    script_text: str = ""
+    /// The password that was just typed in the game, until the next picture.
+    word: Option<str> = .None
+    script_gamepads: Vec<pad.Gamepad> = []
+    /// The gamepad that somebody has in the hands, until a key or the mouse is used again.
+    gamepad: Option<pad.Gamepad> = .None
+    /// How far the mouse moved since the game's last step.
+    turned_x: f32 = 0.0
+    turned_y: f32 = 0.0
+    /// Copied entities, as their full names.
+    pub clip: Vec<str> = []
+}
+
+/// Where dragged lines land: under this thing, or `NOTHING` for the top. From which line to which it and what is under it is shown.
+@derive(Copy)
+struct Lands { up: u32, from: u64, to: u64 }
+
+@derive(Eq, Show)
+pub enum Menu { None, Add, Track, Order, List { x: f32, y: f32 }, Scenes, Components, Console, Debug, Model { at: str }, Choice { at: str }, Color { at: str }, Object { x: f32, y: f32 } }
+
+pub struct Palette { pub open: bool = false, pub text: str = "", pub at: u64 = 0, pub form: Option<Form> = .None }
+/// A command being filled in.
+pub struct Form { pub command: str, pub about: str, pub fields: Vec<FormField> }
+pub struct FormField { pub name: str, pub note: str, pub needed: bool, pub json: bool, pub text: str }
+
+pub enum Msg {
+    Pick { id: str, more: bool }
+    /// Opens or closes a line, by its key. `all` with everything under it.
+    Toggle { id: str, all: bool }
+    /// The pointer in the list, in points of the window.
+    ListDown { x: f32, y: f32, clicks: u32, right: bool, mods: ui.Mods }
+    ListMove { x: f32, y: f32 }
+    ListUp
+    ListCancel
+    /// An eye or a lock was pressed, in the line with this key.
+    Switch { row: str, locks: bool, only: bool }
+    /// The same for what is selected.
+    SwitchPicked { locks: bool, only: bool }
+    /// Everything shows again, or can be picked again.
+    AllOn { locks: bool }
+    OrderBy { order: Order }
+    FoldEqual
+    /// Opens or closes every line.
+    OpenAll { open: bool }
+    PickAll
+    /// Everything that is the same kind of thing with the same name.
+    PickAlike
+    Group
+    Ungroup
+    /// `prefab.apply` or `prefab.detach`, on what is selected.
+    PrefabDo { command: str }
+    MakeMaterial
+    Filter { text: str }
+    Chip { name: str }
+    ClearSearch
+    /// Go to the search box, and from it up and down in what was found.
+    SeekObject
+    SeekStep { by: i32 }
+    Rename { id: str }
+    Type { at: str, text: str }
+    Leave
+    Cancel
+    Set { at: str, value: str }
+    /// Dragging a number's name: how far, in points.
+    Slide { at: str, by: f32, done: bool }
+    /// The colour picker: which part, and where in it from 0 to 1.
+    Tint { at: str, part: str, x: f32, y: f32 }
+    TintDone { at: str }
+    ToggleSection { kind: str }
+    Reset { kind: str, field: str }
+    AddComponent { kind: str }
+    RemoveComponent { kind: str }
+    Create { what: str }
+    Place { prefab: str }
+    TileDown { what: str, x: f32, y: f32, clicks: u32 }
+    TileAdd { what: str }
+    TileMove { x: f32, y: f32 }
+    TileUp { x: f32, y: f32 }
+    OpenScene { scene: str }
+    UseTool { tool: Tool }
+    DragEdge { edge: Edge, x: f32, y: f32 }
+    DropEdge
+    RestoreEdge { edge: Edge }
+    /// Hide all panels, or bring them back.
+    Bare
+    Fold
+    /// The search in an open list, and the arrow keys in it.
+    Seek { text: str }
+    SeekMove { by: i32 }
+    SeekTake
+    SeekFiles { text: str }
+    /// A slider: where in its limits.
+    Put { at: str, value: f64, done: bool }
+    /// Up and down in the tree, and opening or closing what is selected.
+    Step { by: i32, more: bool }
+    Unfold { open: bool }
+    CompassDown { x: f32, y: f32 }
+    CompassMove { x: f32, y: f32 }
+    CompassUp { x: f32, y: f32 }
+    UseDock { dock: Dock }
+    Console { act: ConsoleAct }
+    Time { act: TimeAct }
+    Debug { act: DebugAct }
+    Mind { act: MindAct }
+    Axes
+    Snap
+    Grid
+    Open { menu: Menu }
+    Delete
+    Duplicate
+    Copy
+    Paste
+    /// Bring model files from anywhere on the computer into the project.
+    Import
+    Undo
+    Redo
+    /// Newest first.
+    TakeBack { revisions: Vec<u64> }
+    Look { how: str }
+    Down { button: u32, x: f32, y: f32, clicks: u32, mods: ui.Mods }
+    Drag { x: f32, y: f32, mods: ui.Mods }
+    Up { x: f32, y: f32 }
+    Wheel { x: f32, y: f32, dx: f32, dy: f32, precise: bool, mods: ui.Mods }
+    /// Play the scene, or stop.
+    Play
+    Pause
+    StepOnce
+    /// The game is silent, or not any more.
+    Mute
+    PlayAgain
+    Palette { open: bool }
+    PaletteOpenOn { command: str }
+    PaletteType { text: str }
+    PaletteMove { by: i32 }
+    PaletteTake { at: u64 }
+    FormType { at: u64, text: str }
+    FormSend
+    Nothing
+}
+
+/// An editor that has not read anything yet.
+fn blank(root: str, me: str) -> Editor {
+    Editor {
+        copy: mirror.Mirror.new(), me: me.clone(), root: root.clone(), open: std.Set.new(), orders: std.Map.new(), eyes: Own.new(), locks: Own.new(), life: Life.new(), shut_sections: std.Set.new(), told: std.Map.new()
+        front: face.empty(), scenery: stage.Scene.new(""), forms: stage.Models.new(root)
+        shown: stage.build(stage.Scene.new(""), stage.Models.new(root), stage.Eye {}.view(1.0, 1.0), [], stage.Marks {})
+    }
+}

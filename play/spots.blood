@@ -1,0 +1,321 @@
+/// Places where something else happens: jump pads, portals, wind and water, ladders, signs.
+namespace play
+
+/// Something with room around it, for asking how near somebody is. The box is seen from its pose, so it goes along and may be turned.
+struct Site { of: u64, box: math.Aabb }
+
+/// A Portal, and where one arrives, seen from there: the ground in it for whoever stands, and its middle.
+struct Door { of: u64, to: Option<u64>, low: math.Vec3, middle: math.Vec3 }
+
+/// A Zone and what the world of physics knows of it.
+struct Air { of: u64, body: physics.BodyId, box: math.Aabb, field: physics.Field }
+
+/// A Sign. Page 0 is the first, and it is shut after the last until the player has been away.
+struct Board { spot: Site, page: u64 = 0, shut: bool = false, open: bool = false }
+
+/// Whoever came out of a portal does not go in again before it has left it.
+@derive(Copy)
+struct Pass { who: u64, by: u64, seen: u64 }
+
+/// What water and ladders do to somebody who walks.
+@derive(Copy)
+struct Held {
+    /// Metres per second upwards, instead of falling.
+    up: f32
+    /// Where it wants to go to the sides, in metres per second.
+    want: math.Vec3
+    /// It gets out of it with a jump.
+    leaves: bool = false
+}
+
+fn site_of(s: stage.Scene, models: stage.Models, places: Vec<math.Mat4>, i: u64) -> Site {
+    let p = pose_of(places[i])
+    let box = math.Aabb.EMPTY
+    for n in i..s.end(i) {
+        if s.things[n].parts.mesh is .Some(m) { box = join(box, around(models, m.model, places[n], p)) }
+        box = join(box, card_around(models, s.things[n].parts, places[n], p))
+    }
+    if box.is_empty() { box = math.Aabb.new(math.Vec3.splat(-0.25), math.Vec3.splat(0.25)) }
+    Site { of: i, box }
+}
+
+/// The point of it that is nearest to `p`, in the world.
+fn Game.nearest(g: Game, x: Site, p: math.Vec3) -> math.Vec3 {
+    let at = pose_of(g.now[x.of])
+    at.place.add(at.turn.mul_vec3(at.from(p).clamp(x.box.min, x.box.max)))
+}
+
+/// How high it reaches in the world now.
+fn Game.height_of(g: Game, x: Site) -> f32 {
+    let at = pose_of(g.now[x.of])
+    let most: f32 = -1.0e30
+    for c in stage.corners(x.box) { most = std.num.max(most, at.place.add(at.turn.mul_vec3(c)).y) }
+    most
+}
+
+/// Everything of this kind in the scene, once at the beginning.
+fn Game.find_spots(mut g: Game, s: stage.Scene, models: stage.Models) {
+    let places = g.now.clone()
+    for i in 0..s.things.len() {
+        let p: view stage.Parts = s.things[i].parts
+        if p.launcher is .Some { g.pads.push(site_of(s, models, places, i)); g.minds = true }
+        if p.ladder is .Some { g.ladders.push(site_of(s, models, places, i)) }
+        if p.sign is .Some { g.boards.push(Board { spot: site_of(s, models, places, i) }) }
+        if p.portal is .Some(k) {
+            g.minds = true
+            let to: Option<u64> = if k.to.len() == 0 { .None } else { s.things.find_index { t => t.name == k.to } }
+            let (low, middle) = if to is .Some(n) { arrival(s, models, places, n) } else { (math.Vec3.ZERO, math.Vec3.ZERO) }
+            g.doors.push(Door { of: i, to, low, middle })
+        }
+    }
+}
+
+/// Where one arrives at `n`, seen from there: the ground in it, and its middle.
+fn arrival(s: stage.Scene, models: stage.Models, places: Vec<math.Mat4>, n: u64) -> (math.Vec3, math.Vec3) {
+    let at = pose_of(places[n])
+    let box = box_under(s, models, places, n)
+    if box.is_empty() { return (math.Vec3.ZERO, math.Vec3.ZERO) }
+    (at.from(math.Vec3.new(box.center().x, box.min.y, box.center().z)), at.from(box.center()))
+}
+
+/// The body of a Zone: a box as large as its mesh, or as its scale without one. It lets everything in.
+fn Game.add_air(mut g: Game, models: stage.Models, i: u64, mesh: Option<core.Mesh>, moves: bool) {
+    let m = g.now[i]
+    let (l, _) = sides(m)
+    let box = math.Aabb.new(l.scale(-0.5), l.scale(0.5))
+    let part = Part { shape: .Box(l.scale(0.5).max(math.Vec3.splat(0.01))) }
+    if mesh is .Some(k) {
+        box = around(models, k.model, m, pose_of(m))
+        part = if plain(k.model, m) is .Some(shape) { Part { shape } } else { fitted(.Box, box) }
+    }
+    g.put_in(move part, i, i, .None, true, moves)
+    g.airs.push(Air { of: i, body: g.solids[g.solid[i].to_u64()].body, box, field: physics.Field {} })
+}
+
+/// Tells the world of physics what a Zone does now. Its push goes along its own directions, as a fan that is turned.
+fn Game.blow(mut g: Game, s: stage.Scene) {
+    for n in 0..g.airs.len() {
+        let of = g.airs[n].of
+        if g.gone[of] { continue }
+        let new = if s.things[of].parts.zone is .Some(k) {
+            physics.Field { push: pose_of(g.now[of]).turn.mul_vec3(math.Vec3.new(k.push.x, k.push.y, k.push.z)), gravity: k.gravity, slows: std.num.clamp(k.slows, 0.0, 1.0) }
+        } else { physics.Field {} }
+        let old = g.airs[n].field
+        if new.push.distance(old.push) < 0.001 && new.gravity == old.gravity && new.slows == old.slows { continue }
+        g.airs[n].field = new
+        g.world.set_field(g.airs[n].body, new)
+    }
+}
+
+/// How much something loses of its speed in a second, for `slows` from 0 to 1. The same as in physics.
+fn thickness(slows: f32) -> f32 { let d = std.num.clamp(slows, 0.0, 1.0); d / (1.02 - d) }
+
+/// The Zone to swim in that the player's chest is in.
+fn Game.water(g: Game, s: stage.Scene) -> Option<u64> {
+    let chest = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6))
+    for a in g.airs {
+        if g.gone[a.of] { continue }
+        let swims = if s.things[a.of].parts.zone is .Some(k) { k.swim } else { false }
+        if !swims { continue }
+        let p = pose_of(g.now[a.of]).from(chest)
+        if p == p.clamp(a.box.min, a.box.max) { return .Some(a.of) }
+    }
+    g.swims_in(chest)
+}
+
+/// Whether water or a ladder has the player, and what comes of the keys then. `way` is where it wants to go, at most 1 long.
+fn Game.held_by(mut g: Game, s: stage.Scene, who: core.Player, i: Input, way: math.Vec3, speed: f32, pitch: f32) -> Option<Held> {
+    let up = std.f32.sqrt(2.0 * GRAVITY * std.num.max(who.jump, 0.0))
+    if g.ladders.len() > 0 { if g.climb(s, i, way, up) is .Some(h) { return .Some(h) } }
+    if g.airs.len() + g.wets.ponds.len() == 0 { return .None }
+    let .Some(n) = g.water(s) else {
+        // At the edge of the water it gets out, with the jump key and against the edge.
+        let v = flat(g.walker.velocity)
+        if g.wet > 0 && g.steps - g.wet < 10 && i.jump && !g.walker.on_ground && way.length() > 0.5 && v.length() < g.pace.length() * 0.4 {
+            g.wet = 0
+            return .Some(Held { up, want: way.scale(speed), leaves: true })
+        }
+        return .None
+    }
+    if g.wet == 0 || g.steps - g.wet > 60 { g.tell(s, .Some(n), News { what: "splashed", strength: g.walker.velocity.length(), place: g.walker.feet }) }
+    g.wet = g.steps
+    // Looking well up or down and going on dives or rises. A little is only how one looks.
+    let looks = who.view == .First || who.view == .Behind
+    let steep = if looks && pitch.abs() > 25.0 { std.f32.sin(pitch * TURN) * std.num.max(i.forward, 0.0) } else { 0.0 }
+    let rise = if i.jump { 0.7 } else { steep * 0.8 }
+    let (lifts, drifts) = g.borne(rise * speed)
+    .Some(Held { up: lifts, want: way.scale(speed * 0.7).add(drifts) })
+}
+
+/// Against a ladder goes up, away from it goes down, and the jump key lets go.
+priv fn Game.climb(mut g: Game, s: stage.Scene, i: Input, way: math.Vec3, up: f32) -> Option<Held> {
+    let was = g.climbing
+    g.climbing = .None
+    if g.steps < g.let_go || g.state != .Playing { return .None }
+    let me = g.walker.feet
+    for n in 0..g.ladders.len() {
+        let of = g.ladders[n].of
+        if g.gone[of] { continue }
+        let .Some(k) = s.things[of].parts.ladder else { continue }
+        let middle = me.add(math.Vec3.Y.scale(g.walker.height * 0.4))
+        let near = g.nearest(g.ladders[n], middle)
+        let to = flat(near.sub(middle))
+        if to.length() > g.walker.radius + 0.15 || (near.y - middle.y).abs() > g.walker.height * 0.6 { continue }
+        let toward = to.try_normalize() ?? way.normalize_or_zero()
+        let into = way.dot(toward)
+        let on = was == Option.Some(of)
+        // Somebody who walks off the edge above it takes hold, and so does whoever jumps against it.
+        let takes = into > 0.3 || (into < -0.3 && !g.walker.on_ground && g.walker.velocity.y < -0.5)
+        if !on && !takes { continue }
+        if on && i.jump && !g.held {
+            g.let_go = g.steps + 20
+            g.pace = toward.scale(-2.5)
+            return .Some(Held { up: up * 0.8, want: toward.scale(-2.5), leaves: true })
+        }
+        if g.walker.on_ground && into <= 0.3 { return .None }
+        let speed = std.num.clamp(k.speed, 0.0, 50.0)
+        let aside = way.sub(toward.scale(into)).scale(speed * 0.5)
+        if into > 0.3 && me.y + speed * DT >= g.height_of(g.ladders[n]) {
+            // Over the top, far enough to stand up there.
+            g.let_go = g.steps + 20
+            return .Some(Held { up: 2.6, want: way.scale(3.0), leaves: true })
+        }
+        g.climbing = .Some(of)
+        let v = if into > 0.3 { speed } else if into < -0.3 { -speed } else { 0.0 }
+        g.rung += v.abs() * DT
+        if g.rung > 0.45 { g.rung = 0.0; g.whisper("stepped", of, me, speed) }
+        return .Some(Held { up: v, want: aside.add(toward.scale(std.num.max(into, 0.0) * 0.5)) })
+    }
+    .None
+}
+
+/// A Launcher throws whoever comes onto it from above. One with a ghost for a Body throws whoever is in it.
+fn Game.launch(mut g: Game, s: stage.Scene, pad: u64, who: u64) {
+    let .Some(k) = s.things[pad].parts.launcher else { return }
+    let now = g.steps
+    g.tossed.retain { t => now - t.1 < 12 }
+    if g.tossed.any({ t => t.0 == who }) { return }
+    let through = if s.things[pad].parts.body is .Some(b) { b.kind == .Ghost } else { false }
+    let feet = match g.role[who] {
+        .Played => g.walker.feet.y
+        .Hunts { n } => g.hunters[n].walker.feet.y
+        .Falls { n } => g.fallers[n].pose.place.y
+        _ => return
+    }
+    if !through { for x in g.pads { if x.of == pad && feet < g.height_of(x) - 0.12 { return } } }
+    let v = pose_of(g.now[pad]).turn.mul_vec3(math.Vec3.new(k.speed.x, k.speed.y, k.speed.z))
+    if !v.is_finite() || v.length() < 0.1 { return }
+    g.tossed.push((who, now))
+    match g.role[who] {
+        .Played => {
+            g.pace = flat(v)
+            g.toss = std.num.max(v.y, 0.0)
+            // In the air it keeps the speed until it lands.
+            g.thrown = if v.y > 0.5 { FLUNG } else { 30 }
+            g.top = g.walker.feet.y
+        }
+        .Hunts { n } => { g.hunters[n].pace = flat(v); g.hunters[n].toss = std.num.max(v.y, 0.0) }
+        .Falls { n } => { let (_, turning) = g.world.velocity(g.fallers[n].body); g.world.set_velocity(g.fallers[n].body, v, turning) }
+        _ => ()
+    }
+    g.tell(s, .Some(pad), News { what: "launched", strength: v.length(), word: s.things[who].name.clone() })
+}
+
+/// Steps after which even the highest flight is over.
+const FLUNG: u64 = 1200
+
+/// Through a Portal: somewhere else at once, looking and flying on the way the other end looks.
+fn Game.go_through(mut g: Game, s: stage.Scene, by: u64, who: u64) {
+    if g.passes.find_index({ p => p.who == who && p.by == by }) is .Some(n) { g.passes[n].seen = g.steps; return }
+    let .Some(n) = g.doors.find_index({ d => d.of == by }) else { return }
+    let .Some(to) = g.doors[n].to else { return }
+    if g.gone[to] { return }
+    let there = pose_of(g.now[to])
+    // What goes into the front of one comes out of the front of the other.
+    let spin = math.Quat.from_rotation_y((yaw_of(g.now[to]) - yaw_of(g.now[by]) + 180.0) * TURN)
+    let low = there.then(Pose { place: g.doors[n].low }).place
+    let middle = there.then(Pose { place: g.doors[n].middle }).place
+    match g.role[who] {
+        .Played => {
+            let up: f32 = 0.0
+            while up < 0.5 && !g.world.room(low.add(math.Vec3.Y.scale(up + 0.01)), g.walker.radius, g.walker.height) { up += 0.05 }
+            let (fall, pace) = (g.walker.velocity.y, g.pace.length())
+            g.arrive(s, low.add(math.Vec3.Y.scale(if up < 0.5 { up } else { 0.0 })), yaw_of(g.now[to]))
+            g.walker.velocity.y = fall
+            g.pace = way_of(yaw_of(g.now[to]), 0.0).scale(pace)
+        }
+        .Hunts { n: h } => { g.hunters[h].walker.feet = low; g.hunters[h].pace = spin.mul_vec3(g.hunters[h].pace) }
+        .Falls { n: f } => {
+            let (linear, turning) = g.world.velocity(g.fallers[f].body)
+            let place = if g.wagon_of(who) is .Some(w) { low.add(math.Vec3.Y.scale(g.wagons[w].stands + 0.05)) } else { middle }
+            let new = Pose { place, turn: spin.mul(g.fallers[f].pose.turn).normalize_or_identity() }
+            g.world.put(g.fallers[f].body, new.place, new.turn)
+            g.world.set_velocity(g.fallers[f].body, spin.mul_vec3(linear), spin.mul_vec3(turning))
+            g.fallers[f].pose = new
+        }
+        _ => return
+    }
+    if g.prize[to] != NONE { g.passes.push(Pass { who, by: g.prize[to].to_u64(), seen: g.steps }) }
+    g.tell(s, .Some(by), News { what: "ported", word: s.things[who].name.clone(), place: low })
+}
+
+/// What Launchers and Portals do with everything that is not the player.
+fn Game.pass_on(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>) {
+    for (a, b) in pairs {
+        for (by, who) in [(a, b), (b, a)] {
+            let goes = g.role[who] is .Falls { .. } | .Hunts { .. }
+            if g.prize[by] == NONE || !goes || g.gone[who] { continue }
+            let of = g.prize[by].to_u64()
+            if s.things[of].parts.launcher is .Some { g.launch(s, of, who) }
+            if s.things[of].parts.portal is .Some { g.go_through(s, of, who) }
+        }
+    }
+}
+
+/// The pages of a Sign: its lines that are not empty.
+fn pages(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for l in std.text.split(text, "\n") { if l.trim().len() > 0 { out.push(l.trim().clone()) } }
+    out
+}
+
+/// Shows the nearest Sign. `turns` says that the use key goes to the next page.
+fn Game.read_signs(mut g: Game, s: stage.Scene, turns: bool) {
+    let best: Option<(f32, u64)> = .None
+    let me = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))
+    for n in 0..g.boards.len() {
+        let of = g.boards[n].spot.of
+        let far = me.distance(g.nearest(g.boards[n].spot, me)) - g.walker.radius
+        let near = if g.gone[of] || g.state != .Playing { false } else if s.things[of].parts.sign is .Some(k) { far <= k.near } else { false }
+        if !near { g.boards[n].page = 0; g.boards[n].shut = false; g.boards[n].open = false; continue }
+        if best is .Some((least, _)) { if far >= least { continue } }
+        best = .Some((far, n))
+    }
+    let .Some((_, n)) = best else { return }
+    let of = g.boards[n].spot.of
+    let .Some(k) = s.things[of].parts.sign else { return }
+    // What code says goes first.
+    if g.says is .Some(w) { if w.sign == NOBODY && g.steps <= w.until { return } }
+    let all = pages(k.text)
+    if turns && !g.boards[n].shut && g.boards[n].open {
+        g.boards[n].page += 1
+        g.boards[n].open = false
+        if g.boards[n].page >= all.len() { g.boards[n].shut = true }
+    }
+    if g.boards[n].shut || all.len() == 0 { g.says = .None; return }
+    let page = std.num.min(g.boards[n].page, all.len() - 1)
+    if !g.boards[n].open { g.boards[n].open = true; g.tell(s, .Some(of), News { what: "said", text: all[page].clone() }) }
+    g.says = .Some(Words { text: all[page].clone(), who: k.who.clone(), page: page + 1, pages: all.len(), sign: of.to_u32(), until: g.steps + 1 })
+}
+
+/// Forgets who came out of a portal once they are away from it.
+fn Game.leave_portals(mut g: Game, met: Vec<u64>) {
+    let now = g.steps
+    if g.played is .Some(p) {
+        for n in 0..g.passes.len() {
+            let x = g.passes[n]
+            if x.who == p && met.any({ i => g.prize[i] == x.by.to_u32() }) { g.passes[n].seen = now }
+        }
+    }
+    g.passes.retain { x => now - x.seen < 3 }
+}

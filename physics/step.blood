@@ -1,0 +1,879 @@
+/// One step of the world. It is a row of jobs, and between them what only one core can do. A job is split into parts that have nothing to
+/// do with each other, always the same parts however many cores there are, so that the same world comes out to the last bit.
+namespace physics
+
+/// How many things one core looks around for at a time, and about how many movers it works out together.
+priv const GLANCE: u64 = 32
+priv const CREW: u64 = 160
+
+/// Finding what touches; preparing the crews and the first cut; pushing apart; letting go again and beginning the next cut; the same
+/// for the last cut; and how far each of them can fly.
+@derive(Copy, Eq)
+priv enum Job { Look, Pack, Push, Relax, Last, Fly, Done }
+
+/// A touch as it was found, before it is put in order. Its spots are in the list of the `look` that found it.
+@derive(Copy)
+priv struct Found { a: u32, b: u32, way: math.Vec3 = math.Vec3.Y, first: u32 = 0, n: u32 = 0, look: u32 = 0, ghost: bool = false, faced: bool = false, old: u32 = 0 }
+
+/// Lists for looking at one surface.
+priv struct Desk { near: Vec<u32> = [], raw: Vec<Spot> = [], found: Vec<Patch> = [], known: Vec<Inside> = [] }
+
+/// What one core finds, for the things from `from` to `to` in the list.
+priv struct Look {
+    from: u64 = 0
+    to: u64 = 0
+    found: Vec<Found> = []
+    spots: Vec<Spot> = []
+    stops: Vec<Stop> = []
+    ids: Vec<u32> = []
+    patches: Vec<Patch> = []
+    owners: Vec<u32> = []
+    desk: Desk = Desk {}
+}
+
+/// Movers that are next to each other, and the touches between them. One core works them out without looking at the others.
+priv struct Crew {
+    /// Its movers in `World.movers`. In its own list they begin at 1, and what is carried and touches them comes after them.
+    from: u64 = 0
+    to: u64 = 0
+    movers: Vec<Mover> = []
+    airs: Vec<Air> = []
+    guests: Vec<u32> = []
+    /// Those that joints or touches with another crew push as well.
+    shared: Vec<u32> = []
+    /// Its touches, and the numbers of their movers in its own list, two each.
+    list: Vec<u32> = []
+    local: Vec<u32> = []
+    quads: Vec<Quad> = []
+    dots: Vec<Dots> = []
+    /// Where each mover came last, while the touches are dealt out.
+    last: Vec<u32> = []
+}
+
+/// What a step is busy with, from job to job.
+priv struct Now {
+    dt: f32 = 0.0
+    /// The length of a cut, and which one it is.
+    h: f32 = 0.0
+    cut: u64 = 0
+    /// What the looks are for. Those from `first` to `used` have something to do now.
+    todo: Vec<u32> = []
+    looks: Vec<Look> = []
+    first: u64 = 0
+    used: u64 = 0
+    found: Vec<Found> = []
+    order: Vec<u64> = []
+    /// How many movers are carried: they come first.
+    carried: u64 = 0
+    crews: Vec<Crew> = []
+    manned: u64 = 0
+    /// The touches between two crews, which are worked out between the jobs.
+    seams: Crew = Crew {}
+    crew_of: Vec<u32> = []
+    common: Vec<bool> = []
+}
+
+/// Moves the world on by `dt` seconds.
+pub fn World.step(mut w: World, dt: f32) {
+    if !(dt > 0.0) || dt > 1.0 { return }
+    step_bodies(mut w, dt)
+    bend_all(mut w, dt)
+}
+
+priv fn step_bodies(mut w: World, dt: f32) {
+    let job = begin(mut w, dt)
+    while job != .Done {
+        if job == .Look || job == .Fly {
+            let looks = std.mem.replace(mut w.now.looks, [])
+            for k in w.now.first..w.now.used { do_look(w, job, mut looks[k]) }
+            w.now.looks = move looks
+        } else {
+            let crews = std.mem.replace(mut w.now.crews, [])
+            for k in 0..w.now.manned { do_crew(w, job, mut crews[k]) }
+            w.now.crews = move crews
+        }
+        job = after(mut w, job)
+    }
+}
+
+/// With fewer awake bodies than this, handing out the work takes longer than doing it.
+priv const WORTH_IT: u64 = 500
+
+/// The same on all cores when that is quicker. It comes out the same to the last bit, whatever the machine.
+pub fn World.step_on_cores(mut w: World, dt: f32) needs { std.tasks.Tasks } {
+    if !(dt > 0.0) || dt > 1.0 { return }
+    if w.awake.len() < WORTH_IT { step_bodies(mut w, dt) } else { bodies_on_cores(mut w, dt) }
+    let knots: u64 = 0
+    for l in w.limps { if !l.asleep && !l.paused { knots += l.at.len() } }
+    if knots < WORTH_IT * 3 { bend_all(mut w, dt); return }
+    look_out(mut w, dt)
+    let limps = std.mem.replace(mut w.limps, [])
+    std.tasks.par_for_chunks_mut(mut limps.view_of_mut(), 1, |_k: u64, mut c: [Limp]| -> () { bend(w, mut c[0], dt) })
+    w.limps = move limps
+    hand_over(mut w)
+}
+
+priv fn bodies_on_cores(mut w: World, dt: f32) needs { std.tasks.Tasks } {
+    let job = begin(mut w, dt)
+    while job != .Done {
+        if job == .Look || job == .Fly {
+            let looks = std.mem.replace(mut w.now.looks, [])
+            let all = looks.view_of_mut()
+            std.tasks.par_for_chunks_mut(mut all[w.now.first..w.now.used], 1, |_k: u64, mut c: [Look]| -> () { do_look(w, job, mut c[0]) })
+            w.now.looks = move looks
+        } else {
+            let crews = std.mem.replace(mut w.now.crews, [])
+            let all = crews.view_of_mut()
+            std.tasks.par_for_chunks_mut(mut all[0..w.now.manned], 1, |_k: u64, mut c: [Crew]| -> () { do_crew(w, job, mut c[0]) })
+            w.now.crews = move crews
+        }
+        job = after(mut w, job)
+    }
+}
+
+
+priv fn do_look(w: World, job: Job, mut k: Look) {
+    if job == .Look { for n in k.from..k.to { look(w, w.now.todo[n].to_u64(), mut k) } }
+    else { for n in k.from..k.to { k.stops.push(part_of(w, w.now.todo[n].to_u64())) } }
+}
+
+priv fn do_crew(w: World, job: Job, mut c: Crew) {
+    let h = w.now.h
+    match job {
+        .Pack => { pack(w, mut c); speed_up(mut c, h); warm(c.quads, c.dots, mut c.movers.view_of_mut()) }
+        .Push => { round(mut c.quads.view_of_mut(), mut c.dots.view_of_mut(), mut c.movers.view_of_mut(), h, true); go_on(mut c.movers.view_of_mut(), h) }
+        .Relax => { round(mut c.quads.view_of_mut(), mut c.dots.view_of_mut(), mut c.movers.view_of_mut(), h, false); speed_up(mut c, h); warm(c.quads, c.dots, mut c.movers.view_of_mut()) }
+        .Last => { round(mut c.quads.view_of_mut(), mut c.dots.view_of_mut(), mut c.movers.view_of_mut(), h, false); rebound(c.quads, mut c.dots.view_of_mut(), mut c.movers.view_of_mut()) }
+        _ => {}
+    }
+}
+
+/// What has to be done before the first job.
+priv fn begin(mut w: World, dt: f32) -> Job {
+    w.steps += 1
+    w.broke.clear()
+    let gone: Vec<u32> = []
+    for p in mut w.people { if p.fresh { p.fresh = false } else { gone.push(p.body) } }
+    if gone.len() > 0 {
+        w.people.retain { p => p.fresh || !gone.contains(p.body) }
+        for i in gone { drop_thing(mut w, i.to_u64()) }
+    }
+    put_in_order(mut w)
+    // Carried things get the speed that brings them there, and wake what they come across.
+    for n in 0..w.carried.len() {
+        let i = w.carried[n].to_u64()
+        let t = w.all[i]
+        if !t.sent {
+            w.all[i].linear = math.Vec3.ZERO
+            w.all[i].turning = math.Vec3.ZERO
+            continue
+        }
+        w.all[i].linear = minus(t.goal, t.place).scale(1.0 / dt)
+        w.all[i].turning = turn_between(t.turn, t.goal_turn).scale(1.0 / dt)
+        // Walkers push for themselves, but what lies on them falls when they go.
+        if t.walker { wake_on(mut w, i) } else if !t.ghost || blows(w, i) { wake_around(mut w, t.span) }
+        wake_tied(mut w, i)
+    }
+    w.now.dt = dt
+    feel(mut w)
+    put_in_order(mut w)
+    tend(mut w)
+    w.now.h = dt / CUTS.to_f32()
+    w.now.cut = 0
+    w.now.used = 0
+    w.now.found.clear()
+    w.now.todo.clear()
+    for k in w.awake { w.now.todo.push(k) }
+    split_looks(mut w)
+    .Look
+}
+
+/// Wakes the sleepers that touch the thing `i`.
+priv fn wake_on(mut w: World, i: u64) {
+    let near: Vec<u32> = []
+    grove_find(w.resting, wider(w.all[i].span, NEAR), mut near)
+    for k in near {
+        let t = w.all[k.to_u64()]
+        if t.kind != .Falling || !t.asleep { continue }
+        if pair_at(w.naps[t.nap.to_u64()].pairs, pair_key(k, i.to_u32())) is .Some(p) { if w.naps[t.nap.to_u64()].pairs[p].touching { wake(mut w, k.to_u64()) } }
+    }
+}
+
+/// Brings the lists in order after things came, went or woke.
+priv fn put_in_order(mut w: World) {
+    if !w.mixed { return }
+    w.mixed = false
+    w.awake.sort()
+    w.awake.dedup()
+    w.awake.retain { k => let t = w.all[k.to_u64()]; t.alive && t.kind == .Falling && !t.asleep }
+    w.carried.sort()
+    w.carried.dedup()
+    w.carried.retain { k => w.all[k.to_u64()].alive && w.all[k.to_u64()].kind == .Carried }
+    w.pairs.sort_by { x, y => x.key.cmp(y.key) }
+    w.met.sort_by { x, y => tags_of(x).cmp(tags_of(y)) }
+}
+
+/// Splits the list of what is to be looked at.
+priv fn split_looks(mut w: World) {
+    let many = w.now.todo.len()
+    w.now.first = w.now.used
+    let from: u64 = 0
+    while from < many {
+        if w.now.used == w.now.looks.len() { w.now.looks.push(Look {}) }
+        let k = w.now.used
+        w.now.looks[k].from = from
+        w.now.looks[k].to = std.num.min(from + GLANCE, many)
+        w.now.looks[k].found.clear()
+        w.now.looks[k].spots.clear()
+        w.now.looks[k].stops.clear()
+        w.now.used += 1
+        from += GLANCE
+    }
+}
+
+/// What comes after a job, and which one is next.
+priv fn after(mut w: World, job: Job) -> Job {
+    match job {
+        .Look => {
+            if after_look(mut w) { return .Look }
+            carried_ghosts(mut w)
+            line_up(mut w)
+            .Pack
+        }
+        .Pack => { between_crews(mut w, true); .Push }
+        .Push => {
+            for m in 1..w.now.carried + 1 {
+                w.movers[m].gone = along(w.movers[m].gone, w.movers[m].linear, w.now.h)
+                w.movers[m].turned = along(w.movers[m].turned, w.movers[m].turning, w.now.h)
+            }
+            between_crews(mut w, false)
+            w.now.cut += 1
+            if w.now.cut == CUTS { .Last } else { .Relax }
+        }
+        .Relax => { between_crews(mut w, true); .Push }
+        .Last => { gather_up(mut w); .Fly }
+        .Fly => { settle_down(mut w); .Done }
+        .Done => .Done
+    }
+}
+
+/// The spots of `s` on the surface `t`. Touches in about the same plane become one.
+/// `h` is what `s` is made of when it is a lump, and does not matter for the others.
+priv fn meet_net(s: Solid, h: Hull, span: Span, t: Thing, net: Net, margin: f32, mut d: Desk, mut spots: Vec<Spot>, mut out: Vec<Patch>) {
+    d.near.clear()
+    d.raw.clear()
+    d.found.clear()
+    d.known.clear()
+    tree_find(net.tree, span_into(t.place, t.ax, span), mut d.near)
+    let mid = into(t.ax, minus(s.at, t.place))
+    for i in d.near {
+        let f = tri_out(t.place, t.ax, net.tris[i.to_u64()])
+        let up = dot(f.ax.z, minus(s.at, f.at))
+        if up.abs() - (if s.form == .Surface { h.reach(into(s.ax, if up > 0.0 { f.ax.z.neg() } else { f.ax.z })) } else { reach(s, f.ax.z) }) > margin { continue }
+        if averted(net, net.tris[i.to_u64()], mid, mut d.known) { continue }
+        if (if s.form == .Surface { meet_lumps(s, h, f, h, margin, mut d.raw) } else { meet(s, f, margin, mut d.raw) }) is .Some(p) { d.found.push(p) }
+    }
+    if d.found.len() > 1 { behind(mut d.found, d.raw) }
+    for i in 0..d.found.len() {
+        if d.found[i].n == 0 { continue }
+        let p = d.found[i]
+        let first = spots.len()
+        let n = p.first.to_u64()
+        for k in n..n + p.n.to_u64() { spots.push(d.raw[k]) }
+        let level = dot(p.way, d.raw[n].at) - d.raw[n].far * 0.5
+        for j in i + 1..d.found.len() {
+            if d.found[j].n == 0 || dot(d.found[j].way, p.way) < 0.996 { continue }
+            let m = d.found[j].first.to_u64()
+            // A carpet on a floor looks the same way but is another place to lie on.
+            if (dot(p.way, d.raw[m].at) - d.raw[m].far * 0.5 - level).abs() > 0.002 { continue }
+            for k in m..m + d.found[j].n.to_u64() { spots.push(d.raw[k]) }
+            p.faced = p.faced || d.found[j].faced
+            d.found[j].n = 0
+        }
+        thin(mut spots, first, p.way)
+        out.push(Patch { way: p.way, first: first.to_u32(), n: (spots.len() - first).to_u32(), faced: p.faced })
+    }
+}
+
+/// Drops touches with edges that lie in or under a flat side the same thing stands on. Something that slides over a floor of many
+/// pieces would bump into the seams between them.
+priv fn behind(mut found: Vec<Patch>, spots: Vec<Spot>) {
+    for i in 0..found.len() {
+        if !found[i].faced || found[i].n == 0 { continue }
+        let way = found[i].way
+        let on = spots[found[i].first.to_u64()]
+        // Measured on the skin of what is touched.
+        let level = dot(way, on.at) - on.far * 0.5 + 0.003
+        for j in 0..found.len() {
+            if j == i || found[j].n == 0 || (found[j].faced && dot(found[j].way, way) > 0.996) { continue }
+            let under = true
+            let m = found[j].first.to_u64()
+            for k in m..m + found[j].n.to_u64() { if dot(way, spots[k].at) - dot(way, found[j].way) * spots[k].far * 0.5 > level { under = false } }
+            if under { found[j].n = 0 }
+        }
+    }
+}
+
+/// Everything the thing `i` touches or nearly touches. Of two that are awake only one looks: the first in the list, or the one that woke later.
+priv fn look(w: World, i: u64, mut out: Look) {
+    let me: view Thing = w.all[i]
+    let span = wider(me.span, NEAR)
+    out.ids.clear()
+    around(w, span, mut out.ids)
+    let mine = solid_of(me)
+    out.patches.clear()
+    out.owners.clear()
+    for k in out.ids {
+        let j = k.to_u64()
+        if j == i { continue }
+        let o: view Thing = w.all[j]
+        let falls = o.kind == .Falling
+        if falls && !o.asleep && (o.seen == w.steps || j < i) { continue }
+        // What a joint moves would never lift somebody who stands on it: they go along by themselves, and their weight is on it.
+        if me.tied > 0 && o.walker && stands_on(w, j, i) { continue }
+        if (me.ghost && o.ghost) || through(me, o) || burst_from(me, o, w.steps) || (me.tied > 0 && o.tied > 0 && held_apart(w, i, j)) { continue }
+        if me.ghost || o.ghost {
+            // Walkers feel ghosts for themselves.
+            if o.walker || me.walker || !overlap(w, me, o) { continue }
+            let (a, b) = if falls && j < i { (k, i.to_u32()) } else { (i.to_u32(), k) }
+            out.found.push(Found { a, b, ghost: true })
+            continue
+        }
+        let from = out.patches.len()
+        let round = me.form == .Ball || me.form == .Capsule
+        if !round && o.form != .Ball && o.form != .Capsule && me.cart == 0 && again(w, i, j, falls && j < i, mut out) {
+            // Nothing to look for.
+        } else if o.form == .Surface && (o.hull == 0 || round) {
+            meet_net(mine, w.hulls[me.hull.to_u64()], span, o, w.nets[o.net.to_u64()], NEAR, mut out.desk, mut out.spots, mut out.patches)
+        } else if me.hull != 0 && (o.form == .Ball || o.form == .Capsule) {
+            meet_net(solid_of(o), w.hulls[0], wider(o.span, NEAR), me, w.nets[me.net.to_u64()], NEAR, mut out.desk, mut out.spots, mut out.patches)
+            for n in from..out.patches.len() { out.patches[n].way = out.patches[n].way.neg(); out.patches[n].faced = false }
+        } else {
+            let first = out.spots.len()
+            let two = solid_of(o)
+            if (if me.hull != 0 || o.hull != 0 { meet_lumps(mine, w.hulls[me.hull.to_u64()], two, w.hulls[o.hull.to_u64()], NEAR, mut out.spots) } else { meet(mine, two, NEAR, mut out.spots) }) is .Some(p) {
+                thin(mut out.spots, first, p.way)
+                out.patches.push(Patch { way: p.way, first: p.first, n: (out.spots.len() - first).to_u32(), faced: p.faced && !falls })
+            }
+        }
+        if me.cart != 0 && !falls { climbs(w, me, from, mut out.patches, mut out.spots) }
+        for _ in from..out.patches.len() { out.owners.push(k) }
+    }
+    if out.patches.len() > 1 { behind(mut out.patches, out.spots) }
+    for n in 0..out.patches.len() {
+        let p = out.patches[n]
+        if p.n == 0 { continue }
+        let k = out.owners[n]
+        if w.all[k.to_u64()].kind == .Falling && k.to_u64() < i { out.found.push(Found { a: k, b: i.to_u32(), way: p.way.neg(), first: p.first, n: p.n, faced: p.faced, old: p.old }) }
+        else { out.found.push(Found { a: i.to_u32(), b: k, way: p.way, first: p.first, n: p.n, faced: p.faced, old: p.old }) }
+    }
+}
+
+/// Whether the things `i` and `j` touch as they did in the last step. In a heap that rests this is true for nearly all, and it is far
+/// quicker to see than to look for their nearest places anew. It also keeps touches from changing to and fro where two sides are as near.
+/// `turned` when `j` is the first of the two.
+priv fn again(w: World, i: u64, j: u64, turned: bool, mut out: Look) -> bool {
+    let (x, y) = if turned { (j, i) } else { (i, j) }
+    let a: view Thing = w.all[x]
+    let b: view Thing = w.all[y]
+    if a.born >= w.steps || b.born >= w.steps { return false }
+    let .Some(n) = pair_at(w.pairs, pair_key(x.to_u32(), y.to_u32())) else { return false }
+    let p = w.pairs[n]
+    if p.n == 0 { return false }
+    let q = p.turn.conjugate().mul(a.turn.conjugate().mul(b.turn))
+    if 2.0 * size(math.Vec3 { x: q.x, y: q.y, z: q.z }) * low(a.big, b.big) > 2.0 * UNMOVED { return false }
+    let spots = out.spots.len()
+    let patches = out.patches.len()
+    for k in p.first.to_u64()..(p.first + p.n).to_u64() {
+        let o = w.kept[k]
+        let on_a = plus(a.place, out_of(a.ax, o.mark))
+        let on_b = plus(b.place, out_of(b.ax, o.other))
+        let d = minus(on_a, on_b)
+        if dot(d, d) > UNMOVED * UNMOVED { out.spots.truncate(spots); out.patches.truncate(patches); return false }
+        let way = out_of(b.ax, o.dir)
+        if o.starts { out.patches.push(Patch { way: if turned { way.neg() } else { way }, first: out.spots.len().to_u32(), faced: o.faced, old: k.to_u32() + 1 }) }
+        out.spots.push(Spot { at: middle(on_a, on_b), far: o.far + dot(way, d) })
+        out.patches[out.patches.len() - 1].n += 1
+    }
+    true
+}
+
+/// Whether two things are in each other at all.
+priv fn overlap(w: World, a: Thing, b: Thing) -> bool {
+    if a.form == .Surface && b.form == .Surface { return meets(a.span, b.span) }
+    if a.form == .Surface { return overlap(w, b, a) }
+    let spots: Vec<Spot> = []
+    if b.form != .Surface { return meet(solid_of(a), solid_of(b), 0.0, mut spots) is .Some(_) }
+    if net_holds(w.nets[b.net.to_u64()], into(b.ax, minus(a.place, b.place)), 0) { return true }
+    let out: Vec<Patch> = []
+    let desk = Desk {}
+    meet_net(solid_of(a), w.hulls[0], a.span, b, w.nets[b.net.to_u64()], 0.0, mut desk, mut spots, mut out)
+    out.len() > 0
+}
+
+/// Takes in what was found. Somebody who is awake wakes sleepers when it bumps into them: then those have to be looked at too.
+priv fn after_look(mut w: World) -> bool {
+    let from = w.now.found.len()
+    for k in w.now.first..w.now.used { for f in w.now.looks[k].found { w.now.found.push(Found { look: k.to_u32(), ..f }) } }
+    for k in w.now.todo { w.all[k.to_u64()].seen = w.steps }
+    let some = false
+    for n in from..w.now.found.len() {
+        let f = w.now.found[n]
+        if f.ghost { continue }
+        let a = f.a.to_u64(); let b = f.b.to_u64()
+        if w.all[a].asleep == w.all[b].asleep || w.all[b].kind != .Falling { continue }
+        let awake = if w.all[a].asleep { b } else { a }
+        let near = false
+        for k in f.first.to_u64()..(f.first + f.n).to_u64() { if w.now.looks[f.look.to_u64()].spots[k].far < 0.004 { near = true } }
+        if near && (w.all[awake].calm == 0.0 || size(w.all[awake].linear) > STILL) { wake(mut w, a); wake(mut w, b); some = true }
+    }
+    if !some { return false }
+    put_in_order(mut w)
+    w.now.todo.clear()
+    for k in w.awake { if w.all[k.to_u64()].seen != w.steps { w.now.todo.push(k) } }
+    split_looks(mut w)
+    true
+}
+
+/// Ghosts that are carried also feel sleepers and other carried things, which look at nobody themselves.
+priv fn carried_ghosts(mut w: World) {
+    let ids: Vec<u32> = []
+    for i in w.carried {
+        let t = w.all[i.to_u64()]
+        if t.walker { continue }
+        ids.clear()
+        around(w, t.span, mut ids)
+        for k in ids {
+            let o = w.all[k.to_u64()]
+            if o.ghost == t.ghost || o.walker || through(t, o) || (o.kind == .Still && !o.ghost) { continue }
+            // Falling things that are awake found it already, and of two carried ones the ghost tells.
+            if o.kind == .Falling && o.seen == w.steps { continue }
+            if o.kind == .Carried && !t.ghost { continue }
+            if !overlap(w, t, o) { continue }
+            let (a, b) = if o.kind == .Falling { (k, i) } else { (i, k) }
+            w.now.found.push(Found { a, b, ghost: true })
+        }
+    }
+}
+
+/// Everything that is worked out once, before the first cut: the movers, their crews, the touches and the joints.
+priv fn line_up(mut w: World) {
+    w.now.order.clear()
+    // More than a million touches do not fit into the number, and not into a step either.
+    for i in 0..std.num.min(w.now.found.len(), 0xf_ffffu64) { w.now.order.push((w.now.found[i].a.to_u64() << 42) | (w.now.found[i].b.to_u64() << 20) | (i & 0xf_ffff)) }
+    w.now.order.sort()
+    strain(mut w, w.now.h)
+    w.movers.clear()
+    w.hefts.clear()
+    w.airs.clear()
+    w.movers.push(Mover {})
+    w.hefts.push(Heft {})
+    w.airs.push(Air {})
+    for n in 0..w.carried.len() { w.all[w.carried[n].to_u64()].mover = 0; if w.all[w.carried[n].to_u64()].sent { new_mover(mut w, w.carried[n]) } }
+    w.now.carried = w.movers.len() - 1
+    // In the order of their tree, so that neighbours are in the same crew.
+    w.now.todo.clear()
+    grove_order(w.moving, mut w.now.todo)
+    for n in 0..w.now.todo.len() { new_mover(mut w, w.now.todo[n]) }
+    contacts_from(mut w)
+    ties_of(mut w)
+    weave(mut w.web, mut w.ties, w.links, w.movers)
+    treads_of(mut w, w.now.h)
+    airs_of(mut w, w.now.h)
+    make_crews(mut w)
+}
+
+priv fn new_mover(mut w: World, k: u32) {
+    let i = k.to_u64()
+    let t = w.all[i]
+    w.all[i].mover = w.movers.len().to_u32()
+    w.movers.push(Mover { linear: t.linear, turning: t.turning, light: t.light, falls: if t.kind == .Falling { 1.0 } else { 0.0 } })
+    w.hefts.push(heft_of(t))
+    w.airs.push(Air { pull: w.gravity.scale(t.pull), slow: t.slow, slow_turn: 7.5 * t.slow, flat: t.flat })
+}
+
+priv fn pair_key(a: u32, b: u32) -> u64 { (a.to_u64() << 32) | b.to_u64() }
+
+/// Where the pair is in the list, which is in order.
+priv fn pair_at(pairs: Vec<Pair>, key: u64) -> Option<u64> {
+    let lo: u64 = 0
+    let hi = pairs.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if pairs[m].key < key { lo = m + 1 } else { hi = m }
+    }
+    if lo < pairs.len() && pairs[lo].key == key { .Some(lo) } else { .None }
+}
+
+/// The radius of what rolls, 0 for the others.
+priv fn rolls(t: Thing) -> f32 { if t.form == .Ball || t.form == .Capsule { t.round } else if t.form == .Cylinder { t.half.x } else { 0.0 } }
+
+priv fn contacts_from(mut w: World) {
+    w.contacts.clear()
+    w.dots.clear()
+    // Both lists are in the same order, so they are gone through side by side.
+    let old: u64 = 0
+    for o in w.now.order {
+        let f = w.now.found[o & 0xf_ffff]
+        if f.ghost { continue }
+        let a = w.all[f.a.to_u64()]; let b = w.all[f.b.to_u64()]
+        if a.mover == 0 && b.mover == 0 { continue }
+        let key = pair_key(f.a, f.b)
+        while old < w.pairs.len() && w.pairs[old].key < key { old += 1 }
+        // The number may have belonged to something else in the last step.
+        let known = old < w.pairs.len() && w.pairs[old].key == key && a.born < w.steps && b.born < w.steps
+        let first = w.dots.len().to_u32()
+        for k in f.first.to_u64()..(f.first + f.n).to_u64() {
+            let s = w.now.looks[f.look.to_u64()].spots[k]
+            let ra = minus(s.at, a.place)
+            let d = Dot { ra, rb: minus(s.at, b.place), far: s.far, mark: into(a.ax, ra) }
+            if f.old > 0 {
+                let o = w.kept[(f.old - 1).to_u64() + k - f.first.to_u64()]
+                d.up = o.up
+                d.side = o.side
+            } else if known {
+                let best: f32 = 0.0009
+                let hit: u64 = 0
+                let has = false
+                for q in w.pairs[old].first.to_u64()..(w.pairs[old].first + w.pairs[old].n).to_u64() {
+                    if dot(w.kept[q].way, f.way) < 0.9 { continue }
+                    let e = minus(w.kept[q].mark, d.mark)
+                    let l = dot(e, e)
+                    if l < best { best = l; hit = q; has = true }
+                }
+                if has {
+                    d.up = w.kept[hit].up
+                    d.side = w.kept[hit].side
+                    // Another spot may not have it again.
+                    w.kept[hit].way = math.Vec3.ZERO
+                }
+            }
+            w.dots.push(d)
+        }
+        let ra = rolls(a); let rb = rolls(b)
+        let round_one = if a.upright || b.upright { 0.0 } else if ra > 0.0 && rb > 0.0 { low(ra, rb) } else { high(ra, rb) }
+        w.contacts.push(Contact {
+            a: f.a, b: f.b, ma: a.mover, mb: b.mover, way: f.way, first, n: f.n, friction: std.f32.sqrt(a.friction * b.friction), bounce: high(a.bounce, b.bounce), roll: round_one * 0.05
+        })
+    }
+}
+
+/// Splits the movers into crews and deals out the touches. Those between two crews go to the seams.
+priv fn make_crews(mut w: World) {
+    let first = w.now.carried + 1
+    let many = w.movers.len() - first
+    // Never one with only a few left over.
+    w.now.manned = (many + CREW / 2) / CREW
+    if w.now.manned == 0 && many > 0 { w.now.manned = 1 }
+    while w.now.crews.len() < w.now.manned { w.now.crews.push(Crew {}) }
+    w.now.crew_of.clear()
+    w.now.common.clear()
+    for _ in 0..first { w.now.crew_of.push(NOBODY); w.now.common.push(false) }
+    for k in 0..w.now.manned {
+        let from = first + many * k / w.now.manned; let to = first + many * (k + 1) / w.now.manned
+        w.now.crews[k].from = from
+        w.now.crews[k].to = to
+        w.now.crews[k].list.clear()
+        for _ in from..to { w.now.crew_of.push(k.to_u32()); w.now.common.push(false) }
+    }
+    w.now.seams.list.clear()
+    w.now.seams.local.clear()
+    for i in 0..w.contacts.len() {
+        let ma = w.contacts[i].ma; let mb = w.contacts[i].mb
+        let a = w.now.crew_of[ma.to_u64()]; let b = w.now.crew_of[mb.to_u64()]
+        if a == NOBODY && b == NOBODY { continue }
+        if a == b || a == NOBODY || b == NOBODY { w.now.crews[(if a == NOBODY { b } else { a }).to_u64()].list.push(i.to_u32()); continue }
+        w.now.seams.list.push(i.to_u32())
+        w.now.seams.local.push(ma)
+        w.now.seams.local.push(mb)
+        w.now.common[ma.to_u64()] = true
+        w.now.common[mb.to_u64()] = true
+    }
+    for t in w.ties { w.now.common[t.ma.to_u64()] = true; w.now.common[t.mb.to_u64()] = true }
+    for t in w.treads { w.now.common[t.ma.to_u64()] = true; w.now.common[t.mb.to_u64()] = true }
+    for b in w.balances { w.now.common[b.m.to_u64()] = true }
+    deal(mut w.now.seams.last, w.contacts, w.now.seams.list, w.now.seams.local, w.movers, mut w.now.seams.quads)
+    load(w.contacts, w.dots, w.hefts, mut w.now.seams.quads, mut w.now.seams.dots, w.movers)
+}
+
+/// Gets a crew ready.
+priv fn pack(w: World, mut c: Crew) {
+    c.movers.clear()
+    c.airs.clear()
+    c.guests.clear()
+    c.shared.clear()
+    c.local.clear()
+    c.movers.push(Mover {})
+    c.airs.push(Air {})
+    for m in c.from..c.to {
+        c.movers.push(w.movers[m])
+        c.airs.push(w.airs[m])
+        if w.now.common[m] { c.shared.push((m - c.from + 1).to_u32()) }
+    }
+    for i in c.list {
+        let t = w.contacts[i.to_u64()]
+        for m in [t.ma, t.mb] {
+            let k = m.to_u64()
+            if k == 0 { c.local.push(0); continue }
+            if k >= c.from && k < c.to { c.local.push((k - c.from + 1).to_u32()); continue }
+            let g: u64 = 0
+            while g < c.guests.len() && c.guests[g] != m { g += 1 }
+            if g == c.guests.len() { c.guests.push(m); c.movers.push(w.movers[k]) }
+            c.local.push((c.to - c.from + 1 + g).to_u32())
+        }
+    }
+    deal(mut c.last, w.contacts, c.list, c.local, c.movers, mut c.quads)
+    load(w.contacts, w.dots, w.hefts, mut c.quads, mut c.dots, c.movers)
+}
+
+/// The start of a cut: what pulls and slows.
+priv fn speed_up(mut c: Crew, h: f32) {
+    let calmer = 1.0 / (1.0 + h * 5.0)
+    for n in 1..c.airs.len() {
+        let m = c.movers[n]
+        let o = c.airs[n]
+        // What hardly moves any more may as well stop: piles would sway for a long time. What floats goes on.
+        let on = dot(m.linear, m.linear); let turn = dot(m.turning, m.turning)
+        let lazy = if o.held { on < 0.0225 && turn < 0.25 } else { o.tied && on < 0.0025 && turn < 0.01 }
+        m.linear = times(plus(m.linear, o.pull), if lazy { low(calmer, o.slow) } else { o.slow })
+        m.turning = times(m.turning, if lazy { low(calmer, o.slow_turn) } else { o.slow_turn })
+        if o.flat { m.linear.z = 0.0; m.turning.x = 0.0; m.turning.y = 0.0 }
+        // Nothing in a room is quicker, and numbers stay numbers.
+        m.linear = shorter(m.linear, 200.0)
+        m.turning = shorter(m.turning, 60.0)
+        c.movers[n] = m
+    }
+}
+
+/// Everything goes on for one cut.
+priv fn go_on(mut movers: [Mover], h: f32) {
+    for m in mut movers {
+        m.gone = along(m.gone, m.linear, h)
+        m.turned = along(m.turned, m.turning, h)
+    }
+}
+
+/// Joints, wheels and the touches between crews, while no crew is at work. They come first, so that every crew has the last word on its own.
+priv fn between_crews(mut w: World, push: bool) {
+    if w.ties.len() == 0 && w.treads.len() == 0 && w.balances.len() == 0 && w.now.seams.quads.len() == 0 { return }
+    let h = w.now.h
+    for k in 0..w.now.manned { for l in w.now.crews[k].shared { w.movers[w.now.crews[k].from + l.to_u64() - 1] = w.now.crews[k].movers[l.to_u64()] } }
+    if push {
+        warm_ties(mut w.links, mut w.ties, mut w.movers)
+        if w.ties.len() > 0 { spin_web(mut w.web, w.ties, w.links, w.movers) }
+        warm_treads(mut w.treads.view_of_mut(), mut w.movers.view_of_mut())
+        warm(w.now.seams.quads, w.now.seams.dots, mut w.movers.view_of_mut())
+    }
+    round_ties(mut w.web, mut w.links, mut w.ties, mut w.movers, h, push)
+    round_treads(mut w.treads.view_of_mut(), w.balances, mut w.movers.view_of_mut(), h, push)
+    round(mut w.now.seams.quads.view_of_mut(), mut w.now.seams.dots.view_of_mut(), mut w.movers.view_of_mut(), h, push)
+    for k in 0..w.now.manned { for l in w.now.crews[k].shared { w.now.crews[k].movers[l.to_u64()] = w.movers[w.now.crews[k].from + l.to_u64() - 1] } }
+}
+
+/// After the last cut: how everything moves now, and what the next step needs to know.
+priv fn gather_up(mut w: World) {
+    for k in 0..w.now.manned {
+        for m in w.now.crews[k].from..w.now.crews[k].to { w.movers[m] = w.now.crews[k].movers[m - w.now.crews[k].from + 1] }
+        tell(w.now.crews[k].quads, w.now.crews[k].dots, w.contacts, mut w.dots.view_of_mut())
+    }
+    rebound(w.now.seams.quads, mut w.now.seams.dots.view_of_mut(), mut w.movers.view_of_mut())
+    tell(w.now.seams.quads, w.now.seams.dots, w.contacts, mut w.dots.view_of_mut())
+    keep(mut w)
+    // Carried things first: what flies fast stops at where they are now.
+    for n in 0..w.carried.len() {
+        let i = w.carried[n].to_u64()
+        if !w.all[i].sent { continue }
+        w.all[i].place = w.all[i].goal
+        w.all[i].turn = w.all[i].goal_turn
+        w.all[i].sent = false
+        moved(mut w, i)
+    }
+    // How far each of them gets is worked out before any of them moves.
+    w.now.used = 0
+    split_looks(mut w)
+}
+
+/// Brings everything to where it is after the step, and says what happened.
+priv fn settle_down(mut w: World) {
+    for k in 0..w.now.used { for n in w.now.looks[k].from..w.now.looks[k].to { arrive(mut w, w.now.todo[n].to_u64(), w.now.looks[k].stops[n - w.now.looks[k].from], w.now.dt) } }
+    keep_treads(mut w)
+    rest(mut w)
+    follow(mut w)
+    report(mut w)
+    rest_ties(mut w, w.now.dt)
+}
+
+/// Keeps what pushed what for the next step.
+priv fn keep(mut w: World) {
+    let pairs: Vec<Pair> = Vec.with_capacity(w.now.order.len())
+    let kept: Vec<Kept> = Vec.with_capacity(w.dots.len())
+    let i: u64 = 0
+    let last: u64 = 0
+    let old: u64 = 0
+    for o in w.now.order {
+        let f = w.now.found[o & 0xf_ffff]
+        let key = pair_key(f.a, f.b)
+        if f.ghost { pairs.push(Pair { key, first: 0, n: 0, a: f.a, b: f.b, touching: true }); continue }
+        if w.all[f.a.to_u64()].mover == 0 && w.all[f.b.to_u64()].mover == 0 { continue }
+        let c = w.contacts[i]
+        i += 1
+        let a: view Thing = w.all[f.a.to_u64()]
+        let b: view Thing = w.all[f.b.to_u64()]
+        if key != last {
+            while old < w.pairs.len() && w.pairs[old].key < key { old += 1 }
+            let turn = if f.old > 0 { w.pairs[old].turn } else { a.turn.conjugate().mul(b.turn) }
+            pairs.push(Pair { key, first: kept.len().to_u32(), n: 0, a: f.a, b: f.b, touching: false, turn })
+            last = key
+        }
+        let p = pairs.len() - 1
+        for q in c.first.to_u64()..(c.first + c.n).to_u64() {
+            let d = w.dots[q]
+            if d.most > 0.0 || d.far < 0.001 { pairs[p].touching = true }
+            let k = q - c.first.to_u64()
+            let l = Kept { mark: d.mark, way: c.way, up: d.up, side: d.side, other: math.Vec3.ZERO, dir: math.Vec3.ZERO, far: d.far, starts: k == 0, faced: f.faced }
+            if f.old > 0 {
+                let o = w.kept[(f.old - 1).to_u64() + k]
+                l.mark = o.mark; l.other = o.other; l.dir = o.dir; l.far = o.far
+            } else { l.other = into(b.ax, d.rb); l.dir = into(b.ax, c.way) }
+            kept.push(l)
+        }
+        pairs[p].n += c.n
+    }
+    w.pairs = move pairs
+    w.kept = move kept
+}
+
+/// How much of its way something goes, and the direction out of what stops it then.
+@derive(Copy)
+priv struct Stop { part: f32 = 1.0, way: math.Vec3 = math.Vec3.ZERO }
+
+/// How much of its way a falling thing goes before something is in it.
+priv fn part_of(w: World, i: u64) -> Stop {
+    let t = w.all[i]
+    let m = w.movers[t.mover.to_u64()]
+    let far = size(m.gone) + size(m.turned) * (t.big - t.thin)
+    if !t.ghost && far > high(0.4 * t.thin, NEAR * 0.7) { until(w, i, t, m) } else { Stop {} }
+}
+
+/// Brings a falling thing to where the step took it.
+priv fn arrive(mut w: World, i: u64, stop: Stop, dt: f32) {
+    let t = w.all[i]
+    let m = w.movers[t.mover.to_u64()]
+    let part = stop.part
+    if t.flat { m.turned.x = 0.0; m.turned.y = 0.0 }
+    let a = size(m.turned)
+    let next = plus(t.place, m.gone.scale(part))
+    w.all[i].stopped = part < 1.0
+    if part < 1.0 && t.stopped {
+        // Twice in a row: the touches do not know about it, so it would press on there forever. It gives up that way and slides along.
+        m.linear = along(m.linear, stop.way, -low(dot(m.linear, stop.way), 0.0))
+        let rest = m.gone.scale(1.0 - part)
+        next = plus(next, shorter(along(rest, stop.way, -low(dot(rest, stop.way), 0.0)), 0.4 * t.thin))
+    }
+    // A slope that leads out of its plane does not push it out, and what rolls over it does not turn it.
+    if t.flat { next.z = t.place.z; m.linear.z = 0.0; m.turning.x = 0.0; m.turning.y = 0.0 }
+    if !next.is_finite() || !m.linear.is_finite() || !m.turning.is_finite() {
+        // Better standing still than nowhere.
+        w.all[i].linear = math.Vec3.ZERO
+        w.all[i].turning = math.Vec3.ZERO
+        return
+    }
+    w.all[i].place = next
+    if a > 0.0 {
+        let q = spun(t.turn, m.turned.scale(part))
+        w.all[i].turn = q
+        w.all[i].ax = axes_of(q)
+    }
+    w.all[i].linear = m.linear
+    w.all[i].turning = m.turning
+    w.all[i].span = if t.hull != 0 { net_span(w, t, next, w.all[i].ax) } else { span_of(solid_of(w.all[i])) }
+    if t.cart != 0 { w.all[i].span = wheels_span(w, w.all[i], w.all[i].span) }
+    // What floats seems to sink between two steps, see `World.float`. And it is slow long before it lies as deep as it should.
+    let sinks = if t.afloat { times(w.gravity, t.pull * dt * (CUTS.to_f32() - 1.0) / (2.0 * CUTS.to_f32())) } else { math.Vec3.ZERO }
+    let speed = (size(minus(m.linear, sinks)) + size(m.turning) * t.big) * if t.afloat { 5.0 } else { 1.0 }
+    w.all[i].afloat = false
+    w.all[i].swims = t.afloat && !w.airs[t.mover.to_u64()].held
+    // One shiver of one thing should not keep a whole pile awake.
+    // At the top of a slow flight nothing falls asleep.
+    let o = w.airs[t.mover.to_u64()]
+    w.all[i].calm = if !o.held && !o.tied && !t.afloat && o.pull.length_sq() > 1.0e-8 { 0.0 } else if speed < STILL { t.calm + dt }
+        else if speed < 8.0 * STILL && o.held && w.all[i].place.distance_sq(t.spot) < SHIVER * SHIVER && apart_turned(w.all[i].turn, t.spot_turn) * t.big < SHIVER { t.calm + dt }
+        else if speed < 3.0 * STILL { high(t.calm - 4.0 * dt, 0.0) } else { 0.0 }
+    if w.all[i].calm == 0.0 { w.all[i].spot = next; w.all[i].spot_turn = w.all[i].turn }
+}
+
+/// The angle between two turns, as long as it is small.
+@inline
+priv fn apart_turned(a: math.Quat, b: math.Quat) -> f32 {
+    let k = a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w
+    2.0 * std.f32.sqrt(high(1.0 - k * k, 0.0))
+}
+
+/// `q` turned by an axis times its angle.
+priv fn spun(q: math.Quat, by: math.Vec3) -> math.Quat {
+    let a = size(by)
+    let (s, c) = std.f32.sin_cos(a * 0.5)
+    let k = if a > 1.0e-6 { s / a } else { 0.5 }
+    math.Quat { x: by.x * k, y: by.y * k, z: by.z * k, w: c }.mul(q).normalize_or_identity()
+}
+
+/// What lies on something already is not held up by it, unless it goes well into it.
+@inline
+priv fn stops(t: f32, g: Gap, way: math.Vec3, r: f32) -> bool { t > 0.0 || -dot(way, g.way) > 0.3 * r }
+
+/// How much of its way something fast can go. Balls that fit into it, one in the middle and one at each far end, fly ahead.
+priv fn until(w: World, i: u64, t: Thing, m: Mover) -> Stop {
+    let r = high(low(t.thin * 0.9, t.thin - 0.006), t.thin * 0.2)
+    let after = axes_of(spun(t.turn, m.turned))
+    let ends: [math.Vec3; 5] = [math.Vec3.ZERO; 5]
+    let n: u64 = 1
+    let to = minus(t.half, math.Vec3.splat(t.thin))
+    if t.form == .Capsule { ends[1] = math.Vec3 { x: 0.0, y: t.half.y, z: 0.0 }; ends[2] = ends[1].neg(); n = 3 }
+    else if t.form == .Cylinder { ends[1] = math.Vec3 { x: 0.0, y: to.y, z: 0.0 }; ends[2] = ends[1].neg(); if to.y > 0.5 * t.thin { n = 3 } }
+    else if t.form == .Box && t.big > 2.5 * t.thin {
+        if low(low(to.x, to.y), to.z) == to.x { ends[1] = math.Vec3 { x: 0.0, y: to.y, z: to.z }; ends[2] = math.Vec3 { x: 0.0, y: to.y, z: -to.z } }
+        else if low(to.y, to.z) == to.y { ends[1] = math.Vec3 { x: to.x, y: 0.0, z: to.z }; ends[2] = math.Vec3 { x: to.x, y: 0.0, z: -to.z } }
+        else { ends[1] = math.Vec3 { x: to.x, y: to.y, z: 0.0 }; ends[2] = math.Vec3 { x: to.x, y: -to.y, z: 0.0 } }
+        ends[3] = ends[1].neg()
+        ends[4] = ends[2].neg()
+        n = 5
+    }
+    let s = if t.hull != 0 { t.span } else { span_of(solid_of(t)) }
+    let ids: Vec<u32> = []
+    around(w, wider(both(s, Span { lo: plus(s.lo, m.gone), hi: plus(s.hi, m.gone) }), size(m.turned) * t.big), mut ids)
+    let best: f32 = 1.0
+    let out = math.Vec3.ZERO
+    let near: Vec<u32> = []
+    for k in ids {
+        let j = k.to_u64()
+        let o = w.all[j]
+        if j == i || o.ghost || through(t, o) || burst_from(t, o, w.steps) || (t.tied > 0 && o.tied > 0 && held_apart(w, i, j)) { continue }
+        // Walkers get out of the way by themselves, only not of a shot.
+        if o.walker && size(m.gone) < t.thin { continue }
+        // What moves as well is met half way.
+        let theirs = if o.kind == .Falling && o.mover != 0 { w.movers[o.mover.to_u64()] } else { Mover {} }
+        let known: Vec<Inside> = []
+        for e in 0..n {
+            let from = plus(t.place, out_of(t.ax, ends[e]))
+            let way = minus(minus(plus(plus(t.place, m.gone), out_of(after, ends[e])), from), plus(theirs.gone, cross(theirs.turned, minus(from, o.place))))
+            if o.form != .Surface {
+                // Two that move and are in each other already are for the touches to part: holding one still would keep its speed forever.
+                if fly(solid_of(o), from, from, way.scale(best), r) is .Some(h) && (h.0 > 0.0 || (o.mover == 0 && stops(h.0, h.1, way, r))) { best *= h.0; out = h.1.way }
+                continue
+            }
+            let from_in = into(o.ax, minus(from, o.place))
+            let way_in = into(o.ax, way)
+            let mid_in = into(o.ax, minus(t.place, o.place))
+            near.clear()
+            tree_line(w.nets[o.net.to_u64()].tree, line_of(from_in, way_in, r), best, mut near)
+            for x in near {
+                let f = w.nets[o.net.to_u64()].tris[x.to_u64()]
+                // A sheet holds back the side where the middle is. An end that is behind it already comes back by itself.
+                if e > 0 && (dot(f.n, minus(from_in, f.a)) * dot(f.n, minus(mid_in, f.a)) < 0.0 || averted(w.nets[o.net.to_u64()], f, mid_in, mut known)) { continue }
+                if fly(triangle_of(f.a, f.b, f.c, f.n), from_in, from_in, way_in.scale(best), r) is .Some(h) && stops(h.0, h.1, way_in, r) { best *= h.0; out = out_of(o.ax, h.1.way) }
+            }
+        }
+    }
+    Stop { part: best, way: out }
+}
+

@@ -1,0 +1,183 @@
+/// Rocks: a ball that many planes have cut, with worn edges.
+///
+/// The picture lies flat on every cut face, so it changes only where the stone has an edge.
+namespace grow
+
+const CUTS: u64 = 18
+
+struct Stone {
+    /// Which way every face looks, and one over its distance from the middle.
+    n: [math.Vec3; 18]
+    per: [f32; 18]
+    middle: math.Vec3
+    noise: Noise
+    size: f32
+}
+
+/// How large it is: half as wide, high and deep.
+fn rock_size(p: core.Plant) -> math.Vec3 {
+    let h = height_of(p)
+    let c = Chance.of(p.seed, 10)
+    let wide = h * c.between(0.62, 1.05)
+    math.Vec3.new(wide, h * 0.62, wide * c.between(0.62, 0.95))
+}
+
+fn stone_of(p: core.Plant) -> Stone {
+    let half = rock_size(p)
+    let c = Chance.of(p.seed, 11)
+    let h = height_of(p)
+    let s = Stone { n: [math.Vec3.Y; 18], per: [1.0; 18], middle: math.Vec3.new(0.0, h - half.y, 0.0), noise: Noise.new(c.s), size: h }
+    let start = c.one() * 6.28
+    for i in 0..CUTS {
+        // Evenly around, and then pushed about. The first is the flat top that many have.
+        let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / CUTS.to_f32()
+        let r = std.f32.sqrt(1.0 - y * y)
+        let (sn, cs) = std.f32.sin_cos(start + i.to_f32() * GOLDEN)
+        let d = unit(math.Vec3.new(cs * r, y, sn * r).add(c.way().scale(0.42)), math.Vec3.Y)
+        let far = std.f32.sqrt(d.x * d.x * half.x * half.x + d.y * d.y * half.y * half.y + d.z * d.z * half.z * half.z)
+        s.n[i] = d
+        // Below the ground it goes on, so that it lies in the earth and not on it.
+        s.per[i] = 1.0 / (far * c.between(0.74, 1.02) * (if d.y < -0.1 { 1.35 } else { 1.0 }))
+    }
+    s
+}
+
+/// The place of the surface in the direction `d`. Planes that are not the nearest still count a little near an edge, which rounds it.
+fn Stone.at(s: Stone, d: math.Vec3) -> math.Vec3 {
+    let sum: f32 = 0.0
+    for i in 0..CUTS {
+        let a = d.dot(s.n[i]) * s.per[i]
+        if a <= 0.0 { continue }
+        let b = a * s.size
+        let b2 = b * b
+        let b4 = b2 * b2
+        let b8 = b4 * b4
+        let b16 = b8 * b8
+        sum += b16 * b16
+    }
+    // The 32nd root.
+    let r = std.f32.sqrt(std.f32.sqrt(std.f32.sqrt(std.f32.sqrt(std.f32.sqrt(sum)))))
+    let at = d.scale(s.size / r)
+    let q = at.scale(1.0 / s.size)
+    let rough = (s.noise.solid(q.scale(3.0)) - 0.5) * 0.10 + (s.noise.solid(q.scale(7.0)) - 0.5) * 0.045 + (s.noise.solid(q.scale(16.0)) - 0.5) * 0.02
+    s.middle.add(at.scale(1.0 + rough))
+}
+
+/// The face that lies in the direction `d`.
+fn Stone.face(s: Stone, d: math.Vec3) -> u64 {
+    let best: f32 = 0.0
+    let who: u64 = 0
+    for i in 0..CUTS {
+        let a = d.dot(s.n[i]) * s.per[i]
+        if a > best { best = a; who = i }
+    }
+    who
+}
+
+/// A ball of triangles, made finer again and again. Every point past the first twelve lies between two that were there before.
+struct Ball {
+    at: Vec<math.Vec3> = []
+    /// The two that each lies between.
+    of: Vec<(u32, u32)> = []
+    /// The triangles of every level, the coarsest first, and how many points it uses.
+    levels: Vec<Vec<u32>> = []
+    counts: Vec<u64> = []
+}
+
+fn ball(times: u32) -> Ball {
+    let b = Ball {}
+    let t: f32 = 1.618034
+    let first: [(f32, f32, f32); 12] = [(-1.0, t, 0.0), (1.0, t, 0.0), (-1.0, -t, 0.0), (1.0, -t, 0.0), (0.0, -1.0, t), (0.0, 1.0, t), (0.0, -1.0, -t), (0.0, 1.0, -t), (t, 0.0, -1.0), (t, 0.0, 1.0), (-t, 0.0, -1.0), (-t, 0.0, 1.0)]
+    for (x, y, z) in first { b.at.push(unit(math.Vec3.new(x, y, z), math.Vec3.Y)); b.of.push((0, 0)) }
+    let faces: Vec<u32> = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+    b.levels.push(faces)
+    b.counts.push(12)
+    for k in 0..times.to_u64() {
+        let had: Vec<u32> = b.levels[k].clone()
+        let next: Vec<u32> = Vec.with_capacity(had.len() * 4)
+        // For every point the new ones between it and one with a higher number.
+        let halves: Vec<(u32, u32)> = Vec.filled(b.at.len() * 6, (NONE, NONE))
+        let i: u64 = 0
+        while i < had.len() {
+            let m: [u32; 3] = [0, 0, 0]
+            for e in 0u64..3 {
+                let p = had[i + e]
+                let q = had[i + (e + 1) % 3]
+                let (lo, hi) = if p < q { (p, q) } else { (q, p) }
+                let slot = lo.to_u64() * 6
+                while halves[slot].0 != hi && halves[slot].0 != NONE { slot += 1 }
+                if halves[slot].0 == NONE {
+                    halves[slot] = (hi, b.at.len().to_u32())
+                    b.at.push(unit(b.at[lo.to_u64()].add(b.at[hi.to_u64()]), math.Vec3.Y))
+                    b.of.push((lo, hi))
+                }
+                m[e] = halves[slot].1
+            }
+            let (x, y, z) = (had[i], had[i + 1], had[i + 2])
+            next.append_copy([x, m[0], m[2], y, m[1], m[0], z, m[2], m[1], m[0], m[1], m[2]])
+            i += 3
+        }
+        b.levels.push(next)
+        b.counts.push(b.at.len())
+    }
+    b
+}
+
+/// Forms of a rock, each with a quarter of the triangles of the one before.
+const ROCKS: u32 = 5
+
+fn rock(p: core.Plant) -> Cloth {
+    let s = stone_of(p)
+    let fine = ball(ROCKS - 1)
+    let n = fine.at.len()
+    let at: Vec<math.Vec3> = Vec.with_capacity(n)
+    for d in fine.at { at.push(s.at(d)) }
+    // How the finest form lies to the light. The coarser ones keep that, so nobody sees them take over.
+    let look: Vec<math.Vec3> = Vec.filled(n, math.Vec3.ZERO)
+    let all = fine.levels[(ROCKS - 1).to_u64()].clone()
+    let i: u64 = 0
+    while i < all.len() {
+        let (a, b, c) = (all[i].to_u64(), all[i + 1].to_u64(), all[i + 2].to_u64())
+        let q = at[b].sub(at[a]).cross(at[c].sub(at[a]))
+        look[a] = look[a].add(q)
+        look[b] = look[b].add(q)
+        look[c] = look[c].add(q)
+        i += 3
+    }
+    let out = Cloth {}
+    let tile = (0.9 * std.f32.sqrt(s.size)).max(0.3)
+    // A point is there once for every face that it borders on.
+    let slot: Vec<u32> = Vec.filled(n * CUTS, NONE)
+    for f in 0..ROCKS {
+        let level = (ROCKS - 1 - f).to_u64()
+        let list = fine.levels[level].clone()
+        let i: u64 = 0
+        while i < list.len() {
+            let (a, b, c) = (list[i].to_u64(), list[i + 1].to_u64(), list[i + 2].to_u64())
+            let face = s.face(unit(at[a].add(at[b]).add(at[c]).scale(0.33333).sub(s.middle), math.Vec3.Y))
+            let side = aside(s.n[face])
+            let up = s.n[face].cross(side)
+            for k in [a, b, c] {
+                let have = slot[k * CUTS + face]
+                if have == NONE {
+                    have = out.next()
+                    slot[k * CUTS + face] = have
+                    let q = at[k]
+                    out.corner(q, unit(look[k], s.n[face]), q.dot(side) / tile + s.per[face] * 7.0, 0.0 - q.dot(up) / tile, side, 0.0, 0.0)
+                }
+                out.wood.push(have)
+            }
+            i += 3
+        }
+        // How far the points that this form leaves out are from its triangles.
+        let flat: Vec<math.Vec3> = at.clone()
+        let most: f32 = 0.0
+        for k in fine.counts[level]..n {
+            let (a, b) = fine.of[k]
+            flat[k] = flat[a.to_u64()].add(flat[b.to_u64()]).scale(0.5)
+            most = most.max(long(flat[k].sub(at[k])))
+        }
+        out.done(most)
+    }
+    out
+}

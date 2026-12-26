@@ -1,0 +1,43 @@
+namespace play
+
+priv fn give(mut g: Game, id: str, component: str, values: str) { g.ask([.Give { of: of(g, id), component: component.clone(), values: values.clone() }]); g.step(Input {}) }
+priv fn take(mut g: Game, id: str, component: str) { g.ask([.Take { of: of(g, id), component: component.clone() }]); g.step(Input {}) }
+
+test "code lets something fall, stand, move and hunt that did none of it" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,9]},"Player":{}}"#), ("crate", box_at(4.0, 3.0, 0.0, "")), ("crate/lid", box_at(0.0, 0.6, 0.0, ""))
+        ("post", box_at(4.0, 5.5, 0.0, ",\"Body\":{}")), ("other", box_at(-4.0, 0.5, 0.0, ""))]) }
+    go(mut g, 1.0, Input {})
+    // The post rests on it, and both come down together.
+    assert where_is(g, "crate").y == 3.0 && where_is(g, "post").y > 3.9
+    give(mut g, "crate", "Body", "{\"upright\":true}")
+    go(mut g, 2.0, Input {})
+    let low = where_is(g, "crate").y
+    assert low < 1.1 && (where_is(g, "lid").y - low - 0.6).abs() < 0.01 && where_is(g, "post").y < 2.8
+    take(mut g, "crate", "Body")
+    give(mut g, "crate", "Mover", "{\"by\":[0,2,0],\"seconds\":1,\"pause\":0,\"repeat\":\"once\"}")
+    go(mut g, 1.5, Input {})
+    assert (where_is(g, "crate").y - low - 2.0).abs() < 0.01 && where_is(g, "post").y > where_is(g, "crate").y + 0.9
+    give(mut g, "other", "Chaser", "{\"sees\":50,\"speed\":3}")
+    go(mut g, 2.0, Input {})
+    let near = where_is(g, "other").distance(g.walker.feet)
+    assert near < 5.0
+    take(mut g, "other", "Chaser")
+    go(mut g, 1.0, Input {})
+    assert (where_is(g, "other").distance(g.walker.feet) - near).abs() < 0.15
+    // It stands in the way again.
+    let o = where_is(g, "other")
+    assert g.world.cast(o.add(math.Vec3.new(0.0, 5.0, 0.0)), math.Vec3.NEG_Y, 5.0, []) is .Some
+}
+
+test "code makes something worth touching, and takes that back" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME), ("one", box_at(0.0, 0.5, -2.0, "")), ("two", box_at(0.0, 0.5, -5.0, "")), ("flag", box_at(30.0, 0.5, 9.0, ",\"Goal\":{}"))]) }
+    give(mut g, "one", "Pickup", "{\"points\":4}")
+    give(mut g, "two", "Hazard", "{}")
+    give(mut g, "two", "Health", "{\"points\":2}")
+    g.ask([.Hurt { of: of(g, "two"), points: 1.0 }])
+    go(mut g, 0.8, Input { forward: 1.0 })
+    assert g.points == 4.0 && g.gone[of(g, "one").to_u64()] && g.life[of(g, "two").to_u64()] == 1.0
+    take(mut g, "two", "Hazard")
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert g.state == .Playing && g.walker.feet.z < -3.5
+}

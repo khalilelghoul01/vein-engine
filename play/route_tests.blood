@@ -1,0 +1,74 @@
+namespace play
+
+test "go_to finds the door, jumps over lava and climbs the stairs" {
+    let list: Vec<(str, str)> = [("floor", FLOOR), ("me", ME)]
+    // The door is far to the side, and the lava goes from one end to the other.
+    list.push(("wall", r#"{"Transform":{"position":[-3,1.5,-3],"scale":[34,3,0.3]},"Mesh":{}}"#))
+    list.push(("rest", r#"{"Transform":{"position":[17.6,1.5,-3],"scale":[4.8,3,0.3]},"Mesh":{}}"#))
+    list.push(("door", r#"{"Transform":{"position":[14.6,1.5,-3],"scale":[1.2,3,0.2]},"Mesh":{},"Mover":{"by":[1.3,0,0],"seconds":0.5,"starts":"near"}}"#))
+    list.push(("lava", r#"{"Transform":{"position":[0,0.02,-7],"scale":[40,0.05,1.8]},"Mesh":{},"Hazard":{}}"#))
+    for i in 0..8u64 {
+        let up = (i + 1).to_f32() * 0.25
+        list.push(("stair${i}", r#"{"Transform":{"position":[0,HH,ZZ],"scale":[2,YY,0.4]},"Mesh":{}}"#.replace("HH", "${up * 0.5}").replace("YY", "${up}").replace("ZZ", "${-10.0 - i.to_f32() * 0.4}")))
+    }
+    list.push(("coin", r#"{"Transform":{"position":[0,2.8,-12.8],"scale":[0.4,0.4,0.4]},"Mesh":{"model":"sphere"},"Pickup":{}}"#))
+    let s = scene(list)
+    let (g, models) = provide { std.sys.Host } { (Game.start(s, models_of(s)), models_of(s)) }
+    walk_to_coin(mut g, s, models)
+    assert g.state == .Won
+}
+
+test "go_to stops before a hazard that it cannot get past, and goes around one that it can" {
+    let coin = r#"{"Transform":{"position":[0,0.8,-14],"scale":[0.4,0.4,0.4]},"Mesh":{"model":"sphere"},"Pickup":{}}"#
+    let lava = r#"{"Transform":{"position":[0,0.02,-7],"scale":[WW,0.05,8]},"Mesh":{},"Hazard":{}}"#
+    let s = scene([("floor", FLOOR.replace("[40,1,40]", "[18,1,40]")), ("me", ME), ("coin", coin.clone()), ("lava", lava.replace("WW", "18"))])
+    let (g, models) = provide { std.sys.Host } { (Game.start(s, models_of(s)), models_of(s)) }
+    let t = walk_to_coin(mut g, s, models)
+    assert g.state == .Playing && g.points == 0.0 && t.spots.len() == 0
+    assert g.danger_ahead(s, t) == s.find("lava")
+    let s = scene([("floor", FLOOR.replace("[40,1,40]", "[18,1,40]")), ("me", ME), ("coin", coin), ("lava", lava.replace("WW", "8"))])
+    let (g, models) = provide { std.sys.Host } { (Game.start(s, models_of(s)), models_of(s)) }
+    walk_to_coin(mut g, s, models)
+    assert g.state == .Won
+}
+
+const FERRY: str = r#"{"Transform":{"position":[0,-0.25,-5],"scale":[3,0.5,3]},"Mesh":{},"Mover":{"by":[0,0,-9],"seconds":3,"pause":PP}}"#
+
+/// Six moments of twelve, and in two tests: all twelve in one are too much for a busy machine.
+priv fn cross(pause: str) needs { std.sys.Host } {
+    let s = scene([("shore", r#"{"Transform":{"position":[0,-0.5,2],"scale":[12,1,11]},"Mesh":{}}"#), ("me", ME), ("ferry", FERRY.replace("PP", pause))
+        ("beach", r#"{"Transform":{"position":[0,-0.5,-20],"scale":[12,1,8]},"Mesh":{}}"#), ("coin", r#"{"Transform":{"position":[2,0.8,-20],"scale":[0.4,0.4,0.4]},"Mesh":{"model":"sphere"},"Pickup":{}}"#)])
+    for half in 0..3 {
+        let late = half * 2 + if pause == "0" { 1 } else { 0 }
+        let (g, models) = (Game.start(s, models_of(s)), models_of(s))
+        go(mut g, late.to_f32() * 1.1, Input {})
+        let t = walk_to_coin(mut g, s, models)
+        assert g.state == .Won
+    }
+}
+
+test "go_to waits for a ferry that rests, rides on it and gets off, whenever it comes" { provide { std.sys.Host } { cross("1") } }
+test "go_to waits for a ferry that turns back at once, rides on it and gets off" { provide { std.sys.Host } { cross("0") } }
+
+test "go_to lets a saw pass that goes to and fro across the way" {
+    let s = scene([("floor", FLOOR.replace("[40,1,40]", "[6,1,40]")), ("me", ME), ("saw", r#"{"Transform":{"position":[-2,1,-6],"scale":[2.5,2,0.4]},"Mesh":{},"Hazard":{},"Mover":{"by":[4,0,0],"seconds":1.2,"pause":0.2}}"#)
+        ("coin", r#"{"Transform":{"position":[0,0.8,-12],"scale":[0.4,0.4,0.4]},"Mesh":{"model":"sphere"},"Pickup":{}}"#)])
+    for late in 0..8 {
+        let (g, models) = provide { std.sys.Host } { (Game.start(s, models_of(s)), models_of(s)) }
+        go(mut g, late.to_f32() * 0.37, Input {})
+        let t = walk_to_coin(mut g, s, models)
+        assert g.state == .Won
+    }
+}
+
+priv fn walk_to_coin(mut g: Game, s: stage.Scene, models: stage.Models) -> Trip {
+    let t = Trip { thing: s.find("coin"), point: math.Vec3.ZERO }
+    for _n in 0..1800 {
+        if g.state != .Playing { break }
+        let box = g.middle(s, models, s.find("coin") ?? 0)
+        t.point = box.center()
+        let i = g.along(s, mut t, box) ?? g.steer(s, mut t)
+        g.step(g.beware(s, mut t, i))
+    }
+    t
+}

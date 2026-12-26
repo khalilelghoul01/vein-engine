@@ -1,0 +1,117 @@
+namespace physics
+
+test "a weight a thousand times as heavy as the links does not stretch its chain, and swings no faster than it fell" {
+    let w = earth()
+    let to = BodyId {}
+    for i in 0..20u32 {
+        let x = i.to_f32() * 0.2
+        let id = w.add(Body { kind: .Falling, shape: .Capsule { radius: 0.03, half: 0.07 }, place: math.Vec3.new(x + 0.1, 10.0, 0.0), turn: math.Quat.from_rotation_z(1.5707964), mass: 0.5 })
+        assert w.join(Joint { kind: .Ball, body: id, to, at: math.Vec3.new(x, 10.0, 0.0) }).n != 0
+        to = id
+    }
+    let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.3 }, place: math.Vec3.new(4.3, 10.0, 0.0), mass: 500.0 })
+    let _ = w.join(Joint { kind: .Ball, body: ball, to, at: math.Vec3.new(4.0, 10.0, 0.0) })
+    for _ in 0..600 {
+        w.step(DT)
+        let p = w.place(ball).0
+        assert p.distance(math.Vec3.new(0.0, 10.0, 0.0)) < 4.31
+        assert size(w.velocity(ball).0) < 9.3
+    }
+}
+
+test "a bridge between two posts comes to rest, sleeps, and somebody walks over it" {
+    let w = earth()
+    let left = w.add(block(-7.0, 4.5, 0.0, 2.0, 0.5, 1.0))
+    let right = w.add(block(7.0, 4.5, 0.0, 2.0, 0.5, 1.0))
+    let ids: Vec<BodyId> = []
+    let to = left
+    for i in 0..25u32 {
+        let x = -4.8 + i.to_f32() * 0.4
+        let id = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.new(0.19, 0.04, 0.8) }, place: math.Vec3.new(x, 4.96, 0.0), mass: 10.0 })
+        let _ = w.join(Joint { body: id, to, at: math.Vec3.new(x - 0.2, 4.96, 0.0), axis: math.Vec3.Z })
+        ids.push(id)
+        to = id
+    }
+    // The post does not fall, the plank does: that is as good the other way round.
+    assert w.join(Joint { body: right, to, at: math.Vec3.new(5.0, 4.96, 0.0), axis: math.Vec3.Z }).n != 0
+    assert w.join(Joint { body: right, to: left, at: math.Vec3.ZERO }).n == 0
+    run(mut w, 600)
+    for i in ids { assert w.asleep(i) && y(w, i) > 4.85 }
+    let k = Walker { feet: math.Vec3.new(-6.0, 5.0, 0.0), tag: 7 }
+    for _ in 0..240 {
+        go(mut w, mut k, 3.0, 0.0, 1)
+        assert k.on_ground && k.feet.y > 4.9
+    }
+    assert close(k.feet.x, 6.0, 0.1)
+}
+
+test "a door stops at its ends, and no ball flies through while it swings" {
+    for speed in [15.0f32, 90.0] { for side in [1.0f32, -1.0] { for n in 0..12u32 {
+        let w = earth()
+        let door = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.new(0.45, 1.0, 0.02) }, place: math.Vec3.new(0.45, 1.0, 0.0), mass: 25.0 })
+        let j = w.join(Joint { body: door, at: math.Vec3.new(0.0, 1.0, 0.0), from: -1.5, until: 0.0 })
+        w.set_velocity(door, math.Vec3.ZERO, math.Vec3.new(0.0, -4.0, 0.0))
+        run(mut w, n.to_u64() * 3)
+        let .Some(h) = w.hold(j) else { assert false; return }
+        assert h.now > -1.52 && h.now < 0.01
+        let (p, q) = w.place(door)
+        let out = q.mul_vec3(math.Vec3.new(0.0, 0.0, side))
+        let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.05 }, place: p.add(out), velocity: out.scale(-speed), mass: 0.2, gravity: 0.0 })
+        for _ in 0..12 {
+            w.step(DT)
+            let (p2, q2) = w.place(door)
+            let away = w.place(ball).0.sub(p2)
+            assert away.dot(q2.mul_vec3(math.Vec3.new(0.0, 0.0, side))) > 0.0 || away.length() > 0.45
+        }
+    } } }
+}
+
+test "a lift on a slider lifts somebody and stops at its end" {
+    let w = earth()
+    let lift = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.new(1.0, 0.1, 1.0) }, place: math.Vec3.new(0.0, 0.5, 0.0), mass: 30.0 })
+    let j = w.join(Joint { kind: .Slider, body: lift, at: math.Vec3.new(0.0, 0.5, 0.0), until: 3.0, motor: 1.0 })
+    let k = Walker { feet: math.Vec3.new(0.7, 0.6, 0.3), tag: 7 }
+    for _ in 0..300 {
+        go(mut w, mut k, 0.0, 0.0, 1)
+        assert k.on_ground && close(k.feet.y, y(w, lift) + 0.1, 0.03)
+    }
+    assert close(y(w, lift), 3.5, 0.01) && close(k.feet.y, 3.6, 0.01) && close(k.feet.x, 0.7, 0.001)
+    w.drive(j, -1.0)
+    go(mut w, mut k, 0.0, 0.0, 60)
+    assert close(k.feet.y, 2.6, 0.04) && k.on_ground
+}
+
+test "a joint breaks at its force, says so, and lets go" {
+    let w = earth()
+    let ids: Vec<BodyId> = []
+    for i in 0..2u32 {
+        let b = box_at(i.to_f32() * 3.0, 5.0, 0.0, 0.25)
+        b.mass = 10.0
+        let id = w.add(b)
+        ids.push(id)
+        // It weighs 98 newtons.
+        let _ = w.join(Joint { kind: .Fixed, body: id, at: math.Vec3.new(i.to_f32() * 3.0, 5.25, 0.0), breaks: if i == 0 { 90.0 } else { 110.0 }, tag: i + 20 })
+    }
+    w.step(DT)
+    assert w.broken() == [20u32]
+    run(mut w, 60)
+    assert w.broken().len() == 0 && y(w, ids[0]) < 1.0 && close(y(w, ids[1]), 5.0, 0.001)
+    // What is removed takes its joints along.
+    w.remove(ids[1])
+    assert w.links[1].alive == false
+    run(mut w, 2)
+}
+
+test "a shot does not fly through somebody" {
+    let w = earth()
+    let k = Walker { feet: math.Vec3.new(0.0, 0.0, 0.0), tag: 7 }
+    let _ = w.add(tiles(12))
+    go(mut w, mut k, 0.0, 0.0, 2)
+    let _ = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.05 }, place: math.Vec3.new(-3.0, 1.0, 0.0), velocity: math.Vec3.new(90.0, 0.0, 0.0), mass: 0.1, gravity: 0.0, tag: 9 })
+    let hit = false
+    for _ in 0..6 {
+        go(mut w, mut k, 0.0, 0.0, 1)
+        for x in w.bumps() { if x.a == 7 && x.b == 9 && x.when == .Begins { hit = true; assert x.speed > 80.0 && x.way.x > 0.9 } }
+    }
+    assert hit
+}

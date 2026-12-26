@@ -1,0 +1,60 @@
+/// Legs, arms, wheels and wings of whoever walks: a Swing with `starts` at `walks` that hangs on a player or a creature. They are only seen. Nothing bumps into
+/// them, and nothing else depends on them, so they cost little, also under two hundred animals.
+namespace play
+
+@derive(Copy)
+struct Stride {
+    of: u64
+    /// Who walks.
+    walker: u64
+    /// How fast it goes by now, how far through its two ways, and how wide it swings, from 0 to 1.
+    speed: f32 = 0.0
+    along: f32 = 0.0
+    wide: f32 = 0.0
+}
+
+/// Whether it swings with the steps of what it hangs on.
+fn strides(p: stage.Parts) -> bool {
+    let .Some(m) = p.swing else { return false }
+    m.starts == .Walks && p.mover is .None && p.spin is .None && p.path is .None && p.look_at is .None
+}
+
+fn Game.add_stride(mut g: Game, of: u64, walker: u64) {
+    let new = Stride { of, walker }
+    if g.strides.find_index({ k => k.of == of }) is .Some(n) { g.strides[n] = new } else { g.strides.push(new) }
+}
+
+/// After everything went where it goes in this step.
+fn Game.stride(mut g: Game, s: stage.Scene) {
+    for n in 0..g.strides.len() {
+        let k = g.strides[n]
+        if g.gone[k.of] || g.gone[k.walker] { continue }
+        let went = flat(stage.origin(g.now[k.walker]).sub(stage.origin(g.before[k.walker]))).length() / DT
+        let stood = k.wide == 0.0
+        // Whoever comes out of a portal did not run there.
+        k.speed += ((if went > 40.0 { k.speed } else { went }) - k.speed) * 0.2
+        let wide = if k.speed < 0.08 { 0.0 } else { std.num.min(0.4 + 0.2 * k.speed, 1.0) }
+        k.wide += (wide - k.wide) * 0.15
+        if k.wide < 0.005 { k.wide = 0.0; k.along = 0.0 }
+        g.strides[n] = k
+        if k.wide == 0.0 && stood && !g.stirred[k.walker] { continue }
+        let .Some(m) = s.things[k.of].parts.swing else { continue }
+        // Who runs takes longer steps, not only quicker ones.
+        k.along += k.speed * DT / std.num.max(m.seconds, 0.05) * 0.6 / std.num.max(k.wide, 0.6)
+        while k.along >= 2.0 { k.along -= 2.0 }
+        g.strides[n] = k
+        let local = s.things[k.of].local
+        let (at, own) = (stage.origin(local), pose_of(local).turn)
+        let f = std.f32.sin(k.along * std.f32.PI) * 0.5 * k.wide
+        let turn = own.mul(stage.spin(core.Vec3 { x: m.by.x * f, y: m.by.y * f, z: m.by.z * f })).mul(own.conjugate())
+        local = math.Mat4.from_translation(at).mul(math.Mat4.from_quat(turn)).mul(math.Mat4.from_translation(at.neg())).mul(local)
+        for i in k.of..s.end(k.of) {
+            let .Some(up) = s.parent(i) else { continue }
+            let new = g.now[up].mul(if i == k.of { local } else { s.things[i].local })
+            if new == g.now[i] { continue }
+            if far_off(stage.origin(g.now[i]), stage.origin(new)) { g.before[i] = new }
+            g.now[i] = new
+            g.stirred[i] = true
+        }
+    }
+}

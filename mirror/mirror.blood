@@ -1,0 +1,66 @@
+/// A client's own copy of the project, for everyone who needs all of it at once: the editor and `observe`.
+namespace mirror
+
+pub struct Mirror {
+    pub tree: doc.Tree
+    pub types: core.Types
+    pub revision: u64 = 0
+    schema: str = ""
+}
+
+pub fn Mirror.new() -> Mirror { Mirror { tree: doc.Tree.new(), types: core.Types.engine() } }
+
+/// Asks for what changed since the last time. Answers the keys that were touched.
+pub fn Mirror.refresh(mut m: Mirror, mut c: client.Connection) -> Vec<str> needs { std.sys.Host } fails { core.Refused } {
+    let reply = c.ask("tree", "{\"since\":${m.revision}}")
+    if !reply.ok { fail core.Refused { problems: reply.problems } }
+    m.take(reply.result)?
+}
+
+/// Takes in the result of `tree`.
+pub fn Mirror.take(mut m: Mirror, result: str) -> Vec<str> fails { core.Refused } {
+    let v = core.parse(result, "tree")?
+    let out: Vec<str> = []
+    if v.get_view("keys") is .Some(keys) {
+        for i in 0..keys.len() {
+            let .Some(one) = keys.at_view(i) else { continue }
+            let key = if one.at_view(0) is .Some(k) { k.as_str() ?? "" } else { "" }
+            let rev = if one.at_view(2) is .Some(r) { r.as_u64() ?? 0 } else { 0 }
+            let .Some(value) = one.at_view(1) else { continue }
+            m.tree.write(key, if value.is_null() { .None } else { .Some(std.json.Value.encode(value)) })
+            m.tree.mark(key, rev, 0)
+            out.push(key)
+        }
+    }
+    let schema = if v.get_view("schema") is .Some(s) { s.as_str() ?? "" } else { "" }
+    if schema != m.schema {
+        // A broken schema.json is reported by the host. The last good types stay in use.
+        if schema.len() == 0 { m.types.forget_game() } else { let _ = try m.types.load_game(schema) }
+        m.schema = schema
+    }
+    if v.get_view("revision") is .Some(r) { m.revision = r.as_u64() ?? m.revision }
+    out
+}
+
+pub fn Mirror.scenes(m: Mirror) -> Vec<str> { m.tree.docs_in("scenes/") }
+pub fn Mirror.prefabs(m: Mirror) -> Vec<str> { m.tree.docs_in("prefabs/") }
+
+pub fn Mirror.setting(m: Mirror, name: str) -> Option<str> {
+    let .Some(json) = m.tree.get(doc.setting_key(name)) else { return .None }
+    core.unquoted(json)
+}
+
+/// The scene to show first.
+pub fn Mirror.main_scene(m: Mirror) -> Option<str> {
+    if m.setting("main_scene") is .Some(s) { if m.tree.live(s) { return .Some(s) } }
+    let all = m.scenes()
+    if all.len() == 0 { .None } else { .Some(all[0].clone()) }
+}
+
+test "a copy follows the project, deletions included" {
+    let m = Mirror.new()
+    let _ = m.take(r#"{"revision":2,"schema":null,"keys":[["scenes/a",true,1],["scenes/a#x1",true,1],["scenes/a#x1:Light",true,2],["scenes/a#x1:Light/intensity",3,2]]}"#)?
+    assert m.tree.ids("scenes/a").len() == 1 && m.tree.has("scenes/a", "x1", "Light") && m.revision == 2
+    let touched = m.take(r#"{"revision":3,"schema":null,"keys":[["scenes/a#x1:Light",null,3],["scenes/a#x1:Light/intensity",null,3]]}"#)?
+    assert touched.len() == 2 && !m.tree.has("scenes/a", "x1", "Light") && m.tree.exists("scenes/a", "x1")
+}

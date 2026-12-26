@@ -1,0 +1,592 @@
+/// Keeps the project and its files the same, whichever of the two changed. The rules for crashes are
+/// at the top of host.blood.
+namespace host
+
+/// One file of the project.
+pub struct File {
+    /// Inside the project folder, such as `scenes/level-1.scene.json`.
+    path: str
+    /// The document in it. Empty for `schema.json`.
+    doc: str
+    /// Its text when the host last read or wrote it: what the project already knows.
+    base: Option<str> = .None
+    /// How it looked when its content was last compared. `None`: compare again.
+    seen: Option<Stamp> = .None
+    /// Its text now, while that cannot be used.
+    bad: Option<str> = .None
+    problems: Vec<core.Problem> = []
+    /// Why it could not be written.
+    stuck: str = ""
+    dirty: bool = false
+}
+
+/// Enough to notice that a file was written. The change time cannot be set back by a program.
+@derive(Copy, Eq)
+pub struct Stamp { inode: u64, len: u64, modified: i64, changed: i64 }
+
+/// A file with new content that the project should take in.
+struct Fresh { at: u64, text: Option<str>, seen: Option<Stamp>, old: Vec<(str, str)>, now: Vec<(str, str)> }
+
+/// What the note says when the file is to be deleted. No document reads like this.
+const DELETED: str = "deleted"
+
+/// A file that our text has just replaced. A program may have opened it before that and write into it now, where nobody would find it.
+pub struct Late { at: u64, path: str, text: str, until: u64 }
+
+const SETTLE_MS: i64 = 8
+/// How long a replaced file is kept for that, and how many of one file.
+const LATE: u64 = 400_000_000
+const LATEST: u64 = 4
+/// Nanoseconds from a change to the write that brings its files up to date, and to the next try after a failed one.
+const FLUSH_AFTER: u64 = 50_000_000
+const RETRY_AFTER: u64 = 1_000_000_000
+
+pub fn Host.full(h: Host, path: str) -> str { "${h.root}/${path}" }
+fn Host.base_path(h: Host, path: str) -> str { "${h.root}/.engine/base/${path}" }
+fn Host.note_path(h: Host, path: str) -> str { "${h.root}/.engine/base/${path}.next" }
+fn Host.swap_path(h: Host, path: str) -> str {
+    let p = split_path(path)
+    if p.0.len() == 0 { "${h.root}/.${p.1}.engine-tmp" } else { "${h.root}/${p.0}/.${p.1}.engine-tmp" }
+}
+
+/// The entry for a file, made if there is none.
+pub fn Host.file(mut h: Host, path: str) -> u64 {
+    if h.by_path.get_view(path) is .Some(i) { return i.to_owned() }
+    let d: str = if path == "project.json" { "project" } else { doc.doc_of(path) ?? "" }
+    h.files.push(File { path: path.clone(), doc: d })
+    h.by_path.insert(path.clone(), h.files.len() - 1)
+    h.files.len() - 1
+}
+
+fn no_types() -> core.Types { core.Types { list: [] } }
+
+fn read_doc(d: str, text: str, types: core.Types) -> Vec<(str, str)> fails { core.Refused } {
+    if d == "project" { doc.read_project(text)? } else { doc.read(d, text, types)? }
+}
+
+/// What a text we once accepted says. The component types may have changed since, so they do not count.
+fn known(d: str, text: Option<str>) -> Vec<(str, str)> {
+    let .Some(t) = text else { return [] }
+    read_doc(d, t, no_types()) ?? []
+}
+
+/// What the project holds of a document.
+fn Host.keys_of(h: Host, d: str) -> Vec<(str, str)> {
+    if d == "project" { return h.project.tree.under("project@") }
+    if !h.project.tree.live(d) { return [] }
+    let out: Vec<(str, str)> = [(d.clone(), "true")]
+    out.append_move(h.project.tree.under("${d}#"))
+    out
+}
+
+fn Host.text_of(h: Host, d: str) -> Option<str> {
+    if d == "project" { return .Some(h.project.tree.write_project()) }
+    if h.project.tree.live(d) { .Some(h.project.tree.write_doc(d)) } else { .None }
+}
+
+/// Whether the project differs from what is in the file. The layout of the file does not matter.
+fn Host.differs(h: Host, i: u64) -> bool {
+    let f = h.files[i]
+    if f.doc.len() == 0 { return false }
+    let mine = h.keys_of(f.doc)
+    let theirs = known(f.doc, f.base)
+    if mine.len() != theirs.len() { return true }
+    let map: std.Map<str, str> = std.Map.new()
+    for kv in theirs { map.insert(kv.0.clone(), kv.1.clone()) }
+    for kv in mine {
+        let .Some(v) = map.get_view(kv.0) else { return true }
+        if v != kv.1 { return true }
+    }
+    false
+}
+
+fn stamp_of(st: std.sys.Stat) -> Stamp { Stamp { inode: st.inode, len: st.len, modified: st.modified.ns, changed: st.changed.ns } }
+
+/// A file written just now may be written again within the same tick of the file system's clock, so
+/// its stamp proves nothing yet.
+fn trusted(s: Stamp, now_ns: i64) -> Option<Stamp> {
+    let tick: i64 = if s.changed % 1_000_000_000 == 0 { 2_100_000_000 } else { 50_000_000 }
+    if s.changed + tick < now_ns { .Some(s) } else { .None }
+}
+
+fn stamp_at(path: str) -> Option<Stamp> needs { std.sys.Fs } fails { std.sys.IoError } {
+    try { .Some(stamp_of(std.sys.Fs.stat(path)?)) } catch { std.sys.IoError { kind, path } => if kind is .NotFound | .NotDir { .None } else { fail std.sys.IoError { kind, path } } }
+}
+
+/// The same, but only when the folder lists the file under exactly this name. On many disks `A` also opens as `a`.
+fn exact_stamp(path: str) -> Option<Stamp> needs { std.sys.Fs } {
+    let p = split_path(path)
+    let listed = try { std.sys.Fs.list(p.0)? } catch { std.sys.IoError { .. } => return .None }
+    if (listed.find_index { e => e.name == p.1 }) is .None { return .None }
+    stamp_at(path) ?? .None
+}
+
+/// The first folder on the way to a file that is a link, and so may lead out of the project.
+pub fn Host.link_on_the_way(h: Host, path: str) -> Option<str> needs { std.sys.Fs } {
+    for i in 0..path.len() {
+        if path.byte(i) != '/' { continue }
+        let dir = path[0..i].clone()
+        let linked = try { std.sys.Fs.stat(h.full(dir))?.kind is .Symlink } catch { std.sys.IoError { .. } => false }
+        if linked { return .Some(dir) }
+    }
+    .None
+}
+
+/// The project's files that exist, with their stamps, and those whose names cannot be used.
+fn Host.scan(h: Host) -> (std.Map<str, Stamp>, Vec<core.Problem>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let paths: Vec<str> = ["project.json", "schema.json"]
+    walk(h.root, "scenes", mut paths)?
+    walk(h.root, "prefabs", mut paths)?
+    let found: std.Map<str, Stamp> = std.Map.new()
+    let odd: Vec<core.Problem> = []
+    for p in paths {
+        let name = split_path(p).1
+        if std.text.starts_with(name, ".") { continue }
+        if p != "project.json" && p != "schema.json" && doc.doc_of(p) is .None {
+            if std.text.ends_with(p, ".scene.json") || std.text.ends_with(p, ".prefab.json") {
+                odd.push(core.Problem { at: p.clone(), reason: "is not used, because its name or place does not fit", fix: "Scenes are scenes/NAME.scene.json and prefabs are prefabs/NAME.prefab.json, with only letters, digits, `_` and `-` in names" })
+            }
+            continue
+        }
+        if stamp_at("${h.root}/${p}")? is .Some(st) { found.insert(p.clone(), st) }
+    }
+    (found, odd)
+}
+
+/// Compares the files with what the host knows and takes in what somebody else changed.
+pub fn Host.look(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
+    if !h.journal.is_there() { return }
+    h.look_back(false)
+    // A folder that cannot be listed says nothing about its files. They are not deleted.
+    let scanned = try { h.scan()? } catch {
+        std.sys.IoError { kind, path } => {
+            h.odd = [core.Problem { at: path, reason: "cannot be read: ${kind}" }]
+            h.tell_problems()
+            return
+        }
+    }
+    let found = scanned.0
+    let patience: u64 = 3
+    let schema = h.file("schema.json")
+    let retry_all = h.look_at_schema(schema, found.lookup("schema.json"))
+    found.for_each { path, _s => let _ = h.file(path) }
+    let fresh: Vec<Fresh> = []
+    for i in 0..h.files.len() {
+        if h.files[i].doc.len() == 0 { continue }
+        let st: Option<Stamp> = found.lookup(h.files[i].path)
+        if !retry_all && st is .Some && h.files[i].seen == st { continue }
+        if retry_all && h.files[i].problems.len() > 0 { h.files[i].bad = .None }
+        if h.examine(i, st, mut patience) is .Some(f) { fresh.push(f) }
+    }
+    if fresh.len() > 0 { h.take_in(move fresh) }
+    h.odd = scanned.1
+    h.tell_problems()
+}
+
+/// Answers whether the component types changed.
+fn Host.look_at_schema(mut h: Host, i: u64, st: Option<Stamp>) -> bool needs { std.sys.Fs, std.sys.Clock } {
+    if st is .Some && h.files[i].seen == st { return false }
+    let now = std.sys.Clock.wall().ns
+    match read_file(h.full("schema.json")) {
+        .Missing => {
+            h.files[i].problems = []
+            h.files[i].bad = .None
+            if h.files[i].base is .None { return false }
+            h.files[i].base = .None
+            h.project.types.forget_game()
+            true
+        }
+        .Bad(reason) => { h.files[i].problems = [core.Problem { at: "schema.json", reason }]; false }
+        .Text(t) => {
+            let same = h.files[i].base == Option.Some(t.clone())
+            if same || (h.files[i].bad == Option.Some(t.clone()) && h.files[i].problems.len() > 0) {
+                if same { h.files[i].problems = []; h.files[i].bad = .None }
+                h.files[i].seen = if st is .Some(s) { trusted(s, now) } else { .None }
+                return false
+            }
+            try {
+                h.project.types.load_game(t)?
+                h.files[i].base = .Some(t)
+                h.files[i].bad = .None
+                h.files[i].problems = []
+                true
+            } catch { core.Refused { problems } => { h.files[i].bad = .Some(t); h.files[i].problems = problems; false } }
+        }
+    }
+}
+
+/// Reads a file that may have changed. Answers its new content when there is something to take in.
+fn Host.examine(mut h: Host, i: u64, st: Option<Stamp>, mut patience: u64) -> Option<Fresh> needs { std.sys.Fs, std.sys.Clock } {
+    let path = h.full(h.files[i].path)
+    let d = h.files[i].doc.clone()
+    let stamp = st
+    loop {
+        let now = std.sys.Clock.wall().ns
+        let got: Got = if stamp is .None { .Missing } else { read_file(path) }
+        let trust: Option<Stamp> = if stamp is .Some(s) { trusted(s, now) } else { .None }
+        let odd: Vec<core.Problem> = []
+        let text: Option<str> = .None
+        match move got {
+            .Missing => {
+                if h.files[i].base is .None {
+                    h.files[i].bad = .None
+                    h.files[i].problems = []
+                    return .None
+                }
+                if d == "project" { odd.push(core.Problem { at: "project.json", reason: "is missing", fix: "Put it back" }) }
+            }
+            .Bad(reason) => odd.push(core.Problem { at: h.files[i].path.clone(), reason })
+            .Text(t) => {
+                if h.files[i].base == Option.Some(t.clone()) {
+                    h.files[i].bad = .None
+                    h.files[i].problems = []
+                    h.files[i].seen = trust
+                    return .None
+                }
+                if h.files[i].bad == Option.Some(t.clone()) && h.files[i].problems.len() > 0 { h.files[i].seen = trust; return .None }
+                // Our own write, of which only the note in `base` was lost.
+                if h.text_of(d) == Option.Some(t.clone()) { return .Some(Fresh { at: i, text: .Some(t), seen: trust, old: [], now: [] }) }
+                try {
+                    let now_keys = read_doc(d, t, h.project.types)?
+                    // A person's edit to a document that was just deleted brings the whole document back.
+                    let old: Vec<(str, str)> = if d == "project" || h.project.tree.live(d) { known(d, h.files[i].base) } else { [] }
+                    return .Some(Fresh { at: i, text: .Some(t), seen: trust, old, now: now_keys })
+                } catch { core.Refused { problems } => { odd = problems } }
+                text = .Some(t)
+            }
+        }
+        // Editors may empty or replace a file in several steps, so look again before believing it.
+        if patience > 0 && h.files[i].problems.len() == 0 {
+            patience -= 1
+            std.sys.Clock.sleep(std.time.Duration { ns: SETTLE_MS * 1_000_000 })
+            stamp = exact_stamp(path)
+            continue
+        }
+        if odd.len() == 0 { return .Some(Fresh { at: i, text: .None, seen: .None, old: known(d, h.files[i].base), now: [] }) }
+        h.files[i].bad = .Some(if text is .Some(t) { t.clone() } else { "" })
+        h.files[i].problems = odd
+        h.files[i].seen = if text is .Some { trust } else { .None }
+        return .None
+    }
+}
+
+/// Records new content of files as one change by `disk`. Only what differs from the known content counts,
+/// so changes of the project that are not in the files yet stay.
+fn Host.take_in(mut h: Host, move fresh: Vec<Fresh>) needs { std.sys.Fs, std.sys.Clock } {
+    let use = move fresh
+    loop {
+        if use.len() == 0 { return }
+        let lists = use.map { f => (f.old.clone(), f.now.clone()) }
+        let names = use.map { f => h.files[f.at].path.clone() }
+        let who = command.Who { name: "disk", kind: "disk", at: std.sys.Clock.wall().ns / 1_000_000 }
+        let c = try { h.project.plan_files(lists, who, label_of(names, h.project.revision() == 0))? } catch { core.Refused { .. } => return }
+        let circular = use.filter { f => h.contains_itself(h.files[f.at].doc) }
+        if circular.len() > 0 {
+            h.project.abandon(c)
+            for f in circular {
+                h.files[f.at].bad = f.text.clone()
+                h.files[f.at].seen = .None
+                h.files[f.at].problems = [core.Problem { at: h.files[f.at].path.clone(), reason: "places this prefab inside itself", fix: "Take that copy out of the file" }]
+            }
+            use = use.filter { f => (circular.find_index { g => g.at == f.at }) is .None }
+            continue
+        }
+        if c.edits.len() > 0 {
+            // Not on record means not taken in: the files stay as they are and the next look tries again.
+            if (try h.commit(move c)) is .Err(_) { return }
+        }
+        break
+    }
+    // Names that differ only in case share one file on some disks, so removals go first.
+    for f in use { if f.text is .None { h.set_base(f.at, .None) } }
+    for f in use {
+        if f.text is .Some { h.set_base(f.at, f.text) }
+        h.files[f.at].seen = f.seen
+        h.files[f.at].bad = .None
+        h.files[f.at].problems = []
+        let dirty = h.differs(f.at)
+        h.mark(f.at, dirty)
+    }
+}
+
+fn label_of(names: Vec<str>, first: bool) -> str {
+    let some = names.slice(0, std.num.min(names.len(), 4))
+    let more = if names.len() > some.len() { " and ${names.len() - some.len()} more" } else { "" }
+    "${if first { "First opening" } else { "Edited files" }}: ${std.text.join(some, ", ")}${more}"
+}
+
+/// Whether following the prefabs that a prefab places leads back to it.
+fn Host.contains_itself(h: Host, d: str) -> bool {
+    if !doc.is_prefab(d) { return false }
+    let seen: Vec<str> = []
+    let next: Vec<str> = [d.clone()]
+    while next.len() > 0 {
+        let at = next.pop() ?? ""
+        for kv in h.project.tree.under("${at}#") {
+            if !std.text.ends_with(kv.0, "@prefab") { continue }
+            let to = core.unquoted(kv.1) ?? ""
+            if to == d { return true }
+            if !seen.contains(to) { seen.push(to.clone()); next.push(to) }
+        }
+    }
+    false
+}
+
+fn Host.set_base(mut h: Host, i: u64, text: Option<str>) needs { std.sys.Fs } {
+    let path = h.base_path(h.files[i].path)
+    // When this fails, the next start compares with an older text, finds nothing new and moves on.
+    match text {
+        .Some(t) => { let _ = try { make_room(path)?; put_file("${path}.tmp", t, 0)?; std.sys.Fs.rename("${path}.tmp", path)? } }
+        .None => remove_quiet(path)
+    }
+    h.files[i].base = text.clone()
+}
+
+pub fn Host.mark(mut h: Host, i: u64, dirty: bool) needs { std.sys.Clock } {
+    h.files[i].dirty = dirty
+    if dirty && h.flush_at == 0 { h.flush_at = std.sys.Clock.now() + FLUSH_AFTER }
+}
+
+/// Writes every changed document. What cannot be written now stays marked.
+pub fn Host.flush(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
+    h.flush_at = 0
+    // A project that was moved away has its journal with it, and nothing may appear in the old place.
+    if id_at(h.root) != h.root_id { h.journal.gone = true; return }
+    let any = false
+    for f in h.files { if f.dirty && f.problems.len() == 0 { any = true } }
+    if !any { return }
+    if h.written < h.project.revision() {
+        h.written = h.project.revision()
+        let _ = try { put_file("${h.root}/.engine/written.tmp", "${h.written}\n", 0)?; std.sys.Fs.rename("${h.root}/.engine/written.tmp", "${h.root}/.engine/written")? }
+    }
+    let again: u64 = 0
+    for i in 0..h.files.len() {
+        if !h.files[i].dirty || h.files[i].problems.len() > 0 { continue }
+        match try h.write(i) {
+            .Ok(done) => { h.files[i].stuck = ""; if done { h.files[i].dirty = false } else { again = FLUSH_AFTER } }
+            .Err(e) => { h.files[i].stuck = "cannot be written: ${e.kind}. The change is safe in the journal"; again = std.num.max(again, RETRY_AFTER) }
+        }
+    }
+    // Something stopped us: an edit from outside, which the next look takes in, or the disk.
+    if again > 0 { h.flush_at = std.sys.Clock.now() + again }
+    h.tell_problems()
+}
+
+/// A note is there completely or not at all: half of one would be read as something else.
+fn put_note(note: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    put_file("${note}.tmp", text, 0)?
+    std.sys.Fs.rename("${note}.tmp", note)?
+}
+
+/// The end of a write. One step, because a new base together with an old note would look like an unfinished
+/// write whose temporary file holds somebody's edit.
+fn Host.note_to_base(mut h: Host, i: u64, text: str) needs { std.sys.Fs } {
+    let path = h.files[i].path.clone()
+    let _ = try std.sys.Fs.rename(h.note_path(path), h.base_path(path))
+    h.files[i].base = .Some(text.clone())
+}
+
+/// Brings one file up to date. False when somebody else got there first.
+fn Host.write(mut h: Host, i: u64) -> bool needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let path = h.full(h.files[i].path)
+    let swap = h.swap_path(h.files[i].path)
+    let note = h.note_path(h.files[i].path)
+    let base = h.files[i].base.clone()
+    let want = h.text_of(h.files[i].doc)
+    if want == base { return true }
+    h.files[i].seen = .None
+    if h.link_on_the_way(h.files[i].path) is .Some(dir) { fail std.sys.io(.Invalid, h.full(dir)) }
+    match (read_file(path), base) {
+        (.Missing, .None) => ()
+        (.Text(t), .Some(b)) if t == b => ()
+        _ => return false
+    }
+    make_room(note)?
+    let .Some(text) = want else {
+        // Left over from a dead host it may be the same file under a second name, and then the rename would do nothing.
+        remove_quiet(swap)
+        put_note(note, DELETED)?
+        if text_at(path) != base { remove_quiet(note); return false }
+        try { std.sys.Fs.rename(path, swap)? } catch { std.sys.IoError { kind, path } => { remove_quiet(note); if kind is .NotFound { return false }; fail std.sys.IoError { kind, path } } }
+        if text_at(swap) != base {
+            if (try link(swap, path)) is .Err(_) { h.keep(i, swap) }
+            remove_quiet(note)
+            remove_quiet(swap)
+            return false
+        }
+        // In this order, so that a text in `swap` without a base never looks like somebody's edit.
+        std.sys.Fs.remove(swap)?
+        h.set_base(i, .None)
+        remove_quiet(note)
+        return true
+    }
+    make_room(path)?
+    let mode: u32 = try { std.sys.Fs.stat(path)?.mode.to_u32() & 511 } catch { std.sys.IoError { .. } => 420 }
+    remove_quiet(swap)
+    put_file(swap, text, mode)?
+    put_note(note, text)?
+    // The two writes above can take long on a busy disk. Somebody who saved meanwhile should not even for a
+    // moment find our text in the file.
+    if text_at(path) != base { remove_quiet(note); remove_quiet(swap); return false }
+    let placed = if base is .Some { try std.sys.Fs.exchange(swap, path) } else { try link(swap, path) }
+    if placed is .Err(e) {
+        remove_quiet(note)
+        remove_quiet(swap)
+        if e.kind is .NotFound | .Exists { return false }
+        fail e
+    }
+    if base is .Some && text_at(swap) != base { h.caught(i, text); return false }
+    h.note_to_base(i, text)
+    if move base is .Some(b) { h.linger(i, swap, move b) } else { remove_quiet(swap) }
+    true
+}
+
+fn Host.linger(mut h: Host, i: u64, swap: str, move text: str) needs { std.sys.Fs, std.sys.Clock } {
+    h.late_count += 1
+    let path = h.full(".engine/late/${h.late_count}")
+    let moved = try { make_room(path)?; std.sys.Fs.rename(swap, path)? }
+    if moved is .Err(_) { remove_quiet(swap); return }
+    h.late.push(Late { at: i, path, text, until: std.sys.Clock.now() + LATE })
+    let mine = h.late.filter { l => l.at == i }
+    if mine.len() > LATEST {
+        for k in 0..h.late.len() { if h.late[k].path == mine[0].path { h.late[k].until = 0 } }
+        h.look_back(false)
+    }
+}
+
+/// Looks once more at replaced files, takes in what somebody wrote there, and removes them.
+pub fn Host.look_back(mut h: Host, at_once: bool) needs { std.sys.Fs, std.sys.Clock } {
+    if h.late.len() == 0 { return }
+    let now = std.sys.Clock.now()
+    for l in move std.mem.take(mut h.late) {
+        if !at_once && now < l.until { h.late.push(move l); continue }
+        if text_at(l.path) != Option.Some(l.text.clone()) { h.take_edit(l.at, .Some(l.text.clone()), l.path) }
+        remove_quiet(l.path)
+    }
+}
+
+/// We put `ours` in place, and what came out is not what we knew: somebody saved the file in that instant.
+fn Host.caught(mut h: Host, i: u64, ours: str) needs { std.sys.Fs, std.sys.Clock } {
+    let path = h.full(h.files[i].path)
+    let swap = h.swap_path(h.files[i].path)
+    let note = h.note_path(h.files[i].path)
+    h.files[i].seen = .None
+    if text_at(path) == Option.Some(ours.clone()) && (try std.sys.Fs.exchange(swap, path)) is .Ok(_) {
+        // Their file is back and the next look reads it. Ours should be what came out now.
+        if text_at(swap) != Option.Some(ours.clone()) { h.take_edit(i, .Some(ours.clone()), swap) }
+        remove_quiet(note)
+        remove_quiet(swap)
+        return
+    }
+    // Saved twice within the instant: both edits count.
+    h.take_edit(i, h.files[i].base.clone(), swap)
+    h.note_to_base(i, ours)
+    remove_quiet(swap)
+}
+
+/// Takes in the difference between a text and the one in `from`, a file about to be removed.
+fn Host.take_edit(mut h: Host, i: u64, before: Option<str>, from: str) needs { std.sys.Fs, std.sys.Clock } {
+    let d = h.files[i].doc.clone()
+    let .Some(text) = text_at(from) else { h.keep(i, from); return }
+    let now = try { read_doc(d, text, h.project.types)? } catch { core.Refused { .. } => { h.keep(i, from); return } }
+    let who = command.Who { name: "disk", kind: "disk", at: std.sys.Clock.wall().ns / 1_000_000 }
+    let c = try { h.project.plan_files([(known(d, before), now)], who, label_of([h.files[i].path.clone()], false))? } catch { core.Refused { .. } => { h.keep(i, from); return } }
+    if h.contains_itself(d) { h.project.abandon(c); h.keep(i, from); return }
+    if c.edits.len() > 0 { if (try h.commit(move c)) is .Err(_) { h.keep(i, from) } }
+}
+
+/// Puts a text nobody can use, but somebody wrote, where it can be found.
+fn Host.keep(mut h: Host, i: u64, from: str) needs { std.sys.Fs, std.sys.Clock } {
+    let name = ".engine/kept/${std.sys.Clock.wall().ns / 1_000_000}-${split_path(h.files[i].path).1}"
+    let moved = try { make_room(h.full(name))?; std.sys.Fs.rename(from, h.full(name))? }
+    if moved is .Ok(_) { h.kept.push(core.Problem { at: h.files[i].path.clone(), reason: "was saved twice at the same moment. One version could not be used and is in ${name}" }) }
+}
+
+/// Finishes or takes back a write that a crash cut off. See the top of host.blood for why this is enough.
+fn Host.recover(mut h: Host, i: u64) needs { std.sys.Fs, std.sys.Clock } {
+    let path = h.full(h.files[i].path)
+    let swap = h.swap_path(h.files[i].path)
+    let note = h.note_path(h.files[i].path)
+    let base = h.files[i].base.clone()
+    let .Some(ours) = text_at(note) else { return }
+    if ours.len() == 0 { remove_quiet(note); return }
+    let out = text_at(swap)
+    let now = text_at(path)
+    if ours == DELETED {
+        // `swap` holds the file that was moved away. Without a base the deletion was already complete.
+        if base is .None { }
+        else if out is .Some && out != base {
+            if now != out && (try link(swap, path)) is .Err(_) { h.keep(i, swap) }
+        } else if now is .None || out is .Some { h.set_base(i, .None) }
+        remove_quiet(note)
+        remove_quiet(swap)
+        return
+    }
+    let ours_text: Option<str> = .Some(ours.clone())
+    if now != ours_text && (out is .None || out == ours_text) {
+        remove_quiet(note)
+        remove_quiet(swap)
+        return
+    }
+    if out is .Some && out != ours_text && out != base { h.caught(i, ours); return }
+    h.note_to_base(i, ours)
+    remove_quiet(swap)
+}
+
+/// Reads what the host knew about the files when it last ran, and finds out what is left to write.
+pub fn Host.load_bases(mut h: Host) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let all: Vec<str> = []
+    walk("${h.root}/.engine/base", ".", mut all)?
+    let notes: Vec<u64> = []
+    for found in all {
+        let path = found[2..found.len()].clone()
+        if std.text.ends_with(path, ".tmp") { remove_quiet(h.base_path(path)); continue }
+        if std.text.ends_with(path, ".next") { notes.push(h.file(path[0..path.len() - 5].clone())); continue }
+        if path != "project.json" && doc.doc_of(path) is .None { continue }
+        let i = h.file(path)
+        h.files[i].base = text_at(h.base_path(path))
+    }
+    for i in notes { h.recover(i) }
+    let late: Vec<str> = []
+    if (try walk("${h.root}/.engine/late", ".", mut late)) is .Ok(_) { for p in late { remove_quiet("${h.root}/.engine/late/${p}") } }
+    // Without a note a temporary file means nothing, but it would stay where Git sees it.
+    remove_quiet(h.swap_path("project.json"))
+    let left: Vec<str> = []
+    for dir in ["scenes", "prefabs"] { let _ = try walk(h.root, dir, mut left) }
+    for path in left {
+        let p = split_path(path)
+        if !std.text.starts_with(p.1, ".") || !std.text.ends_with(p.1, ".engine-tmp") { continue }
+        let of = "${p.0}/${p.1[1..p.1.len() - 11]}"
+        if doc.doc_of(of) is .Some { remove_quiet(h.swap_path(of)) }
+    }
+    for d in h.project.tree.docs_in("scenes/") { let _ = h.file(doc.file_of(d)) }
+    for d in h.project.tree.docs_in("prefabs/") { let _ = h.file(doc.file_of(d)) }
+    let written = std.num.parse_u64((text_at("${h.root}/.engine/written") ?? "0").trim()) ?? 0
+    h.written = written
+    for i in 0..h.files.len() {
+        if h.files[i].doc.len() == 0 { continue }
+        // The journal lost changes that are already in the files: then the files are right.
+        if written > h.project.revision() && h.files[i].base is .Some { h.files[i].base = h.text_of(h.files[i].doc) }
+        let dirty = h.differs(i)
+        h.mark(i, dirty)
+    }
+}
+
+/// Everything wrong with the files now.
+pub fn Host.file_problems(h: Host) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    for f in h.files {
+        for p in f.problems { out.push(p.clone()) }
+        if f.stuck.len() > 0 { out.push(core.Problem { at: f.path.clone(), reason: f.stuck.clone() }) }
+    }
+    for p in h.odd { out.push(p.clone()) }
+    for p in h.kept { out.push(p.clone()) }
+    out
+}
+
+fn Host.tell_problems(mut h: Host) {
+    let now = std.json.encode(h.file_problems())
+    if now == h.told { return }
+    h.told = now.clone()
+    h.broadcast("{\"event\":\"problem\",\"problems\":${now}}")
+}

@@ -1,0 +1,94 @@
+namespace asset
+
+/// A `.glb` with the built-in cube twice, once mirrored, once with only positions, in 16-bit whole numbers and sparse.
+priv fn sample(text: str) -> Vec<u8> {
+    let cube = shape("cube") ?? Model {}
+    let data: Vec<u8> = []
+    for x in cube.vertices { data.push_u32_le(x.to_bits()) }
+    for n in cube.indices { data.push_u16_le(n.to_u16()) }
+    // At 1224: the middle of a triangle's corners, normalised, eight bytes apart. Then a sparse place and its value.
+    for n in [0i16, 0, 0, 0, 32767, 0, 0, 0, 0, 32767, 0, 0] { data.push_u16_le(n.to_u16()) }
+    for n in [2u16, 0] { data.push_u16_le(n) }
+    for n in [0u16, 32767, 32767, 0] { data.push_u16_le(n) }
+    boxed(text, data)
+}
+
+/// A `.glb` of these two.
+fn boxed(text: str, data: Vec<u8>) -> Vec<u8> {
+    let json = std.bytes.of_str(text)
+    fill_up(mut json, ' ')
+    let out: Vec<u8> = []
+    out.push_bytes(b"glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((28 + json.len() + data.len()).to_u32())
+    out.push_u32_le(json.len().to_u32())
+    out.push_u32_le(0x4E4F534A)
+    out.push_bytes(json)
+    out.push_u32_le(data.len().to_u32())
+    out.push_u32_le(0x004E4942)
+    out.push_bytes(data)
+    out
+}
+
+const TEXT: str = r#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0,2]}],
+"nodes":[{"children":[1],"translation":[0,1,0],"mesh":0},{"scale":[-2,1,1],"translation":[3,0,0],"mesh":0},{"mesh":1}],
+"meshes":[{"primitives":[{"attributes":{"POSITION":0,"NORMAL":1,"TEXCOORD_0":2,"TANGENT":3},"indices":4,"material":0}]},{"primitives":[{"attributes":{"POSITION":5}}]}],
+"materials":[{"name":"red","pbrMetallicRoughness":{"baseColorFactor":[1,0,0,1],"metallicFactor":0.25,"roughnessFactor":0.5},"emissiveFactor":[0,1,0],"extensions":{"KHR_materials_emissive_strength":{"emissiveStrength":4}},"alphaMode":"MASK","doubleSided":true}],
+"accessors":[{"bufferView":0,"componentType":5126,"count":24,"type":"VEC3"},{"bufferView":0,"byteOffset":12,"componentType":5126,"count":24,"type":"VEC3"},{"bufferView":0,"byteOffset":24,"componentType":5126,"count":24,"type":"VEC2"},{"bufferView":0,"byteOffset":32,"componentType":5126,"count":24,"type":"VEC4"},{"bufferView":1,"componentType":5123,"count":36,"type":"SCALAR"},
+{"bufferView":2,"componentType":5122,"normalized":true,"count":3,"type":"VEC3","sparse":{"count":1,"indices":{"bufferView":3,"componentType":5123},"values":{"bufferView":3,"byteOffset":4}}}],
+"bufferViews":[{"buffer":0,"byteLength":1152,"byteStride":48},{"buffer":0,"byteOffset":1152,"byteLength":72},{"buffer":0,"byteOffset":1224,"byteLength":24,"byteStride":8},{"buffer":0,"byteOffset":1248,"byteLength":12}],
+"buffers":[{"byteLength":1260}]}"#
+
+fn try_read(bytes: Vec<u8>) -> Reading fails { core.Refused } { read(split_source(bytes.clone(), "test.glb")?)? }
+
+test "a model file is read as it was meant" {
+    let r = try_read(sample(TEXT))?
+    let m = r.model
+    assert r.warnings.len() == 0
+    assert m.parts.len() == 2 && m.parts[0].count == 72 && m.parts[1].count == 3
+    let k = m.materials[0]
+    assert k.name == "red" && k.color == [1.0, 0.0, 0.0, 1.0] && k.metallic == 0.25 && k.roughness == 0.5 && k.glow == [0.0, 4.0, 0.0] && k.cutoff == 0.5 && k.two_sided
+    // The second cube hangs on the first, is twice as wide and mirrored. Both still face outward.
+    assert m.high == math.Vec3.new(4.0, 1.5, 1.0) && m.low == math.Vec3.new(-0.5, 0.0, -0.5)
+    let two = Model { vertices: m.vertices.slice(0, 48 * STRIDE), indices: m.indices.slice(0, 72) }
+    check_faces(two, 3.0)
+    // The sparse change moved the last corner away, and the flat triangle got a normal.
+    let last = m.indices[74]
+    assert point(m, last, 0) == math.Vec3.new(0.0, 1.0, 1.0)
+    assert (point(m, last, 3).length() - 1.0).abs() < 0.0001
+}
+
+test "a model comes back from the cache as it went in, and a damaged cache file is not used" {
+    let m = try_read(sample(TEXT))?.model
+    m.pictures.push(Picture { w: 2, h: 1, rgba: [1, 2, 3, 4, 5, 6, 7, 8] })
+    m.materials[0].color_map = .Some(0)
+    let bytes = pack(m)
+    let .Some(again) = unpack(bytes) else { assert false; return }
+    assert pack(again) == bytes
+    for i in 0..bytes.len() {
+        let hurt = bytes.clone()
+        hurt[i] = hurt[i] ^ 1
+        assert unpack(hurt) is .None
+    }
+    for n in 0..bytes.len() { assert unpack(bytes.slice(0, n)) is .None }
+}
+
+test "damaged files are refused and never crash the reader" {
+    let good = sample(TEXT)
+    for n in 0..good.len() { assert (try try_read(good.slice(0, n))).is_err() }
+    // Every number in the description becomes something else, one after the other.
+    let tried: u64 = 0
+    let refused: u64 = 0
+    let i: u64 = 0
+    while i < TEXT.len() {
+        let end = i
+        while end < TEXT.len() && ((TEXT.byte(end) >= '0' && TEXT.byte(end) <= '9') || TEXT.byte(end) == '.' || TEXT.byte(end) == '-') { end += 1 }
+        if end == i { i += 1; continue }
+        for wild in ["0", "1", "7", "-1", "2.5", "255", "65536", "4294967295", "1099511627776", "18446744073709551615", "1e308", "null", "[]", "{}", "\"x\""] {
+            tried += 1
+            if (try try_read(sample("${TEXT[0..i]}${wild}${TEXT[end..TEXT.len()]}"))).is_err() { refused += 1 }
+        }
+        i = end
+    }
+    assert tried > 1000 && refused > tried / 3
+}

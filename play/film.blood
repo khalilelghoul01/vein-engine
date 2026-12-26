@@ -1,0 +1,235 @@
+/// Cut scenes: cameras, words, sounds and signals, one after the other, while the player stands still and nothing can harm it.
+///
+/// One runs at a time. Its names are looked for when it begins: first under the thing that has the Cutscene, so that a prefab can bring its own
+/// cameras, and then in the whole scene.
+namespace play
+
+/// Every Cutscene, and whether it has begun already.
+@derive(Copy)
+struct Plot { of: u64, begun: bool = false }
+
+/// One Shot, with its names found.
+@derive(Copy)
+struct Frame {
+    /// Its place in `Cutscene.shots`, and its beginning in seconds.
+    n: u64
+    at: f32
+    camera: Option<u64> = .None
+    looks: Option<u64> = .None
+    glide: f32 = 0.0
+    shakes: f32 = 0.0
+}
+
+/// The cut scene that is running.
+struct Film {
+    of: u64
+    /// Steps since its first one.
+    age: u64 = 0
+    /// How many of its shots have begun, the earliest first.
+    shown: u64 = 0
+    frames: Vec<Frame> = []
+    ends: f32 = 0.0
+    /// The words on the screen are its own.
+    spoke: bool = false
+}
+
+/// The last shot is seen for so many seconds when nothing else is said.
+const LAST_SHOT: f32 = 3.0
+
+/// How far the film is, for a picture between two steps.
+fn Film.time(f: Film, between: f32) -> f32 { std.num.max((f.age.to_f32() - 1.0 + between) / RATE.to_f32(), 0.0) }
+
+priv fn named_in(s: stage.Scene, of: u64, name: str, camera: bool) -> Option<u64> {
+    if name.len() == 0 { return .None }
+    for i in of..s.end(of) { if s.things[i].name == name && (!camera || s.things[i].parts.camera is .Some) { return .Some(i) } }
+    s.things.find_index { t => t.name == name && (!camera || t.parts.camera is .Some) }
+}
+
+/// Whether a cut scene runs now. The person only watches.
+pub fn Game.films(g: Game) -> bool { g.film is .Some }
+
+/// How often the picture has jumped to another camera so far. Whoever draws compares it with the picture before.
+pub fn Game.cuts(g: Game) -> u64 { g.jumps }
+
+/// The person does not want to see the rest.
+pub fn Game.skip(mut g: Game) { g.skips = true }
+
+fn Game.add_plot(mut g: Game, i: u64) { if !g.plots.any({ p => p.of == i }) { g.plots.push(Plot { of: i }) } }
+
+/// The shots of a Cutscene in their order, when it ends, and what is missing, for a person.
+fn read_shots(s: stage.Scene, of: u64, c: core.Cutscene, player: Option<u64>) -> (Vec<Frame>, f32, Vec<str>) {
+    let all: Vec<Frame> = []
+    let wrong: Vec<str> = []
+    for n in 0..c.shots.len() {
+        let x: view core.Shot = c.shots[n]
+        let one = Frame { n, at: std.num.clamp(sound_number(x.at), 0.0, 36000.0), glide: std.num.clamp(sound_number(x.glide), 0.0, 3600.0), shakes: std.num.clamp(sound_number(x.shakes), 0.0, 1.0) }
+        one.camera = named_in(s, of, x.camera, true)
+        one.looks = if x.looks == "player" && player is .Some { player } else { named_in(s, of, x.looks, false) }
+        if x.camera.len() > 0 && one.camera is .None { wrong.push("finds no camera called ${x.camera}") }
+        if x.looks.len() > 0 && one.looks is .None { wrong.push("finds nothing called ${x.looks}") }
+        all.push(one)
+    }
+    all.sort_by { (a: Frame, b: Frame) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { a.n.cmp(b.n) } }
+    let whole = std.num.clamp(sound_number(c.seconds), 0.0, 36000.0)
+    let ends = if whole > 0.0 { whole } else if all.len() > 0 { all[all.len() - 1].at + LAST_SHOT } else { 0.0 }
+    (move all, ends, move wrong)
+}
+
+/// The film of the thing `of`, from its beginning, with everything that is missing named.
+fn Game.film_of(mut g: Game, s: stage.Scene, of: u64, tells: bool) -> Film {
+    let f = Film { of }
+    let .Some(c) = s.things[of].parts.cutscene else { return move f }
+    let (all, ends, wrong) = read_shots(s, of, c, g.played)
+    if tells { for w in wrong { g.tell(s, .Some(of), News { what: "said", level: .Warning, text: "The cut scene ${s.things[of].name} ${w}" }) } }
+    f.frames = move all
+    f.ends = ends
+    move f
+}
+
+/// One step of what runs, and the beginning of what was called.
+fn Game.roll(mut g: Game, s: stage.Scene) {
+    let skips = g.skips
+    g.skips = false
+    for n in 0..g.plots.len() {
+        let p = g.plots[n]
+        if g.gone[p.of] || g.state != .Playing { continue }
+        let begins = if s.things[p.of].parts.cutscene is .Some(c) { if c.signal.len() == 0 { !p.begun } else { g.hears(c.signal) } } else { false }
+        if !begins { continue }
+        g.plots[n].begun = true
+        if g.film is .Some { g.end_film(s, true) }
+        let f = g.film_of(s, p.of, true)
+        g.tell(s, .Some(p.of), News { what: "film", text: "begins" })
+        // Without a glide the first picture is another one at once.
+        g.film = .Some(move f)
+    }
+    let .Some(f) = g.film.take() else { return }
+    let .Some(c) = s.things[f.of].parts.cutscene.clone() else { g.film = .Some(move f); g.end_film(s, false); return }
+    if g.gone[f.of] || (skips && c.skip) { g.film = .Some(move f); g.end_film(s, true); return }
+    let t = f.age.to_f32() / RATE.to_f32()
+    f.age += 1
+    while f.shown < f.frames.len() && f.frames[f.shown].at <= t + 0.0001 {
+        let x: view core.Shot = c.shots[f.frames[f.shown].n]
+        let until = if f.shown + 1 < f.frames.len() { f.frames[f.shown + 1].at } else { f.ends }
+        if x.says.len() > 0 {
+            g.tell(s, .None, News { what: "said", word: x.who.clone(), text: x.says.clone() })
+            g.says = .Some(Words { text: x.says.clone(), who: x.who.clone(), until: g.steps + steps_of(std.num.max(until - t, 0.0)) })
+            f.spoke = true
+        } else if f.spoke { g.says = .None; f.spoke = false }
+        if x.sound.len() > 0 { g.tell(s, .None, News { what: "sound", word: x.sound.clone() }) }
+        g.call(s, x.sends, .Some(f.of))
+        if f.frames[f.shown].glide <= 0.0 && f.frames[f.shown].camera is .Some { g.jumps += 1 }
+        f.shown += 1
+    }
+    let over = t >= f.ends
+    g.film = .Some(move f)
+    if over { g.end_film(s, false) }
+}
+
+/// The player goes on. After a skipped one everything is as if it had been seen: what it would still have sent is sent now.
+fn Game.end_film(mut g: Game, s: stage.Scene, skipped: bool) {
+    let .Some(f) = g.film.take() else { return }
+    if s.things[f.of].parts.cutscene.clone() is .Some(c) {
+        if skipped { for k in f.shown..f.frames.len() { if f.frames[k].n < c.shots.len() { g.call(s, c.shots[f.frames[k].n].sends, .Some(f.of)) } } }
+        g.call(s, c.sends, .Some(f.of))
+    }
+    if f.spoke { g.says = .None }
+    g.jumps += 1
+    g.tell(s, .Some(f.of), News { what: "film", text: if skipped { "was skipped" } else { "ends" } })
+}
+
+/// Where a camera stands, which way it is turned, and what it is like.
+struct Lens { place: math.Vec3, turn: math.Quat, kind: core.Camera }
+
+priv fn Game.pose_between(g: Game, i: u64, between: f32) -> Pose {
+    let b = pose_of(g.now[i])
+    if between >= 1.0 || !g.stirred[i] { return b }
+    let a = pose_of(g.before[i])
+    Pose { place: a.place.lerp(b.place, between), turn: a.turn.slerp(b.turn, between).normalize_or_identity() }
+}
+
+/// The middle of what is kept in the picture. Of the player that is its chest.
+priv fn Game.middle_of(g: Game, i: u64, between: f32) -> math.Vec3 {
+    if g.played == Option.Some(i) { return g.earlier.feet.lerp(g.look.feet, between).add(math.Vec3.Y.scale(g.walker.height * 0.7)) }
+    let box = g.box_seen(g.copy, i)
+    let p = g.pose_between(i, between)
+    p.place.add(p.turn.mul_vec3(box.min.add(box.max).scale(0.5)))
+}
+
+/// Slow waves of different length that never fall together, from about -1 to 1: a hand that tries to be still.
+priv fn unrest(t: f32, k: f32) -> f32 { std.f32.sin(t * 1.3 + k) * 0.55 + std.f32.sin(t * 2.9 + k * 2.3) * 0.3 + std.f32.sin(t * 6.7 + k * 4.1) * 0.15 }
+
+/// What is needed of one shot to draw it: where its camera is now, and the middle of what it keeps in the picture.
+struct Set { pose: Option<Pose> = .None, kind: core.Camera = core.Camera {}, middle: Option<math.Vec3> = .None }
+
+/// The first shot that still has a part in the picture of this one: a glide begins where the shots before it ended.
+fn first_of(all: Vec<Frame>, k: u64, t: f32) -> u64 {
+    let n = k
+    while n > 0 && (all[n].camera is .None || (all[n].glide > 0.0 && t < all[n].at + all[n].glide)) { n -= 1 }
+    n
+}
+
+/// What the shot with this number shows at a time. `sets` begins with the shot `from`. `own` is the view from which the first one may glide.
+fn shot_at(all: Vec<Frame>, sets: Vec<Set>, from: u64, k: u64, t: f32, own: Lens) -> Lens {
+    let x = all[k]
+    let set: view Set = sets[k - from]
+    let glides = x.glide > 0.0 && t < x.at + x.glide
+    let old = if k > from && (x.camera is .None || glides) { shot_at(all, sets, from, k - 1, t, own) } else { own.clone() }
+    let .Some(p) = set.pose else { return move old }
+    let new = Lens { place: p.place, turn: p.turn, kind: set.kind.clone() }
+    if set.middle is .Some(m) {
+        let d = m.sub(new.place)
+        let level = std.f32.sqrt(d.x * d.x + d.z * d.z)
+        if level > 0.0001 { new.turn = stage.spin(core.Vec3 { x: std.f32.atan2(d.y, level) / TURN, y: std.f32.atan2(-d.x, -d.z) / TURN }) }
+    }
+    if x.shakes > 0.0 {
+        let much = x.shakes * 1.4
+        new.turn = new.turn.mul(stage.spin(core.Vec3 { x: unrest(t, 1.0) * much, y: unrest(t, 5.0) * much, z: unrest(t, 9.0) * much * 0.5 }))
+        new.place = new.place.add(new.turn.mul_vec3(math.Vec3.new(unrest(t, 13.0), unrest(t, 17.0), 0.0).scale(x.shakes * 0.03)))
+    }
+    if glides {
+        let a = std.num.clamp((t - x.at) / x.glide, 0.0, 1.0)
+        let part = a * a * (3.0 - 2.0 * a)
+        new.place = old.place.lerp(new.place, part)
+        new.turn = old.turn.slerp(new.turn, part).normalize_or_identity()
+        new.kind.fov = old.kind.fov + (new.kind.fov - old.kind.fov) * part
+    }
+    move new
+}
+
+/// The camera of the film, or `own` while none of its shots has begun.
+fn Game.film_lens(g: Game, between: f32, move own: Lens) -> Lens {
+    let .Some(f) = g.film else { return move own }
+    if f.shown == 0 { return move own }
+    let (k, t) = (f.shown - 1, f.time(between))
+    let from = first_of(f.frames, k, t)
+    let sets: Vec<Set> = []
+    for n in from..k + 1 {
+        let x = f.frames[n]
+        let set = Set {}
+        if x.camera is .Some(of) { set.pose = .Some(g.pose_between(of, between)); set.kind = g.copy.things[of].parts.camera.clone() ?? core.Camera {} }
+        if x.looks is .Some(at) { set.middle = .Some(g.middle_of(at, between)) }
+        sets.push(move set)
+    }
+    shot_at(f.frames, sets, from, k, t, own)
+}
+
+/// The film of `of` where it was after `age` steps, without anything that it has done already.
+fn Game.film_again(mut g: Game, s: stage.Scene, of: u64, age: u64, spoke: bool) {
+    let f = g.film_of(s, of, false)
+    f.age = age
+    f.spoke = spoke
+    if age > 0 { let t = (age - 1).to_f32() / RATE.to_f32(); while f.shown < f.frames.len() && f.frames[f.shown].at <= t + 0.0001 { f.shown += 1 } }
+    g.film = .Some(move f)
+}
+
+/// After the scene was built again.
+fn Game.film_goes_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    n.jumps = g.jumps
+    n.skips = g.skips
+    for p in g.plots { if p.begun { if now_at[p.of] is .Some(i) { for k in 0..n.plots.len() { if n.plots[k].of == i { n.plots[k].begun = true } } } } }
+    let .Some(f) = g.film else { return }
+    let .Some(of) = now_at[f.of] else { return }
+    let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
+    if s.things[of].parts.cutscene is .Some { n.film_again(s, of, f.age, f.spoke) }
+    n.copy = move s
+}

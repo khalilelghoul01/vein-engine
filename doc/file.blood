@@ -1,0 +1,172 @@
+/// Files to keys and back. See docs/M1-SPEC.md, section 2.
+namespace doc
+
+pub const FORMAT: u64 = 1
+
+/// Every key and value a scene or prefab file holds, the document's own key included.
+pub fn read(doc: str, text: str, types: core.Types) -> Vec<(str, str)> fails { core.Refused } {
+    let file = file_of(doc)
+    let root = core.parse(text, file)?
+    let problems: Vec<core.Problem> = []
+    let out: Vec<(str, str)> = [(doc.clone(), "true")]
+    check_format(root, file)?
+    for (name, _v) in core.members(root) ?? [] {
+        if name != "format" && name != "entities" { problems.push(core.Problem { at: "${file}: ${name}", reason: "not something a scene file holds", fix: "Only `format` and `entities` belong here" }) }
+    }
+    let entities: Option<Vec<(str, std.json.Value)>> = if root.get_view("entities") is .Some(e) { core.members(e) } else { .None }
+    let .Some(entities) = move entities else { fail core.Refused.one(file, "has no `entities` object", "") }
+    for (id, e) in entities { read_entity(doc, id, e, types, mut out, mut problems) }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    out
+}
+
+fn check_format(root: std.json.Value, file: str) fails { core.Refused } {
+    let format: Option<u64> = if root.get_view("format") is .Some(f) { f.as_u64() } else { .None }
+    if format != Option.Some(FORMAT) { fail core.Refused.one(file, "`format` should be ${FORMAT}", "This file is from another version of the engine, or not one of its files") }
+}
+
+fn read_entity(doc: str, id: str, e: std.json.Value, types: core.Types, mut out: Vec<(str, str)>, mut problems: Vec<core.Problem>) {
+    let at = "${file_of(doc)}: ${id}"
+    let inside = split_id(id) is .Some
+    for part in std.text.split(id, ".") {
+        if !is_name(part) { problems.push(core.Problem { at, reason: "not a usable id", fix: "Use letters, digits, `_` and `-`" }); return }
+    }
+    if e.is_null() {
+        if !inside { problems.push(core.Problem { at, reason: "`null` only makes sense inside a prefab copy", fix: "Delete the entry instead" }); return }
+        out.push((entity_key(doc, id), "false"))
+        return
+    }
+    let .Some(parts) = core.members(e) else { problems.push(core.Problem { at, reason: "should be an object" }); return }
+    out.push((entity_key(doc, id), "true"))
+    for (name, v) in parts {
+        match name {
+            "name" | "parent" | "prefab" => {
+                let ok = if v.as_str() is .Some(s) { s.len() > 0 } else { false }
+                if ok { out.push((attr_key(doc, id, name), std.json.Value.encode(v))) }
+                else { problems.push(core.Problem { at: "${at}.${name}", reason: "should be text" }) }
+            }
+            "components" => {
+                let .Some(list) = core.members(v) else { problems.push(core.Problem { at: "${at}.components", reason: "should be an object" }); continue }
+                for (component, fields) in list { read_component(doc, id, component, fields, types, mut out, mut problems) }
+            }
+            _ => problems.push(core.Problem { at: "${at}.${name}", reason: "not something an entity holds", fix: core.suggest(name, ["name", "parent", "prefab", "components"]) })
+        }
+    }
+}
+
+fn read_component(doc: str, id: str, component: str, v: std.json.Value, types: core.Types, mut out: Vec<(str, str)>, mut problems: Vec<core.Problem>) {
+    let at = "${file_of(doc)}: ${id}.${component}"
+    if !is_name(component) { problems.push(core.Problem { at, reason: "not a usable component name" }); return }
+    if v.is_null() { out.push((component_key(doc, id, component), "false")); return }
+    let .Some(fields) = core.members(v) else { problems.push(core.Problem { at, reason: "should be an object" }); return }
+    out.push((component_key(doc, id, component), "true"))
+    if types.find(component) is .Some(_) {
+        let wrong: Vec<core.Problem> = []
+        types.check_fields(component, fields, mut wrong)
+        for w in wrong { problems.push(core.Problem { at: "${file_of(doc)}: ${id}.${w.at}", reason: w.reason.clone(), fix: w.fix.clone() }) }
+    }
+    for (field, value) in fields {
+        if !is_name(field) { problems.push(core.Problem { at: "${at}.${field}", reason: "not a usable field name" }); continue }
+        out.push((field_key(doc, id, component, field), std.json.Value.encode(value)))
+    }
+}
+
+/// The settings in `project.json`.
+pub fn read_project(text: str) -> Vec<(str, str)> fails { core.Refused } {
+    let root = core.parse(text, "project.json")?
+    check_format(root, "project.json")?
+    let out: Vec<(str, str)> = []
+    for (name, v) in core.members(root) ?? [] {
+        if name == "format" { continue }
+        if !is_name(name) { fail core.Refused.one("project.json: ${name}", "not a usable setting name", "") }
+        out.push((setting_key(name), std.json.Value.encode(v)))
+    }
+    if out.find_index({ s => s.0 == "project@name" }) is .None { fail core.Refused.one("project.json", "`name` is missing", "") }
+    out
+}
+
+pub fn Tree.write_project(t: Tree) -> str {
+    let s = "{\n  \"format\": ${FORMAT}"
+    for kv in t.under("project@") { s.push(",\n  ${core.quoted(kv.0["project@".len()..kv.0.len()].clone())}: ${spaced(kv.1)}") }
+    s.push("\n}\n")
+    s
+}
+
+struct Block { id: str, removed: bool = false, attrs: Vec<(str, str)> = [], components: Vec<Part> = [] }
+struct Part { name: str, removed: bool, fields: Vec<(str, str)> = [] }
+
+/// The text of a scene or prefab file. The same content always gives the same text.
+pub fn Tree.write_doc(t: Tree, doc: str) -> str {
+    // Keys of one entity are not always next to each other, so they are gathered first.
+    let blocks: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let list: Vec<Block> = []
+    for (text, value) in t.under("${doc}#") {
+        let k = Key.parse(text)
+        if !blocks.contains(k.id) { blocks.insert(k.id.clone(), list.len()); list.push(Block { id: k.id.clone() }) }
+        let at = blocks.get_cloned(k.id) ?? 0
+        if k.attr.len() > 0 { list[at].attrs.push((k.attr.clone(), value.clone())) }
+        else if k.field.len() > 0 {
+            let .Some(p) = list[at].components.find_index { p => p.name == k.component } else { continue }
+            list[at].components[p].fields.push((k.field.clone(), value.clone()))
+        }
+        else if k.component.len() > 0 { list[at].components.push(Part { name: k.component.clone(), removed: value == "false" }) }
+        else { list[at].removed = value == "false" }
+    }
+    let s = "{\n  \"format\": ${FORMAT},\n  \"entities\": {"
+    let first = true
+    blocks.for_each { id, at =>
+        if !first { s.push(",") }
+        first = false
+        s.push("\n    ${core.quoted(id)}: ")
+        write_block(mut s, list[at])
+    }
+    s.push(if first { "}\n}\n" } else { "\n  }\n}\n" })
+    s
+}
+
+fn write_block(mut s: str, b: Block) {
+    if b.removed { s.push("null"); return }
+    s.push("{")
+    let first = true
+    for name in ["name", "parent", "prefab"] {
+        let .Some(i) = b.attrs.find_index { a => a.0 == name } else { continue }
+        s.push(if first { "\n" } else { ",\n" })
+        first = false
+        s.push("      \"${name}\": ${b.attrs[i].1}")
+    }
+    if b.components.len() > 0 {
+        s.push(if first { "\n" } else { ",\n" })
+        first = false
+        s.push("      \"components\": {")
+        for i in 0..b.components.len() {
+            let c = b.components[i]
+            s.push(if i == 0 { "\n" } else { ",\n" })
+            s.push("        \"${c.name}\": ")
+            if c.removed { s.push("null"); continue }
+            s.push("{")
+            for j in 0..c.fields.len() {
+                s.push(if j == 0 { "\n" } else { ",\n" })
+                s.push("          \"${c.fields[j].0}\": ${spaced(c.fields[j].1)}")
+            }
+            s.push(if c.fields.len() == 0 { "}" } else { "\n        }" })
+        }
+        s.push("\n      }")
+    }
+    s.push(if first { "}" } else { "\n    }" })
+}
+
+/// Compact JSON with a space after commas and colons.
+fn spaced(json: str) -> str {
+    let out: Vec<u8> = []
+    let inside = false
+    let skip = false
+    for i in 0..json.len() {
+        let b = json.byte(i)
+        out.push(b)
+        if skip { skip = false; continue }
+        if inside && b == '\\' { skip = true }
+        else if b == '"' { inside = !inside }
+        else if !inside && (b == ',' || b == ':') { out.push(' ') }
+    }
+    std.text.from_utf8(out) ?? json.clone()
+}

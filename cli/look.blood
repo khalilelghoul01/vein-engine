@@ -1,0 +1,93 @@
+/// `engine look`: a picture of a scene, and what is on it.
+namespace terminal
+
+const HELP_LOOK: str = """
+    engine look [scene=NAME] [view=WHAT | camera=WORD | from=X,Y,Z] [at=X,Y,Z] [size=1280x720] [limit=30] [out=FILE.png]
+
+    Takes a picture of a scene without opening a window, writes it to FILE.png (look.png if left out), and lists what is on it:
+    the rectangle in pixels, how much of it can be seen, and what hides the rest.
+
+      engine look                            through the scene's camera
+      engine look view=all                   everything. Also: camera, top, front, side
+      engine look view=Lamp out=lamp.png     one entity up close, or through it if it is a camera
+      engine look camera=map                 what a camera draws for a map or a screen: its `onto`, or its name
+      engine look from=8,5,10 at=0,1,0       from one point to another
+      engine look second=3.5                 the cut scene after 3.5 seconds, or things that move by themselves
+      engine look picture=false              only the list
+    """
+
+const LOOK_OPTIONS: [str; 10] = ["scene", "view", "camera", "second", "from", "at", "size", "limit", "out", "picture"]
+
+fn look(line: Line, rest: Vec<str>) -> u8 needs { std.sys.Host, render.Native, face.Native } fails { words.Misuse, Quiet } {
+    let args = stage.ObserveArgs {}
+    let file = "look.png"
+    for (key, value) in words.pairs(rest.view_of(), "engine look view=all out=scene.png")? {
+        match key {
+            "scene" => { args.scene = value.clone() }
+            "view" => { args.view = value.clone() }
+            "camera" => { args.camera = value.clone() }
+            "from" => { args.from = .Some(point(value, "from")?) }
+            "at" => { args.at = .Some(point(value, "at")?) }
+            "second" => { args.second = .Some(std.num.parse_f32(value) catch { _ => fail words.Misuse { text: "`second` is a number such as 3.5, not `${value}`." } }) }
+            "size" => { args.size = value.clone() }
+            "limit" => { args.limit = std.num.parse_u32(value) catch { _ => fail words.Misuse { text: "`limit` is a whole number, not `${value}`." } } }
+            "out" => { file = value.clone() }
+            "picture" => {
+                if value != "true" && value != "false" { fail words.Misuse { text: "`picture` is true or false, not `${value}`." } }
+                args.picture = value == "true"
+            }
+            _ => fail words.Misuse { text: "`look` has no option called `${key}`. ${core.suggest(key, LOOK_OPTIONS.to_vec())}" }
+        }
+    }
+    if !file.ends_with(".png") { fail words.Misuse { text: "`out` should end in .png, as in out=scene.png." } }
+    let root = find(line)?
+    try {
+        let c = client.Connection.new(root, author(line), "human")
+        defer c.close()
+        let m = mirror.Mirror.new()
+        m.refresh(mut c)?
+        let (seen, png) = face.observe(m, root, args, |mut s, models, w, h| play.still(mut s, models, args.view, args.second ?? -1.0, w, h))?
+        if png.len() > 0 {
+            std.sys.Fs.write(file, png) catch { std.sys.IoError { kind, .. } => fail core.Refused.one(file, "cannot be written: ${kind.message()}", "Choose another file with out=FILE.png") }
+        }
+        if line.json { print("${std.json.encode(seen)}\n")?; return 0 }
+        let page = words.Page { color: wants_color(1) }
+        say_seen(mut page, seen, if png.len() > 0 { file } else { "" })
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}
+
+fn point(text: str, name: str) -> core.Vec3 fails { words.Misuse } {
+    let n: Vec<f32> = []
+    for p in std.text.split(text, ",") { n.push(std.num.parse_f32(std.text.trim(p)) catch { _ => fail words.Misuse { text: "`${name}` is a point such as 8,5,10, not `${text}`." } }) }
+    if n.len() != 3 { fail words.Misuse { text: "`${name}` needs three numbers with commas between them, such as 8,5,10." } }
+    core.Vec3 { x: n[0], y: n[1], z: n[2] }
+}
+
+fn comma(v: Vec<f32>) -> str { "${v[0]}, ${v[1]}, ${v[2]}" }
+
+fn say_seen(mut p: words.Page, o: stage.Observed, file: str) {
+    p.line("${p.bold(o.scene)}${if o.view.len() > 0 { ", ${o.view}" } else { "" }}, from ${comma(o.from)} to ${comma(o.at)}")
+    if file.len() > 0 { p.line("The picture is in ${p.bold(file)}, ${o.width} x ${o.height}") }
+    if o.says.len() > 0 { p.line("Said then: ${o.says}") }
+    if o.no_picture.len() > 0 { p.line(p.paint("33", o.no_picture)) }
+    p.gap()
+    if o.objects.len() == 0 { p.line("Nothing is on the picture.") }
+    let rows: Vec<Vec<str>> = []
+    for s in o.objects {
+        let far = if s.distance is .Some(d) { "${d} m away" } else { "" }
+        let how = if s.visible is .Some(n) { if n == 100 { "" } else if s.hidden_by is .Some(by) { "${n} % visible, behind ${by.name}" } else { "${n} % visible" } } else { "" }
+        rows.push([s.name.clone(), s.id.clone(), "at ${s.x},${s.y}", "${s.w} x ${s.h}", far, how])
+    }
+    for s in o.without_shape { rows.push([s.name.clone(), s.id.clone(), "at ${s.x},${s.y}", s.what.clone()]) }
+    p.table(rows, [1])
+    let rest: Vec<str> = []
+    if o.more is .Some(n) { rest.push("${n} smaller") }
+    if o.outside is .Some(n) { rest.push("${n} outside the picture") }
+    if rest.len() > 0 { p.line(p.dim("  and ${std.text.join(rest, ", ")}")) }
+    if o.problems.len() > 0 { p.gap(); p.line("Not everything can be shown. A pink cube stands in for a model, the usual surface for a shader or a material:"); p.problems(o.problems, []) }
+}

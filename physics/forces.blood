@@ -1,0 +1,145 @@
+/// What pushes from afar, fields and blasts, and what goes through what.
+namespace physics
+
+/// How much of its speed is lost in a second, for a drag from 0 to 1. The usual 0.02 is that much, and towards 1 it soon gets very thick.
+priv fn thick(drag: f32) -> f32 {
+    if !std.f32.is_finite(drag) { return 0.02 }
+    let d = within(drag, 0.0, 1.0)
+    d / (1.02 - d)
+}
+
+/// Whether two things take no notice of each other.
+@inline(always)
+priv fn through(a: Thing, b: Thing) -> bool { ((a.skips & bit_of(b.clan)) | (b.skips & bit_of(a.clan))) != 0 }
+
+/// Whether they are pieces of something that has just burst.
+@inline(always)
+priv fn burst_from(a: Thing, b: Thing, now: u32) -> bool { a.loose >= now && b.loose >= now && a.tag == b.tag && a.loose != 0 }
+
+/// Changes what a body belongs to and goes through, as in `Body`. Something the player carries ignores them for that long.
+pub fn World.set_group(mut w: World, id: BodyId, group: u32, ignores: u64) {
+    if find(w, id) is .Some(i) {
+        if w.all[i].clan == group && w.all[i].skips == ignores { return }
+        w.all[i].clan = group
+        w.all[i].skips = ignores
+        wake_around(mut w, w.all[i].span)
+    }
+}
+
+/// Makes the inside of a ghost different: everything in it is pushed, falls less or is slowed down, the more of it is in there. It goes
+/// along when the ghost is carried. As usual again with `Field {}`.
+pub fn World.set_field(mut w: World, id: BodyId, f: Field) {
+    let .Some(i) = find(w, id) else { return }
+    if !w.all[i].ghost || !f.push.is_finite() || !std.f32.is_finite(f.gravity) { return }
+    w.fields.retain { z => z.body != i }
+    if f.push != math.Vec3.ZERO || f.gravity != 1.0 || f.slows > 0.0 { w.fields.push(Zone { body: i.to_u32(), f }) }
+    wake_around(mut w, w.all[i].span)
+}
+
+priv fn blows(w: World, i: u64) -> bool {
+    for z in w.fields { if z.body == i { return true } }
+    false
+}
+
+/// All fields at one place together, for walkers: the caller changes their speed as it likes.
+pub fn World.field_at(w: World, place: math.Vec3) -> Field {
+    let all = Field {}
+    let clear: f32 = 1.0
+    let dot = Thing { form: .Ball, round: 0.001, place, span: wider(Span { lo: place, hi: place }, 0.001) }
+    for z in w.fields {
+        let t = w.all[z.body.to_u64()]
+        if !meets(t.span, dot.span) || !overlap(w, dot, t) { continue }
+        all.push = plus(all.push, z.f.push)
+        all.gravity *= z.f.gravity
+        clear *= 1.0 - within(z.f.slows, 0.0, 1.0)
+    }
+    all.slows = 1.0 - clear
+    all
+}
+
+/// The box around a thing, seen from itself.
+priv fn own_span(w: World, t: Thing) -> Span {
+    let h = match t.form {
+        .Surface => { if w.nets[t.net.to_u64()].tree.nodes.len() > 0 { return w.nets[t.net.to_u64()].tree.nodes[0].span }; math.Vec3.ZERO }
+        .Ball => math.Vec3.splat(t.round)
+        .Capsule => math.Vec3 { x: t.round, y: t.round + t.half.y, z: t.round }
+        .Cylinder => math.Vec3 { x: t.half.x, y: t.half.y, z: t.half.x }
+        _ => t.half
+    }
+    Span { lo: h.neg(), hi: h }
+}
+
+/// How much of `t` is in the box around the ghost `g`, from 0 to 1. Something that is pushed up in there finds its place at the edge
+/// instead of hopping in and out.
+priv fn part_in(w: World, t: Thing, g: Thing, box: Span) -> f32 {
+    let ax = Axes { x: into(g.ax, t.ax.x), y: into(g.ax, t.ax.y), z: into(g.ax, t.ax.z) }
+    let at = into(g.ax, minus(t.place, g.place))
+    let s = if t.hull != 0 { net_span(w, t, at, ax) } else { span_of(solid_at(t, at, ax)) }
+    let all = minus(s.hi, s.lo)
+    let both = minus(lows(s.hi, box.hi), highs(s.lo, box.lo))
+    within(both.x / all.x, 0.0, 1.0) * within(both.y / all.y, 0.0, 1.0) * within(both.z / all.z, 0.0, 1.0)
+}
+
+/// Adds the fields to what pulls each mover, and works out what that is for one cut of `h` seconds.
+priv fn airs_of(mut w: World, h: f32) {
+    let ids: Vec<u32> = []
+    for z in w.fields.clone() {
+        let g = w.all[z.body.to_u64()]
+        let box = own_span(w, g)
+        ids.clear()
+        around(w, g.span, mut ids)
+        for i in ids {
+            let t = w.all[i.to_u64()]
+            if t.mover == 0 || t.kind != .Falling || through(t, g) || !overlap(w, t, g) { continue }
+            let part = part_in(w, t, g, box)
+            let m = t.mover.to_u64()
+            w.airs[m].pull = plus(w.airs[m].pull.scale(1.0 + part * (z.f.gravity - 1.0)), z.f.push.scale(part))
+            let slow = thick(z.f.slows) * part
+            w.airs[m].slow += slow
+            w.airs[m].slow_turn += slow
+        }
+    }
+    for c in w.contacts { w.airs[c.ma.to_u64()].held = true; w.airs[c.mb.to_u64()].held = true }
+    for a in mut w.airs {
+        a.pull = a.pull.scale(h)
+        a.slow = 1.0 / (1.0 + h * a.slow)
+        a.slow_turn = 1.0 / (1.0 + h * a.slow_turn)
+    }
+}
+
+/// Pushes everything within `radius` metres of a place away from it, less far away, walls or not. `speed` is what a crate of one cubic metre
+/// gets in the middle, in metres per second: lighter things fly faster, up to three times, heavy ones slower. Answers what was reached, also
+/// what does not move, in order of their tags.
+pub fn World.blast(mut w: World, at: math.Vec3, radius: f32, speed: f32) -> Vec<Blown> {
+    let out: Vec<Blown> = []
+    if !at.is_finite() || !(radius > 0.0) || !std.f32.is_finite(radius) || !std.f32.is_finite(speed) { return out }
+    for l in mut w.limps { blast_limp(mut l, at, radius, speed) }
+    let ids: Vec<u32> = []
+    around(w, wider(Span { lo: at, hi: at }, radius), mut ids)
+    ids.sort()
+    // From a little below, so that things fly and do not only slide.
+    let low_at = along(at, unit(w.gravity, math.Vec3.ZERO), radius * 0.15)
+    for i in ids {
+        let t = w.all[i.to_u64()]
+        if t.ghost { continue }
+        let g = if t.form == .Surface { near_box(t.span, at) } else { gap(solid_of(t), at, at) }
+        let share = 1.0 - high(g.far, 0.0) / radius
+        if share <= 0.0 { continue }
+        let way = unit(minus(t.place, low_at), math.Vec3.Y)
+        let got = speed * share
+        if t.kind == .Falling {
+            // By how much of it faces the blast for its weight.
+            got *= low(DENSITY * 2.31 * t.thin * t.big * t.light, 3.0)
+            push_thing(mut w, i.to_u64(), way.scale(got / t.light), plus(t.place.scale(0.7), g.on.scale(0.3)))
+        } else if !t.walker { got = 0.0 }
+        out.push(Blown { tag: t.tag, share, speed: way.scale(got) })
+    }
+    out.sort_by { x, y => x.tag.cmp(y.tag) }
+    out
+}
+
+/// The nearest point of a box.
+priv fn near_box(s: Span, p: math.Vec3) -> Gap {
+    let on = lows(highs(p, s.lo), s.hi)
+    Gap { far: size(minus(p, on)), way: unit(minus(p, on), math.Vec3.Y), on, at: p }
+}

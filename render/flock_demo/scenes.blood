@@ -1,0 +1,112 @@
+namespace flock_demo
+
+fn names() -> Vec<str> { ["starlings", "close", "lit", "tower", "player", "people", "mob", "fish", "bats", "butterflies", "bees", "geese", "calm", "calm-birds", "calm-dark", "calm-clear", "calm-bird-moves", "trees", "empty"] }
+
+struct Kit { land: render.ModelId, cube: render.ModelId, ball: render.ModelId, starling: render.ModelId, fish: render.ModelId }
+
+fn Kit.load(mut r: render.Renderer, scene: str) -> Kit needs { render.Native, asset.Cook } fails { render.Error } {
+    let kind: render.FlockKind = match scene { "bats" => .Bat, "butterflies" => .Butterfly, "bees" => .Bee, "geese" => .Goose, _ => .Starling }
+    let bird = kind.model()
+    let fish = render.FlockKind.Fish.model()
+    let k = Kit { land: r.put(land())?, cube: r.put(asset.shape("cube") ?? asset.Model {})?, ball: r.put(asset.shape("sphere") ?? asset.Model {})?, starling: r.put(bird)?, fish: r.put(fish)? }
+    r.crowd(k.starling, bird, kind.forms(), 1_000_000)?
+    if scene == "trees" { r.crowns(1, [-18.0f32, 40.0, 0.0, 11.0, 16.0, 36.0, -8.0, 10.0, 6.0, 44.0, 16.0, 9.0].to_vec()) }
+    r.crowd(k.fish, fish, render.FlockKind.Fish.forms(), 1_000_000)?
+    let cube = asset.shape("cube") ?? asset.Model {}
+    r.crowd(k.cube, cube, asset.forms_of(cube), 1_000_000)?
+    k
+}
+
+/// A meadow with low hills far away.
+fn height(x: f32, z: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    let far = std.f32.clamp((r - 160.0) / 260.0, 0.0, 1.0)
+    (std.f32.sin(x * 0.011 + 1.0) * 9.0 + std.f32.cos(z * 0.013 + x * 0.004) * 8.0 + std.f32.sin(x * 0.031 - z * 0.02) * 3.0 + 13.0) * far * far
+}
+
+fn land() -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.05, 0.06, 0.03, 1.0], roughness: 0.95 }] }
+    let n: u32 = 120
+    for j in 0..n + 1 {
+        for i in 0..n + 1 {
+            let (x, z) = ((i.to_f32() / n.to_f32() - 0.5) * 1100.0, (j.to_f32() / n.to_f32() - 0.5) * 1100.0)
+            let d = math.Vec3.new(height(x - 1.0, z) - height(x + 1.0, z), 2.0, height(x, z - 1.0) - height(x, z + 1.0)).normalize_or_zero()
+            m.vertices.append_copy([x, height(x, z), z, d.x, d.y, d.z, x, z, 1.0, 0.0, 0.0, 1.0])
+            if i < n && j < n { let a = j * (n + 1) + i; m.indices.append_copy([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]) }
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+/// `walk`: seconds that the player has walked.
+fn build(scene: str, k: Kit, aspect: f32, seconds: f64, walk: f32, count: u32) -> render.Frame {
+    let eye = math.Vec3.new(walk * 0.4, 1.7, 150.0 - walk * 1.4)
+    let to = math.Vec3.new(-20.0, 48.0, 0.0)
+    let many = render.Many { model: k.starling, count, place: math.Vec3.new(0.0, 62.0, 0.0), around: 110.0, moves: .Flock, speed: 13.0, scale: 0.38, differs: 0.12,
+        color: [1.0, 1.0, 1.0], other: [0.75, 0.7, 0.68], roughness: 1.0, seed: 1, time: seconds, tag: 7, flock: .Some(render.Flock { kind: .Starling }) }
+    let open: f32 = 1.0
+    let ball = math.Vec4.ZERO
+    match scene {
+        "starlings" => {}
+        "close" => { many.count = if count > 20_000 { 20_000 } else { count }; many.around = 30.0; many.place = math.Vec3.new(0.0, 20.0, 0.0); eye = math.Vec3.new(0.0, 16.0, 26.0); to = many.place; open = 0.7 }
+        "lit" => { many.count = if count > 4000 { 4000 } else { count }; many.around = 14.0; many.place = math.Vec3.new(0.0, 12.0, 0.0); eye = math.Vec3.new(12.0, 13.0, -16.0); to = math.Vec3.new(0.0, 11.0, 0.0); open = 0.9 }
+        "tower" => { many.around = 70.0; many.place = math.Vec3.new(0.0, 45.0, 0.0); eye = math.Vec3.new(-20.0 + walk, 14.0, 150.0); to = math.Vec3.new(0.0, 42.0, 0.0) }
+        "player" => { many.around = 40.0; many.place = math.Vec3.new(0.0, 22.0, 0.0); eye = math.Vec3.new(0.0, 14.0, 95.0); to = math.Vec3.new(0.0, 20.0, 0.0); many.player = math.Vec4.new(60.0 - walk * 14.0, 20.0, 0.0, 1.0); ball = many.player }
+        "people" => { many.model = k.cube; many.ground = true; many.moves = .Flee; many.flock = .None; many.scale = 0.5; many.speed = 3.0; many.around = 40.0; many.place = math.Vec3.new(0.0, 0.0, 60.0); eye = math.Vec3.new(0.0, 22.0, 125.0); to = many.place; many.color = [0.8, 0.5, 0.2]; many.other = [0.2, 0.4, 0.8]
+            many.player = math.Vec4.new(-34.0 + walk * 6.0, 1.0, 60.0, 0.5); ball = many.player }
+        "mob" => { many.model = k.cube; many.ground = true; many.moves = .Chase; many.flock = .None; many.scale = 0.5; many.speed = 4.0; many.around = 50.0; many.place = math.Vec3.new(0.0, 0.0, 60.0); eye = math.Vec3.new(0.0, 22.0, 125.0); to = many.place; many.color = [0.8, 0.5, 0.2]; many.other = [0.2, 0.4, 0.8]
+            many.player = math.Vec4.new(-14.0 + walk * 1.5, 1.0, 70.0, 0.5); ball = many.player }
+        "bats" => { many.flock = .Some(render.Flock { kind: .Bat, low: 1.0 }); many.scale = 0.36; many.speed = 7.5; many.around = 24.0; many.place = math.Vec3.new(0.0, 14.0, 0.0); eye = math.Vec3.new(0.0, 5.0, 36.0); to = math.Vec3.new(0.0, 13.0, 0.0); open = 0.9 }
+        "butterflies" => { many.flock = .Some(render.Flock { kind: .Butterfly, low: 0.2 }); many.scale = 0.1; many.speed = 1.5; many.around = 3.5; many.place = math.Vec3.new(0.0, 1.3, 0.0); eye = math.Vec3.new(0.0, 1.7, 3.6); to = math.Vec3.new(0.0, 1.1, 0.0); open = 0.8 }
+        "bees" => { many.flock = .Some(render.Flock { kind: .Bee, low: 0.1 }); many.scale = 0.03; many.speed = 2.4; many.around = 1.6; many.place = math.Vec3.new(0.0, 1.8, 0.0); eye = math.Vec3.new(0.0, 1.6, 3.4); to = many.place; open = 0.8 }
+        "geese" => { many.flock = .Some(render.Flock { kind: .Goose, low: 8.0 }); many.scale = 1.6; many.speed = 14.0; many.around = 48.0; many.place = math.Vec3.new(0.0, 24.0, 0.0); eye = math.Vec3.new(0.0, 5.0, 62.0); to = math.Vec3.new(0.0, 22.0, 0.0); open = 0.9 }
+        // Three crowns that are not drawn: one sees where they are.
+        "trees" => { many.around = 45.0; many.place = math.Vec3.new(0.0, 40.0, 0.0); eye = math.Vec3.new(0.0, 14.0, 120.0); to = math.Vec3.new(0.0, 38.0, 0.0) }
+        // A shark swims through them, again and again.
+        "fish" | "calm" | "calm-birds" | "calm-dark" | "calm-clear" | "calm-bird-moves" => { many.model = k.fish; many.flock = .Some(render.Flock { kind: .Fish }); many.scale = 0.34; many.speed = 2.2; many.around = 12.0; many.place = math.Vec3.new(0.0, -14.0, 0.0); eye = math.Vec3.new(0.0, -17.0, 17.0); to = math.Vec3.new(0.0, -13.4, 0.0)
+            if scene == "calm-birds" { many.model = k.starling }
+            if scene == "calm-bird-moves" { many.flock = .Some(render.Flock {}) } }
+        _ => { many.count = 0 }
+    }
+    let items: Vec<render.Item> = [render.Item { model: k.land, world: math.Mat4.IDENTITY, roughness: 0.95, tag: 1, ground: true }]
+    for i in 0u32..5 {
+        let a = i.to_f32() * 1.9 + 0.4
+        let at = math.Vec3.new(std.f32.sin(a) * 60.0 - 10.0, 3.0, 40.0 + std.f32.cos(a) * 45.0)
+        items.push(render.Item { model: k.cube, tag: 10 + i, ground: true, color: [0.3, 0.25, 0.2], roughness: 0.9,
+            world: math.Mat4.from_translation(at).mul(math.Mat4.from_scale(math.Vec3.new(6.0, 6.0, 5.0))) })
+    }
+    if scene == "tower" {
+        for (x, z, wide, high) in [(-14.0f32, 0.0f32, 13.0f32, 74.0f32), (24.0, -18.0, 16.0, 52.0), (10.0, 26.0, 9.0, 38.0)] {
+            items.push(render.Item { model: k.cube, tag: 30, ground: true, color: [0.55, 0.45, 0.4], roughness: 0.7, world: math.Mat4.from_translation(math.Vec3.new(x, high * 0.5, z)).mul(math.Mat4.from_scale(math.Vec3.new(wide, high, wide))) })
+        }
+    }
+    if ball.w > 0.0 { items.push(render.Item { model: k.ball, tag: 40, color: [0.9, 0.1, 0.05], roughness: 0.4, world: math.Mat4.from_translation(ball.truncate()).mul(math.Mat4.from_scale(math.Vec3.splat(ball.w * 2.0))) }) }
+    if scene == "fish" || scene.starts_with("calm") {
+        let a = walk * 0.42
+        let (at, way) = (math.Vec3.new(std.f32.cos(a) * 13.0, -14.0 + std.f32.sin(a * 2.0) * 2.0, std.f32.sin(a * 2.0) * 5.0), math.Vec3.new(-std.f32.sin(a) * 13.0, std.f32.cos(a * 2.0) * 4.0, std.f32.cos(a * 2.0) * 10.0))
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Z, way.normalize_or_zero())
+        items = []
+        // Calm: nobody hunts them, and there is nothing they could swim into.
+        if scene == "fish" { for (z, wide, high, long) in [(0.0f32, 0.75f32, 0.9f32, 3.6f32), (-1.75, 0.1, 1.5, 0.6), (0.15, 0.12, 1.7, 0.6), (0.3, 2.4, 0.1, 0.6)] {
+            items.push(render.Item { model: k.ball, tag: 40, color: [0.16, 0.2, 0.23], roughness: 0.5, world: math.Mat4.from_scale_rotation_translation(math.Vec3.new(wide, high, long), turn, at.add(turn.mul_vec3(math.Vec3.new(0.0, 0.0, z)))) })
+        } }
+        return render.Frame {
+            view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(open, aspect, 0.1, 500.0), eye
+            around: render.Surroundings { top: [0.1, 0.42, 0.55], horizon: [0.02, 0.2, 0.31], ground: [0.01, 0.07, 0.11], strength: 1.0, fog: if scene == "calm-clear" { 0.0 } else { 32.0 } }
+            lamps: [render.Lamp { kind: .Sun, direction: math.Vec3.new(0.35, -0.75, -0.6).normalize_or_zero(), color: [3.6, 5.4, 5.6], shadows: scene != "calm-dark" }]
+            items, many: [many], scares: if scene != "fish" { [] } else { [render.Scare { place: at, far: 6.0, id: 40 }] }
+        }
+    }
+    render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y)
+        projection: math.Mat4.perspective_rh_zo(open, aspect, 0.1, 1500.0)
+        eye
+        around: render.Surroundings { top: [0.09, 0.14, 0.33], horizon: [0.95, 0.5, 0.26], ground: [0.05, 0.04, 0.04], strength: 1.0 }
+        lamps: [render.Lamp { kind: .Sun, direction: math.Vec3.new(0.55, -0.16, 0.75).normalize_or_zero(), color: [3.4, 1.9, 0.95], shadows: true }]
+        items
+        many: if many.count > 0 { [many] } else { [] }
+        wood: if scene == "trees" { 1 } else { 0 }
+    }
+}

@@ -1,0 +1,95 @@
+/// Flat pictures as a game shows them, without a window.
+/// `flat_demo draw SCENE FILE WIDTH HEIGHT [COUNT]` makes one picture, `flat_demo live SCENE FILE WIDTH HEIGHT [COUNT [PICTURES]]` shows pictures one after the other
+/// as a window does and says what one costs, `flat_demo colours` says whether the colours of a file arrive unchanged.
+namespace flat_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let n: Vec<u32> = []
+        for k in 0..args.len() { n.push(if k < 3 { 0 } else { std.num.parse_u32(args[k])? }) }
+        let count = if n.len() > 5 { n[5] } else { 2000 }
+        provide { render.Native, asset.Cook } {
+            if args.len() >= 5 && args[0] == "draw" { drawn(args[1], args[2], n[3], n[4], count)? }
+            else if args.len() >= 5 && args[0] == "live" { live(args[1], args[2], n[3], n[4], count, if n.len() > 6 { n[6] } else { 480 })? }
+            else if args.len() == 1 && args[0] == "colours" { colours()? }
+            else { std.sys.Stdio.eprintln("usage: flat_demo draw|live SCENE FILE WIDTH HEIGHT [COUNT [PICTURES]] | colours"); return 2 }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+fn drawn(scene: str, file: str, w: u32, h: u32, count: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let out: Vec<u8> = []
+    let f = build(scene, kit, w, h, 1.0, count)
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(file, png(out, w, h)?)?
+    r.close()
+}
+
+fn middle(v: Vec<u64>, share: u64) -> u64 { let s = v.clone(); s.sort(); s[(s.len() - 1) * share / 100] }
+
+fn live(scene: str, file: str, w: u32, h: u32, count: u32, pictures: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let took: Vec<u64> = []
+    let own: Vec<u64> = []
+    let share: u32 = 0
+    for n in 0..pictures {
+        let f = build(scene, kit, w, h, n.to_f64() / 120.0, count)
+        let a = std.perf.now_ns()
+        let got = r.live(f, w, h)?
+        let call = (std.perf.now_ns() - a) / 1000
+        if n >= pictures / 4 { own.push(call); took.push(got.took.to_u64()) }
+        share = got.share
+        let due = a + 8333333
+        let now = std.perf.now_ns()
+        if now < due { std.time.sleep(std.time.nanos(due - now)) }
+    }
+    let pixels: Vec<u8> = []
+    let (pw, ph) = r.live_picture(mut pixels)?
+    std.sys.Fs.write(file, png(pixels, pw, ph)?)?
+    std.sys.Stdio.write_out("${scene} ${count} ${w}x${h}: microseconds of the graphics card: best tenth ${middle(took, 10)}, middle ${middle(took, 50)}, slow ${middle(took, 95)}; of a call: best tenth ${middle(own, 10)}, middle ${middle(own, 50)}, slow ${middle(own, 95)}; pixels ${share} of 1000 each way\n")?
+    r.close()
+}
+
+/// Every colour of a card with 256 of them, seen flat, seen in a dark room and under a bright sun with perspective, drawn and live.
+fn colours() needs { render.Native, asset.Cook, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    for scene in ["card flat", "card dark", "card bright"] {
+        for way in ["drawn", "live"] {
+            let out: Vec<u8> = []
+            let f = build(scene, kit, 512, 512, 0.0, 0)
+            if way == "drawn" { r.draw(f, 512, 512, mut out)? } else {
+                for _ in 0u32..400 { let _ = r.live(f, 512, 512)?; std.time.sleep(std.time.nanos(4000000)) }
+                let _ = r.live_picture(mut out)?
+            }
+            let (most, other) = (0i32, 0u32)
+            for y in 0u64..16 {
+                for x in 0u64..16 {
+                    let at = ((y * 32 + 16) * 512 + x * 32 + 16) * 4
+                    let c = shade(x, y)
+                    for i in 0u64..3 {
+                        let d = (out[at + 2 - i].to_i32() - c[i].to_i32()).abs()
+                        if d > most { most = d }
+                        if d > 0 { other += 1 }
+                    }
+                }
+            }
+            std.sys.Stdio.write_out("${scene}, ${way}: ${other} of 768 numbers differ from the file, at most by ${most}\n")?
+        }
+    }
+    r.close()
+}

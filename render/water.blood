@@ -1,0 +1,111 @@
+/// Water in a picture. What it looks like is worked out in water.metal, its waves in water_waves.metal, and once more in water_heights.blood for what floats.
+namespace render
+
+@derive(Copy, Eq, Show)
+pub enum WaterKind { Pool, Sea, River }
+
+@derive(Copy)
+pub struct Water {
+    pub kind: WaterKind = .Pool
+    /// The middle of its surface at rest.
+    pub place: math.Vec3 = math.Vec3.ZERO
+    /// Turned around y, in radians.
+    pub turn: f32 = 0.0
+    pub width: f32 = 20.0
+    pub length: f32 = 20.0
+    /// Metres from the troughs to the crests of the higher waves.
+    pub waves: f32 = 0.08
+    /// Deep down. Linear.
+    pub color: [f32; 3] = [0.05, 0.24, 0.3]
+    /// So many metres deep one still sees the ground.
+    pub clear: f32 = 3.0
+    pub deep: f32 = 4.0
+    pub flow: f32 = 1.0
+    /// 0 is none, 0.4 what the wind makes, 1 a lot.
+    pub foam: f32 = 0.4
+    /// The way the wind blows, in radians around y: 0 along x.
+    pub wind: f32 = 0.6
+    pub seed: u32 = 1
+    /// Seconds since the beginning. The same moment always has the same waves.
+    pub time: f64 = 0.0
+    /// What the id picture holds where this shows.
+    pub tag: u32 = 0
+    /// Of a river: how its water runs, from `Renderer.put_run`. Without it, it looks like a pool.
+    pub run: RunId = RunId {}
+}
+
+/// Something under water that went from one place to another: water comes back where it was and is pushed aside where it is, and that makes waves in a pool. What
+/// falls in took nothing before, what is pulled out takes nothing after.
+@derive(Copy)
+pub struct Stir {
+    /// The `tag` of the water it is in.
+    pub water: u32 = 0
+    /// Where its middle is, and where it was. Only x and z count.
+    pub now: math.Vec3 = math.Vec3.ZERO
+    pub was: math.Vec3 = math.Vec3.ZERO
+    /// About half as wide as it is, in metres.
+    pub wide: f32 = 0.3
+    /// How many cubic metres of it were under water, and are now.
+    pub took: f32 = 0.0
+    pub takes: f32 = 0.0
+    /// The moment, as `Water.time`.
+    pub at: f64 = 0.0
+    /// How many metres per second it went. What is fast leaves white water behind on the sea.
+    pub fast: f32 = 0.0
+}
+/// A picture without one before it works out so many seconds of stirs again. Older ones need not be in the list.
+pub const REMEMBERS: f64 = 6.0
+
+/// After so many seconds every wave is where it began.
+const LOOP: f64 = 1024.0
+fn again(t: f64) -> f32 { (t - (t / LOOP).floor() * LOOP).to_f32() }
+
+/// Where a place is along its two sides, from its middle.
+pub fn Water.own(w: Water, p: math.Vec3) -> (f32, f32) {
+    let (x, z) = (p.x - w.place.x, p.z - w.place.z)
+    let (c, s) = (std.f32.cos(w.turn), std.f32.sin(w.turn))
+    (c * x - s * z, s * x + c * z)
+}
+
+fn Water.like(w: Water) -> Waves { Waves.of(w.waves, w.deep, w.wind, w.seed) }
+
+/// Gives the renderer how a river runs, in the place of an older one or as a new one.
+pub fn Renderer.put_run(mut r: Renderer, old: RunId, x: Run) -> RunId needs { Native } fails { Error } {
+    let n = Native.water_run(r.gpu, old.n, x.pictures(), x.flow)
+    if n == 0 { fail problem() }
+    RunId { n }
+}
+pub fn Renderer.drop_run(mut r: Renderer, id: RunId) needs { Native } { Native.water_dry(r.gpu, id.n) }
+
+/// 48 numbers for each water, as water.c reads them.
+fn Renderer.lay_water(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    let out: Vec<f32> = []
+    // Rain falls all around the camera, so it falls on every water that one sees.
+    let rain: f32 = 0.0
+    for d in f.dust { if d.kind == .Rain { rain += std.num.clamp(d.amount, 0.0, 4.0) } }
+    for w in f.waters {
+        let a = w.like()
+        let from = out.len()
+        out.append_copy([
+            match w.kind { .Pool => 0.0, .Sea => 1.0, .River => 2.0 }, w.tag.to_f32(), w.place.x, w.place.y, w.place.z, w.turn, w.width * 0.5, w.length * 0.5,
+            a.size[0], a.size[1], a.size[2], a.size[3], a.turn[0], a.turn[1], a.turn[2], a.turn[3], a.low[0], a.low[1], a.low[2], a.low[3], a.high[0], a.high[1], a.high[2], a.high[3],
+            a.strength, a.peak, a.peak_number, a.deep, a.pointed, a.wind, a.blows, (a.seed % 16000000).to_f32(),
+            w.color[0], w.color[1], w.color[2], w.clear, w.foam, w.waves, again(w.time), w.flow, w.run.n.to_f32(),
+        ])
+        out.push(0.0)
+        out.push(rain)
+        while out.len() < from + 48 { out.push(0.0) }
+    }
+    r.wet = f.waters.len() > 0
+    let stirs: Vec<f32> = Vec.with_capacity(f.stirs.len() * 13)
+    for s in f.stirs {
+        let .Some(n) = f.waters.find_index { w => w.tag == s.water } else { continue }
+        let w = f.waters[n]
+        let (x, z) = w.own(s.now)
+        let (from_x, from_z) = w.own(s.was)
+        // In a pool from its corner, on the sea in the world: only the card knows which part of it lies around the eye.
+        if w.kind == .Sea { stirs.append_copy([n.to_f32(), s.now.x, s.now.z, s.wide.max(0.02), again(s.at), s.was.x, s.was.z, s.took, s.takes, s.fast, 0.0, 0.0, 0.0]); continue }
+        stirs.append_copy([n.to_f32(), x + w.width * 0.5, z + w.length * 0.5, s.wide.max(0.02), again(s.at), from_x + w.width * 0.5, from_z + w.length * 0.5, s.took, s.takes, s.fast, 0.0, 0.0, 0.0])
+    }
+    if Native.water_set(r.gpu, out, stirs) == 0 { fail problem() }
+}

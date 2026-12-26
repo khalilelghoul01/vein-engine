@@ -1,0 +1,194 @@
+/// Rivers of a scene: what lies under them, and how the water runs over it. Worked out once from the models themselves, before the first picture and before a
+/// game begins, and again only when something changed that lies in the water.
+namespace stage
+
+/// The water of one river.
+struct River {
+    scene: str
+    /// Made of all that could lie in it. Only when that changed, somebody looks at its bed again.
+    key: u64
+    /// Made of its bed. Only when that changed, the water runs anew.
+    bed: u64
+    run: render.Run
+    id: render.RunId = render.RunId {}
+    waits: bool = true
+}
+
+/// One solid piece on a vertical line through the middle of a square.
+@derive(Copy)
+struct Crossed { square: u32, whose: u32, y: f32, up: bool }
+
+/// So many rivers of a scene run. The others stand still, as pools do.
+const MOST_RIVERS: u64 = render.MOST_RUNS
+
+/// Lets the water run in every river that is new or lies differently now.
+fn Models.dig(mut m: Models, s: Scene) {
+    let ids: Vec<str> = []
+    if s.things.any({ t => if t.parts.water is .Some(w) { w.kind == .River } else { false } }) {
+        let places = s.places([])
+        let around = m.surroundings_key(s, places)
+        for i in 0..s.things.len() {
+            let t: view Thing = s.things[i]
+            let .Some(w) = t.parts.water else { continue }
+            if w.kind != .River || ids.len() >= MOST_RIVERS || !places[i].is_finite() { continue }
+            ids.push(t.id.clone())
+            let key = Key { a: (around & 0xffffffff).to_u32(), b: (around >> 32).to_u32() }
+            for x in [w.width, w.length, w.deep, w.flow] { key.add(x.to_bits()) }
+            for v in [places[i].x_axis, places[i].y_axis, places[i].z_axis, places[i].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
+            for k in 0..s.things.len() {
+                if s.things[k].parts.scatter is .Some { if m.sown.get_view(s.things[k].id) is .Some(x) { key.add((x.key & 0xffffffff).to_u32()); key.add((x.key >> 32).to_u32()) } }
+                if s.things[k].parts.plant is .Some(p) {
+                    key.add_text(name_of(p))
+                    for v in [places[k].x_axis, places[k].y_axis, places[k].z_axis, places[k].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
+                }
+            }
+            let old = m.rivers.index_of_str_opt(t.id)
+            if old is .Some(n) { let all = m.rivers.values_view_mut(); if all[n].key == key.done() && all[n].scene == s.doc { continue } }
+            let bed = m.bed_of(s, places, i, w)
+            let form = Key {}
+            for x in [bed.width, bed.length, bed.rise, bed.flow] { form.add(x.to_bits()) }
+            for y in bed.ground { form.add(y.to_bits()) }
+            if old is .Some(n) {
+                let all = m.rivers.values_view_mut()
+                all[n].key = key.done()
+                all[n].scene = s.doc.clone()
+                if all[n].bed == form.done() { continue }
+                all[n].bed = form.done()
+                all[n].run = render.Run.of(bed)
+                all[n].waits = true
+            } else { m.rivers.insert(t.id.clone(), River { scene: s.doc.clone(), key: key.done(), bed: form.done(), run: render.Run.of(bed) }) }
+        }
+    }
+    if m.rivers.len() == 0 { return }
+    let gone: Vec<str> = []
+    for id in m.rivers.keys_view() { if m.rivers.get_view(id) is .Some(x) { if x.scene == s.doc && !ids.contains(id) { gone.push(id.clone()) } } }
+    for id in gone { if m.rivers.remove(id) is .Some(x) { if x.id.n > 0 { m.dry.push(x.id) } } }
+}
+
+/// The ground under a river, in heights from the middle of its surface. Things that hang over the water, as bridges do, leave it alone.
+fn Models.bed_of(m: Models, s: Scene, places: Vec<math.Mat4>, i: u64, w: core.Water) -> render.Bed {
+    let like = water(w, places[i], 0, 0.0)
+    let (across, along) = render.run_squares(like.width, like.length)
+    let (dx, dz) = (like.width / across.to_f32(), like.length / along.to_f32())
+    let (c, n) = (std.f32.cos(like.turn), std.f32.sin(like.turn))
+    let down = places[i].transform_vector3(math.Vec3.Z)
+    let flat = std.f32.sqrt(down.x * down.x + down.z * down.z)
+    let rise = if flat > 0.01 { std.num.clamp(down.y / flat, -1.0, 1.0) } else { 0.0 }
+
+    let hits: Vec<Crossed> = []
+    let lowest: Vec<f32> = Vec.filled(along, 1.0e9)
+    let ground: Vec<f32> = Vec.filled(across * along, -1.0e9)
+    let half_x = like.width * 0.5 * c.abs() + like.length * 0.5 * n.abs()
+    let half_z = like.width * 0.5 * n.abs() + like.length * 0.5 * c.abs()
+    let moves: Vec<bool> = Vec.filled(s.things.len(), false)
+    for k in 0..s.things.len() {
+        let t: view Thing = s.things[k]
+        moves[k] = goes(t.parts) || if s.parent(k) is .Some(up) { moves[up] } else { false }
+        if moves[k] || !places[k].is_finite() { continue }
+        if t.parts.scatter is .Some || t.parts.plant is .Some { for p in m.posts(t, places[k]) { stand_in(p, k.to_u32(), like, across, along, mut hits) } }
+        let .Some(mesh) = t.parts.mesh else { continue }
+        if !mesh.visible { continue }
+        let box = m.box(mesh.model)
+        if box.is_empty() { continue }
+        let b = math.Aabb.EMPTY
+        for q in corners(box) { b = b.expand(places[k].transform_point3(q)) }
+        if !b.is_finite() || b.max.x < like.place.x - half_x || b.min.x > like.place.x + half_x || b.max.z < like.place.z - half_z || b.min.z > like.place.z + half_z { continue }
+        let .Some((points, triangles)) = m.form(mesh.model) else { continue }
+        if is_terrain(mesh.model) && !turned_over(places[k]) {
+            for q in 0..along { for p in 0..across {
+                let (x, z) = ((p.to_f32() + 0.5) * dx - like.width * 0.5, (q.to_f32() + 0.5) * dz - like.length * 0.5)
+                if on_terrain(points, places[k], like.place.x + c * x + n * z, like.place.z + c * z - n * x) is .Some((y, _)) {
+                    let at = q * across + p
+                    ground[at] = std.num.max(ground[at], y - like.place.y)
+                    lowest[q] = std.num.min(lowest[q], y - like.place.y)
+                }
+            } }
+            continue
+        }
+        if triangles.len() / 3 > HEAVY { continue }
+        let own: Vec<f32> = Vec.with_capacity(points.len())
+        for q in 0..points.len() / 3 {
+            let p = places[k].transform_point3(math.Vec3.new(points[q * 3], points[q * 3 + 1], points[q * 3 + 2]))
+            let (x, z) = like.own(p)
+            // In squares, so that whole numbers lie in their middles.
+            own.append_copy([(x + like.width * 0.5) / dx - 0.5, p.y - like.place.y, (z + like.length * 0.5) / dz - 0.5])
+        }
+        let flip = turned_over(places[k])
+        for q in 0..triangles.len() / 3 {
+            let (a0, b0, c0) = (triangles[q * 3].to_u64() * 3, triangles[q * 3 + 1].to_u64() * 3, triangles[q * 3 + 2].to_u64() * 3)
+            let nine: [f32; 9] = [own[a0], own[a0 + 1], own[a0 + 2], own[b0], own[b0 + 1], own[b0 + 2], own[c0], own[c0 + 1], own[c0 + 2]]
+            let (x0, x1) = (std.num.min(nine[0], std.num.min(nine[3], nine[6])).ceil(), std.num.max(nine[0], std.num.max(nine[3], nine[6])).floor())
+            let (z0, z1) = (std.num.min(nine[2], std.num.min(nine[5], nine[8])).ceil(), std.num.max(nine[2], std.num.max(nine[5], nine[8])).floor())
+            if x1 < x0 || z1 < z0 || x1 < 0.0 || z1 < 0.0 || x0 > (across - 1).to_f32() || z0 > (along - 1).to_f32() { continue }
+            let (from_x, to_x) = (std.num.max(x0, 0.0).to_u64(), std.num.min(x1, (across - 1).to_f32()).to_u64())
+            for z in std.num.max(z0, 0.0).to_u64()..std.num.min(z1, (along - 1).to_f32()).to_u64() + 1 { for x in from_x..to_x + 1 {
+                if under_point(nine, x.to_f32(), z.to_f32()) is .Some((y, up, _, _)) { hits.push(Crossed { square: (z * across + x).to_u32(), whose: k.to_u32(), y, up: up != flip }) }
+            } }
+        }
+    }
+    hits.sort_by({ a, b => if a.square != b.square { a.square.cmp(b.square) } else if a.whose != b.whose { a.whose.cmp(b.whose) } else if a.y < b.y { .Less } else if a.y > b.y { .Greater } else { .Equal } })
+    for h in hits { if h.up { let q = h.square.to_u64() / across; lowest[q] = std.num.min(lowest[q], h.y) } }
+
+    // How deep it is where it runs in. Behind an edge the water lies deeper than the rest of the river: what is above that hangs over it.
+    let top = rise * like.length * 0.5
+    let usual = if lowest[along - 1] < 1.0e8 { std.num.clamp(top - lowest[along - 1], 0.0, like.deep) } else { like.deep }
+    let k: u64 = 0
+    while k < hits.len() {
+        let (square, whose) = (hits[k].square, hits[k].whose)
+        let q = square.to_u64() / across
+        let rest = std.num.min(rise * ((q.to_f32() + 0.5) * dz - like.length * 0.5), lowest[q] + usual + 0.4)
+        let (bottom, inside): (f32, bool) = (-1.0e9, true)
+        while k < hits.len() {
+            let h = hits[k]
+            if h.square != square || h.whose != whose { break }
+            if h.up { if inside && bottom < rest { ground[square.to_u64()] = std.num.max(ground[square.to_u64()], h.y) }; inside = false } else { bottom = h.y; inside = true }
+            k += 1
+        }
+    }
+    for q in 0..along {
+        let deepest = rise * ((q.to_f32() + 0.5) * dz - like.length * 0.5) - like.deep
+        for p in 0..across { if ground[q * across + p] < -1.0e8 { ground[q * across + p] = deepest } }
+    }
+    render.Bed { across, along, width: like.width, length: like.length, ground, rise, flow: w.flow }
+}
+
+fn square_at(at: f32, size: f32, side: f32, most: u64) -> u64 { std.num.clamp((at + size * 0.5) / side, 0.0, most.to_f32()).to_u64() }
+
+/// A stone or a trunk, as solid as whoever plays finds it.
+fn stand_in(p: Post, whose: u32, like: render.Water, across: u64, along: u64, mut hits: Vec<Crossed>) {
+    let (x, z) = like.own(p.place)
+    let far = p.half.length()
+    if x.abs() > like.width * 0.5 + far || z.abs() > like.length * 0.5 + far { return }
+    let (dx, dz) = (like.width / across.to_f32(), like.length / along.to_f32())
+    let back = p.turn.conjugate()
+    let (c, n) = (std.f32.cos(like.turn), std.f32.sin(like.turn))
+    for q in square_at(z - far, like.length, dz, along)..std.num.min(square_at(z + far, like.length, dz, along) + 1, along) { for r in square_at(x - far, like.width, dx, across)..std.num.min(square_at(x + far, like.width, dx, across) + 1, across) {
+        let (ox, oz) = ((r.to_f32() + 0.5) * dx - like.width * 0.5 - x, (q.to_f32() + 0.5) * dz - like.length * 0.5 - z)
+        let d = back.mul_vec3(math.Vec3.new(c * ox + n * oz, 0.0, c * oz - n * ox))
+        let (u, v) = (d.x / std.num.max(p.half.x, 1.0e-3), d.z / std.num.max(p.half.z, 1.0e-3))
+        let high: f32 = match p.form {
+            .Trunk => if ox * ox + oz * oz < p.half.x * p.half.x { p.half.y } else { -1.0 }
+            .Box => if u.abs() < 1.0 && v.abs() < 1.0 { p.half.y } else { -1.0 }
+            .Boulder => if u * u + v * v < 1.0 { p.half.y * std.f32.sqrt(1.0 - u * u - v * v) } else { -1.0 }
+        }
+        if high < 0.0 { continue }
+        let square = (q * across + r).to_u32()
+        hits.push(Crossed { square, whose, y: p.place.y - like.place.y - high, up: false })
+        hits.push(Crossed { square, whose, y: p.place.y - like.place.y + high, up: true })
+    } }
+}
+
+/// Hands the renderer the rivers that it does not have yet.
+fn Models.send_rivers(mut m: Models, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try m.dry.pop()).ok() is .Some(id) { r.drop_run(id) }
+    let all = m.rivers.values_view_mut()
+    for i in 0..all.len() {
+        if !all[i].waits { continue }
+        all[i].id = r.put_run(all[i].id, all[i].run)?
+        all[i].waits = false
+    }
+}
+
+/// How the water of an entity runs, when it is a river. Known as soon as `Models.read` has looked at the scene.
+pub fn Models.run_of(m: Models, id: str) -> Option<render.Run> { if m.rivers.get_view(id) is .Some(x) { .Some(x.run.clone()) } else { .None } }
+fn Models.run_id(m: Models, id: str) -> render.RunId { if m.rivers.get_view(id) is .Some(x) { x.id } else { render.RunId {} } }

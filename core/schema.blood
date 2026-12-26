@@ -1,0 +1,124 @@
+/// Checks a value against the part of JSON Schema that `core.Shape` writes.
+namespace core
+
+pub fn check(schema: std.json.Value, value: std.json.Value, at: str, mut out: Vec<Problem>) {
+    if schema.get_view("oneOf") is .Some(branches) {
+        let kinds: Vec<str> = []
+        for i in 0..branches.len() {
+            let .Some(b) = branches.at_view(i) else { continue }
+            let tried: Vec<Problem> = []
+            check(b, value, at, mut tried)
+            if tried.len() == 0 { return }
+            kinds.push(expected(b))
+        }
+        out.push(Problem { at: at.clone(), reason: "should be ${std.text.join(kinds, " or ")}, not ${short(value)}" })
+        return
+    }
+    if schema.get_view("enum") is .Some(choices) {
+        for i in 0..choices.len() {
+            if choices.at_view(i) is .Some(c) { if std.json.Value.encode(c) == std.json.Value.encode(value) { return } }
+        }
+        out.push(Problem { at: at.clone(), reason: "${short(value)} is not a choice here", fix: "Use one of ${std.json.Value.encode(choices)}" })
+        return
+    }
+    if !type_fits(schema, value) {
+        out.push(Problem { at: at.clone(), reason: "should be ${expected(schema)}, not ${short(value)}" })
+        return
+    }
+    if value.is_number() {
+        // Fields are f32. A larger number would be read back as infinity, or not at all.
+        let n = value.as_f64() ?? 1.0e39
+        if !(n >= -3.4028234e38 && n <= 3.4028234e38) { out.push(Problem { at: at.clone(), reason: "${short(value)} is too large a number" }); return }
+        if number(schema, "minimum") is .Some(lo) { if n < lo { out.push(Problem { at: at.clone(), reason: "${n} is below the minimum ${lo}" }) } }
+        if number(schema, "maximum") is .Some(hi) { if n > hi { out.push(Problem { at: at.clone(), reason: "${n} is above the maximum ${hi}" }) } }
+    }
+    if value.is_array() {
+        if schema.get_view("minItems") is .Some(_) {
+            let want = number(schema, "minItems") ?? 0.0
+            let most = number(schema, "maxItems") ?? 1.0e18
+            let n = value.len().to_f64()
+            if n < want || n > most {
+                out.push(Problem { at: at.clone(), reason: "should be ${expected(schema)}, not ${value.len()} values" })
+                return
+            }
+        }
+        if schema.get_view("items") is .Some(item) {
+            for i in 0..value.len() { if value.at_view(i) is .Some(v) { check(item, v, "${at}[${i}]", mut out) } }
+        }
+    }
+    if members(value) is .Some(fields) {
+        let props = schema.get_view("properties")
+        for (name, v) in fields {
+            let known: Option<view std.json.Value> = if props is .Some(p) { p.get_view(name) } else { .None }
+            if known is .Some(s) { check(s, v, "${at}.${name}", mut out); continue }
+            match schema.get_view("additionalProperties") {
+                .Some(s) if s.is_object() => check(s, v, "${at}.${name}", mut out)
+                .Some(s) if s.as_bool() == Option.Some(false) => out.push(Problem { at: "${at}.${name}", reason: "no such field", fix: suggest(name, field_names(schema)) })
+                _ => ()
+            }
+        }
+        if schema.get_view("required") is .Some(required) {
+            for i in 0..required.len() {
+                let .Some(r) = required.at_view(i) else { continue }
+                let need = r.as_str() ?? ""
+                if value.get_view(need) is .None { out.push(Problem { at: "${at}.${need}", reason: "missing" }) }
+            }
+        }
+    }
+}
+
+pub fn field_names(schema: std.json.Value) -> Vec<str> {
+    let out: Vec<str> = []
+    if schema.get_view("properties") is .Some(p) {
+        if members(p) is .Some(ms) { for m in ms { out.push(m.0.clone()) } }
+    }
+    out
+}
+
+fn number(schema: std.json.Value, key: str) -> Option<f64> {
+    let .Some(v) = schema.get_view(key) else { return .None }
+    v.as_f64()
+}
+
+fn type_fits(schema: std.json.Value, value: std.json.Value) -> bool {
+    let .Some(t) = schema.get_view("type") else { return true }
+    if t.as_str() is .Some(name) { return is_type(name, value) }
+    for i in 0..t.len() {
+        if t.at_view(i) is .Some(one) { if is_type(one.as_str() ?? "", value) { return true } }
+    }
+    false
+}
+
+fn is_type(name: str, v: std.json.Value) -> bool {
+    match name {
+        "null" => v.is_null()
+        "boolean" => v.is_bool()
+        "string" => v.is_str()
+        "array" => v.is_array()
+        "object" => v.is_object()
+        "number" => v.is_number()
+        "integer" => if v.as_f64() is .Some(n) { n == n.floor() } else { false }
+        _ => true
+    }
+}
+
+fn expected(schema: std.json.Value) -> str {
+    if schema.get_view("description") is .Some(d) { if d.as_str() is .Some(s) { if schema.get_view("minItems") is .Some(_) { return s } } }
+    let .Some(t) = schema.get_view("type") else { return "another value" }
+    match t.as_str() ?? "" {
+        "number" => "a number"
+        "integer" => "a whole number"
+        "string" => "text"
+        "boolean" => "true or false"
+        "array" => "a list"
+        "object" => "an object"
+        "null" => "null"
+        _ => std.json.Value.encode(t)
+    }
+}
+
+fn short(v: std.json.Value) -> str {
+    let s = std.json.Value.encode(v)
+    if s.len() <= 60 { return s }
+    match v { .Str { .. } => "a long text", .List { .. } => "a list", .Object { .. } => "an object", _ => "a long value" }
+}

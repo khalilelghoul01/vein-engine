@@ -1,0 +1,43 @@
+namespace code
+
+/// So many values of `s.watch` stand at the end of the news.
+priv const MOST_VALUES: u64 = 30
+
+/// Plays a scene as `play.run` does, with the code of the project. For agents and for tests: the same input always gives the same game.
+pub fn run(m: mirror.Mirror, root: str, a: play.PlayArgs) -> (play.Played, Vec<Vec<u8>>) needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { core.Refused } {
+    let r = start(m, root)?
+    let p = match try play.begin(m, root, a, r.wants()) {
+        .Ok(p) => p
+        .Err(e) => { r.stop(); fail e }
+    }
+    p.coded = true
+    while p.next(m) {
+        // Behind a menu the game made no step, and the code would hear the last one again.
+        if !p.held { r.step(mut p.game) }
+        let own = if p.wants_state() { r.state(mut p.game) } else { "" }
+        p.mind_saves(m, own)
+        if p.went_back() is .Some(text) { r.restore(mut p.game, text) }
+        r.shelf(p.cards())
+        if r.holds() { break }
+    }
+    let wrong = r.problems.clone()
+    let at = p.game.seconds()
+    let values: Vec<play.Happened> = []
+    for w in p.game.watched[0..std.num.min(p.game.watched.len(), MOST_VALUES)] {
+        let of = w.of.to_u64()
+        let there = of < p.game.scene().things.len()
+        values.push(play.Happened {
+            at, what: "watched", word: w.name.clone(), text: "${w.name} = ${w.value}"
+            name: if there { p.game.scene().things[of].name.clone() } else { "" }, id: if there { p.game.scene().things[of].id.clone() } else { "" }
+        })
+    }
+    r.stop()
+    let (out, pictures) = p.done()
+    out.news.append_move(move values)
+    if wrong.len() > 0 {
+        for w in wrong { out.problems.push(w.clone()) }
+        out.passed = .Some(false)
+        out.note = "The code stopped the game after ${at} seconds. What was to come after that was not done"
+    }
+    (out, pictures)
+}

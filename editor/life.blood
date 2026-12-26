@@ -1,0 +1,293 @@
+/// The list while the game plays. What is gone turns faint, what the game made stands at the end, and for a moment a word stands on the
+/// line of a thing that was just hit, collected or triggered. Without a step nothing happens, so a paused game leaves the list alone.
+///
+/// `follow_game` hears what happened, once per picture. It costs something only for what did happen, however long the list is. How a
+/// thing is now, a line asks the game itself, and only the lines that can be seen do.
+namespace editor
+
+/// The last thing that happened to something: which word, since when it stands there, and when it was last so.
+@derive(Copy)
+struct Stamp { word: u8 = 0, from: u64 = 0, at: u64 = 0 }
+
+/// To a thing itself, and to something under it.
+@derive(Copy)
+struct Trace { own: Stamp = Stamp {}, inside: Stamp = Stamp {} }
+
+/// Everything of one name that the game made. One line, that stays: a gun that shoots does not make the list jump.
+struct Made { name: str, low: str, symbol: str, family: u8, prefab: str, there: u32 = 0, stamp: Stamp = Stamp {} }
+
+struct Life {
+    /// The game it is about. 0 is none.
+    round: u64 = 0
+    /// For every thing of the list.
+    traces: Vec<Trace> = []
+    /// For every thing the line it shares with its equals, by its place in `rows`, or NOTHING. The line counts along with them.
+    folds: Vec<u32> = []
+    made: Vec<Made> = []
+    /// The first thing of each copy that is there, by its number in the game, and its place in `made`.
+    lines: std.Map<u32, u32>
+    latest: u64 = 0
+}
+
+fn Life.new() -> Life { Life { lines: std.Map.new() } }
+
+const WORDS: Vec<(str, u8)> = [("", GROUPS), ("Made", GROUPS), ("Gone", GROUPS), ("Bumped", GROUPS), ("Hit", 3), ("Broken", 3), ("Took a life", 3), ("Collected", PLAYS), ("Healed", PLAYS), ("Reached", PLAYS), ("Triggered", 5), ("Locked", GROUPS), ("Held", GROUPS), ("Let go", GROUPS), ("Thrown", GROUPS), ("Too early", GROUPS)]
+const MADE: u8 = 1
+const GONE: u8 = 2
+/// Up to this one it only counts when nothing better was said.
+const SMALL: u8 = 3
+
+/// What the news of the game are called here. 0 for what the list does not tell: steps, sounds, words, and what moves all the time.
+fn word_for(what: str) -> u8 {
+    match what {
+        "bumped" | "knocked" => 3
+        "hurt" => 4
+        "broke" => 5
+        "died" => 6
+        "collected" => 7
+        "healed" => 8
+        "checkpoint" | "won" => 9
+        "switched" | "signal" | "launched" | "ported" | "noticed" => 10
+        "locked" => 11
+        "held" => 12
+        "dropped" => 13
+        "thrown" => 14
+        "too_early" => 15
+        _ => 0
+    }
+}
+
+const COMES_NS: u64 = 80_000_000
+const STAYS_NS: u64 = 800_000_000
+const FADES_NS: u64 = 500_000_000
+/// Two things that only roll against each other are not worth a word.
+const HARD: f32 = 2.5
+/// More names than this in one game share a line per prefab.
+const MOST_MADE: u64 = 40
+
+/// The same again while the word still stands there only keeps it there, so that nothing flickers.
+fn Stamp.set(mut s: Stamp, word: u8, now: u64) {
+    let still = now < s.at + STAYS_NS && s.word > 0
+    if still && word <= SMALL && s.word > SMALL { return }
+    if !still || s.word == 0 { s.from = now }
+    s.word = word
+    s.at = now
+}
+
+/// How strongly it shows, from 0 to 1.
+fn Stamp.level(s: Stamp, now: u64) -> f32 {
+    if s.word == 0 || now >= s.at + STAYS_NS + FADES_NS { return 0.0 }
+    let comes = std.f32.min(1.0, (now - s.from).to_f32() / COMES_NS.to_f32())
+    if now <= s.at + STAYS_NS { comes } else { comes * (1.0 - (now - s.at - STAYS_NS).to_f32() / FADES_NS.to_f32()) }
+}
+
+fn later(a: Stamp, b: Stamp) -> Stamp { if b.word > 0 && b.at > a.at { b } else { a } }
+
+/// Before every picture, and before the sounds take what was told.
+fn Editor.follow_game(mut e: Editor) {
+    let .Some(r) = move e.run.take() else {
+        if e.life.round > 0 { e.life = Life.new(); e.lay_made() }
+        return
+    }
+    if e.life.round != r.round { e.life = Life.new(); e.life.round = r.round; e.lay_made() }
+    let (more, anew) = (false, e.life.traces.len() != e.items.len())
+    if anew { e.life.traces = Vec.filled(e.items.len(), Trace {}) }
+    for t in r.told {
+        if t.anew { anew = true; more = e.count_made(r.game) || more }
+        for i in t.went { if i.to_u64() >= e.items.len() { if e.life.lines.remove(i) is .Some(n) { e.life.made[n.to_u64()].there -= 1 } } }
+        for c in t.came { more = e.note_made(r.game, c.of, c.prefab) || more }
+        for n in t.news {
+            let word = word_for(n.what)
+            if word == 0 || n.of == play.NOBODY || (n.what == "knocked" && n.strength < HARD) { continue }
+            e.stamp(r.game.scene(), n.of.to_u64(), word)
+        }
+        for i in t.went {
+            // What goes with the thing it is under does not say so again.
+            let k = i.to_u64()
+            if k < e.items.len() { if e.fold_with(k) is .Some(n) { if e.rows[n].left > 0 { e.rows[n].left -= 1 } }; let up = e.items[k].up; if up == NOTHING || r.game.there(up) { if e.life.traces[k].own.at != e.now { e.stamp(r.game.scene(), k, GONE) } } }
+        }
+    }
+    e.run = .Some(r)
+    if anew { e.count_folds() }
+    if more { e.lay_made() }
+}
+
+/// The line that a thing shares with its equals. While the list waits to be laid out anew the places may be old, and are counted right after.
+fn Editor.fold_with(e: Editor, i: u64) -> Option<u64> {
+    if i >= e.life.folds.len() || e.life.folds[i].to_u64() >= e.rows_own { return .None }
+    .Some(e.life.folds[i].to_u64())
+}
+
+/// Counts every folded line from the beginning, after the list was laid out or the game's numbers changed.
+fn Editor.count_folds(mut e: Editor) {
+    if e.life.round == 0 || e.life.traces.len() != e.items.len() { return }
+    let .Some(r) = move e.run.take() else { return }
+    let folds: Vec<u32> = Vec.filled(e.items.len(), NOTHING)
+    for n in 0..e.rows_own {
+        let row = e.rows[n]
+        if !(row.line is .Many) { continue }
+        let .Some(list) = e.orders.get_view(row.up) else { continue }
+        let (left, last) = (0u32, Stamp {})
+        for k in row.from.to_u64()..(row.from + row.count).to_u64() {
+            let i = list[k]
+            folds[i.to_u64()] = n.to_u32()
+            if r.game.there(i) { left += 1 }
+            let t = e.life.traces[i.to_u64()]
+            last = later(last, later(t.own, t.inside))
+        }
+        e.rows[n].left = left
+        e.rows[n].last = last
+    }
+    e.life.folds = folds
+    e.run = .Some(r)
+}
+
+fn Editor.stamp(mut e: Editor, s: stage.Scene, i: u64, word: u8) {
+    if i >= s.things.len() { return }
+    e.life.latest = e.now
+    if i < e.items.len() {
+        e.life.traces[i].own.set(word, e.now)
+        if e.fold_with(i) is .Some(n) { e.rows[n].last.set(word, e.now) }
+        let up = e.items[i].up
+        while up != NOTHING {
+            e.life.traces[up.to_u64()].inside.set(word, e.now)
+            if e.fold_with(up.to_u64()) is .Some(n) { e.rows[n].last.set(word, e.now) }
+            up = e.items[up.to_u64()].up
+        }
+        return
+    }
+    let at = i
+    while s.parent(at) is .Some(up) { at = up }
+    if e.life.lines.get_cloned(at.to_u32()) is .Some(n) { e.life.made[n.to_u64()].stamp.set(word, e.now) }
+}
+
+/// Notes a copy that the game made. True when it needs a line that is not there yet.
+fn Editor.note_made(mut e: Editor, g: play.Game, of: u32, prefab: str) -> bool {
+    let i = of.to_u64()
+    let s: view stage.Scene = g.scene()
+    if i < e.items.len() || i >= s.things.len() { return false }
+    // Counted already, but not yet where it comes from.
+    if e.life.lines.get_cloned(of) is .Some(n) { if e.life.made[n.to_u64()].prefab.len() == 0 { e.life.made[n.to_u64()].prefab = prefab.clone() }; return false }
+    let low = std.text.lower(s.things[i].name)
+    let (stem, _) = doc.tail(low)
+    let found = e.life.made.find_index { m => m.low == low[0..stem] }
+    if found is .None && e.life.made.len() >= MOST_MADE { found = .Some(e.life.made.find_index({ m => m.prefab == prefab }) ?? e.life.made.len() - 1) }
+    let new = found is .None
+    if new {
+        let kinds = bits(s.things[i].parts)
+        let telling = telling_order()
+        let first: u64 = 999
+        for b in 0..telling.len() { if kinds.has(b) && telling[b] < first { first = telling[b] } }
+        let (symbol, family) = look_of(s.things[i].parts, if first < TELLING.len() { TELLING[first].clone() } else { "" }, false, s.end(i) > i + 1)
+        e.life.made.push(Made { name: if low.len() == s.things[i].name.len() { s.things[i].name[0..stem].clone() } else { s.things[i].name.clone() }, low: low[0..stem].clone(), symbol, family, prefab: prefab.clone() })
+    }
+    let n = found ?? e.life.made.len() - 1
+    // It may be gone again already.
+    if g.there(of) { e.life.lines.insert(of, n.to_u32()); e.life.made[n].there += 1 }
+    e.life.made[n].stamp.set(MADE, e.now)
+    e.life.latest = e.now
+    new
+}
+
+/// Counts anew, when the numbers stand for other things than before: the project was changed, or a saved game is back.
+fn Editor.count_made(mut e: Editor, g: play.Game) -> bool {
+    for m in mut e.life.made { m.there = 0 }
+    e.life.lines = std.Map.new()
+    e.life.traces = Vec.filled(e.items.len(), Trace {})
+    let more = false
+    for i in e.items.len()..g.scene().things.len() {
+        if g.scene().parent(i) is .None && g.there(i.to_u32()) { more = e.note_made(g, i.to_u32(), "") || more }
+    }
+    more
+}
+
+/// The lines of what the game made, under all others.
+fn Editor.lay_made(mut e: Editor) {
+    e.rows.truncate(e.rows_own)
+    let y = e.rows_own_all
+    let words: Vec<str> = if e.is_filtered() { std.text.split(std.text.lower(e.filter.trim()), " ") } else { [] }
+    let first = true
+    for n in 0..e.life.made.len() {
+        if e.chips.len() > 0 || words.any({ w => !std.text.contains(e.life.made[n].low, w) }) { continue }
+        if first {
+            first = false
+            if y > 0.0 { y += PART_GAP }
+            e.rows.push(Row { line: .Head, item: FAMILIES.len().to_u32(), y })
+            y += ROW
+        }
+        e.rows.push(Row { line: .Made, item: n.to_u32(), y })
+        y += ROW
+    }
+    e.rows_all = y
+}
+
+/// How the things of a line are in the game: how many are still there, and what just happened.
+@derive(Copy)
+struct Now { left: u32, stamp: Stamp = Stamp {} }
+
+fn Editor.now_of(e: Editor, r: Row) -> Now {
+    let all = Now { left: r.count }
+    let .Some(run) = e.run else { return all }
+    if e.life.traces.len() != e.items.len() { return all }
+    match r.line {
+        .Head => all
+        .Made => { let m: view Made = e.life.made[r.item.to_u64()]; Now { left: m.there, stamp: m.stamp } }
+        .Thing => { let t = e.life.traces[r.item.to_u64()]; Now { left: if run.game.there(r.item) { 1 } else { 0 }, stamp: if r.open { t.own } else { later(t.own, t.inside) } } }
+        .Many => if e.life.folds.len() == e.items.len() { Now { left: r.left, stamp: if r.open { Stamp {} } else { r.last } } } else { all }
+    }
+}
+
+/// Shows a prefab among the files.
+fn Editor.show_file(mut e: Editor, what: str) {
+    e.picked = []
+    e.reread_sections()
+    if what.len() > 0 { e.tile_on = what.clone() }
+    e.dock = .Files
+    e.sizes.folded = false
+    e.stale = true
+}
+
+/// A word is still coming or going.
+fn Editor.is_fresh(e: Editor) -> bool { e.life.latest > 0 && e.now < e.life.latest + STAYS_NS + FADES_NS + 50_000_000 }
+
+/// A line of what the game made. A click shows where it comes from.
+fn made_row(e: Editor, k: Ink, r: Row, deep: bool, over: bool, mut v: ui.View<Msg>) {
+    let m: view Made = e.life.made[r.item.to_u64()]
+    let shows = m.stamp.level(e.now)
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(if over { k.hover } else { ui.Color.clear() }) })
+    let left: f32 = if deep { 2.0 } else { 8.0 }
+    v.row("^${m.low}", ui.Box { h: .Fixed(ROW), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+        if deep { gap(mut v, "none", 16.0) }
+        mark(mut v, "s", m.symbol, 12.0, if m.there == 0 { k.faint.with_alpha(0.6) } else { rgb(FAMILIES[m.family.to_u64()].1) })
+        let (font, faint) = (size(12.5, ui.FACE_REGULAR), size(11.5, ui.FACE_MEDIUM))
+        let number = "${m.there}"
+        let word = if shows > 0.0 { WORDS[m.stamp.word.to_u64()].0.clone() } else { "" }
+        let room = e.left_w - ROW_SIDE * 2.0 - left - 4.0 - (if deep { 45.0f32 } else { 23.0 }) - v.measure_text(number, faint) - 8.0 - (if word.len() > 0 { v.measure_text(word, faint) + 8.0 } else { 0.0 })
+        let t = v.style(ui.Style { font, color: .Some(if m.there == 0 { k.faint } else { k.text }) })
+        let n = words(mut v, 11.5, ui.FACE_MEDIUM, k.faint)
+        v.row("m", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+            v.text("n", cut(mut v, m.name, font, room), t)
+            v.text("c", number, n)
+        }
+        if word.len() > 0 { let w = words(mut v, 11.0, ui.FACE_REGULAR, word_color(k, m.stamp, shows)); v.text("w", word, w) }
+    }
+    v.describe(0, "The game made it. It is gone when the game stops")
+}
+
+fn word_color(k: Ink, s: Stamp, level: f32) -> ui.Color {
+    let family = WORDS[s.word.to_u64()].1
+    (if family == GROUPS { k.soft } else { rgb(FAMILIES[family.to_u64()].1) }).with_alpha(level)
+}
+
+test "a word stays while the same happens again, and a small one does not push out a big one" {
+    let s = Stamp {}
+    let ms: u64 = 1_000_000
+    s.set(4, 1000 * ms)
+    assert s.level(1000 * ms) == 0.0 && s.level(1500 * ms) == 1.0 && s.level(2400 * ms) == 0.0
+    s.set(4, 1700 * ms)
+    assert s.from == 1000 * ms && s.level(1700 * ms) == 1.0 && s.level(2400 * ms) == 1.0
+    s.set(3, 1800 * ms)
+    assert s.word == 4
+    s.set(3, 9000 * ms)
+    assert s.word == 3 && s.from == 9000 * ms
+}

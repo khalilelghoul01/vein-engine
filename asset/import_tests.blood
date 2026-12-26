@@ -1,0 +1,61 @@
+namespace asset
+
+/// Everything in a folder and below it.
+priv fn all_files(dir: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    let dirs: Vec<str> = [dir.clone()]
+    while dirs.try_pop() is .Some(d) {
+        let entries = try { std.sys.Fs.list(d)? } catch { std.sys.IoError { .. } => continue }
+        for e in entries { if e.kind is .Dir { dirs.push("${d}/${e.name}") } else { out.push("${d}/${e.name}") } }
+    }
+    out
+}
+
+test "import never overwrites unasked, and leaves nothing behind when it refuses" {
+    provide { std.sys.Host, Cook } {
+        let dir = std.test.TempDir.with_prefix("engine-asset-")?
+        let home = dir.path().clone()
+        defer { std.test.TempDir.close_quiet(move dir) }
+        let root = "${home}/project"
+        std.sys.Fs.make_dir_all(root)?
+        let good = sample(TEXT)
+        let file = "${home}/A chair.glb"
+        std.sys.Fs.write_atomic(file, good.slice(0, good.len() - 1))?
+        assert (try import(root, file, "", false)).is_err()
+        assert all_files(root).len() == 0
+
+        std.sys.Fs.write_atomic(file, good)?
+        let first = import(root, file, "", false)?
+        assert first.model == "assets/A-chair.glb" && first.size == [4.5, 1.5, 1.5]
+        assert all_files(root).len() == 2
+        assert pack(load(root, first.model)?) == pack(read_file(file)?)
+
+        let other = sample(std.text.replace(TEXT, "\"red\"", "\"blue\""))
+        std.sys.Fs.write_atomic(file, other)?
+        assert (try import(root, file, "", false)).is_err()
+        assert std.sys.Fs.read_regular_bounded("${root}/${first.model}", MAX_CACHED)?.into_vec() == good
+        assert import(root, file, "A-chair", true)?.materials[0] == "blue"
+        assert std.sys.Fs.read_regular_bounded("${root}/${first.model}", MAX_CACHED)?.into_vec() == other
+        // The folder for the unfinished copy has only models that were read.
+        for f in all_files(root) { assert f.ends_with(".glb") || f.ends_with(".model") }
+    }
+}
+
+test "a gltf with its neighbours becomes one file that reads the same" {
+    provide { std.sys.Host, Cook } {
+        let dir = std.test.TempDir.with_prefix("engine-asset-")?
+        let home = dir.path().clone()
+        defer { std.test.TempDir.close_quiet(move dir) }
+        let whole_file = sample(TEXT)
+        let near = "${home}/my model.bin"
+        std.sys.Fs.write_atomic(near, whole_file.slice(whole_file.len() - 1260, whole_file.len()))?
+        let text = std.text.replace(TEXT, "\"buffers\":[{", "\"buffers\":[{\"uri\":\"my%20model.bin\",")
+        std.sys.Fs.write_atomic("${home}/a.gltf", std.bytes.of_str(text))?
+        let done = import(home, "${home}/a.gltf", "", false)?
+        std.sys.Fs.remove(near)?
+        assert pack(load(home, done.model)?) == pack(try_read(whole_file)?.model)
+        // Nothing outside its own folder is read.
+        std.sys.Fs.write_atomic("${home}/b.gltf", std.bytes.of_str(std.text.replace(text, "my%20model.bin", "../%6Dodel.bin")))?
+        assert (try import(home, "${home}/b.gltf", "", false)).is_err()
+    }
+}

@@ -1,0 +1,230 @@
+/// What creatures know and want, in a saved game. The maps are made again, tile by tile in the same order, so that everybody goes on along the same way.
+namespace play
+
+/// Whom one word in its rules means, and what it knows about them. Moments are steps of the game, 0 is never.
+@derive(Eq, std.Json)
+pub struct SavedEye {
+    pub who: str = ""
+    /// `player`, or the id of the one it is about.
+    pub of: str = ""
+    pub sees: bool = false
+    pub seen: u64 = 0
+    pub spot: core.Vec3 = core.Vec3 {}
+    pub heading: core.Vec3 = core.Vec3 {}
+    pub notice: f32 = 0.0
+}
+
+@derive(Eq, std.Json)
+pub struct SavedMind {
+    pub ground: u64 = 0
+    /// Its component as it read it, when code has changed it since.
+    @std.Json(omit_empty: true) pub read: str = ""
+    pub eyes: Vec<SavedEye> = []
+    pub rule: Option<u64> = .None
+    pub since: u64 = 0
+    /// The numbers of the rules that were true.
+    pub are: Vec<u64> = []
+    pub rang: Vec<u64> = []
+    /// Moments: heard, called, hurt, cried, asked, shut, wait, ready, lands, scared.
+    pub when: Vec<u64> = []
+    pub noise: core.Vec3 = core.Vec3 {}
+    pub call: core.Vec3 = core.Vec3 {}
+    pub blow: core.Vec3 = core.Vec3 {}
+    /// `goes`, `runs`, `there`, `straight`, `back` along its Path, and `beside` something loose.
+    pub is: Vec<str> = []
+    pub goal: core.Vec3 = core.Vec3 {}
+    pub near: f32 = 0.0
+    @std.Json(omit_empty: true) pub way: Vec<u32> = []
+    pub end: core.Vec3 = core.Vec3 {}
+    pub leg: u64 = 0
+    pub tries: u64 = 0
+    pub aim: Option<f32> = .None
+    pub stride: f32 = 0.0
+    pub stuck: u64 = 0
+    /// Where the code of the game has sent it, and what it runs from.
+    @std.Json(omit_empty: true) pub sent: Option<core.Vec3> = .None
+    @std.Json(omit_empty: true) pub fright: Option<core.Vec3> = .None
+    /// Its place around the one it hunts: the direction in radians, and which ring.
+    @std.Json(omit_empty: true) pub slot: Option<f32> = .None
+    pub ring: u64 = 0
+}
+
+/// Something that can move, for the maps: whether it lies, for how many steps, and where it came to rest, as place, lowest and highest corner.
+@derive(Eq, std.Json)
+pub struct SavedLie { pub laid: bool = false, pub still: u64 = 0, @std.Json(omit_empty: true) pub at: Vec<core.Vec3> = [] }
+
+@derive(Eq, std.Json)
+pub struct SavedAsk { pub who: str = "", pub from: core.Vec3 = core.Vec3 {}, pub to: core.Vec3 = core.Vec3 {}, pub with: u32 = 0 }
+
+@derive(Eq, std.Json)
+pub struct SavedGround {
+    pub radius: f32 = 0.4
+    pub height: f32 = 1.8
+    pub step: f32 = 0.35
+    pub ignores: u64 = 0
+    pub table: Vec<i64> = []
+    pub tiles: Vec<i64> = []
+    pub waiting: Vec<u32> = []
+    pub asks: Vec<SavedAsk> = []
+}
+
+/// The maps, and where something came or went in the very last step.
+@derive(Eq, std.Json)
+pub struct SavedLife { pub grounds: Vec<SavedGround> = [], pub truce: u64 = 0, @std.Json(omit_empty: true) pub changed: Vec<core.Vec3> = [] }
+
+fn Game.name_whom(g: Game, w: Whom) -> str { match w { .Player => "player", .Thing { n } => g.id_of(n), .Nobody => "" } }
+
+fn Game.kept_life(g: Game) -> SavedLife {
+    let out = SavedLife { truce: g.life_of_all.truce }
+    for (lo, hi) in g.life_of_all.changed { out.changed.push(put3(lo)); out.changed.push(put3(hi)) }
+    if g.life_of_all.shuffled {
+        let bans = g.bans_now(g.copy)
+        for b in bans { if !g.life_of_all.bans.contains(b) { out.changed.push(put3(b.lo)); out.changed.push(put3(b.hi)) } }
+        for b in g.life_of_all.bans { if !bans.contains(b) { out.changed.push(put3(b.lo)); out.changed.push(put3(b.hi)) } }
+    }
+    for m in g.grounds {
+        let l = m.laid()
+        let k = SavedGround { radius: m.kind.radius, height: m.kind.height, step: m.kind.step, ignores: m.kind.ignores, table: l.table, tiles: l.tiles, waiting: l.waiting }
+        for a in m.open_asks() { k.asks.push(SavedAsk { who: g.id_of(a.who.to_u64()), from: put3(a.from), to: put3(a.to), with: a.with }) }
+        out.grounds.push(move k)
+    }
+    out
+}
+
+/// Whether the thing lies, for everything that falls and for what is carried and has not come to rest.
+fn Game.kept_lie(g: Game, i: u64) -> Option<SavedLie> {
+    if !g.life_of_all.begun { return .None }
+    if g.role[i] is .Falls { n } {
+        if n >= g.life_of_all.fallers.len() { return .None }
+        let l = g.life_of_all.fallers[n]
+        if l.body != g.fallers[n].body { return .None }
+        return .Some(SavedLie { laid: l.laid, still: std.num.min(l.still, LIES).to_u64(), at: if l.laid { [put3(l.place), put3(l.lo), put3(l.hi)] } else { [put3(l.place)] } })
+    }
+    let n = g.solid[i]
+    if n == NONE || n.to_u64() >= g.life_of_all.solids.len() { return .None }
+    let l = g.life_of_all.solids[n.to_u64()]
+    if !g.solids[n.to_u64()].carried || l.laid || l.body != g.solids[n.to_u64()].body { return .None }
+    .Some(SavedLie { still: std.num.min(l.still, LIES).to_u64() })
+}
+
+fn Game.kept_mind(g: Game, i: u64) -> Option<SavedMind> {
+    let .Some(n) = g.brain_of(i) else { return .None }
+    let b: view Brain = g.brains[n]
+    let .Some(c) = b.written else { return .None }
+    let out = SavedMind {
+        ground: b.ground, rule: if b.rule == NONE { .None } else { .Some(b.rule.to_u64()) }, since: b.since, rang: b.rang.clone(), noise: put3(b.noise), call: put3(b.call), blow: put3(b.blow)
+        when: [b.heard, b.called, b.hurt, b.cried, b.asked, b.shut, b.wait, b.ready, b.lands, b.scared], goal: put3(b.goal), near: b.near, way: g.grounds[b.ground].numbers_of(b.way), end: put3(b.way.end)
+        leg: b.leg, tries: b.tries.to_u64(), aim: b.aim, stride: b.stride, stuck: b.stuck.to_u64()
+        sent: if b.sent is .Some(p) { .Some(put3(p)) } else { .None }, fright: if b.scared > 0 { .Some(put3(b.fright)) } else { .None }
+        slot: if b.slot is .Some((a, _)) { .Some(a) } else { .None }, ring: if b.slot is .Some((_, r)) { r.to_u64() } else { 0 }
+    }
+    if g.copy.things[i].parts.creature is .Some(now) { if now != c { out.read = std.json.encode(c) } }
+    for r in 0..64u64 { if b.true_now >> r & 1 == 1 { out.are.push(r) } }
+    for e in b.eyes { out.eyes.push(SavedEye { who: e.who.clone(), of: g.name_whom(e.of), sees: e.sees, seen: e.seen, spot: put3(e.spot), heading: put3(e.heading), notice: e.notice }) }
+    for (yes, word) in [(b.goes, "goes"), (b.runs, "runs"), (b.trots, "trots"), (b.there, "there"), (b.straight, "straight"), (b.back, "back"), (b.beside, "beside")] { if yes { out.is.push(word.clone()) } }
+    .Some(out)
+}
+
+/// Everything as it was: first what lies, then the maps, then what each of them knows.
+fn Game.live_again(mut g: Game, s: stage.Scene, k: Saved, at: Map<str, u64>) {
+    let .Some(life) = k.life else { return }
+    let now = g.steps
+    g.life_of_all.begun = true
+    g.life_of_all.shuffled = false
+    g.life_of_all.truce = std.num.min(life.truce, now + TRUCE)
+    g.life_of_all.changed = []
+    for n in 0..life.changed.len() / 2 { g.life_of_all.changed.push((get3(life.changed[n * 2]), get3(life.changed[n * 2 + 1]))) }
+    g.life_of_all.bans = g.bans_now(s)
+
+    // Whatever says nothing about itself lies.
+    let resting: Vec<bool> = Vec.filled(g.now.len(), true)
+    let still: Vec<u32> = Vec.filled(g.now.len(), LIES)
+    g.life_of_all.fallers = []
+    for f in g.fallers { g.life_of_all.fallers.push(Lying { body: f.body, still: LIES, place: f.pose.place }) }
+    for t in k.things {
+        let .Some(l) = t.lies else { continue }
+        let .Some(i) = at.get_cloned(t.id) else { continue }
+        still[i] = std.num.min(l.still, 1_000_000).to_u32()
+        resting[i] = l.laid
+        if g.role[i] is .Falls { n } {
+            g.life_of_all.fallers[n].still = still[i]
+            if l.at.len() > 0 { g.life_of_all.fallers[n].place = get3(l.at[0]) }
+            if l.laid && l.at.len() == 3 { g.life_of_all.fallers[n].laid = true; g.life_of_all.fallers[n].lo = get3(l.at[1]); g.life_of_all.fallers[n].hi = get3(l.at[2]) }
+        }
+    }
+    g.life_of_all.solids = []
+    for x in g.solids {
+        let l = Lying { body: x.body }
+        if x.carried && x.of != GONE {
+            l.still = still[x.of]
+            l.laid = resting[x.of]
+            if l.laid { if g.world.around(x.body) is .Some((lo, hi)) { l.lo = lo; l.hi = hi } }
+        }
+        g.life_of_all.solids.push(l)
+    }
+    let blind: Vec<bool> = []
+    let moving: Vec<physics.BodyId> = []
+    for l in g.life_of_all.fallers { if !l.laid { moving.push(l.body) } }
+    for n in 0..g.solids.len() { if g.solids[n].carried && g.solids[n].of != GONE && !g.life_of_all.solids[n].laid { moving.push(g.solids[n].body) } }
+    for b in moving { while blind.len() <= b.index() { blind.push(false) }; blind[b.index()] = true }
+
+    g.grounds = []
+    for x in life.grounds {
+        let laid = mind.Laid { table: x.table.clone(), tiles: x.tiles.clone(), waiting: x.waiting.clone() }
+        let kind = mind.Kind { radius: std.num.clamp(sound_number(x.radius), 0.1, 3.0), height: std.num.clamp(sound_number(x.height), 0.1, 20.0), step: std.num.clamp(sound_number(x.step), 0.05, 1.0), ignores: x.ignores }
+        let .Some(m) = mind.Ground.new_like(kind, laid) else { g.grounds = []; return }
+        m.bans = g.life_of_all.bans.clone()
+        m.blind = blind.clone()
+        m.lay_again(g.world, laid)
+        for a in x.asks { if at.get_cloned(a.who) is .Some(i) { m.asks.push(mind.Ask { who: i.to_u32(), from: get3(a.from), to: get3(a.to), with: a.with }) } }
+        g.grounds.push(move m)
+    }
+    if g.grounds.len() == 0 { return }
+    for t in k.things {
+        let .Some(m) = t.mind else { continue }
+        let .Some(i) = at.get_cloned(t.id) else { continue }
+        let .Some(n) = g.brain_of(i) else { continue }
+        let .Some(c) = s.things[i].parts.creature.clone() else { continue }
+        if m.read.len() > 0 { c = std.json.decode<core.Creature>(m.read) ?? c }
+        let b = Brain { of: i, hunter: g.brains[n].hunter }
+        g.read_creature(s, mut b, c)
+        for e in m.eyes {
+            let .Some(x) = b.eyes.find_index({ o => o.who == e.who }) else { continue }
+            let of: Whom = if e.of == "player" { .Player } else if at.get_cloned(e.of) is .Some(o) { .Thing { n: o } } else { .Nobody }
+            let seen = if of == .Nobody { 0 } else { std.num.min(e.seen, now) }
+            b.eyes[x] = Eye { who: e.who.clone(), words: b.eyes[x].words.clone(), of, sees: e.sees && of != .Nobody, seen, spot: get3(e.spot), heading: get3(e.heading), notice: std.num.clamp(sound_number(e.notice), 0.0, 1.0) }
+        }
+        if m.rule is .Some(r) { if r < b.rules.len() { b.rule = r.to_u32() } }
+        b.since = std.num.min(m.since, now)
+        for r in m.are { if r < 64 { b.true_now |= 1u64 << r } }
+        for r in 0..std.num.min(m.rang.len(), b.rang.len()) { b.rang[r] = std.num.min(m.rang[r], now) }
+        let when: Vec<u64> = m.when.map { x => std.num.min(x, now + LONG) }
+        if when.len() == 10 { b.scared = when[9] }
+        if m.sent is .Some(p) { b.sent = .Some(get3(p)) }
+        if m.slot is .Some(a) { b.slot = .Some((sound_number(a), std.num.min(m.ring, 3).to_u32())) }
+        if m.fright is .Some(p) { b.fright = get3(p) }
+        if when.len() >= 9 { b.heard = std.num.min(when[0], now); b.called = std.num.min(when[1], now); b.hurt = std.num.min(when[2], now); b.cried = std.num.min(when[3], now); b.asked = when[4]; b.shut = when[5]; b.wait = when[6]; b.ready = when[7]; b.lands = when[8] }
+        b.noise = get3(m.noise)
+        b.call = get3(m.call)
+        b.blow = get3(m.blow)
+        b.goes = m.is.contains("goes")
+        b.runs = m.is.contains("runs")
+        b.trots = m.is.contains("trots")
+        b.there = m.is.contains("there")
+        b.straight = m.is.contains("straight")
+        b.back = m.is.contains("back")
+        b.beside = m.is.contains("beside")
+        b.goal = get3(m.goal)
+        b.near = sound_number(m.near)
+        b.ground = std.num.min(m.ground, g.grounds.len() - 1)
+        b.way = g.grounds[b.ground].way_from(m.way, get3(m.end)) ?? mind.Way {}
+        b.leg = std.num.min(m.leg, 1_000_000)
+        b.tries = std.num.min(m.tries, 1_000_000).to_u32()
+        b.aim = if m.aim is .Some(a) { .Some(sound_number(a)) } else { .None }
+        b.stride = sound_number(m.stride)
+        b.stuck = std.num.min(m.stuck, 1_000_000).to_u32()
+        // It waits for an answer that nobody will give.
+        if b.asked > 0 && !g.grounds[b.ground].asks.any({ a => a.who == i.to_u32() }) { b.asked = 0 }
+        g.brains[n] = move b
+    }
+}

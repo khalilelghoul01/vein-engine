@@ -1,0 +1,376 @@
+/// What the pointer and the keys do in the list of the scene. The whole list hears the pointer, not each line: a line may scroll away
+/// while it is being dragged.
+namespace editor
+
+/// Room under the last line, so that it does not end at the panel's edge.
+const ROWS_END: f32 = 14.0
+/// This near to the top or the end of the list, dragging scrolls it.
+const ROWS_EDGE: f32 = 30.0
+
+fn rows_id() -> ui.Id { ui.key("root").child("page").child("middle").child("left").child("pane").child("list").child("rows") }
+fn row_id(id: str) -> ui.Id { rows_id().child(id) }
+fn find_id() -> ui.Id { ui.key("root").child("page").child("middle").child("left").child("pane").child("head").child("find").child("filter") }
+
+/// From a height in the window to one in the list.
+fn Editor.in_list(e: Editor, y: f32) -> f32 { y - e.rows_box.y + e.rows_from }
+
+/// Before every picture: the lines follow what changed, and the list scrolls where it has to be.
+fn Editor.list_on(mut e: Editor, mut w: ui.Scene<Msg>) {
+    if w.rect_of(rows_id()) is .Some(r) { e.rows_box = r }
+    let head = ui.key("root").child("page").child("middle").child("left").child("pane")
+    let at = w.focused()
+    let used = at == find_id() || e.is_filtered() || (e.seeking && e.pointer_x < e.left_w && e.pointer_y < e.rows_box.y && at != head)
+    if used != e.seeking { e.seeking = used; e.list_due = true }
+    if e.list_due { e.relist() } else if e.marked != e.picked { e.relist() }
+    if e.veil_due && e.run is .None { e.unveil(); e.veil() }
+    if e.reveal {
+        e.reveal = false
+        let key = if e.cursor.len() > 0 && e.cursor.byte(0) == '~' { e.cursor.clone() } else { e.last_picked() }
+        if e.row_of_key(key) is .Some(i) {
+            let y = e.rows[i].y
+            if y < e.rows_from { e.rows_to = .Some(std.f32.max(0.0, y - ROW)) }
+            if y + ROW * 1.6 > e.rows_from + e.rows_box.h { e.rows_to = .Some(y + ROW * 2.0 - e.rows_box.h) }
+        }
+    }
+    let dt = std.f32.min(0.05, (e.now - e.rows_time).to_f32() / 1.0e9)
+    e.rows_time = e.now
+    let most = std.f32.max(0.0, e.rows_all + ROWS_END - e.rows_box.h)
+    let was = w.scroll_of(rows_id())
+    // Scrolled by hand meanwhile: that counts.
+    if (was - e.rows_set).abs() > 0.5 && !(e.rows_to is .None) && e.rows_going { e.rows_to = .None }
+    e.rows_going = false
+    if e.dragging_row {
+        let above = e.rows_box.y + ROWS_EDGE - e.pointer_y
+        let below = e.pointer_y - (e.rows_box.y + e.rows_box.h - ROWS_EDGE)
+        let pull = if above > 0.0 { 0.0 - above } else if below > 0.0 { below } else { 0.0 }
+        // Slowly line by line near the edge, and fast through thousands further out.
+        let way = std.f32.clamp(pull, -80.0, 80.0)
+        if pull != 0.0 && w.eph.scroll_by(rows_id(), way * (8.0 + way.abs() * 0.9) * dt, most, e.now) { e.lands = e.landing_at(e.pointer_y) }
+        e.rows_to = .None
+    } else if e.rows_to is .Some(to) {
+        let left = std.f32.clamp(to, 0.0, most) - was
+        // Somebody is about to type into the line, so it has to be there at once.
+        if left.abs() < 0.6 || e.renaming.len() > 0 { w.eph.scroll_by(rows_id(), left, most, e.now); e.rows_to = .None }
+        else { w.eph.scroll_by(rows_id(), left * std.f32.min(1.0, dt * 20.0), most, e.now); e.rows_going = true }
+    }
+    e.rows_from = w.scroll_of(rows_id())
+    e.rows_set = e.rows_from
+}
+
+/// The list has to be drawn again soon.
+fn Editor.list_moves(e: Editor) -> bool { e.rows_to is .Some(_) || e.dragging_row || e.list_due || e.is_fresh() }
+
+fn Editor.row_of_key(e: Editor, key: str) -> Option<u64> {
+    if key.len() == 0 { return .None }
+    if key.byte(0) != '~' { return e.row_with(key) }
+    e.rows.find_index { r => r.line is .Many && e.fold_key(r) == key }
+}
+
+/// Selects these and nothing else. The last one is shown in the inspector.
+fn Editor.pick_many(mut e: Editor, ids: Vec<str>) {
+    if ids.len() == 1 { e.pick(ids[0], false); return }
+    e.tile_on = ""
+    e.picked = ids.clone()
+    e.reread_sections()
+    e.stale = true
+}
+
+/// During a search only what was found, or everything that is not under something else.
+fn Editor.pick_everything(mut e: Editor) {
+    if e.list_due { e.relist() }
+    let ids: Vec<str> = []
+    if e.is_filtered() { for r in e.rows { if r.line is .Thing { ids.push(e.items[r.item.to_u64()].id.clone()) } } }
+    else { for i in e.items { if i.up == NOTHING { ids.push(i.id.clone()) } } }
+    e.pick_many(ids)
+}
+
+/// These without what is under another one of them, which goes along anyway.
+fn Editor.whole_of(e: Editor, ids: Vec<str>) -> Vec<str> {
+    let own = set_of(ids)
+    ids.filter { id =>
+        let at = id.clone()
+        let free = true
+        for _step in 0..64 {
+            let .Some(up) = e.copy.tree.parent(e.scene, at) else { break }
+            if own.contains(up) { free = false; break }
+            at = up
+        }
+        free
+    }
+}
+
+fn Editor.whole_picked(e: Editor) -> Vec<str> { e.whole_of(e.picked) }
+
+fn set_of(ids: Vec<str>) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    for id in ids { out.insert(id.clone()) }
+    out
+}
+
+fn Editor.pick_row(mut e: Editor, i: u64) {
+    let key = e.key_of_row(e.rows[i])
+    e.pick_many(e.members(e.rows[i]))
+    e.cursor = key.clone()
+    e.anchor = key
+}
+
+/// Everything from the line where the range began to this one.
+fn Editor.pick_to(mut e: Editor, i: u64) {
+    let from = e.row_of_key(e.anchor) ?? e.row_of_key(e.last_picked()) ?? i
+    let seen: std.Set<str> = std.Set.new()
+    let ids: Vec<str> = []
+    let count = if from < i { i - from } else { from - i }
+    for n in 0..count + 1 {
+        let r = e.rows[if from < i { from + n } else { from - n }]
+        for id in e.members(r) { if seen.insert(id.clone()) { ids.push(id.clone()) } }
+    }
+    if e.row_of_key(e.anchor) is .None { e.anchor = e.key_of_row(e.rows[from]) }
+    e.pick_many(ids)
+    e.cursor = e.key_of_row(e.rows[i])
+}
+
+/// The line above or below, or one more of them.
+fn Editor.step_row(mut e: Editor, by: i32, more: bool) {
+    let n = e.rows.len()
+    if n == 0 { return }
+    let now = e.row_of_key(e.cursor)
+    if now is .Some(i) { if e.rows[i].on == 0 { now = .None } }
+    if now is .None { now = e.row_of_key(e.last_picked()) }
+    let at: i64 = if now is .Some(i) { i.to_i64() + by.to_i64() } else if by > 0 { 0 } else { n.to_i64() - 1 }
+    while at >= 0 && at < n.to_i64() && (e.rows[at.to_u64()].line is .Head || e.rows[at.to_u64()].line is .Made) { at += by.to_i64() }
+    if at < 0 || at >= n.to_i64() { return }
+    if more && now is .Some(_) { e.pick_to(at.to_u64()) } else { e.pick_row(at.to_u64()) }
+    e.reveal = true
+}
+
+/// Opens or closes the selected line. On a closed one, going left selects what it is under.
+fn Editor.unfold(mut e: Editor, open: bool) {
+    let i = e.row_of_key(e.cursor) ?? e.row_of_key(e.last_picked()) ?? return
+    let r = e.rows[i]
+    let key = e.key_of_row(r)
+    if open { if r.kids && !r.open { e.open_line(key, true, false) } else if r.kids { e.step_row(1, false) }; return }
+    if r.kids && r.open { e.open_line(key, false, false); return }
+    // Out of the fold of equal ones, or to the parent.
+    let up = i
+    while up > 0 { up -= 1; if e.rows[up].depth < r.depth && !(e.rows[up].line is .Head) { e.pick_row(up); e.reveal = true; return } }
+}
+
+/// `all` with everything under it.
+fn Editor.open_line(mut e: Editor, key: str, open: bool, all: bool) {
+    let set: Vec<str> = [key.clone()]
+    if all && key.byte(0) != '~' { if e.place_of(key) is .Some(i) { for k in i + 1..e.items[i].end.to_u64() { if e.items[k].end > k.to_u32() + 1 { set.push(e.items[k].id.clone()) } } } }
+    for one in set { if open { e.open.insert(one.clone()) } else { e.open.remove(one) } }
+    e.own_changed = true
+    e.relist()
+}
+
+fn Editor.open_all(mut e: Editor, open: bool) {
+    if open { for k in 0..e.items.len() { if e.items[k].end > k.to_u32() + 1 { e.open.insert(e.items[k].id.clone()) } } } else { e.open.clear() }
+    e.own_changed = true
+    e.relist()
+}
+
+fn Editor.list_down(mut e: Editor, x: f32, y: f32, clicks: u32, right: bool, mods: ui.Mods, mut cmds: ui.Cmds<Msg>) {
+    e.menu = .None
+    e.carried = ""
+    e.dragging_row = false
+    e.lands = .None
+    e.alone_on_up = false
+    let i = e.row_at(e.in_list(y)) ?? 0
+    if e.row_at(e.in_list(y)) is .None || e.rows[i].line is .Head {
+        if right { e.menu = .List { x, y } } else if !mods.cmd && !mods.shift { e.picked = []; e.cursor = ""; e.anchor = ""; e.reread_sections(); e.stale = true }
+        return
+    }
+    let r = e.rows[i]
+    if r.line is .Made {
+        // Of the project there is only the prefab.
+        if right { e.menu = .List { x, y } } else { e.show_file(e.life.made[r.item.to_u64()].prefab.clone()) }
+        return
+    }
+    let ids = e.members(r)
+    let key = e.key_of_row(r)
+    let all = !ids.any({ id => !e.picked.contains(id) })
+    if right { if !all { e.pick_row(i) }; e.menu = .Object { x, y }; return }
+    if mods.shift { e.pick_to(i); return }
+    if mods.cmd {
+        if all { e.picked = e.picked.filter { p => !ids.contains(p) } } else { for id in ids { if !e.picked.contains(id) { e.picked.push(id.clone()) } } }
+        e.cursor = key.clone()
+        e.anchor = key
+        e.reread_sections()
+        e.stale = true
+        return
+    }
+    if clicks == 2 { if r.line is .Many { e.open_line(key, !r.open, false) } else { cmds.send(.Rename { id: ids[0].clone() }) }; return }
+    e.carried = key.clone()
+    e.row_from = y
+    // One of several: they may be about to be dragged together.
+    e.alone_on_up = all && e.picked.len() > ids.len()
+    if all { e.cursor = key.clone(); e.anchor = key } else { e.pick_row(i) }
+}
+
+fn Editor.list_move(mut e: Editor, y: f32) {
+    if e.sweep is .Some((locks, off)) {
+        let .Some(i) = e.row_at(e.in_list(y)) else { return }
+        if e.is_row_off(e.rows[i], locks) != off { e.turn(e.members(e.rows[i]), locks, off); e.relist() }
+        return
+    }
+    if e.carried.len() == 0 { return }
+    if (y - e.row_from).abs() > STILL && !e.dragging_row { e.dragging_row = true; e.carried_what = e.called(e.whole_picked()) }
+    if e.dragging_row { e.lands = e.landing_at(y) }
+}
+
+fn Editor.drop_drag(mut e: Editor) { e.carried = ""; e.dragging_row = false; e.lands = .None; e.sweep = .None }
+
+fn Editor.list_up(mut e: Editor) {
+    e.sweep = .None
+    let (dragged, key) = (e.dragging_row, e.carried.clone())
+    let lands = e.lands
+    e.carried = ""
+    e.dragging_row = false
+    e.lands = .None
+    if !dragged { if e.alone_on_up { if e.row_of_key(key) is .Some(i) { e.pick_row(i) } }; return }
+    let .Some(l) = lands else { return }
+    e.put_under(e.picked.clone(), if l.up == NOTHING { "" } else { e.items[l.up.to_u64()].id.clone() })
+}
+
+/// All things of a line are hidden, or locked.
+fn Editor.is_row_off(e: Editor, r: Row, locks: bool) -> bool {
+    let o: view Own = if locks { e.locks } else { e.eyes }
+    match r.line {
+        .Head | .Made => false
+        .Thing => o.off(r.item.to_u64())
+        .Many => {
+            let .Some(list) = e.orders.get_view(r.up) else { return false }
+            for k in r.from.to_u64()..(r.from + r.count).to_u64() { if !o.off(list[k].to_u64()) { return false } }
+            true
+        }
+    }
+}
+
+fn Editor.switch_row(mut e: Editor, key: str, locks: bool, only: bool) {
+    let i = e.row_of_key(key) ?? return
+    let ids = e.members(e.rows[i])
+    if only { e.turn_only(ids, locks) } else {
+        let off = !e.is_row_off(e.rows[i], locks)
+        e.turn(ids, locks, off)
+        e.sweep = .Some((locks, off))
+    }
+    e.relist()
+}
+
+fn Editor.switch_picked(mut e: Editor, locks: bool, only: bool) {
+    e.menu = .None
+    if e.picked.len() == 0 { return }
+    if only { e.turn_only(e.picked.clone(), locks); return }
+    let off = e.picked.any { id => if locks { !e.is_locked(id) } else { !e.is_off(id) } }
+    e.turn(e.picked.clone(), locks, off)
+}
+
+/// Where the dragged lines land when they are let go at this height: in the middle of a line under its thing, near its edges beside it.
+/// The list is in order by itself, so beside means only: under the same parent. `None` where they cannot go, or already are.
+fn Editor.landing_at(e: Editor, wy: f32) -> Option<Lands> {
+    let y = e.in_list(wy)
+    let up = NOTHING
+    let i = e.first_row(y)
+    if e.rows.len() > 0 && y < e.rows_all {
+        let r = e.rows[i]
+        let part = (y - r.y) / ROW
+        if part <= 1.0 && !(r.line is .Head) && !(r.line is .Made) { up = if r.line is .Thing && ((part > 0.25 && part < 0.75) || (part >= 0.75 && r.open) || e.is_filtered()) { r.item } else { r.up } }
+    }
+    if up == NOTHING && e.is_filtered() { return .None }
+    let at = up
+    while at != NOTHING { if e.picked.contains(e.items[at.to_u64()].id) { return .None }; at = e.items[at.to_u64()].up }
+    let id = if up == NOTHING { "" } else { e.items[up.to_u64()].id.clone() }
+    // Every one of them is there already.
+    if !e.picked.any({ p => if e.place_of(p) is .Some(n) { e.items[n].up != up && !e.above_is_picked(p) } else { false } }) { return .None }
+    if up == NOTHING { return .Some(Lands { up, from: 0, to: e.rows.len() }) }
+    let from = e.row_with(id)?
+    let to = from + 1
+    while to < e.rows.len() && e.rows[to].depth > e.rows[from].depth { to += 1 }
+    .Some(Lands { up, from, to })
+}
+
+/// The commands that put things under another one, or at the top with an empty `up`. They stay where they are in the world. `above` is where `up` is.
+fn Editor.moves_under(e: Editor, ids: Vec<str>, up: str, above: math.Mat4) -> Vec<str> {
+    let list: Vec<str> = []
+    let back = above.try_inverse() ?? math.Mat4.IDENTITY
+    for one in ids {
+        if (e.copy.tree.parent(e.scene, one) ?? "") == up { continue }
+        list.push("{\"do\":\"entity.reparent\",\"entity\":${core.quoted(e.full(one))}${if up.len() > 0 { ",\"parent\":${core.quoted(up)}" } else { "" }}}")
+        let .Some(at) = e.scenery.find(one) else { continue }
+        list.push(e.put_place(one, stage.transform(back.mul(e.shown.places[at]))))
+    }
+    list
+}
+
+fn Editor.place_in_world(e: Editor, id: str) -> math.Mat4 { if e.scenery.find(id) is .Some(i) { if i < e.shown.places.len() { return e.shown.places[i] } }; math.Mat4.IDENTITY }
+
+fn Editor.put_under(mut e: Editor, ids: Vec<str>, up: str) {
+    let whole = e.whole_of(ids).filter { id => (e.copy.tree.parent(e.scene, id) ?? "") != up }
+    let list = e.moves_under(whole, if up.len() > 0 { e.full(up) } else { "" }, e.place_in_world(up))
+    if list.len() == 0 { return }
+    e.apply("[${std.text.join(list, ",")}]", "Put ${e.called(whole)} ${if up.len() > 0 { "into ${e.copy.tree.name(e.scene, up)}" } else { "at the top" }}")
+    if up.len() > 0 { let _ = e.open.insert(up.clone()); e.own_changed = true }
+    e.reveal = true
+}
+
+/// `Lamp`, or `3 things`.
+fn Editor.called(e: Editor, ids: Vec<str>) -> str { if ids.len() == 1 { e.copy.tree.name(e.scene, ids[0]) } else { "${ids.len()} things" } }
+
+/// Puts what is selected into a new group in its middle, under the parent they have in common.
+fn Editor.group_picked(mut e: Editor) {
+    e.menu = .None
+    let ids = e.whole_picked()
+    if ids.len() == 0 { return }
+    let up = e.copy.tree.parent(e.scene, ids[0]) ?? ""
+    for id in ids { if (e.copy.tree.parent(e.scene, id) ?? "") != up { up = "" } }
+    let middle = math.Vec3.ZERO
+    let low = std.f32.INFINITY
+    for id in ids { let p = e.place_in_world(id).transform_point3(math.Vec3.ZERO); middle = middle.add(p); low = std.f32.min(low, p.y) }
+    middle = middle.scale(1.0 / ids.len().to_f32())
+    middle.y = low
+    let above = e.place_in_world(up)
+    let own = (above.try_inverse() ?? math.Mat4.IDENTITY).transform_point3(middle)
+    let place = math.Mat4.from_translation(math.Vec3.new(mm(own.x).to_f32(), mm(own.y).to_f32(), mm(own.z).to_f32()))
+    let name = e.free_name("Group")
+    let list: Vec<str> = ["{\"do\":\"entity.create\",\"as\":\"$$group\",\"scene\":${core.quoted(e.scene)},\"name\":${core.quoted(name)}${if up.len() > 0 { ",\"parent\":${core.quoted(e.full(up))}" } else { "" }},\"components\":{\"Transform\":{\"position\":${vector([mm(own.x), mm(own.y), mm(own.z)])}}}}"]
+    list.append_move(e.moves_under(ids, "$$group", above.mul(place)))
+    e.pick_made = true
+    e.apply("[${std.text.join(list, ",")}]", "Group ${e.called(ids)}")
+}
+
+/// Takes groups apart: what is in them goes to where they are.
+fn Editor.ungroup_picked(mut e: Editor) {
+    e.menu = .None
+    let list: Vec<str> = []
+    let kids: Vec<str> = []
+    for id in e.picked {
+        let .Some(i) = e.place_of(id) else { continue }
+        if e.items[i].family != GROUPS || e.items[i].end.to_u64() == i + 1 { continue }
+        let up = if e.items[i].up == NOTHING { "" } else { e.items[e.items[i].up.to_u64()].id.clone() }
+        let own: Vec<str> = []
+        let k = i + 1
+        while k < e.items[i].end.to_u64() { own.push(e.items[k].id.clone()); k = e.items[k].end.to_u64() }
+        list.append_move(e.moves_under(own, if up.len() > 0 { e.full(up) } else { "" }, e.place_in_world(up)))
+        list.push("{\"do\":\"entity.delete\",\"entity\":${core.quoted(e.full(id))}}")
+        kids.append_move(own)
+    }
+    if list.len() == 0 { e.say("Only a group can be taken apart", false); return }
+    e.apply("[${std.text.join(list, ",")}]", "Take the group apart")
+    e.picked = move kids
+}
+
+/// Everything that is the same kind of thing with the same name as what is selected.
+fn Editor.pick_alike(mut e: Editor) {
+    e.menu = .None
+    let .Some(i) = e.place_of(e.last_picked()) else { return }
+    let ids: Vec<str> = []
+    let me: view Item = e.items[i]
+    for n in 0..e.items.len() { if n != i && e.items[n].low[0..e.items[n].stem] == me.low[0..me.stem] && e.items[n].symbol == me.symbol { ids.push(e.items[n].id.clone()) } }
+    // No other has such a name: then what is built the same.
+    if ids.len() == 0 { for n in 0..e.items.len() { let o: view Item = e.items[n]; if n != i && o.symbol == me.symbol && o.model == me.model && o.from == me.from && o.kinds == me.kinds && o.own == me.own { ids.push(o.id.clone()) } } }
+    ids.push(e.items[i].id.clone())
+    let count = ids.len()
+    e.pick_many(ids)
+    e.say(if count == 1 { "There is no other like it" } else { "${count} selected" }, false)
+}

@@ -1,0 +1,110 @@
+namespace render
+
+/// Where the arm is when it is lifted: the matrix that takes it there from where it hangs.
+priv fn lifted(much: f32) -> math.Mat4 {
+    let shoulder = math.Vec3.new(0.45, 1.5, 0.0)
+    math.Mat4.from_translation(shoulder).mul(math.Mat4.from_rotation_z(much)).mul(math.Mat4.from_translation(shoulder.neg()))
+}
+priv fn body_box() -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(0.0, 0.8, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(0.7, 1.6, 0.4))) }
+priv fn arm_box() -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(0.5, 1.1, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(0.2, 0.9, 0.2))) }
+
+/// A body and an arm, two parts and two holds.
+priv fn block() -> (asset.Model, FolkForm) {
+    let cube = asset.shape("cube") ?? asset.Model {}
+    let m = asset.Model { materials: [asset.Material {}, asset.Material {}] }
+    let (on, by): (Vec<u32>, Vec<u32>) = ([], [])
+    for part in 0u32..2 {
+        let to = if part == 0 { body_box() } else { arm_box() }
+        let (first, begin) = ((m.vertices.len() / asset.STRIDE).to_u32(), m.indices.len().to_u32())
+        for v in 0..cube.vertices.len() / asset.STRIDE {
+            let at = v * asset.STRIDE
+            let p = to.transform_point3(math.Vec3.new(cube.vertices[at], cube.vertices[at + 1], cube.vertices[at + 2]))
+            m.vertices.append_copy([p.x, p.y, p.z])
+            for k in 3u64..asset.STRIDE { m.vertices.push(cube.vertices[at + k]) }
+            on.push(part)
+            by.push(255)
+        }
+        for i in cube.indices { m.indices.push(first + i) }
+        m.parts.push(asset.Part { first: begin, count: cube.indices.len().to_u32(), material: part })
+    }
+    asset.measure(mut m)
+    let f = FolkForm { vertices: m.vertices.clone(), corners: m.indices.clone(), parts: m.parts.map { p => (p.first, p.count) }, on, by }
+    (move m, move f)
+}
+
+priv fn hold_rows(m: math.Mat4) -> Vec<f32> { [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z] }
+
+priv fn square_of(id: ModelId, people: Vec<Person>, items: Vec<Item>) -> Frame {
+    let eye = math.Vec3.new(0.0, 1.6, 6.0)
+    Frame {
+        view_from: math.Mat4.look_at_rh(eye, math.Vec3.new(0.0, 1.0, 0.0), math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.8, 1.6, 0.1, 200.0), eye, items: items.clone()
+        lamps: [Lamp { kind: .Sun, direction: math.Vec3.new(-0.4, -0.7, -0.6).normalize_or_zero(), color: [3.0, 3.0, 3.0], shadows: true }]
+        folks: if people.len() == 0 { [] } else { [Folk { model: id, members: people.clone() }] }
+    }
+}
+
+priv fn as_two_boxes() -> str needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let (m, form) = block()
+    let (id, cube) = (r.put(m)?, r.put(asset.shape("cube") ?? asset.Model {})?)
+    let poses: Vec<f32> = []
+    for much in [0.0f32, 1.4] { poses.append_copy(hold_rows(math.Mat4.IDENTITY)); poses.append_copy(hold_rows(lifted(much))) }
+    r.folk(id, [form], 2, poses)?
+    let floor = Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(40.0, 1.0, 40.0))), color: [0.4, 0.4, 0.4], tag: 1 }
+    // White is white and black is black, however colours are written.
+    let people: Vec<Person> = [
+        Person { key: 5, place: math.Vec3.new(-1.2, 0.0, 0.0), turn: 0.5, a: 1.0, colors: [0xffffff, 0x000000, 0xffffff, 0xffffff], tag: 71 }
+        Person { key: 0, place: math.Vec3.new(1.3, 0.0, -0.5), turn: -0.7, size: 1.2, a: 0.0, b: 1.0, mix: 1.0, tag: 72 }
+        // Nobody can draw these two, and they do no harm.
+        Person { key: 9, place: math.Vec3.new(0.0, 0.0, 1.0), size: 0.0, tag: 73 }
+        Person { key: 8, place: math.Vec3.new(std.f32.NAN, 0.0, 1.0), tag: 74 }
+    ]
+    let boxes: Vec<Item> = [floor]
+    for p in people[0..2] {
+        let to = math.Mat4.from_translation(p.place).mul(math.Mat4.from_rotation_y(p.turn)).mul(math.Mat4.from_scale(math.Vec3.new(p.size, p.size, p.size)))
+        boxes.push(Item { model: cube, world: to.mul(body_box()), tag: p.tag })
+        boxes.push(Item { model: cube, world: to.mul(lifted(1.4)).mul(arm_box()), tag: p.tag, color: if p.key == 5 { [0.0, 0.0, 0.0] } else { [1.0, 1.0, 1.0] } })
+    }
+    let (w, h) = (480u32, 300u32)
+    let (a, b): (Vec<u8>, Vec<u8>) = ([], [])
+    r.draw(square_of(id, people, [floor]), w, h, mut a)?
+    r.draw(square_of(id, [], boxes), w, h, mut b)?
+    let other: u64 = 0
+    for i in 0..a.len() { let (x, y) = (a[i].to_u32(), b[i].to_u32()); if (if x > y { x - y } else { y - x }) > 24 { other += 1 } }
+    if other > a.len() / 200 { return "${other} of ${a.len()} numbers of the picture are others than those of the same boxes" }
+    let (ta, tb): (Vec<u32>, Vec<u32>) = ([], [])
+    r.tags(square_of(id, people, [floor]), w, h, mut ta)?
+    r.tags(square_of(id, [], boxes), w, h, mut tb)?
+    let (there, wrong): (u64, u64) = (0, 0)
+    for i in 0..ta.len() { if tb[i] > 1 { there += 1 }; if ta[i] != tb[i] { wrong += 1 } }
+    if there < 2000 || wrong * 50 > there { return "a click meets somebody else in ${wrong} places of ${there}" }
+    // In the window: people come and go, their list grows, and there is a picture without anybody in between.
+    for n in 0u32..60 {
+        let all: Vec<Person> = []
+        for k in 0..(n * 7) % 300 { all.push(Person { key: (k * 13 + n) % 4096, place: math.Vec3.new((k % 20).to_f32() - 10.0, 0.0, -(k / 20).to_f32()), a: (n % 10).to_f32() / 10.0, tag: 5 }) }
+        let _ = r.live(square_of(id, if n % 11 == 10 { [] } else { all }, [floor]), w, h)?
+        if n % 20 == 19 { r.tags(square_of(id, people, [floor]), w, h, mut ta)?; if !ta.contains(71) { return "a click between two pictures finds nobody" } }
+    }
+    for _ in 0..4 { let _ = r.live(square_of(id, people, [floor]), w, h)? }
+    r.draw(square_of(id, people, [floor]), w, h, mut b)?
+    if a != b {
+        let far: u64 = 0
+        for i in 0..a.len() { let (x, y) = (a[i].to_u32(), b[i].to_u32()); if (if x > y { x - y } else { y - x }) > 6 { far += 1 } }
+        if far > 100 { return "the same people look different after the window has shown others: ${far} numbers" }
+    }
+    let bad = try { r.draw(square_of(id, [Person { key: 4096, place: math.Vec3.ZERO }], [floor]), w, h, mut b)?; false } catch { _ => true }
+    if !bad { return "a key that is too high was taken" }
+    // The next picture does not mind.
+    r.draw(square_of(id, people, [floor]), w, h, mut b)?
+    r.close()
+    ""
+}
+
+test "a person of a crowd looks like the same body drawn as things, and a click finds it" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = as_two_boxes() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}

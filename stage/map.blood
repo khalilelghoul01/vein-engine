@@ -1,0 +1,210 @@
+/// Levels drawn with letters, `core.Map`. Each field becomes an entity of the scene under the map, `map.row_column`, so everything else treats it as any
+/// other thing: it is drawn, bumped into, taken and lit. None of them is in the document. Equal fields next to each other are one.
+namespace stage
+
+/// More than this would only be a mistake.
+const MOST_FIELDS: u64 = 40000
+
+/// A rectangle of equal fields.
+@derive(Copy)
+struct Block { row: u64, column: u64, rows: u64 = 1, columns: u64 = 1, tile: u64 }
+
+fn letters_of(row: str) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for c: u32 in row.chars() { out.push(c) }
+    out
+}
+
+/// How a tile is put together with its neighbours: not at all, along its row, or in both directions.
+@derive(Copy, Eq)
+enum Joined { Alone, InRow, Wide }
+
+fn joined(k: core.Map, t: core.Tile) -> Joined {
+    if t.model == "plane" { if k.stands { .Alone } else { .Wide } }
+    else if t.model != "cube" { .Alone } else if k.stands && t.height != 1.0 { .InRow } else { .Wide }
+}
+
+/// What stands on the map. `solid` only joins what one bumps into, whatever it looks like.
+fn fields_of(k: core.Map) -> (Vec<Block>, u64) {
+    let marks: Vec<u32> = k.tiles.map { t => letters_of(t.mark).get_cloned(0) ?? 32 }
+    let wide: u64 = 0
+    // What each field is, one more than the number of its tile.
+    let plan: Vec<Vec<u64>> = []
+    for row in k.rows {
+        let line: Vec<u64> = []
+        for c in letters_of(row) { line.push(if c == 32 { 0 } else if marks.find_index({ m => m == c }) is .Some(n) { n + 1 } else { 0 }) }
+        wide = std.num.max(wide, line.len())
+        plan.push(move line)
+    }
+    let out: Vec<Block> = []
+    for r in 0..plan.len() {
+        for c in 0..plan[r].len() {
+            let n = plan[r][c]
+            if n == 0 || out.len() >= MOST_FIELDS { continue }
+            let f = Block { row: r, column: c, tile: n - 1 }
+            let how = joined(k, k.tiles[n - 1])
+            if how != .Alone { while c + f.columns < plan[r].len() { if plan[r][c + f.columns] != n { break }; f.columns += 1 } }
+            if how == .Wide {
+                while r + f.rows < plan.len() {
+                    let below: view Vec<u64> = plan[r + f.rows]
+                    let same = below.len() >= c + f.columns
+                    if same { for x in c..c + f.columns { if below[x] != n { same = false; break } } }
+                    if !same { break }
+                    f.rows += 1
+                }
+            }
+            for y in r..r + f.rows { for x in c..c + f.columns { plan[y][x] = 0 } }
+            out.push(f)
+        }
+    }
+    (move out, wide)
+}
+
+/// The middle of a rectangle of fields on the floor of the map, or for one that stands, in its plane.
+fn middle_of(k: core.Map, f: Block, wide: u64) -> math.Vec3 {
+    let size = field_size(k)
+    let x = (f.column.to_f32() + f.columns.to_f32() * 0.5 - wide.to_f32() * 0.5) * size
+    let y = (f.row.to_f32() + f.rows.to_f32() * 0.5 - k.rows.len().to_f32() * 0.5) * size
+    if k.stands { math.Vec3.new(x, -y, 0.0) } else { math.Vec3.new(x, 0.0, y) }
+}
+
+fn field_size(k: core.Map) -> f32 { if k.size.is_finite() { std.num.clamp(k.size, 0.01, 10000.0) } else { 2.0 } }
+
+fn vec3(v: math.Vec3) -> core.Vec3 { core.Vec3 { x: v.x, y: v.y, z: v.z } }
+
+/// Puts what the maps of a scene stand for under them.
+fn Unfolded.lay_maps(mut u: Unfolded, t: doc.Tree, mut known: Map<str, Unfolded>) {
+    for i in 0..u.list.len() {
+        let .Some(k) = u.list[i].parts.map.clone() else { continue }
+        let id = u.list[i].id.clone()
+        let name = u.list[i].name.clone() ?? id.clone()
+        let size = field_size(k)
+        let (fields, wide) = fields_of(k)
+        for f in fields {
+            let tile: view core.Tile = k.tiles[f.tile]
+            let own = "${id}.${f.row}_${f.column}"
+            let high = size * (if tile.height.is_finite() { std.num.clamp(tile.height, 0.001, 1000.0) } else { 1.0 })
+            let at = middle_of(k, f, wide)
+            // The lower side of the field.
+            let foot = if k.stands { at.sub(math.Vec3.Y.scale(f.rows.to_f32() * size * 0.5)) } else { at }
+            if doc.is_prefab(tile.model) {
+                if !known.contains(tile.model) {
+                    known.insert(tile.model.clone(), Unfolded { at: Map.new() })
+                    let inner = unfold(t, tile.model, mut known, 1)
+                    known.insert(tile.model.clone(), move inner)
+                }
+                if u.put_copy(known, tile.model, own, id, foot) { continue }
+            }
+            let e = Entry { id: own, name: .Some("${name} ${tile.mark}"), parent: .Some(id.clone()) }
+            let (w, d) = (f.columns.to_f32() * size, f.rows.to_f32() * size)
+            let mesh = core.Mesh { model: tile.model.clone(), color: tile.color, picture: tile.picture.clone(), tiles: 1.0 / size }
+            let place = core.Transform { position: vec3(foot) }
+            match tile.model {
+                "cube" => {
+                    let tall = if k.stands && f.rows > 1 { d } else { high }
+                    place.position = vec3(foot.add(math.Vec3.Y.scale(tall * 0.5)))
+                    place.scale = core.Vec3 { x: w, y: tall, z: if k.stands { size } else { d } }
+                }
+                "sphere" => {
+                    place.position = vec3(foot.add(math.Vec3.Y.scale(high * 0.5)))
+                    place.scale = core.Vec3 { x: size, y: high, z: size }
+                }
+                "cylinder" => {
+                    place.position = vec3(foot.add(math.Vec3.Y.scale(high * 0.5)))
+                    place.scale = core.Vec3 { x: size, y: high, z: size }
+                }
+                "plane" => {
+                    if k.stands {
+                        // Upright, a flat picture. What one bumps into is as deep as the field.
+                        place.position = vec3(foot.add(math.Vec3.Y.scale(high * 0.5)))
+                        e.parts.sprite = .Some(core.Sprite { image: tile.picture.clone(), height: 1.0, color: tile.color, lit: tile.lit, pixels: tile.pixels })
+                        place.scale = core.Vec3 { x: size, y: high, z: size }
+                        if tile.solid { mesh = core.Mesh { model: "cube", visible: false } }
+                    } else { place.scale = core.Vec3 { x: w, y: 1.0, z: d } }
+                }
+                _ => ()
+            }
+            let see_through = k.stands && tile.model == "plane"
+            if !see_through || tile.solid { e.parts.mesh = .Some(move mesh) }
+            if see_through && tile.solid { e.parts.body = .Some(core.Body { kind: .Still }) }
+            if !tile.solid && !see_through { e.parts.body = .Some(core.Body { kind: .Ghost }) }
+            e.parts.transform = .Some(place)
+            u.add(move e)
+        }
+    }
+}
+
+/// A copy of a prefab without values of its own. `false` when there is no such prefab.
+fn Unfolded.put_copy(mut u: Unfolded, known: Map<str, Unfolded>, source: str, id: str, parent: str, at: math.Vec3) -> bool {
+    let .Some(p) = known.get_view(source) else { return false }
+    let .Some(root) = p.root else { return false }
+    for i in 0..p.list.len() {
+        let e = p.list[i].clone()
+        if i.to_u32() == root {
+            let place = e.parts.transform ?? core.Transform {}
+            place.position = vec3(at.add(math.Vec3.new(place.position.x, place.position.y, place.position.z)))
+            e.parts.transform = .Some(place)
+            e.id = id.clone()
+            e.parent = .Some(parent.clone())
+        } else {
+            e.parent = match e.parent { .None => .Some(id.clone()), .Some(up) => if tops(p, up) { .Some(id.clone()) } else { .Some("${id}.${up}") } }
+            e.id = "${id}.${e.id}"
+        }
+        u.add(move e)
+    }
+    true
+}
+
+/// The prefab that a field of a Map is a copy of, and which entity of it this is, empty for the first. None for everything else.
+pub fn Scene.tile_from(s: Scene, id: str) -> Option<(str, str)> {
+    for dot in 1..id.len() {
+        if id.byte(dot) != '.' { continue }
+        let .Some(i) = s.at.get_cloned("${id[0..dot]}") else { continue }
+        let .Some(k) = s.things[i.to_u64()].parts.map else { continue }
+        let rest = std.text.split("${id[dot + 1..id.len()]}", ".")
+        let at = std.text.split(rest[0], "_")
+        if at.len() != 2 { return .None }
+        let (row, column) = ((try std.text.parse_u64(at[0])).ok() ?? 0, (try std.text.parse_u64(at[1])).ok() ?? 0)
+        if row >= k.rows.len() { return .None }
+        let mark = letters_of(k.rows[row]).get_cloned(column) ?? 32
+        for t in k.tiles { if (letters_of(t.mark).get_cloned(0) ?? 32) == mark && doc.is_prefab(t.model) { return .Some((t.model.clone(), std.text.join(rest[1..rest.len()].to_vec(), "."))) } }
+        return .None
+    }
+    .None
+}
+
+/// Whether this is a field of a Map or part of one. It is in no document, so nothing of it can be picked or changed by itself.
+pub fn Scene.is_field(s: Scene, id: str) -> bool {
+    for dot in 1..id.len() {
+        if id.byte(dot) != '.' { continue }
+        if s.at.get_cloned("${id[0..dot]}") is .Some(i) { if s.things[i.to_u64()].parts.map is .Some(_) { return true } }
+    }
+    false
+}
+
+/// What in a map would otherwise be left out without a word: the field of the component, what is wrong with it, and what to do.
+pub fn map_problems(k: core.Map, prefabs: |str| -> bool) -> Vec<(str, str, str)> {
+    let out: Vec<(str, str, str)> = []
+    let marks: Vec<u32> = []
+    for t in k.tiles {
+        let m = letters_of(t.mark)
+        if m.len() != 1 || m[0] == 32 { out.push(("Map.tiles", "a tile has `${t.mark}` as its letter", "Give it exactly one letter, which is not a space")); continue }
+        if marks.contains(m[0]) { out.push(("Map.tiles", "two tiles have the letter `${t.mark}`, and only the first counts", "Give one of them another letter")) }
+        marks.push(m[0])
+        if doc.is_prefab(t.model) && !prefabs(t.model) { out.push(("Map.tiles", "there is no prefab `${t.model}`", "Make it, or name another one")) }
+    }
+    let strange: Vec<str> = []
+    let count: u64 = 0
+    for row in k.rows {
+        for c: u32 in row.chars() {
+            if c == 32 { continue }
+            if marks.contains(c) { count += 1; continue }
+            let one = std.text.from_scalar(c)
+            if strange.len() < 8 && !strange.contains(one) { strange.push(one) }
+        }
+    }
+    if strange.len() > 0 { out.push(("Map.rows", "no tile has the letter `${std.text.join(strange, "`, `")}`, so nothing stands there", "Add a tile with it, or use a space")) }
+    if count > MOST_FIELDS && fields_of(k).0.len() >= MOST_FIELDS { out.push(("Map.rows", "has more than ${MOST_FIELDS} things, and the rest is left out", "Make several maps of it in several scenes")) }
+    out
+}
+

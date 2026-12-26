@@ -1,0 +1,142 @@
+/// Words that stand in the scene, `core.Text`.
+namespace stage
+
+/// Lines of words that are set already. Only the renderer can set them, so what a scene says is collected here first.
+struct Said {
+    lines: Map<str, render.Letters>
+    asked: Vec<str> = []
+    /// The picture with all letters.
+    sheet: u32 = 0
+}
+
+fn Said.new() -> Said { Said { lines: Map.new() } }
+
+/// What a game fills in for `{points}` and the others.
+pub struct Counts {
+    pub points: str = "0"
+    pub health: str = "0"
+    pub lives: str = "0"
+    pub time: str = "0"
+}
+
+const FILLED: Vec<str> = ["{points}", "{health}", "{lives}", "{time}"]
+/// They are always there, one by one, for numbers that count.
+const FIGURES: str = "0123456789-:.,"
+/// From line to line, in heights of a capital letter.
+const LINE: f32 = 1.75
+/// How wide a letter is about, before anything was set.
+const LETTER: f32 = 0.85
+
+fn Counts.of(c: Counts, field: str) -> str { match field { "{points}" => c.points.clone(), "{health}" => c.health.clone(), "{lives}" => c.lives.clone(), _ => c.time.clone() } }
+
+/// Whether a game fills something in here.
+pub fn is_filled(text: str) -> bool { FILLED.any { f => std.text.contains(text, f) } }
+
+/// A line cut at what is filled in: the piece, and whether it is one of those.
+fn pieces_of(line: str) -> Vec<(str, bool)> {
+    let out: Vec<(str, bool)> = []
+    let rest = line.clone()
+    while rest.len() > 0 {
+        let first: Option<(u64, str)> = .None
+        for f in FILLED { if (try std.text.find(rest, f)).ok() is .Some(at) { if first is .Some((k, _)) { if k <= at { continue } }; first = .Some((at, f.clone())) } }
+        let .Some((at, f)) = first else { out.push((rest, false)); break }
+        if at > 0 { out.push(("${rest[0..at]}", false)) }
+        out.push((f.clone(), true))
+        rest = "${rest[at + f.len()..rest.len()]}"
+    }
+    out
+}
+
+fn Said.want_all(mut w: Said, things: Vec<Thing>) {
+    for t in things {
+        let .Some(k) = t.parts.text else { continue }
+        if k.place != .World { continue }
+        for line in std.text.split(k.text, "\n") {
+            w.want(line)
+            if !is_filled(line) { continue }
+            for (piece, filled) in pieces_of(line) { if !filled { w.want(piece) } }
+            for b in 0..FIGURES.len() { w.want("${FIGURES[b..b + 1]}") }
+        }
+    }
+}
+
+fn Said.want(mut w: Said, line: str) { if line.len() > 0 && !w.lines.contains(line) && !w.asked.contains(line) { w.asked.push(line.clone()) } }
+
+fn Said.send(mut w: Said, r: render.Renderer) needs { render.Native } {
+    if w.asked.len() == 0 { return }
+    for line in std.mem.take(mut w.asked) { let set = render.line_of(line); w.lines.insert(line.clone(), move set) }
+    w.sheet = r.letters()
+}
+
+/// A line as it stands: what is set, where each part of it begins, and how wide all is.
+fn Said.lay(w: Said, line: str, counts: Option<Counts>) -> (Vec<(f32, str)>, f32) {
+    let out: Vec<(f32, str)> = []
+    let parts: Vec<str> = []
+    if counts is .Some(c) {
+        if is_filled(line) { for (piece, filled) in pieces_of(line) { if filled { let n = c.of(piece); for b in 0..n.len() { parts.push("${n[b..b + 1]}") } } else { parts.push(piece.clone()) } } }
+    }
+    if parts.len() == 0 { parts.push(line.clone()) }
+    // Whole words in a language that is read from the right stand in the other order.
+    let turned = if w.lines.get_view(parts[0]) is .Some(k) { k.right_first && parts.len() > 1 } else { false }
+    let at: f32 = 0.0
+    let wide: f32 = 0.0
+    for p in parts { wide += w.wide_of(p) }
+    if !turned { for p in parts { let by = w.wide_of(p); out.push((at, p.clone())); at += by } } else {
+        let n: u64 = 0
+        at = wide
+        while n < parts.len() {
+            // Figures keep their order.
+            let end = n + 1
+            let by = w.wide_of(parts[n])
+            while end < parts.len() && parts[n].len() == 1 && parts[end].len() == 1 { by += w.wide_of(parts[end]); end += 1 }
+            at -= by
+            let x = at
+            for k in n..end { out.push((x, parts[k].clone())); x += w.wide_of(parts[k]) }
+            n = end
+        }
+    }
+    (move out, wide)
+}
+
+fn Said.wide_of(w: Said, piece: str) -> f32 { if w.lines.get_view(piece) is .Some(k) { k.wide } else { piece.len().to_f32() * LETTER } }
+
+/// The box around words, in their own measure.
+fn Models.words_box(m: Models, k: core.Text) -> math.Aabb {
+    let lines = std.text.split(k.text, "\n")
+    let wide: f32 = 0.0
+    for line in lines { wide = std.num.max(wide, m.said.lay(line, .None).1) }
+    let size = size_said(k)
+    let high = 1.0 + (lines.len().to_f32() - 1.0) * LINE
+    math.Aabb.new(math.Vec3.new(wide * size * -0.5, high * size * -0.5, -0.005), math.Vec3.new(wide * size * 0.5, high * size * 0.5, 0.005))
+}
+
+fn size_said(k: core.Text) -> f32 { if k.size.is_finite() { std.num.clamp(k.size, 0.0, 100000.0) } else { 0.5 } }
+
+/// Puts words into the picture, their middle where the entity is. `counts`: what a game fills in; without it `{points}` stands there as it is written.
+pub fn Models.write(m: Models, k: core.Text, counts: Option<Counts>, place: math.Mat4, tag: u32, mark: u32, right: math.Vec3, up: math.Vec3, mut frame: render.Frame) {
+    if m.said.sheet == 0 || k.place != .World { return }
+    let size = size_said(k)
+    let (x, y) = (place.transform_vector3(math.Vec3.X), place.transform_vector3(math.Vec3.Y))
+    if k.faces { x = right.scale(x.length()); y = up.scale(y.length()) }
+    x = x.scale(size)
+    y = y.scale(size)
+    let lines = std.text.split(k.text, "\n")
+    let all = render.Flat { picture: m.said.sheet, color: linear(k.color), glow: std.num.max(k.glow, 0.0), letters: render.LETTERS, tag, mark, base: .Some(origin(place)) }
+    let foot = origin(place).add(y.scale((lines.len().to_f32() - 1.0) * LINE * 0.5 - 0.5))
+    let first = true
+    for line in lines {
+        let (parts, wide) = m.said.lay(line, counts)
+        for (at, piece) in parts {
+            let .Some(set) = m.said.lines.get_view(piece) else { continue }
+            for n in 0..set.letters.len() / 8 {
+                let q: [f32] = set.letters[n * 8..n * 8 + 8]
+                frame.flats.push(render.Flat {
+                    middle: foot.add(x.scale(at - wide * 0.5 + q[0] + q[2] * 0.5)).add(y.scale(q[1])), right: x.scale(q[2]), up: y.scale(q[3])
+                    part: [q[4], q[5], q[6], q[7]], along: !first, ..all
+                })
+                first = false
+            }
+        }
+        foot = foot.sub(y.scale(LINE))
+    }
+}

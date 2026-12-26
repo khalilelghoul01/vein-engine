@@ -1,0 +1,374 @@
+/// Reads the files of a game's code as far as the engine has to know them: which components there are, and which functions it calls.
+/// Everything else is for the compiler to judge.
+namespace code
+
+/// One file, by its path in the project: `src/door.blood`.
+pub struct Source { pub path: str, pub text: str }
+
+/// What a function of the code takes, in its own order.
+@derive(Copy, Eq)
+enum Take { Own { change: bool }, Who, Scene { change: bool } }
+
+struct Found {
+    /// With its namespace, as in `code.Guard`. Empty for the functions of the whole game.
+    name: str
+    title: str = ""
+    start: Option<Vec<Take>> = .None
+    step: Option<Vec<Take>> = .None
+}
+
+struct Scan {
+    components: Vec<Found> = []
+    /// `start` and `step` of the whole game, one entry for each namespace that has them.
+    whole: Vec<Found> = []
+    tests: u64 = 0
+    /// Prefabs that the code asks for by name.
+    prefabs: Vec<str> = []
+    /// A name of a prefab is put together while the game runs, so all of them can be asked for.
+    any_prefab: bool = false
+    /// Components of the engine that the code names, as in `game.Light`.
+    used: Vec<str> = []
+    problems: Vec<core.Problem> = []
+    /// Every `s.log(..)`, `s.warn(..)` and `s.error(..)`.
+    calls: Vec<Call> = []
+}
+
+/// A line that the code writes into the console. In the workshop it reads `s.log_at(7, ..)`, so that the program can say where it is.
+struct Call { path: str, line: u32, column: u32, at: u64 }
+
+fn scan(sources: Vec<Source>) -> Scan {
+    let types = core.Types.engine()
+    let out = Scan {}
+    for f in sources {
+        let bare = without_words(f.text)
+        let space = namespace_of(bare)
+        if space != "code" && !space.starts_with("code.") {
+            out.problems.push(core.Problem { at: "${f.path}:1:1", reason: if space.len() == 0 { "does not say which namespace it belongs to" } else { "belongs to the namespace `${space}`, and a game's code belongs to `code`" }, fix: "Write `namespace code` above everything else in it" })
+            continue
+        }
+        for (at, line) in lines_of(bare) { read_line(f, bare, at, line, space, types, mut out) }
+        find_prefabs(f.text, bare, mut out)
+        find_used(bare, types, mut out)
+        find_forbidden(f, bare, mut out)
+        find_calls(f, bare, mut out)
+    }
+    for f in sources {
+        let bare = without_words(f.text)
+        let space = namespace_of(bare)
+        if space == "code" || space.starts_with("code.") { find_functions(f, bare, space, mut out) }
+    }
+    out
+}
+
+/// The text with comments and the insides of strings blanked, so that places stay the same. Code inside a string, as in `"${a + b}"`, stays.
+fn without_words(text: str) -> str {
+    let out: Vec<u8> = []
+    let src: [u8] = text
+    // How each open string ends: 1 with `"`, 3 with `"""`. Between them stands how many brackets of the code inside a string are open.
+    let open: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    let n = text.len()
+    while i < n {
+        let c = src[i]
+        let inside: (u64, u64) = if open.len() > 0 { open[open.len() - 1] } else { (0, 0) }
+        if inside.0 > 0 && inside.1 == 0 {
+            if c == '\\' && i + 1 < n { blank(src[i], mut out); blank(src[i + 1], mut out); i += 2; continue }
+            if c == '$' && i + 1 < n && src[i + 1] == '{' { out.push(' '); out.push('{'); open[open.len() - 1].1 = 1; i += 2; continue }
+            if c == '"' && (inside.0 == 1 || (i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"')) {
+                for _ in 0..inside.0 { out.push('"') }
+                i += inside.0
+                open.truncate(open.len() - 1)
+                continue
+            }
+            // The compiler complains about a string that is left open. Here the rest of the file should still be read.
+            if c == '\n' && inside.0 == 1 { open.truncate(open.len() - 1) }
+            blank(c, mut out)
+            i += 1
+            continue
+        }
+        if c == '/' && i + 1 < n && src[i + 1] == '/' {
+            while i < n && src[i] != '\n' { out.push(' '); i += 1 }
+            continue
+        }
+        if c == '\'' && i + 2 < n && (src[i + 2] == '\'' || (src[i + 1] == '\\' && i + 3 < n && src[i + 3] == '\'')) {
+            let long: u64 = if src[i + 2] == '\'' && src[i + 1] != '\\' { 3 } else { 4 }
+            for _ in 0..long { out.push(' ') }
+            i += long
+            continue
+        }
+        if c == '"' {
+            let long: u64 = if i + 2 < n && src[i + 1] == '"' && src[i + 2] == '"' { 3 } else { 1 }
+            for _ in 0..long { out.push('"') }
+            i += long
+            open.push((long, 0))
+            continue
+        }
+        if inside.0 > 0 {
+            if c == '{' { open[open.len() - 1].1 += 1 }
+            if c == '}' { open[open.len() - 1].1 -= 1 }
+        }
+        out.push(c)
+        i += 1
+    }
+    std.text.from_utf8_lossy(out[0..out.len()])
+}
+fn blank(c: u8, mut out: Vec<u8>) { out.push(if c == '\n' { '\n' } else { ' ' }) }
+
+fn lines_of(text: str) -> Vec<(u64, str)> {
+    let out: Vec<(u64, str)> = []
+    let at: u64 = 0
+    for l in std.text.split(text, "\n") { out.push((at, l.clone())); at += l.len() + 1 }
+    out
+}
+
+fn namespace_of(bare: str) -> str {
+    for (_, l) in lines_of(bare) {
+        let t = std.text.trim(l)
+        if t.len() == 0 { continue }
+        if !t.starts_with("namespace ") { return "" }
+        let end: u64 = 10
+        while end < t.len() && (letter(t.byte(end)) || t.byte(end) == '.') { end += 1 }
+        return t[10..end].clone()
+    }
+    ""
+}
+
+/// A word that begins at `at`.
+fn word_at(text: str, at: u64) -> str {
+    let end = at
+    while end < text.len() && letter(text.byte(end)) { end += 1 }
+    text[at..end].clone()
+}
+fn letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' }
+fn after_space(text: str, from: u64) -> u64 {
+    let i = from
+    while i < text.len() && (text.byte(i) == ' ' || text.byte(i) == '\n' || text.byte(i) == '\t' || text.byte(i) == '\r') { i += 1 }
+    i
+}
+
+/// `src/door.blood:12:5`
+fn spot_of(f: Source, at: u64) -> str {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..at { if i < f.text.len() { if f.text.byte(i) == '\n' { line += 1; column = 1 } else { column += 1 } } }
+    "${f.path}:${line}:${column}"
+}
+
+/// A `@derive(game.Component)` with the struct below it.
+fn read_line(f: Source, bare: str, at: u64, line: str, space: str, types: core.Types, mut out: Scan) {
+    let t = std.text.trim(line)
+    if t.starts_with("test ") { out.tests += 1; return }
+    if !t.starts_with("@derive(") || !std.text.contains(t, "game.Component") { return }
+    let i = at + (line.len() - std.text.trim_start(line).len())
+    // Over this and other attributes, to the struct.
+    loop {
+        while i < bare.len() && bare.byte(i) != '\n' { i += 1 }
+        i = after_space(bare, i)
+        if i >= bare.len() { return }
+        if bare.byte(i) != '@' { break }
+    }
+    let first = word_at(bare, i)
+    if first == "pub" || first == "priv" { i = after_space(bare, i + first.len()); first = word_at(bare, i) }
+    if first != "struct" { return }
+    i = after_space(bare, i + 6)
+    let name = word_at(bare, i)
+    if name.len() == 0 { return }
+    if types.find(name) is .Some(_) {
+        out.problems.push(core.Problem { at: spot_of(f, i), reason: "the engine has a component called `${name}` already", fix: "Give yours another name" })
+        return
+    }
+    if out.components.any({ c => c.title == name }) {
+        out.problems.push(core.Problem { at: spot_of(f, i), reason: "there are two components called `${name}`", fix: "Give one of them another name" })
+        return
+    }
+    out.components.push(Found { name: "${space}.${name}", title: name })
+}
+
+/// Functions named `start` and `step`, of a component or of the whole game.
+fn find_functions(f: Source, bare: str, space: str, mut out: Scan) {
+    let i: u64 = 0
+    while i + 3 < bare.len() {
+        if !(bare.byte(i) == 'f' && bare.byte(i + 1) == 'n' && bare.byte(i + 2) == ' ' && (i == 0 || !letter(bare.byte(i - 1)))) { i += 1; continue }
+        let at = after_space(bare, i + 3)
+        i = at
+        let first = word_at(bare, at)
+        let end = at + first.len()
+        let of = ""
+        let what = first.clone()
+        if end < bare.len() && bare.byte(end) == '.' { of = first.clone(); what = word_at(bare, end + 1); end += 1 + what.len() }
+        if (what != "start" && what != "step") || end >= bare.len() || bare.byte(end) != '(' { continue }
+        let known = out.components.find_index { c => c.name == "${space}.${of}" }
+        if of.len() > 0 && known is .None {
+            // A struct with a function of that name that is no component is nobody's business, but usually the derive was forgotten.
+            if std.text.contains(bare, "struct ${of} ") { out.problems.push(core.Problem { at: spot_of(f, at), reason: "`${of}` is not a component, so its `${what}` would never run", fix: "Write `@derive(game.Component)` above `struct ${of}`" }) }
+            continue
+        }
+        let close = end
+        while close < bare.len() && bare.byte(close) != ')' { close += 1 }
+        let takes: Vec<Take> = []
+        let good = true
+        let given = bare[end + 1..close].clone()
+        for p in std.text.split(given, ",") {
+            let p = std.text.trim(p)
+            if p.len() == 0 { continue }
+            let change = p.starts_with("mut ")
+            let kind = match try std.text.find(p, ":") { .Ok(k) => std.text.trim(p[k + 1..p.len()]).clone(), .Err(_) => "" }
+            if kind == "game.Entity" && of.len() > 0 { takes.push(.Who) }
+            else if kind == "game.Scene" { takes.push(.Scene { change }) }
+            else if of.len() > 0 && (kind == of || kind == "${space}.${of}") { takes.push(.Own { change }) }
+            else { good = false }
+        }
+        if !good {
+            let shape = if of.len() > 0 { "fn ${of}.${what}(mut me: ${of}, who: game.Entity, mut s: game.Scene)" } else { "fn ${what}(mut s: game.Scene)" }
+            out.problems.push(core.Problem { at: spot_of(f, at), reason: "the engine calls this function and does not know what to give it", fix: "Write it as `${shape}`. What it does not need may be left out" })
+            continue
+        }
+        if known is .Some(k) {
+            if what == "start" { out.components[k].start = .Some(takes) } else { out.components[k].step = .Some(takes) }
+        } else {
+            let k = match out.whole.find_index({ w => w.name == space }) { .Some(k) => k, .None => { out.whole.push(Found { name: space.clone() }); out.whole.len() - 1 } }
+            if what == "start" { out.whole[k].start = .Some(takes) } else { out.whole[k].step = .Some(takes) }
+        }
+    }
+}
+
+/// `.make("prefabs/star", ..)`. `bare` says where code is, the text what stands in the string.
+fn find_prefabs(text: str, bare: str, mut out: Scan) {
+    let i: u64 = 0
+    while i + 6 < bare.len() {
+        if bare[i..i + 6] != ".make(" { i += 1; continue }
+        i = after_space(bare, i + 6)
+        if i >= bare.len() || bare.byte(i) != '"' { out.any_prefab = true; continue }
+        let end = i + 1
+        while end < bare.len() && bare.byte(end) != '"' { end += 1 }
+        let name = text[i + 1..end].clone()
+        if std.text.contains(name, "$") { out.any_prefab = true } else if !out.prefabs.contains(name) { out.prefabs.push(name) }
+        i = end
+    }
+}
+
+/// The program around the code: the engine calls it once per step.
+fn main_text(s: Scan) -> str {
+    let knows = ""
+    let turns = ""
+    let about: Vec<str> = []
+    for c in s.components {
+        knows.push("    game.knows<${c.name}>(mut s)\n")
+        about.push("game.about<${c.name}>()")
+    }
+    for w in s.whole { if w.start is .Some(t) { turns.push("    if game.first(s) { game.whole(mut s, true) { mut s => ${call(w, "start", t)} } }\n") } }
+    for c in s.components { if c.start is .Some(t) { turns.push("    game.starts<${c.name}>(mut s) { ${given(t)} => ${call(c, "start", t)} }\n") } }
+    for w in s.whole { if w.step is .Some(t) { turns.push("    game.whole(mut s, false) { mut s => ${call(w, "step", t)} }\n") } }
+    for c in s.components { if c.step is .Some(t) { turns.push("    game.steps<${c.name}>(mut s) { ${given(t)} => ${call(c, "step", t)} }\n") } }
+    """
+    /// Written by the engine with every build. It calls the code of the game once per step.
+    namespace code.engine_run
+
+    pub fn main() needs { std.sys.Stdio, std.sys.Clock } {
+        let s = game.world()
+    ${knows}    game.ready(mut s, [${std.text.join(about, ", ")}])
+        while game.next(mut s) {
+            game.begin(mut s)
+            turn(mut s)
+            while game.asks(mut s) { turn(mut s) }
+            game.finish(mut s)
+        }
+    }
+
+    fn turn(mut s: game.Scene) {
+    ${turns}}
+    """
+}
+
+fn given(_t: Vec<Take>) -> str { "mut v, who, mut s" }
+
+fn call(c: Found, what: str, takes: Vec<Take>) -> str {
+    let args: Vec<str> = []
+    for t in takes {
+        args.push(match t { .Own { change } => if change { "mut v" } else { "v" }, .Who => "who", .Scene { change } => if change { "mut s" } else { "s" } })
+    }
+    "${c.name}.${what}(${std.text.join(args, ", ")})"
+}
+
+/// `game.Light` and the like.
+fn find_used(bare: str, types: core.Types, mut out: Scan) {
+    let i: u64 = 0
+    while i + 5 < bare.len() {
+        if bare[i..i + 5] != "game." || (i > 0 && letter(bare.byte(i - 1))) { i += 1; continue }
+        let name = word_at(bare, i + 5)
+        if types.find(name) is .Some(_) && !out.used.contains(name) { out.used.push(name.clone()) }
+        i += 5 + name.len()
+    }
+}
+
+/// What reaches out of the game. The compiler lets only the program itself open files, and the engine writes that one, but it lets a test
+/// open them too, and foreign functions are not its business at all.
+fn find_forbidden(f: Source, bare: str, mut out: Scan) {
+    for word in ["extern", "provide", "layer", "unsafe"] {
+        let i: u64 = 0
+        while i + word.len() <= bare.len() {
+            if bare.byte(i) == word.byte(0) && word_at(bare, i) == word && (i == 0 || !letter(bare.byte(i - 1))) {
+                out.problems.push(core.Problem { at: spot_of(f, i), reason: "`${word}` is not for a game's code: it cannot reach files, the network or other programs", fix: "Everything a game can do is in `game.Scene`" })
+                return
+            }
+            i += 1
+        }
+    }
+}
+
+/// The calls of whatever is a `game.Scene` in this file.
+fn find_calls(f: Source, bare: str, mut out: Scan) {
+    let names: Vec<str> = []
+    let i: u64 = 0
+    while i + 12 <= bare.len() {
+        if bare[i..i + 12] != ": game.Scene" { i += 1; continue }
+        let from = i
+        while from > 0 && letter(bare.byte(from - 1)) { from -= 1 }
+        let name = bare[from..i].clone()
+        if name.len() > 0 && !names.contains(name) { names.push(name) }
+        i += 12
+    }
+    let line: u32 = 1
+    let start: u64 = 0
+    for k in 0..bare.len() {
+        if bare.byte(k) == '\n' { line += 1; start = k + 1; continue }
+        if bare.byte(k) != '.' { continue }
+        let word = word_at(bare, k + 1)
+        let end = k + 1 + word.len()
+        if (word != "log" && word != "warn" && word != "error") || end >= bare.len() || bare.byte(end) != '(' { continue }
+        let from = k
+        while from > 0 && letter(bare.byte(from - 1)) { from -= 1 }
+        if (from == 0 || bare.byte(from - 1) != '.') && names.contains(bare[from..k].clone()) { out.calls.push(Call { path: f.path.clone(), line, column: (end - start + 1).to_u32(), at: end }) }
+    }
+}
+
+/// What the workshop puts behind the name of the function.
+fn mark_text(number: u64) -> str { "_at(${number}, " }
+
+/// The file as it goes into the workshop.
+fn with_marks(f: Source, calls: Vec<Call>) -> str {
+    let out = ""
+    let from: u64 = 0
+    for i in 0..calls.len() {
+        if calls[i].path != f.path { continue }
+        out.push(f.text[from..calls[i].at])
+        out.push(mark_text(i + 1))
+        from = calls[i].at + 1
+    }
+    out.push(f.text[from..f.text.len()])
+    out
+}
+
+/// `src/door.blood:22:19` in the workshop, as the person has it in front of them.
+fn without_marks(at: str, calls: Vec<Call>) -> str {
+    let parts = std.text.split(at, ":")
+    if parts.len() < 3 { return at.clone() }
+    let line = std.num.parse_u32(parts[1]) ?? 0
+    let column = (std.num.parse_u32(parts[2]) ?? 0).to_i64()
+    for i in 0..calls.len() {
+        if calls[i].path != parts[0] || calls[i].line != line { continue }
+        let more = mark_text(i + 1).len().to_i64() - 1
+        if column > calls[i].column.to_i64() { column = std.num.max(calls[i].column.to_i64(), column - more) }
+    }
+    "${parts[0]}:${parts[1]}:${column}"
+}

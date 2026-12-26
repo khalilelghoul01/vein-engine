@@ -1,0 +1,487 @@
+/// Pictures of bark and stone, worked out from chance: the colour, and how the surface bends the light. They repeat without a seam.
+///
+/// The fourth number of a relief is its height, 255 on top of the ridges.
+namespace grow
+
+/// Two pictures that lie on the same thing.
+pub struct Cover { pub color: asset.Picture, pub relief: asset.Picture }
+
+fn byte(x: f32) -> u8 { std.f32.clamp(x, 0.0, 255.0).to_u8() }
+
+/// The relief of `high`, which goes from 0 to 1, times `strong`. `w` is a power of two.
+fn relief_of(high: Vec<f32>, w: u32, h: u32, strong: f32) -> asset.Picture {
+    let rgba: Vec<u8> = Vec.with_capacity(high.len() * 4)
+    let across = w.to_u64()
+    for y in 0..h {
+        let row = y.to_u64() * across
+        let above = ((y + h - 1) % h).to_u64() * across
+        let below = ((y + 1) % h).to_u64() * across
+        for x in 0..across {
+            let l = (x + across - 1) & (across - 1)
+            let r = (x + 1) & (across - 1)
+            let dx = (high[row + l] - high[row + r]) * strong
+            let dy = (high[below + x] - high[above + x]) * strong
+            let s = 127.0 / std.f32.sqrt(dx * dx + dy * dy + 1.0)
+            rgba.append_copy([(127.5 + dx * s).to_u8(), (127.5 + dy * s).to_u8(), (127.5 + s).to_u8(), byte(high[row + x] * 255.0)])
+        }
+    }
+    asset.Picture { w, h, rgba }
+}
+
+/// Clouds in clouds: chance on `across` by `up` points, then twice as many between them with `keep` times the height, and so on until there
+/// is one for every point of the picture. All sizes are powers of two. About from -1 to 1. Much cheaper than to add up smooth noises.
+fn clouds(w: u32, h: u32, across: u32, up: u32, keep: f32, salt: u32) -> Vec<f32> {
+    let c = Chance { s: mix(salt) }
+    let v: Vec<f32> = Vec.with_capacity((across * up).to_u64())
+    for _ in 0..across * up { v.push(c.one() * 2.0 - 1.0) }
+    let cw = across.to_u64()
+    let ch = up.to_u64()
+    let much: f32 = 1.0
+    while cw < w.to_u64() || ch < h.to_u64() {
+        much *= keep
+        if cw < w.to_u64() {
+            let next: Vec<f32> = Vec.with_capacity(cw * ch * 2)
+            for y in 0..ch {
+                let row = y * cw
+                for x in 0..cw {
+                    let a = v[row + x]
+                    let b = if x + 1 < cw { v[row + x + 1] } else { v[row] }
+                    next.push(a)
+                    next.push((a + b) * 0.5 + (c.one() * 2.0 - 1.0) * much)
+                }
+            }
+            v = next
+            cw *= 2
+        }
+        if ch < h.to_u64() {
+            let next: Vec<f32> = Vec.with_capacity(cw * ch * 2)
+            for y in 0..ch {
+                let row = y * cw
+                let below = if y + 1 < ch { row + cw } else { 0 }
+                for x in 0..cw { next.push(v[row + x]) }
+                for x in 0..cw { next.push((v[row + x] + v[below + x]) * 0.5 + (c.one() * 2.0 - 1.0) * much) }
+            }
+            v = next
+            ch *= 2
+        }
+    }
+    v
+}
+
+/// Plates: how far a place is from the crack around its plate, 0 in the crack, and a number that belongs to the plate. `across` and `up` plates
+/// fill the picture; `high` says how much a step upwards counts against one sideways.
+fn plates(n: Noise, x: f32, y: f32, across: u32, up: u32, high: f32) -> (f32, f32) {
+    let cx = std.f32.floor(x)
+    let cy = std.f32.floor(y)
+    let first: f32 = 1.0e9
+    let second: f32 = 1.0e9
+    let own: f32 = 0.0
+    for j in 0u32..3 {
+        for i in 0u32..3 {
+            let gx = cx + i.to_f32() - 1.0
+            let gy = cy + j.to_f32() - 1.0
+            let kx = (gx + 64.0).to_u32() % across
+            let ky = (gy + 64.0).to_u32() % up
+            let at = ((kx * 7 + ky * 131) & 4095).to_u64()
+            let dx = gx + 0.15 + 0.7 * n.v[at] - x
+            let dy = (gy + 0.1 + 0.8 * n.v[(at + 1500) & 4095] - y) * high
+            let d = dx * dx + dy * dy
+            if d < first { second = first; first = d; own = n.v[(at + 777) & 4095] } else if d < second { second = d }
+        }
+    }
+    (std.f32.sqrt(second) - std.f32.sqrt(first), own)
+}
+
+/// How the bark of a kind looks. Its picture is 256 by 512 points and twice as high as wide.
+struct Rind {
+    salt: u32
+    /// Ridges side by side, and plates from top to bottom.
+    across: u32
+    up: u32
+    /// How much a step up counts against one sideways where plates part: little makes long ridges.
+    high: f32 = 0.8
+    /// How much the ridges wind, and how wide the grooves between them are.
+    bend: f32 = 1.3
+    groove: f32 = 0.34
+    /// How light the bottom of a groove is against the ridge.
+    dark: f32 = 0.5
+    strong: f32 = 5.0
+    /// Two colours that the ridges change between.
+    one: [f32; 3]
+    two: [f32; 3]
+}
+
+fn rind(q: Rind) -> Cover {
+    let w: u32 = 256
+    let h: u32 = 512
+    let n = Noise.new(q.salt)
+    let winding = clouds(128, 256, 4, 4, 0.55, q.salt + 1)
+    // Fibres run up the trunk: chance with four times as many points sideways.
+    let fiber = clouds(w, h, 64, 16, 0.72, q.salt + 2)
+    let grain = clouds(w, h, 32, 64, 0.8, q.salt + 3)
+    // Where the plates lie is worked out for every second point, and drawn smooth between.
+    let away: Vec<f32> = Vec.with_capacity(128 * 256)
+    let own: Vec<f32> = Vec.with_capacity(128 * 256)
+    for y in 0u32..256 {
+        for x in 0u32..128 {
+            let at = (y * 128 + x).to_u64()
+            let turn = winding[at]
+            let other = winding[(at + 16448) & 32767]
+            let (a, b) = plates(n, (x.to_f32() + 0.25) * q.across.to_f32() / 128.0 + turn * q.bend * 0.6, (y.to_f32() + 0.25) * q.up.to_f32() / 256.0 + other * 0.35, q.across, q.up, q.high)
+            away.push(a)
+            own.push(b)
+        }
+    }
+    let high: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    let wide = 1.0 / q.groove
+    for y in 0u64..512 {
+        let y0 = (y / 2) * 128
+        let y1 = ((y / 2 + y % 2) & 255) * 128
+        for x in 0u64..256 {
+            let x0 = x / 2
+            let x1 = (x0 + x % 2) & 127
+            let gap = (away[y0 + x0] + away[y0 + x1] + away[y1 + x0] + away[y1 + x1]) * 0.25
+            let mine = own[y0 + x0]
+            let turn = winding[y0 + x0]
+            let at = y * 256 + x
+            let f = fiber[at]
+            let g = grain[at]
+            let r = std.f32.clamp((gap + f * 0.05 + g * 0.03) * wide, 0.0, 1.0)
+            // Steep out of the groove, round on top.
+            let ridge = r * (2.0 - r)
+            high.push(0.06 + ridge * (0.64 + 0.14 * mine) + f * 0.075 + g * 0.05)
+            let light = q.dark + (0.92 - q.dark) * ridge + f * 0.085 + g * 0.075 + (mine - 0.5) * 0.12
+            let warm = std.f32.clamp(0.5 + turn * 0.35 + (mine - 0.5) * 0.5, 0.0, 1.0)
+            rgba.append_copy([byte(blend(q.one[0], q.two[0], warm) * light), byte(blend(q.one[1], q.two[1], warm) * light), byte(blend(q.one[2], q.two[2], warm) * light), 255])
+        }
+    }
+    Cover { color: asset.Picture { w, h, rgba }, relief: relief_of(high, w, h, q.strong) }
+}
+
+/// Half a metre of the bark of an oak: long ridges with narrow grooves.
+fn oak_bark() -> Cover { rind(Rind { salt: 11, across: 11, up: 5, high: 0.62, dark: 0.40, one: [90.0, 88.0, 82.0], two: [106.0, 94.0, 78.0] }) }
+
+/// A maple's: many narrow ridges that run into each other, with shallow grooves.
+fn maple_bark() -> Cover { rind(Rind { salt: 18, across: 17, up: 7, high: 0.50, bend: 1.7, groove: 0.42, dark: 0.55, strong: 3.6, one: [104.0, 100.0, 92.0], two: [120.0, 108.0, 92.0] }) }
+
+/// Stone, 512 points square: spots in many sizes, fine grain, hairline cracks, and some lichen.
+fn stone() -> Cover {
+    let w: u32 = 512
+    let big = clouds(w, w, 4, 4, 0.62, 61)
+    let fine = clouds(w, w, 64, 64, 0.85, 62)
+    let moss = clouds(w, w, 8, 8, 0.66, 63)
+    let n = big.len()
+    let high: Vec<f32> = Vec.with_capacity(n)
+    let rgba: Vec<u8> = Vec.with_capacity(n * 4)
+    for i in 0..n {
+        let b = big[i]
+        let f = fine[i]
+        // A crack runs where the large clouds change their side.
+        let crack = std.f32.clamp((b + 0.12).abs() * 22.0, 0.0, 1.0)
+        let lichen = std.f32.clamp((moss[i] - 0.78) * 7.0, 0.0, 1.0)
+        high.push(b * 0.9 + f * 0.17 - (1.0 - crack) * 0.35 + lichen * (0.12 + f * 0.1))
+        let light = 0.74 + 0.15 * b + 0.10 * f - 0.20 * (1.0 - crack)
+        let warm = 0.5 + 0.4 * moss[(i + 131328) % n]
+        let r = blend(126.0, 140.0, warm) * light
+        let g = blend(128.0, 134.0, warm) * light
+        let q = blend(126.0, 122.0, warm) * light
+        let pale = 0.92 + 0.12 * f
+        rgba.append_copy([byte(blend(r, 132.0 * pale, lichen * 0.8)), byte(blend(g, 136.0 * pale, lichen * 0.8)), byte(blend(q, 104.0 * pale, lichen * 0.8)), 255])
+    }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief: relief_of(high, w, w, 3.2) }
+}
+
+/// Wood that sun and rain have bleached, with long cracks.
+fn dead_bark() -> Cover { rind(Rind { salt: 71, across: 14, up: 2, high: 0.22, bend: 0.8, groove: 0.42, dark: 0.36, strong: 4.0, one: [124.0, 118.0, 110.0], two: [140.0, 129.0, 114.0] }) }
+
+/// Smooth and brown, of thin stems.
+fn bush_bark() -> Cover { rind(Rind { salt: 65, across: 6, up: 5, high: 0.6, bend: 1.0, groove: 0.16, dark: 0.66, strong: 2.0, one: [86.0, 76.0, 62.0], two: [104.0, 86.0, 64.0] }) }
+
+/// Of a birch: white paper with dark dashes across, and black scars where boughs were. Around the middle lies the dark skin of its thin wood.
+fn birch_bark() -> Cover {
+    let w: u64 = 256
+    let h: u64 = 512
+    let big = clouds(256, 512, 4, 8, 0.6, 81)
+    let fine = clouds(256, 512, 16, 128, 0.8, 82)
+    let grain = clouds(256, 512, 64, 64, 0.85, 83)
+    let dash: Vec<f32> = Vec.filled(w * h, 0.0)
+    let c = Chance { s: 84 }
+    for _ in 0u32..230 {
+        let x = (c.one() * 256.0).to_u64()
+        let y = (c.one() * 512.0).to_u64()
+        let l = (5.0 + 38.0 * c.one() * c.one()).to_u64()
+        let much = c.between(0.35, 1.0)
+        for i in 0..l {
+            let t = (i.to_f32() + 0.5) / l.to_f32() * 2.0 - 1.0
+            let thick = 0.8 + 2.0 * (1.0 - t * t) * much
+            for j in 0u64..5 {
+                let a = std.f32.clamp(thick - (j.to_f32() - 2.0).abs(), 0.0, 1.0) * much
+                let at = ((y + j) & 511) * w + ((x + i) & 255)
+                dash[at] = dash[at].max(a)
+            }
+        }
+    }
+    let high: Vec<f32> = Vec.with_capacity(w * h)
+    let rgba: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let at = y * w + x
+            let b = big[at]
+            let f = fine[at]
+            let g = grain[at]
+            // Two scars, wide like a moustache, and one is where thin wood gets its colour from.
+            let scar: f32 = 0.0
+            for (sx, sy, wide, tall) in [(128.0f32, 256.0f32, 46.0f32, 34.0f32), (30.0, 60.0, 34.0, 13.0), (205.0, 420.0, 26.0, 10.0)] {
+                let dx = (x.to_f32() - sx) / wide
+                let dy = (y.to_f32() - sy - dx * dx * 12.0) / tall
+                scar = scar.max(std.f32.clamp((1.0 - dx * dx - dy * dy) * 2.2 + f * 0.7 + b * 0.3, 0.0, 1.0))
+            }
+            let dark = dash[at] * (0.8 + 0.2 * g)
+            let light = 0.93 + 0.06 * b + 0.05 * f + 0.03 * g
+            let rose = std.f32.clamp(0.4 + b * 0.5, 0.0, 1.0)
+            let ink = dark.max(scar)
+            rgba.append_copy([byte(blend(blend(214.0, 206.0, rose) * light, 46.0 + g * 14.0, ink)), byte(blend(blend(212.0, 196.0, rose) * light, 38.0 + g * 13.0, ink)), byte(blend(blend(204.0, 180.0, rose) * light, 33.0 + g * 12.0, ink)), 255])
+            high.push(0.72 + 0.05 * f + 0.03 * b - dark * 0.10 + scar * (g * 0.22 - 0.2))
+        }
+    }
+    Cover { color: asset.Picture { w: 256, h: 512, rgba }, relief: relief_of(high, 256, 512, 3.5) }
+}
+
+/// A picture of columns that lie side by side, each from its foot, at the bottom, to its tip: `feet` and `tips` are their colours. Fine lines run
+/// along them. `passes`: how much light goes through.
+fn columns(w: u32, h: u32, feet: Vec<[f32; 3]>, tips: Vec<[f32; 3]>, lines: f32, passes: f32, salt: u32) -> Cover {
+    let n = feet.len()
+    let fiber = clouds(w, h, w / 2, 4, 0.7, salt)
+    let big = clouds(w, h, 8, 8, 0.6, salt + 1)
+    let high: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        let t = 1.0 - y.to_f32() / (h - 1).to_f32()
+        for x in 0..w {
+            let q = x.to_f32() / w.to_f32() * n.to_f32()
+            let k = q.to_u64()
+            let i = (y * w + x).to_u64()
+            // Its middle is lighter, as a vein.
+            let vein = std.f32.clamp(1.0 - (q - k.to_f32() - 0.5).abs() * 14.0, 0.0, 1.0) * lines
+            let light = 1.0 + fiber[i] * 0.09 * lines + big[i] * 0.10 + vein * 0.12
+            for j in 0u64..3 { rgba.push(byte(blend(feet[k][j], tips[k][j], step(0.05, 0.95, t)) * light)) }
+            rgba.push(255)
+            high.push(0.5 + fiber[i] * 0.10 * lines + vein * 0.25)
+        }
+    }
+    let relief = relief_of(high, w, h, 2.0)
+    for i in 0..high.len() { relief.rgba[i * 4 + 3] = byte(passes * (0.9 + fiber[i] * 0.1)) }
+    Cover { color: asset.Picture { w, h, rgba }, relief }
+}
+
+/// Petals of daisies, poppies, buttercups and cornflowers.
+fn petals() -> Cover {
+    columns(256, 128, [[222.0, 222.0, 200.0], [34.0, 8.0, 10.0], [226.0, 170.0, 10.0], [70.0, 60.0, 160.0]], [[250.0, 250.0, 248.0], [214.0, 30.0, 16.0], [252.0, 210.0, 24.0], [70.0, 92.0, 222.0]], 0.8, 190.0, 91)
+}
+
+/// Green stems and leaves in the left two thirds, and the hearts of flowers, yellow and nearly black.
+fn herb_green() -> Cover {
+    columns(256, 128, [[70.0, 98.0, 38.0], [70.0, 98.0, 38.0], [64.0, 92.0, 34.0], [64.0, 92.0, 34.0], [64.0, 92.0, 34.0], [206.0, 150.0, 18.0], [38.0, 30.0, 26.0]], [[82.0, 116.0, 44.0], [82.0, 116.0, 44.0], [76.0, 108.0, 40.0], [76.0, 108.0, 40.0], [76.0, 108.0, 40.0], [226.0, 172.0, 22.0], [46.0, 34.0, 34.0]], 0.5, 120.0, 93)
+}
+
+/// Blades of grass, green below and drier at the tip, and straw for the seeds.
+fn grass_paint() -> Cover {
+    columns(256, 256, [[58.0, 78.0, 30.0], [66.0, 88.0, 34.0], [150.0, 128.0, 80.0], [150.0, 128.0, 80.0]], [[128.0, 136.0, 62.0], [106.0, 128.0, 50.0], [186.0, 164.0, 112.0], [186.0, 164.0, 112.0]], 1.0, 180.0, 95)
+}
+
+/// Leaves of a palm.
+fn palm_paint() -> Cover { columns(256, 256, [[70.0, 92.0, 34.0], [88.0, 100.0, 42.0]], [[78.0, 104.0, 40.0], [120.0, 118.0, 52.0]], 1.0, 150.0, 97) }
+
+/// The trunk of a palm: rings where fronds were, close above each other. In the middle is the green of the frond's stalk.
+fn palm_bark() -> Cover {
+    let w: u64 = 256
+    let big = clouds(256, 256, 8, 8, 0.6, 101)
+    let fiber = clouds(256, 256, 64, 8, 0.75, 102)
+    let high: Vec<f32> = Vec.with_capacity(w * w)
+    let rgba: Vec<u8> = Vec.with_capacity(w * w * 4)
+    for y in 0..w {
+        for x in 0..w {
+            let i = y * w + x
+            let b = big[i]
+            let f = fiber[i]
+            // Seven rings, none quite level. What bends them goes there and back, so that the picture still fits onto itself.
+            let bend = if y < 128 { y / 2 } else { (255 - y) / 2 }
+            let q = y.to_f32() / 256.0 * 7.0 + big[bend * w + x] * 0.16 + 1.0
+            let t = q - std.f32.floor(q)
+            let edge = step(0.0, 0.10, t) * (1.0 - step(0.90, 1.0, t))
+            let spot = std.f32.clamp(2.4 - (((x.to_f32() - 128.0) / 13.0).abs()).max(((y.to_f32() - 128.0) / 12.0).abs()), 0.0, 1.0)
+            high.push(0.25 + 0.45 * edge * (0.7 + 0.3 * t) + f * 0.10)
+            let light = (0.55 + 0.42 * edge) * (1.0 + b * 0.12 + f * 0.10)
+            let warm = std.f32.clamp(0.5 + b * 0.5, 0.0, 1.0)
+            rgba.append_copy([byte(blend(blend(118.0, 134.0, warm) * light, 104.0, spot)), byte(blend(blend(110.0, 114.0, warm) * light, 118.0, spot)), byte(blend(blend(98.0, 90.0, warm) * light, 50.0, spot)), 255])
+        }
+    }
+    Cover { color: asset.Picture { w: 256, h: 256, rgba }, relief: relief_of(high, 256, 256, 3.0) }
+}
+
+/// The skin of a cactus: one rib from valley to valley, waxy, and a pale pad under every star of thorns.
+fn cactus_skin() -> Cover {
+    let big = clouds(128, 256, 4, 8, 0.6, 111)
+    let fine = clouds(128, 256, 32, 64, 0.8, 112)
+    let high: Vec<f32> = Vec.with_capacity(128 * 256)
+    let rgba: Vec<u8> = Vec.with_capacity(128 * 256 * 4)
+    for y in 0u64..256 {
+        for x in 0u64..128 {
+            let i = y * 128 + x
+            // The rib's top is where the picture begins and ends.
+            let d = (x.to_f32() / 64.0 - 1.0).abs()
+            let light = (0.66 + 0.40 * d) * (1.0 + 0.12 * big[i] + 0.06 * fine[i])
+            let old = std.f32.clamp(big[i] * 1.4 - 0.75, 0.0, 1.0) * 0.6
+            high.push(0.5 + fine[i] * 0.06 + big[i] * 0.05)
+            rgba.append_copy([byte(blend(86.0, 134.0, old) * light), byte(blend(106.0, 120.0, old) * light), byte(blend(62.0, 84.0, old) * light), 255])
+        }
+    }
+    Cover { color: asset.Picture { w: 128, h: 256, rgba }, relief: relief_of(high, 128, 256, 2.0) }
+}
+
+/// Moss from above: a great many little stars, lighter at their tips.
+fn moss_green() -> Cover {
+    let w: u32 = 512
+    let n = Noise.new(119)
+    let big = clouds(w, w, 8, 8, 0.6, 116)
+    let fine = clouds(w, w, 128, 128, 0.9, 117)
+    let high: Vec<f32> = Vec.with_capacity(262144)
+    let rgba: Vec<u8> = Vec.with_capacity(1048576)
+    for y in 0..w {
+        for x in 0..w {
+            let i = (y * w + x).to_u64()
+            let (gap, own) = plates(n, x.to_f32() / 8.0, y.to_f32() / 8.0, 64, 64, 1.0)
+            let top = std.f32.clamp(gap * 0.75 + fine[i] * 0.55, 0.0, 1.0)
+            let light = std.f32.clamp(0.12 + top * 0.75 + big[i] * 0.30 + (own - 0.5) * 0.35, 0.0, 1.0)
+            rgba.append_copy([byte(blend(30.0, 104.0, light)), byte(blend(42.0, 122.0, light)), byte(blend(15.0, 46.0, light)), 255])
+            high.push(top * 0.8 + big[i] * 0.4)
+        }
+    }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief: relief_of(high, w, w, 1.5) }
+}
+
+/// All around a trunk that lies on the ground, once: rotten bark, grey wood where it fell off, moss on top, which is at three quarters across, and torn
+/// wood at one quarter, below, where nobody sees it.
+fn log_bark() -> Cover {
+    let w: u32 = 512
+    let h: u32 = 1024
+    let bark = oak_bark()
+    let green = moss_green()
+    let big = clouds(w, h, 4, 8, 0.6, 121)
+    let mid = clouds(w, h, 16, 32, 0.65, 122)
+    let fine = clouds(w, h, 128, 256, 0.8, 123)
+    let fiber = clouds(w, h, 128, 16, 0.75, 124)
+    let high: Vec<f32> = Vec.with_capacity((w * h).to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity((w * h * 4).to_u64())
+    for y in 0..h {
+        for x in 0..w {
+            let i = (y * w + x).to_u64()
+            let (b, m, f, s) = (big[i], mid[i], fine[i], fiber[i])
+            // 1 above, 0 below.
+            let top = 0.5 + 0.5 * std.f32.cos((x.to_f32() / w.to_f32() - 0.75) * std.f32.TAU)
+            let k = (((y & 511) * 256 + (x & 255)) * 4).to_u64()
+            let ridge = bark.relief.rgba[k + 3].to_f32() / 255.0
+            let off = step(0.10, 0.20, big[((y + 512) % h * w + x).to_u64()] * 0.7 + m * 0.35 - 0.02)
+            let raw = step(0.80, 0.90, 1.0 - top)
+            let bare = off.max(raw)
+            let streak = 0.80 + (0.30 + 0.25 * raw) * s + 0.12 * f + 0.15 * raw * m
+            let rot = 0.74 + 0.20 * b + 0.16 * m
+            let g = (((y & 511) * 512 + (x & 511)) * 4).to_u64()
+            let lump = green.relief.rgba[g + 3].to_f32() / 255.0
+            // Moss starts in the grooves and closes over everything where it is old.
+            let moss = step(0.50, 0.66, top * 0.80 + b * 0.42 + m * 0.30 + f * 0.10 - ridge * 0.16 * (1.0 - bare))
+            let damp = blend(0.62, 1.0, step(0.15, 0.6, top)).max(raw)
+            let wood: [f32; 3] = [blend(126.0, 142.0, raw), blend(114.0, 116.0, raw), blend(98.0, 88.0, raw)]
+            for j in 0u64..3 {
+                let under = blend(bark.color.rgba[k + j].to_f32() * rot * [0.92f32, 0.84, 0.74][j], wood[j] * streak, bare) * damp
+                rgba.push(byte(blend(under, green.color.rgba[g + j].to_f32() * (1.0 + 0.35 * m + 0.25 * b) * [1.0f32, 0.92, 0.95][j], moss)))
+            }
+            rgba.push(255)
+            high.push(blend(blend(ridge * 0.62, 0.20 + s * 0.05, bare), 0.62 + lump * 0.30 + m * 0.10, moss))
+        }
+    }
+    Cover { color: asset.Picture { w, h, rgba }, relief: relief_of(high, w, h, 4.0) }
+}
+
+/// Of thorns: old ivory.
+fn thorns() -> Cover { columns(16, 16, [[120.0, 100.0, 74.0]], [[198.0, 184.0, 150.0]], 0.0, 0.0, 113) }
+
+/// The floor of a wood, two metres and a half of it: dark earth, and last year's leaves in many layers, the lower ones half gone. `bare` is a
+/// trodden path: earth, small stones and a few leaves.
+pub fn floor(bare: bool) -> Cover {
+    let w: u32 = 1024
+    let across = w.to_u64()
+    let big = clouds(w, w, 8, 8, 0.62, 121)
+    let fine = clouds(w, w, 128, 128, 0.85, 122)
+    let color: Vec<f32> = Vec.with_capacity(across * across * 3)
+    let high: Vec<f32> = Vec.with_capacity(across * across)
+    for i in 0..across * across {
+        let light = 1.0 + big[i] * 0.22 + fine[i] * 0.24
+        let warm = std.f32.clamp(0.5 + big[(i + 262400) % (across * across)] * 0.5, 0.0, 1.0)
+        color.append_copy([blend(50.0, 66.0, warm) * light, blend(41.0, 52.0, warm) * light, blend(31.0, 36.0, warm) * light])
+        high.push(big[i] * 0.9 + fine[i] * 0.45)
+    }
+    let c = Chance { s: 123 }
+    if bare { for _ in 0u32..2600 { stamp(mut color, mut high, w, c.one() * 1024.0, c.one() * 1024.0, c.one() * 6.28, 1.5 + 7.0 * c.one() * c.one() * c.one(), 1.0, [96.0, 90.0, 80.0], c.between(0.6, 1.15), 1.2) } }
+    let leaves: u32 = if bare { 420 } else { 5200 }
+    for i in 0..leaves {
+        // The last ones lie on top and are fresh.
+        let t = if bare { c.one() } else { i.to_f32() / leaves.to_f32() }
+        let k = c.one()
+        let tone: [f32; 3] = if k < 0.5 { [92.0, 69.0, 47.0] } else if k < 0.75 { [116.0, 92.0, 62.0] } else if k < 0.9 { [72.0, 52.0, 38.0] } else { [128.0, 88.0, 46.0] }
+        stamp(mut color, mut high, w, c.one() * 1024.0, c.one() * 1024.0, c.one() * 6.28, c.between(11.0, 19.0), 0.46, tone, (0.42 + 0.58 * t) * c.between(0.75, 1.15), 0.9)
+    }
+    // Needles and thin twigs lie across.
+    for _ in 0u32..(if bare { 500 } else { 3200 }) {
+        let old = c.one()
+        stamp(mut color, mut high, w, c.one() * 1024.0, c.one() * 1024.0, c.one() * 6.28, c.between(8.0, 15.0) * (if old > 0.97 { 3.0 } else { 1.0 }), 0.085, if old < 0.6 { [118.0, 78.0, 44.0] } else { [84.0, 66.0, 50.0] }, c.between(0.7, 1.2), 0.7)
+    }
+    // Moss grows over all of it in places.
+    if !bare {
+        for i in 0..across * across {
+            let much = std.f32.clamp((big[(i + 131328) % (across * across)] - 0.12 + fine[i] * 0.35) * 3.0, 0.0, 1.0) * 0.86
+            let light = 0.72 + fine[(i * 3) % (across * across)] * 0.4
+            for j in 0u64..3 { color[i * 3 + j] = blend(color[i * 3 + j], MOSS[j] * light, much) }
+            high[i] += much * (1.0 + fine[i])
+        }
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(across * across * 4)
+    let least: f32 = 1.0e9
+    let most: f32 = -1.0e9
+    for x in high { least = least.min(x); most = most.max(x) }
+    for i in 0..across * across {
+        rgba.append_copy([byte(color[i * 3]), byte(color[i * 3 + 1]), byte(color[i * 3 + 2]), 255])
+        high[i] = (high[i] - least) / (most - least)
+    }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief: relief_of(high, w, w, (most - least) * 0.75) }
+}
+
+const MOSS: [f32; 3] = [66.0, 84.0, 34.0]
+
+/// Lays something flat on the floor: `long` points from its middle to its tip, `wide` as a share of that, pointed when it is narrow. Its edge
+/// throws a little shade on what lies below it.
+fn stamp(mut color: Vec<f32>, mut high: Vec<f32>, w: u32, x: f32, y: f32, turn: f32, long: f32, wide: f32, tone: [f32; 3], light: f32, thick: f32) {
+    let (s, k) = std.f32.sin_cos(turn)
+    let r = long.to_i32() + 3
+    let m = w.to_i32()
+    let base = high[((y.to_i32() & (m - 1)) * m + (x.to_i32() & (m - 1))).to_u64()]
+    for dy in -r..=r {
+        for dx in -r..=r {
+            let a = (dx.to_f32() * k + dy.to_f32() * s) / long
+            let b = (dy.to_f32() * k - dx.to_f32() * s) / long
+            let half = if wide > 0.9 { std.f32.sqrt((1.0 - a * a).max(0.0)) } else { wide * (1.0 - a * a).max(0.0) * (0.86 + 0.14 * std.f32.cos(a * 17.0)) }
+            let off = b.abs() - half
+            if off > 0.14 || a.abs() > 1.15 { continue }
+            let i = (((y.to_i32() + dy) & (m - 1)) * m + ((x.to_i32() + dx) & (m - 1))).to_u64()
+            if off > 0.0 || a.abs() >= 1.0 {
+                let shade = 0.72 + 2.0 * off.max(0.0)
+                for j in 0u64..3 { color[i * 3 + j] *= shade.min(1.0) }
+                continue
+            }
+            let vein = if b.abs() * long < 0.8 { 1.18 } else { 1.0 }
+            for j in 0u64..3 { color[i * 3 + j] = tone[j] * light * vein * (0.92 + 0.35 * a * b * 4.0 * wide) }
+            high[i] = base + thick * (1.0 + 0.9 * b.abs() / half.max(0.05) + 0.4 * a)
+        }
+    }
+}

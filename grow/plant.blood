@@ -1,0 +1,329 @@
+/// Plants and rocks, grown from a number: the same number gives the same plant on every computer, to the bit.
+///
+/// `plant_forms` is what the renderer draws, near and far, one or ten thousand: the wood in some forms from fine to coarse, and every leaf and
+/// twig as a place where the graphics card puts a small shape. `skins` are its pictures, the same for all of a kind. `plant` is a coarse one as
+/// a model of its own, for files. The foot is at 0, y is up, and trunks reach 30 cm below 0, so that they stand on slopes. Nothing here needs a
+/// picture from outside, the graphics card or the disk.
+namespace grow
+
+/// How high one of its kind usually is, in metres.
+pub fn usual_height(kind: core.PlantKind) -> f32 {
+    match kind {
+        .Oak => 11.0, .Birch => 13.0, .Pine => 14.0, .Palm => 9.0, .Dead => 8.0
+        .Bush => 1.6, .Fern => 0.7, .Flower => 0.45, .Cactus => 3.4, .Rock => 1.1, .Tuft => 0.55, .Litter => 0.05, .Moss => 0.08, .Maple => 12.0, .Log => 0.42
+    }
+}
+
+const WORDS: [(str, core.PlantKind); 15] = [("oak", .Oak), ("birch", .Birch), ("pine", .Pine), ("palm", .Palm), ("dead", .Dead), ("bush", .Bush), ("fern", .Fern),
+    ("flower", .Flower), ("cactus", .Cactus), ("rock", .Rock), ("tuft", .Tuft), ("litter", .Litter), ("moss", .Moss), ("maple", .Maple), ("log", .Log)]
+
+/// The kind that a word such as `oak` in `Scatter.model` means.
+pub fn kind_of(word: str) -> Option<core.PlantKind> {
+    for (w, kind) in WORDS { if w == word { return .Some(kind) } }
+    .None
+}
+
+pub fn word_of(kind: core.PlantKind) -> str {
+    for (w, k) in WORDS { if k == kind { return w.clone() } }
+    "plant"
+}
+
+fn height_of(p: core.Plant) -> f32 { if p.height > 0.0 && p.height < 1000.0 { p.height.max(0.05) } else { usual_height(p.kind) } }
+
+/// All pictures of a kind. They take longer than a plant, so whoever grows several of a kind makes them once. What has no leaves has none for them.
+pub struct Skins { pub bark: Cover, pub leaves: Cover }
+
+pub fn skins(kind: core.PlantKind) -> Skins {
+    match kind {
+        .Birch => Skins { bark: birch_bark(), leaves: birch_blade().paint() }
+        .Pine => Skins { bark: pine_bark(), leaves: needle_paint() }
+        .Dead => Skins { bark: dead_bark(), leaves: none() }
+        .Bush => Skins { bark: bush_bark(), leaves: bush_blade().paint() }
+        .Palm => Skins { bark: palm_bark(), leaves: palm_paint() }
+        .Fern => Skins { bark: herb_green(), leaves: fern_blade().paint() }
+        .Flower => Skins { bark: herb_green(), leaves: petals() }
+        .Cactus => Skins { bark: cactus_skin(), leaves: thorns() }
+        .Tuft => Skins { bark: herb_green(), leaves: grass_paint() }
+        .Litter => Skins { bark: bush_bark(), leaves: fallen_blade().paint() }
+        .Moss => Skins { bark: moss_green(), leaves: sorrel_blade().paint() }
+        .Rock => Skins { bark: stone(), leaves: none() }
+        .Log => Skins { bark: log_bark(), leaves: none() }
+        .Maple => Skins { bark: maple_bark(), leaves: maple_blade().paint() }
+        .Oak => Skins { bark: oak_bark(), leaves: oak_blade().paint() }
+    }
+}
+
+fn none() -> Cover { Cover { color: asset.Picture { w: 0, h: 0, rgba: [] }, relief: asset.Picture { w: 0, h: 0, rgba: [] } } }
+
+/// The materials of `plant_forms`, bark or stone first, then the leaves, with their four pictures.
+pub fn dressed(p: core.Plant, k: Skins) -> asset.Model {
+    let m = undressed(p)
+    m.pictures.push(k.bark.color.clone())
+    m.pictures.push(k.bark.relief.clone())
+    if k.leaves.color.w > 0 {
+        m.pictures.push(k.leaves.color.clone())
+        m.pictures.push(k.leaves.relief.clone())
+    }
+    m
+}
+
+/// The same without the pictures, for one that shares those of another.
+pub fn undressed(p: core.Plant) -> asset.Model {
+    let m = asset.Model {}
+    let t: [f32; 4] = [p.color.x, p.color.y, p.color.z, 1.0]
+    m.materials.push(asset.Material { name: if p.kind == .Rock { "stone" } else { "bark" }, color: if p.kind == .Rock { t } else { [1.0, 1.0, 1.0, 1.0] }, roughness: 0.9, color_map: .Some(0), normal_map: .Some(1) })
+    if p.kind != .Rock && p.kind != .Dead {
+        // Their shape has the edges, so nothing is cut away. This says that they are leaves, through which light falls.
+        m.materials.push(asset.Material { name: "leaves", color: t, roughness: dull(p.kind), cutoff: 0.02, color_map: .Some(2), normal_map: .Some(3), two_sided: true })
+    }
+    m
+}
+
+/// Leaves of bushes and palms shine, and those that lie on the ground do not.
+fn dull(kind: core.PlantKind) -> f32 {
+    match kind { .Bush | .Palm => 0.5, .Fern | .Moss => 0.82, .Tuft => 0.72, .Litter | .Log => 0.92, _ => 0.6 }
+}
+
+/// By what to multiply the leaves so that they get this colour, both as light. Leaves are green, and green times orange is brown: autumn would never come.
+/// The stronger the colour, the more it takes the place of the leaf's own; white leaves it as it grew.
+pub fn tint(kind: core.PlantKind, color: [f32; 3]) -> [f32; 3] {
+    // The mean light of their pictures.
+    let leaf: [f32; 3] = match kind {
+        .Oak => [0.081, 0.133, 0.018], .Maple => [0.125, 0.194, 0.021], .Birch => [0.099, 0.159, 0.019], .Pine => [0.045, 0.089, 0.021], .Palm => [0.106, 0.142, 0.020]
+        .Bush => [0.061, 0.114, 0.015], .Fern => [0.046, 0.080, 0.009], .Tuft => [0.266, 0.234, 0.073], .Litter => [0.127, 0.066, 0.024], .Moss => [0.054, 0.117, 0.012]
+        _ => { return color }
+    }
+    let most = color[0].max(color[1]).max(color[2])
+    if most <= 0.0 { return color }
+    let much = 1.0 - color[0].min(color[1]).min(color[2]) / most
+    let out = color
+    for i in 0u64..3 { out[i] = blend(color[i], color[i] * 0.38 / leaf[i], much) }
+    out
+}
+
+/// The plant for `Renderer.crowd`, with everything from near to far.
+pub fn plant_forms(p: core.Plant, k: Skins) -> asset.Forms {
+    let c = grown(p, k)
+    let parts: Vec<u32> = []
+    // What has no triangles with the picture of its leaves is one part.
+    for i in 0..c.parts.len() { if c.parts[3] > 0 || i % 4 < 2 { parts.push(c.parts[i]) } }
+    let f = asset.Forms { vertices: move c.vertices, indices: move c.indices, parts, errors: move c.errors, sways: p.kind != .Rock && p.kind != .Log, bark: has_bark(p.kind) && c.parts[3] == 0, leaves: move c.leaves, twigs: move c.twigs }
+    if f.leaves.len() > 0 { f.leaf_shapes = shapes(p.kind) }
+    if f.twigs.len() > 0 { f.twig_shapes = sticks(p.kind == .Birch, if p.kind == .Dead || (p.leaves < 0.2 && p.kind != .Birch) { 1.7 } else { 1.0 }) }
+    from_afar(mut f, p, k)
+    f
+}
+
+fn has_bark(kind: core.PlantKind) -> bool { match kind { .Oak | .Maple | .Birch | .Pine | .Palm | .Dead | .Bush => true, _ => false } }
+
+/// A coarse one as a model that stands alone, with at most some 6,000 triangles.
+pub fn plant(p: core.Plant) -> asset.Model {
+    let k = skins(p.kind)
+    let f = plant_forms(p, k)
+    let coarse: u64 = if f.leaves.len() > 0 { 2 } else { 1 }
+    whole(dressed(p, k), f, coarse, if f.leaf_shapes.len() > 0 { f.leaf_shapes.len() - 1 } else { 0 }, 2200, false)
+}
+
+/// How thick the trunk is near the ground, or half of how wide the rock is, in metres.
+pub fn foot(p: core.Plant) -> f32 { bump(p).half.x }
+
+/// How far it reaches below the ground, in metres.
+pub fn root(p: core.Plant) -> f32 {
+    let h = height_of(p)
+    match p.kind {
+        .Oak | .Maple | .Birch | .Pine | .Palm | .Dead => 0.3
+        .Rock => rock_size(p).y * 2.3 - h, .Log => h * 0.3, .Bush => h * 0.12, .Cactus => h * 0.08, .Moss => h, .Fern | .Flower | .Tuft | .Litter => 0.02
+    }
+}
+
+/// What one bumps into: around a trunk upright and round, `half.x` its radius and `half.y` half its height, else a box. `middle` is above the
+/// foot of the plant. Bushes and all that is smaller have none: `half` is 0.
+@derive(Copy)
+pub struct Bump { pub round: bool, pub half: math.Vec3, pub middle: math.Vec3 }
+
+pub fn bump(p: core.Plant) -> Bump {
+    let h = height_of(p)
+    if p.kind == .Rock { let half = rock_size(p); return Bump { round: false, half: half.scale(0.86), middle: math.Vec3.new(0.0, h - half.y, 0.0) } }
+    if p.kind == .Log { let (r, l) = log_size(p); return Bump { round: false, half: math.Vec3.new(l * 0.46, h * 0.46, r * 0.8), middle: math.Vec3.new(0.0, h * 0.46, 0.0) } }
+    let (thick, high): (f32, f32) = match p.kind {
+        .Oak => (0.036, 0.3), .Maple => (0.027, 0.3), .Birch => (0.014, 0.8), .Pine => (0.017, 0.8), .Palm => (0.02, 0.85), .Dead => (0.034, 0.5), .Cactus => (0.075, 0.95)
+        .Bush | .Fern | .Flower | .Tuft | .Litter | .Moss => (0.0, 0.0), .Rock | .Log => (0.0, 1.0)
+    }
+    let at = if thick > 0.0 { leaning(p, 0.9) } else { math.Vec3.ZERO }
+    Bump { round: true, half: math.Vec3.new(h * thick, h * high * 0.5, h * thick), middle: math.Vec3.new(at.x, h * high * 0.5, at.z) }
+}
+
+/// Where the middle of a trunk is at the height `y`: many do not stand straight above their foot.
+fn leaning(p: core.Plant, y: f32) -> math.Vec3 {
+    let bole: Vec<math.Vec3> = match p.kind {
+        .Oak => broad_bole(p, OAK_BOLE, mut Chance.of(p.seed, OAK_SALT)), .Maple => broad_bole(p, MAPLE_BOLE, mut Chance.of(p.seed, MAPLE_SALT))
+        .Dead => dead_bole(p, mut Chance.of(p.seed, DEAD_SALT)), .Palm => palm_bole(p, mut Chance.of(p.seed, PALM_SALT))
+        _ => []
+    }
+    for q in bole { if q.y >= y { return q } }
+    math.Vec3.ZERO
+}
+
+/// Cells on each side when `from_afar` looks.
+const SIDE: u64 = 16
+
+/// What is left of it when it is only a dot: how much of the view it covers from three sides, its colour, and how much light reaches it.
+fn from_afar(mut f: asset.Forms, p: core.Plant, k: Skins) {
+    let low = math.Vec3.new(1.0e9, 1.0e9, 1.0e9)
+    let high = low.scale(-1.0)
+    // The coarsest form but one is enough for the wood.
+    let per = f.parts.len() / f.errors.len()
+    let form = (f.errors.len() - 2) * per
+    let list = f.indices[f.parts[form].to_u64()..(f.parts[form + per - 2] + f.parts[form + per - 1]).to_u64()]
+    for i in list { let q = corner_of(f, i); low = low.min(q); high = high.max(q) }
+    let n = if f.leaves.len() < 1500 { f.leaves.len() } else { 1500 }
+    for i in 0..n { low = low.min(f.leaves[i].place); high = high.max(f.leaves[i].place) }
+    let size = high.sub(low).max(math.Vec3.new(0.001, 0.001, 0.001))
+    let cells: Vec<f32> = Vec.filled(SIDE * SIDE * 3, 0.0)
+    let solid: Vec<f32> = Vec.filled(SIDE * SIDE * 3, 0.0)
+    let wood: f32 = 0.0
+    let green: f32 = 0.0
+    let light: f32 = 0.0
+    let each = if n > 0 { skin_of(f.leaf_shapes[0]) * f.leaves.len().to_f32() / n.to_f32() * 0.5 } else { 0.0 }
+    for i in 0..n {
+        let x = f.leaves[i]
+        let a = each * x.long * x.long
+        splat(mut cells, x.place.sub(low), size, math.Vec3.new(a, a, a))
+        green += a * (1.0 - x.deep)
+        light += a * (1.0 - x.deep) * (1.0 - x.deep)
+    }
+    for i in 0..list.len() / 3 {
+        let (a, b, c) = (corner_of(f, list[i * 3]), corner_of(f, list[i * 3 + 1]), corner_of(f, list[i * 3 + 2]))
+        // A quarter of it for each of four places, and half of that, as front and back both count.
+        let q = b.sub(a).cross(c.sub(a)).scale(0.0625)
+        let much = math.Vec3.new(q.x.abs(), q.y.abs(), q.z.abs())
+        wood += (much.x + much.y + much.z) * 2.67
+        for (u, v) in [(0.17f32, 0.17f32), (0.17, 0.66), (0.66, 0.17), (0.33, 0.33)] { splat(mut solid, a.add(b.sub(a).scale(u)).add(c.sub(a).scale(v)).sub(low), size, much) }
+    }
+    let one = [size.y * size.z, size.x * size.z, size.x * size.y]
+    for axis in 0u64..3 {
+        let cell = one[axis] / (SIDE * SIDE).to_f32()
+        let sum: f32 = 0.0
+        for i in 0..SIDE * SIDE { sum += 1.0 - (1.0 - solid[axis * SIDE * SIDE + i] / cell).max(0.0) * std.f32.exp(-cells[axis * SIDE * SIDE + i] / cell) }
+        f.area[axis] = sum * cell
+    }
+    let bark = plain(k.bark.color)
+    let leaf = if k.leaves.color.w > 0 { plain(k.leaves.color) } else { bark }
+    let share = if f.leaves.len() > 0 { green / (green + wood * 0.4).max(0.0001) } else { f.parts[per - 1].to_f32() / (f.parts[1] + f.parts[per - 1]).to_f32() }
+    if per == 2 && f.leaves.len() == 0 { share = 0.0 }
+    let tint = [p.color.x, p.color.y, p.color.z]
+    for i in 0u64..3 { f.color[i] = blend(bark[i] * (if p.kind == .Rock { tint[i] } else { 1.0 }), leaf[i] * tint[i], share) }
+    f.open = if n > 0 { light / green.max(0.0001) } else { 0.85 }
+}
+
+fn corner_of(f: asset.Forms, i: u32) -> math.Vec3 { let at = i.to_u64() * 12; math.Vec3.new(f.vertices[at], f.vertices[at + 1], f.vertices[at + 2]) }
+
+/// `much`: the area seen along x, y and z.
+fn splat(mut cells: Vec<f32>, at: math.Vec3, size: math.Vec3, much: math.Vec3) {
+    let x = std.f32.clamp(at.x / size.x * 16.0, 0.0, 15.5).to_u64()
+    let y = std.f32.clamp(at.y / size.y * 16.0, 0.0, 15.5).to_u64()
+    let z = std.f32.clamp(at.z / size.z * 16.0, 0.0, 15.5).to_u64()
+    cells[y * SIDE + z] += much.x
+    cells[SIDE * SIDE + z * SIDE + x] += much.y
+    cells[2 * SIDE * SIDE + y * SIDE + x] += much.z
+}
+
+/// The mean colour of a picture where it is not a hole, as light and not as in the file.
+fn plain(p: asset.Picture) -> [f32; 3] {
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    let seen: f32 = 0.0
+    let i: u64 = 0
+    while i + 3 < p.rgba.len() {
+        if p.rgba[i + 3] >= 128 {
+            seen += 1.0
+            for k in 0u64..3 { sum[k] += std.f32.pow(p.rgba[i + k].to_f32() / 255.0, 2.2) }
+        }
+        i += 4 * 211
+    }
+    [sum[0] / seen.max(1.0), sum[1] / seen.max(1.0), sum[2] / seen.max(1.0)]
+}
+
+fn shapes(kind: core.PlantKind) -> Vec<asset.LeafShape> {
+    match kind {
+        .Pine => tufts()
+        .Maple => maple_blade().shapes()
+        .Birch => birch_blade().shapes()
+        .Bush => bush_blade().shapes()
+        .Palm => palm_straps()
+        _ => oak_blade().shapes()
+    }
+}
+
+/// All forms of it.
+fn grown(p: core.Plant, k: Skins) -> Cloth {
+    let skin = k.bark.relief
+    match p.kind {
+        .Birch => birch(p, skin)
+        .Pine => pine(p, skin)
+        .Dead => dead(p, skin)
+        .Bush => bush(p, skin)
+        .Rock => rock(p)
+        .Tuft => tuft(p)
+        .Litter => litter(p)
+        .Log => log(p, skin)
+        .Moss => moss(p)
+        .Palm => palm(p, skin)
+        .Fern => fern(p)
+        .Flower => flower(p)
+        .Cactus => cactus(p)
+        .Maple => maple(p, skin)
+        .Oak => oak(p, skin)
+    }
+}
+
+/// One of the forms as a plain model, with the first `count` of its leaves in one of their shapes, larger when that is not all of them. For
+/// files, pictures without the renderer's own way to draw leaves, and tests.
+pub fn whole(m: asset.Model, f: asset.Forms, form: u64, shape: u64, count: u64, twigs: bool) -> asset.Model {
+    let out = asset.Model { vertices: f.vertices.clone(), materials: m.materials.clone(), pictures: m.pictures.clone() }
+    let parts = f.parts.len() / f.errors.len() / 2
+    for q in 0..parts {
+        let at = (form * parts + q) * 2
+        let first = out.indices.len().to_u32()
+        for i in f.parts[at]..f.parts[at] + f.parts[at + 1] { out.indices.push(f.indices[i.to_u64()]) }
+        if q == 0 && twigs && f.twig_shapes.len() > 0 { for x in f.twigs { set_down(mut out, f.twig_shapes[0], x, 1.0, 0.0) } }
+        out.parts.push(asset.Part { first, count: out.indices.len().to_u32() - first, material: q.to_u32() })
+    }
+    let n = if count < f.leaves.len() { count } else { f.leaves.len() }
+    if n > 0 && f.leaf_shapes.len() > 0 {
+        let wider = std.f32.sqrt(f.leaves.len().to_f32() / n.to_f32())
+        // Four parts from the edge of the crown to its middle, each darker.
+        for q in 0u64..4 {
+            let first = out.indices.len().to_u32()
+            for i in 0..n {
+                let x = f.leaves[i]
+                let deep = std.f32.clamp(x.deep * 3.99 + (x.hue - 0.5) * 1.6, 0.0, 3.99).to_u64()
+                if deep == q { set_down(mut out, f.leaf_shapes[shape], x, wider, if i % 2 == 0 { 0.0 } else { 0.5 }) }
+            }
+            let c = m.materials[1].clone()
+            let light = 1.25 - 0.27 * q.to_f32()
+            c.color = [c.color[0] * light, c.color[1] * light, c.color[2] * light, 1.0]
+            out.parts.push(asset.Part { first, count: out.indices.len().to_u32() - first, material: out.materials.len().to_u32() })
+            out.materials.push(c)
+        }
+    }
+    asset.measure(mut out)
+    out
+}
+
+fn set_down(mut m: asset.Model, s: asset.LeafShape, x: asset.Leaf, wider: f32, u: f32) {
+    let first = (m.vertices.len() / asset.STRIDE).to_u32()
+    let right = x.turn.mul_vec3(math.Vec3.X)
+    let way = x.turn.mul_vec3(math.Vec3.Y)
+    let front = x.turn.mul_vec3(math.Vec3.Z)
+    let long = x.long * wider
+    let leaf = x.loose > 0.0
+    for i in 0..s.points.len() / 5 {
+        let a = s.points[i * 5]
+        let b = s.points[i * 5 + 1]
+        let c = s.points[i * 5 + 2]
+        let n = if leaf { unit(front.sub(right.scale(a * 1.2)).add(x.out.scale(0.7)), front) } else { unit(right.scale(a).add(front.scale(c)), front) }
+        let at = x.place.add(right.scale(a * long)).add(way.scale(b * long)).add(front.scale(c * long))
+        m.vertices.append_copy([at.x, at.y, at.z, n.x, n.y, n.z, s.points[i * 5 + 3] + u, s.points[i * 5 + 4], right.x, right.y, right.z, 1.0])
+    }
+    for i in s.corners { m.indices.push(first + i) }
+}

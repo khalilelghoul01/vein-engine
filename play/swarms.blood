@@ -1,0 +1,193 @@
+/// Swarms in a running game: what it means to touch a member, and who waits for a signal. Where the members are only the graphics card knows.
+/// So whoever shows the game, or steps it without a window, hands over what the player touched: `game.brushed(renderer.touched())`.
+namespace play
+
+/// Members of one swarm that the player touched since the step before.
+@derive(Copy)
+struct Brush {
+    of: u64
+    count: u32
+    /// The one with the smallest number among them, and where it was. `u32.MAX`: too many at once to know that of all.
+    member: u32
+    place: math.Vec3
+}
+
+/// Metres per second that somebody is pushed away by what stings.
+const STUNG: f32 = 2.0
+
+/// What the player touched since the last call. It counts in the next step.
+pub fn Game.brushed(mut g: Game, touches: Vec<render.Touch>) {
+    for t in touches {
+        if t.tag == 0 || t.count == 0 || t.tag.to_u64() > g.copy.things.len() { continue }
+        let of = t.tag.to_u64() - 1
+        if g.copy.things[of].parts.swarm is .None { continue }
+        // A hundred at once are one piece of news, or there would be a hundred sounds. The graphics card names them in any order, and the same
+        // game has to come out every time: so the smallest number counts, and the middle of the Swarm when it could not name them all.
+        let mine = Brush { of, count: t.count, member: t.member, place: if t.member == u32.MAX { stage.origin(g.now[of]) } else { t.place } }
+        if g.brushes.find_index({ b => b.of == of }) is .Some(n) {
+            let had = g.brushes[n]
+            let first = if had.member == u32.MAX || (mine.member != u32.MAX && had.member < mine.member) { had } else { mine }
+            g.brushes[n] = Brush { count: had.count + t.count, ..first }
+        } else { g.brushes.push(mine) }
+    }
+}
+
+fn Game.count_brushes(mut g: Game, s: stage.Scene) {
+    let all = std.mem.take(mut g.brushes)
+    all.sort_by_key({ b => b.of })
+    for b in all {
+        if g.gone[b.of] || g.state != .Playing { continue }
+        let .Some(k) = s.things[b.of].parts.swarm else { continue }
+        if k.points > 0.0 {
+            let points = k.points * b.count.to_f32()
+            g.points += points
+            g.tell(s, .Some(b.of), News { what: "collected", points, place: b.place })
+        }
+        if g.played is .Some(p) { let _ = g.hurt(s, p, k.harm, stage.origin(g.now[p]).sub(b.place), STUNG, .Some(b.of)) }
+    }
+}
+
+/// Something loud that flocks heard, until a step of the game.
+@derive(Copy)
+struct Bang {
+    until: u64
+    at: math.Vec3
+    far: f32
+    /// Not a noise but a bite, by this entity, and how near somebody has to be for it.
+    by: u32 = NONE
+    takes: f32 = 0.0
+}
+
+/// Steps that a noise lasts. Flocks go on every thirtieth of a second, and none may miss it. Who has just been startled is not startled again by the same.
+const LASTS: u64 = 6
+/// From here on birds and fish start at something, in metres that it is heard. Below that are steps and the small knocks of every day.
+const LOUD: f32 = 15.0
+
+/// Startles the flocks near a place, and they pass it on to each other.
+fn Game.startle(mut g: Game, at: math.Vec3, far: f32) {
+    if !at.is_finite() || !(far > 0.0) { return }
+    // Hundreds of shards break in one step. The renderer hears three things at once, and the newest are first.
+    if g.bangs.len() >= 16 { let _ = try g.bangs.remove(0) }
+    g.bangs.push(Bang { until: g.steps + LASTS, at, far })
+}
+
+/// At the end of a step: what was loud in it.
+fn Game.startle_all(mut g: Game, s: stage.Scene) {
+    let now = g.steps
+    g.bangs.retain { b => b.until > now }
+    if !s.things.any({ t => t.parts.swarm is .Some }) { g.bangs.clear(); return }
+    for k in 0..g.fresh.len() {
+        let far = loud(g.fresh[k])
+        if far >= LOUD { g.startle(g.fresh[k].place, far) }
+    }
+}
+
+/// What flocks hear at this moment, and who snaps at them, for `Marks.noises`. The newest first.
+pub fn Game.noises(g: Game) -> Vec<render.Scare> {
+    let out: Vec<render.Scare> = []
+    for k in 0..g.bangs.len() { 
+        let b = g.bangs[g.bangs.len() - 1 - k]
+        // The entity itself is in the picture too, under its own number.
+        out.push(if b.takes > 0.0 { render.Scare { place: b.at, far: b.far, id: b.by | 0x80000000, takes: b.takes } } else { render.Scare { place: b.at, far: b.far, noise: true } })
+    }
+    out
+}
+
+/// What one Swarm does, as the renderer told it last. None before its first picture, and for what is no Swarm.
+pub fn Game.flock_of(g: Game, of: u32) -> Option<render.FlockNow> { g.flocks.find({ f => f.tag == of + 1 }) }
+
+/// Where the flocks are and what they do, as `renderer.flocks()` tells it. Fewer than before: somebody was caught.
+pub fn Game.flocked(mut g: Game, now: Vec<render.FlockNow>) {
+    for f in now { if g.flocks.find({ o => o.tag == f.tag }) is .Some(o) { if f.count < o.count && f.tag > 0 && f.tag.to_u64() <= g.gone.len() { g.caught.push((f.tag - 1, o.count - f.count)) } } }
+    g.flocks = now.clone()
+}
+
+fn Game.tell_caught(mut g: Game, s: stage.Scene) {
+    for (of, many) in std.mem.take(mut g.caught) { g.tell(s, .Some(of.to_u64()), News { what: "caught", strength: many.to_f32(), place: g.where_is(of.to_u64()) }) }
+}
+
+/// Where something is. A flock is where its middle is, and not where its Swarm stands in the scene.
+fn Game.where_is(g: Game, of: u64) -> math.Vec3 { if g.flock_of(of.to_u32()) is .Some(f) { f.place } else { stage.origin(g.now[of]) } }
+
+/// The flocks that a Creature hunts or fears: those whose Swarm has one of the names in `e`. The place of each, and its number in the scene.
+fn Game.flocks_meant(mut g: Game, s: stage.Scene, e: Eye) -> Vec<(math.Vec3, u64)> {
+    let out: Vec<(math.Vec3, u64)> = []
+    for k in 0..g.flocks.len() {
+        let f = g.flocks[k]
+        let of = f.tag.to_u64() - 1
+        if f.count == 0 || of >= g.gone.len() || g.gone[of] { continue }
+        let word = g.life_of_all.word(s.things[of].name)
+        if e.words.contains(word) { out.push((f.place, of)) }
+    }
+    out
+}
+
+/// A Creature snaps at a flock: whoever is right in front of it is gone.
+fn Game.bite(mut g: Game, by: u64, at: math.Vec3, reach: f32) {
+    if g.bangs.len() >= 16 { let _ = try g.bangs.remove(0) }
+    g.bangs.push(Bang { until: g.steps + LASTS, at, far: reach + 4.0, by: by.to_u32(), takes: reach })
+}
+
+/// From where things are heard. Birds and fish leave the place that their Swarm has in the scene, and their sound goes with them. Empty: from where things are.
+fn Game.heard_from(g: Game) -> Vec<math.Mat4> {
+    let out: Vec<math.Mat4> = []
+    for f in g.flocks {
+        let i = f.tag.to_u64()
+        if i == 0 || i > g.copy.things.len() || i > g.now.len() || g.copy.things[i - 1].parts.swarm is .None || g.copy.things[i - 1].parts.sound is .None { continue }
+        if out.len() == 0 { out = g.now.clone() }
+        out[i - 1] = math.Mat4.from_translation(f.place)
+    }
+    out
+}
+
+/// Swarms whose signal was sent in the last step come now.
+fn Game.call_swarms(mut g: Game, s: stage.Scene) {
+    for i in 0..s.things.len() {
+        if s.things[i].parts.swarm is .Some(k) { if g.hears(k.signal) && !g.called.contains(i.to_u32()) { g.called.push(i.to_u32()) } }
+    }
+}
+
+/// The swarms with a signal that are there already, by their number in the scene. The others are not shown yet.
+pub fn Game.swarms_called(g: Game) -> Vec<u32> { g.called.clone() }
+
+/// The Swarms have to move although nobody looks, because the game depends on where they are: they give points or hurt, something that hurts may
+/// get into a flock, a Creature is after one or afraid of it, something was loud a moment ago, or the code asked for one.
+fn Game.touchy(g: Game) -> bool {
+    let (some, bites) = (false, false)
+    for t in g.copy.things {
+        if t.parts.harm is .Some(_) { bites = true }
+        let .Some(k) = t.parts.swarm else { continue }
+        if k.points > 0.0 || k.harm > 0.0 { return true }
+        some = true
+        let low = std.text.lower(t.name.trim())
+        if g.life_of_all.words.find_index({ x => x == low }) is .Some(n) { if g.brains.any({ b => b.eyes.any({ e => e.words.contains(n.to_u32()) }) }) { return true } }
+    }
+    some && (bites || g.flocks_asked || g.bangs.len() > 0)
+}
+
+/// The same as `flock_of`, for the code of a game. From now on the flocks also fly when nobody looks.
+pub fn Game.ask_flock(mut g: Game, of: u32) -> Option<render.FlockNow> { g.flocks_asked = true; g.flock_of(of) }
+
+/// Without a window: the graphics card moves the swarms on by this step, and says at once what the player touched.
+fn Run.feel_swarms(mut r: Run) needs { std.sys.Host, render.Native } {
+    if r.numb { return }
+    if (try r.feel_with()) is .Err(render.Error { reason }) {
+        r.numb = true
+        r.out.problems.push(core.Problem { at: "Swarm", reason: "The Swarms stand still here, because this computer's graphics cannot be used: ${reason}" })
+    }
+}
+
+fn Run.feel_with(mut r: Run) needs { std.sys.Host, render.Native } fails { render.Error } {
+    let d = if move r.drawer.take() is .Some(old) { old } else { render.Renderer.open()? }
+    let done = try r.step_swarms(mut d)
+    r.drawer = .Some(d)
+    done?
+}
+
+fn Run.step_swarms(mut r: Run, mut d: render.Renderer) needs { std.sys.Host, render.Native } fails { render.Error } {
+    r.models.settle(r.game.copy, mut d)?
+    let v = r.game.view(1.0, r.w.to_f32(), r.h.to_f32())
+    d.step(stage.build_at(r.game.copy, r.models, v, r.game.places(1.0), r.game.gone(), stage.Marks { called: .Some(r.game.swarms_called()), noises: r.game.noises() }).frame)?
+    r.game.brushed(d.touched())
+    r.game.flocked(d.flocks())
+}

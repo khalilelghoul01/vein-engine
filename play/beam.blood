@@ -1,0 +1,146 @@
+/// What a Ray sees: the way of its light, whom it notices, and what that does.
+namespace play
+
+/// A Ray in the scene.
+struct Beam {
+    of: u64
+    on: bool
+    /// Tags of what it is part of. It begins inside those.
+    without: Vec<u32> = []
+    /// Whom it notices now, and the step in which it last hurt somebody.
+    sees: Option<u64> = .None
+    busy: bool = false
+    hurt: u64 = 0
+    /// From its beginning over every mirror to where it ends, and what it would have had left from there.
+    way: Vec<math.Vec3> = []
+    left: math.Vec3 = math.Vec3.ZERO
+}
+
+/// A beam of light to be shown, in one or more straight pieces.
+pub struct Light {
+    /// Whose it is, as a number in `scene().things`.
+    pub of: u32
+    pub way: Vec<math.Vec3>
+    /// Metres across. A thin one is shown with a little width, or nobody would see it.
+    pub thick: f32
+    pub color: core.Vec3
+}
+
+/// Every Ray that is on and wants to be seen, where it is after the latest step.
+pub fn Game.beams(g: Game) -> Vec<Light> {
+    let out: Vec<Light> = []
+    for b in g.eyes {
+        if !b.on || g.gone[b.of] || b.way.len() < 2 { continue }
+        let .Some(r) = g.copy.things[b.of].parts.ray else { continue }
+        if r.shows { out.push(Light { of: b.of.to_u32(), way: b.way.clone(), thick: std.num.max(r.thick, 0.02), color: r.color }) }
+    }
+    out
+}
+
+fn Game.add_beam(mut g: Game, s: stage.Scene, i: u64) {
+    if g.eyes.any({ b => b.of == i }) { return }
+    let (_, without) = g.itself(s, i)
+    let on = if s.things[i].parts.ray is .Some(r) { r.signal.len() == 0 } else { false }
+    g.eyes.push(Beam { of: i, on, without })
+}
+
+/// The thing that moves by itself which this one is part of, or itself, and the tags of all of it.
+fn Game.itself(g: Game, s: stage.Scene, i: u64) -> (u64, Vec<u32>) {
+    let without: Vec<u32> = [GROUND]
+    // What moves by itself is one thing: a guard's eye does not see the guard.
+    let top = i
+    let at: Option<u64> = .Some(i)
+    while at is .Some(n) {
+        without.push(if g.played == Option.Some(n) { PLAYER } else { n.to_u32() + 1 })
+        if g.role[n] != .Rides && top == i { top = n }
+        at = s.parent(n)
+    }
+    for n in top..s.end(top) { if !without.contains(n.to_u32() + 1) { without.push(n.to_u32() + 1) } }
+    (top, without)
+}
+
+/// Sends out every Ray once.
+fn Game.look_along(mut g: Game, s: stage.Scene) {
+    for n in 0..g.eyes.len() {
+        let of = g.eyes[n].of
+        let ray: Option<core.Ray> = if g.gone[of] { .None } else { s.things[of].parts.ray.clone() }
+        let .Some(r) = ray else { g.eyes[n].on = false; g.eyes[n].way.clear(); g.free(s, n, ""); continue }
+        if g.hears(r.signal) { g.eyes[n].on = !g.eyes[n].on }
+        g.eyes[n].way.clear()
+        let who: Option<(Option<u64>, math.Vec3, math.Vec3)> = if g.eyes[n].on { g.follow_light(s, n, r) } else { .None }
+        let .Some((thing, at, way)) = who else { g.free(s, n, r.leaves); continue }
+        g.eyes[n].sees = thing
+        if !g.eyes[n].busy {
+            g.eyes[n].busy = true
+            g.eyes[n].hurt = 0
+            g.tell(s, .Some(of), News { what: "noticed", word: if thing is .Some(i) { s.things[i].name.clone() } else { "" }, place: at })
+            g.call(s, r.sends, .Some(of))
+        }
+        if r.harm > 0.0 { if thing is .Some(i) { g.burn(s, n, i, r.harm, way) } }
+    }
+}
+
+/// Nobody is in it any more.
+fn Game.free(mut g: Game, s: stage.Scene, n: u64, word: str) {
+    g.eyes[n].sees = .None
+    if !g.eyes[n].busy { return }
+    g.eyes[n].busy = false
+    g.call(s, word, .Some(g.eyes[n].of))
+}
+
+/// Health goes down in small bites. A Health that rests longer than a bite gets a bigger one, so that it is as much per second.
+fn Game.burn(mut g: Game, s: stage.Scene, n: u64, i: u64, harm: f32, way: math.Vec3) {
+    if g.frail[i] == NONE { return }
+    let who = g.frail[i].to_u64()
+    let .Some(h) = s.things[who].parts.health else { return }
+    let bite = std.num.clamp(h.rest, 0.25, 1.0)
+    if g.eyes[n].hurt > 0 && g.steps - g.eyes[n].hurt < steps_of(bite) { return }
+    if g.hurt(s, who, harm * bite, way, 0.0, .Some(g.eyes[n].of)) { g.eyes[n].hurt = g.steps }
+}
+
+/// Goes along the light. Who is noticed, where, and which way the light went there. The entity is none for a visitor.
+priv fn Game.follow_light(mut g: Game, s: stage.Scene, n: u64, r: core.Ray) -> Option<(Option<u64>, math.Vec3, math.Vec3)> {
+    let m = g.now[g.eyes[n].of]
+    let from = stage.origin(m)
+    let .Some(way) = m.transform_vector3(math.Vec3.NEG_Z).try_normalize() else { return .None }
+    let left = std.num.clamp(r.reach, 0.0, 10000.0)
+    let turns = std.num.clamp(r.mirrors, 0.0, 32.0).to_u64()
+    let without = g.eyes[n].without.clone()
+    g.eyes[n].way.push(from)
+    while left > 0.0 {
+        let met = if r.thick > 0.002 { g.world.sweep_ball(from, way, left, r.thick * 0.5, without) } else { g.world.cast(from, way, left, without) }
+        let .Some(hit) = met else {
+            g.eyes[n].way.push(from.add(way.scale(left)))
+            g.eyes[n].left = math.Vec3.ZERO
+            return .None
+        }
+        let to = from.add(way.scale(hit.far))
+        g.eyes[n].way.push(to)
+        left -= hit.far
+        g.eyes[n].left = way.scale(left)
+        let thing = g.whom(hit.tag)
+        if g.minds_it(s, hit.tag, thing, r.sees) { return .Some((thing, hit.point, way)) }
+        if turns == 0 || !shiny(s, thing) { return .None }
+        turns -= 1
+        from = to.add(hit.normal.scale(0.002))
+        way = way.sub(hit.normal.scale(2.0 * way.dot(hit.normal))).try_normalize() ?? way
+        // Thrown back, it can well meet what it came from.
+        without = [GROUND]
+    }
+    .None
+}
+
+/// Whether a Ray notices this. With `all` that is whatever can come into it: a wall that always stood there does not.
+priv fn Game.minds_it(g: Game, s: stage.Scene, tag: u32, thing: Option<u64>, sees: str) -> bool {
+    let word = sees.trim()
+    if word == "player" { return tag == PLAYER }
+    if word == "all" { return tag == PLAYER || (if thing is .Some(i) { g.moves[i] } else { false }) }
+    let .Some(i) = thing else { return false }
+    if s.things[i].parts.body is .Some(b) { b.group.trim() == word } else { false }
+}
+
+/// A mirror: metal, and smooth.
+priv fn shiny(s: stage.Scene, thing: Option<u64>) -> bool {
+    let .Some(i) = thing else { return false }
+    if s.things[i].parts.mesh is .Some(m) { m.metallic >= 0.5 && m.roughness <= 0.3 } else { false }
+}

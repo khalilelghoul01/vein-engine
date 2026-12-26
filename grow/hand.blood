@@ -1,0 +1,109 @@
+/// Leaves like an open hand, as maples have them: five fingers, each with a vein of its own that starts where the stalk ends.
+namespace grow
+
+/// The edge of the right half, from the end of the stalk to the tip. The blade is 1 long, and the tips are `TIPS`.
+const EDGE: [(f32, f32); 15] = [(0.0, 0.0), (0.13, -0.055), (0.47, 0.02), (0.30, 0.155), (0.59, 0.32), (0.525, 0.40), (0.66, 0.58), (0.50, 0.545), (0.42, 0.64), (0.35, 0.535), (0.185, 0.445), (0.185, 0.61), (0.295, 0.75), (0.155, 0.785), (0.0, 1.0)]
+/// The three veins of the right half: which way they run, and how far.
+const VEINS: [(f32, f32, f32); 3] = [(0.0, 1.0, 1.0), (0.7512, 0.6601, 0.8786), (0.9991, 0.0425, 0.4704)]
+/// The middle of the blade's upper part, from where the longest finger is spanned.
+const SPAN: f32 = 0.42
+
+/// How far a place on the right half lies inside the edge, below 0 outside.
+fn inside_hand(x: f32, y: f32) -> f32 {
+    let best: f32 = 1.0e9
+    let odd = false
+    for i in 1..EDGE.len() {
+        let (ax, ay) = EDGE[i - 1]
+        let (bx, by) = EDGE[i]
+        let (dx, dy) = (bx - ax, by - ay)
+        let t = std.f32.clamp(((x - ax) * dx + (y - ay) * dy) / (dx * dx + dy * dy), 0.0, 1.0)
+        let (ex, ey) = (x - ax - t * dx, y - ay - t * dy)
+        best = best.min(ex * ex + ey * ey)
+        if (ay > y) != (by > y) && x < ax + dx * (y - ay) / dy { odd = !odd }
+    }
+    if odd { std.f32.sqrt(best) } else { -std.f32.sqrt(best) }
+}
+
+/// The nearest vein of a place on the right half: how far along it, how far beside it, and how long it is.
+fn vein_at(x: f32, y: f32) -> (f32, f32, f32) {
+    let out = (y, x, 1.0f32)
+    for (vx, vy, long) in VEINS {
+        let along = x * vx + y * vy
+        let off = (x * vy - y * vx).abs()
+        if along > 0.0 && off < out.1.abs() { out = (along, off, long) }
+    }
+    out
+}
+
+/// For every point of the right half of the picture, 128 by 512, how far inside the edge it is, in lengths of the leaf with its stalk.
+fn Blade.hand_field(b: Blade, across: f32) -> Vec<f32> {
+    let blade = 1.0 - b.stalk
+    let out: Vec<f32> = Vec.with_capacity(65536)
+    for row in 0u32..512 {
+        let y = ((506.0 - row.to_f32()) / 500.0 - b.stalk) / blade
+        for col in 0u32..128 {
+            let x = (col.to_f32() + 0.5) * across
+            // The stalk goes on below.
+            out.push((inside_hand(x / blade, y) * blade).max(if y < 0.01 { 0.010 - x } else { -1.0 }))
+        }
+    }
+    out
+}
+
+fn Blade.hand_shapes(b: Blade) -> Vec<asset.LeafShape> {
+    let all: Vec<(f32, f32)> = []
+    for i in 1..EDGE.len() - 1 { all.push(EDGE[i]) }
+    let first = b.hand_shape(all, 1.0, true)
+    let area = area_of(first)
+    let out: Vec<asset.LeafShape> = [first]
+    // Fingers without teeth, then a kite as wide as the hand, then the half of that. Each covers as much as the first.
+    let coarse: [Vec<(f32, f32)>; 3] = [[(0.47, 0.02), (0.30, 0.16), (0.66, 0.58), (0.19, 0.45)], [(0.50, 0.12), (0.52, 0.56)], [(0.55, 0.34)]]
+    for list in coarse { out.push(b.hand_shape(list, std.f32.sqrt(area / area_of(b.hand_shape(list, 1.0, false))), false)) }
+    out
+}
+
+/// A hand with this edge on its right half. Triangles start where the stalk ends, those of the longest finger in the middle of the hand.
+fn Blade.hand_shape(b: Blade, edge: Vec<(f32, f32)>, wider: f32, stalk: bool) -> asset.LeafShape {
+    let s = asset.LeafShape {}
+    let n = edge.len()
+    b.hand_point(mut s, 0.0, 0.0)
+    b.hand_point(mut s, 0.0, wider)
+    for side in [1.0f32, -1.0] { for (x, y) in edge { b.hand_point(mut s, side * x * wider, y * wider) } }
+    // Where the edge comes closest to the longest finger, or nowhere when it has no fingers.
+    let bay = if n > 5 { n - 4 } else if n > 2 { n - 1 } else { n }
+    let palm = (s.points.len() / 5).to_u32()
+    if bay < n { b.hand_point(mut s, 0.0, SPAN * wider) }
+    for side in 0u64..2 {
+        let at = (2 + side * n).to_u32()
+        let add: Vec<(u32, u32, u32)> = []
+        for i in 1..n.to_u32() { add.push((if i.to_u64() <= bay { 0 } else { palm }, at + i - 1, at + i)) }
+        if bay < n { add.push((0, at + bay.to_u32(), palm)) }
+        add.push((if bay < n { palm } else { 0 }, at + n.to_u32() - 1, 1))
+        for (a, c, e) in add { if side == 0 { s.corners.append_copy([a, c, e]) } else { s.corners.append_copy([a, e, c]) } }
+    }
+    if stalk {
+        let at = (s.points.len() / 5).to_u32()
+        let blade = 1.0 - b.stalk
+        b.hand_point(mut s, -0.010 / blade, 0.0)
+        b.hand_point(mut s, 0.010 / blade, 0.0)
+        b.hand_point(mut s, 0.0, -b.stalk / blade)
+        s.corners.append_copy([at, at + 2, at + 1])
+    }
+    s
+}
+
+fn Blade.hand_point(b: Blade, mut s: asset.LeafShape, x: f32, y: f32) {
+    let blade = 1.0 - b.stalk
+    let t = b.stalk + y * blade
+    let (_, off, _) = vein_at(x.abs(), y)
+    let far = x * x + y * y
+    // Every finger is folded along its vein, and all of them hang at their ends, one side not as the other.
+    let z = if y < 0.0 && x == 0.0 { 0.0 } else { (b.fold * off + 0.02 * std.f32.sin(y * 9.0 + x * 4.0) - b.curl * far) * blade }
+    s.points.append_copy([x * blade, t * (1.0 - 0.25 * b.curl * t), z, 0.249 + x * blade / (b.wide * 1.08) * 122.0 / 512.0, (506.0 - t * 500.0) / 512.0])
+}
+
+/// Five pointed fingers on a long stalk.
+fn maple_blade() -> Blade {
+    Blade { salt: 47, stalk: 0.32, wide: 0.45, belly: 0.5, tip: 0.5, foot: 0.5, hand: true, ribs: 6.5, climb: 0.85, fold: 0.32, curl: 0.20,
+        dark: [58.0, 92.0, 26.0], light: [112.0, 142.0, 44.0], rib: [168.0, 178.0, 96.0] }
+}

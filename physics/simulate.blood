@@ -1,0 +1,531 @@
+namespace physics
+
+/// How far apart things may be to count as nearly touching: the spots where they will meet are known before they do.
+priv const NEAR: f32 = 0.02
+/// Kilograms per cubic metre when a body does not say: a filled crate or a piece of furniture, which one person can push.
+priv const DENSITY: f32 = 120.0
+/// So slow for so long, and it goes to sleep.
+priv const STILL: f32 = 0.05
+/// Metres that something may shiver around a place and still lie there. Of a hundred pieces in a heap there is always one that does.
+priv const SHIVER: f32 = 0.006
+/// As long as two bodies have moved less than so many metres against each other where they touch, they touch as before.
+priv const UNMOVED: f32 = 0.0005
+priv const DROWSY: f32 = 0.5
+
+/// Everything about one body.
+@derive(Copy)
+priv struct Thing {
+    kind: Kind = .Still
+    form: Form = .Box
+    /// As in `Solid`.
+    half: math.Vec3 = math.Vec3.ZERO
+    round: f32 = 0.0
+    /// The triangles of a surface, by number.
+    net: u32 = 0
+    /// What fills them, counted from 1 in `World.hulls`: then it is a lump and may fall. 0 is an empty skin.
+    hull: u32 = 0
+    place: math.Vec3 = math.Vec3.ZERO
+    turn: math.Quat = math.Quat.IDENTITY
+    ax: Axes = Axes {}
+    linear: math.Vec3 = math.Vec3.ZERO
+    turning: math.Vec3 = math.Vec3.ZERO
+    /// Where a carried one is sent, and whether it is.
+    goal: math.Vec3 = math.Vec3.ZERO
+    goal_turn: math.Quat = math.Quat.IDENTITY
+    sent: bool = false
+    /// One over its mass, and over what turning it takes around its own directions.
+    light: f32 = 0.0
+    spin: math.Vec3 = math.Vec3.ZERO
+    friction: f32 = 0.6
+    bounce: f32 = 0.0
+    upright: bool = false
+    /// Stays in one plane.
+    flat: bool = false
+    ghost: bool = false
+    /// Times the gravity of the world, and how much of its speed it loses in a second.
+    pull: f32 = 1.0
+    slow: f32 = 0.02
+    /// What it belongs to, and what it goes through, one bit each.
+    clan: u32 = 0
+    skips: u64 = 0
+    /// The step until which it goes through its like.
+    loose: u32 = 0
+    /// How many joints hold it, and how much heavier to turn that makes it: see `strain`.
+    tied: u32 = 0
+    taut: f32 = 0.0
+    /// Its wheels in `World.carts`, counted from 1. 0 has none.
+    cart: u32 = 0
+    /// The body of a walker, which callers know nothing of.
+    walker: bool = false
+    alive: bool = false
+    asleep: bool = false
+    /// Something was in its way in the last step.
+    stopped: bool = false
+    /// The water carried it before this step, see `World.float`: it can lie still without touching anything.
+    afloat: bool = false
+    /// Nothing but the water held it in the last step.
+    swims: bool = false
+    calm: f32 = 0.0
+    /// Where it was when it last moved for certain: what only shivers around this place lies still.
+    spot: math.Vec3 = math.Vec3.ZERO
+    spot_turn: math.Quat = math.Quat.IDENTITY
+    /// The bundle it sleeps in.
+    nap: u32 = 0
+    tag: u32 = 0
+    /// The thickness of the biggest ball in it, and how far its farthest corner is from its middle.
+    thin: f32 = 0.0
+    big: f32 = 0.0
+    /// The tree it is in, and its box in there.
+    home: Home = .None
+    twig: u32 = 0
+    span: Span = Span { lo: math.Vec3.ZERO, hi: math.Vec3.ZERO }
+    /// Its number among the movers of this step, and the step in which its neighbours were looked up.
+    mover: u32 = 0
+    seen: u32 = 0
+    /// The first step that knew it.
+    born: u32 = 0
+    /// How often this number was given to a new body.
+    age: u32 = 0
+}
+
+/// Two things that touch, kept from step to step.
+@derive(Copy)
+priv struct Pair {
+    key: u64
+    first: u32
+    n: u32
+    a: u32
+    b: u32
+    touching: bool
+    /// How the second was turned, seen from the first, when their touches were last worked out.
+    turn: math.Quat = math.Quat.IDENTITY
+}
+
+/// A ghost with something different inside.
+@derive(Copy)
+priv struct Zone { body: u32, f: Field }
+
+/// What pulls and slows a mover in this step. `held` when it is near anything, `tied` when a joint holds it.
+@derive(Copy)
+priv struct Air { pull: math.Vec3 = math.Vec3.ZERO, slow: f32 = 0.0, slow_turn: f32 = 0.0, held: bool = false, tied: bool = false, flat: bool = false }
+
+/// A spot and what it pushed, for the next step. `mark` is where it is on the first body, `other` on the second.
+@derive(Copy)
+priv struct Kept {
+    mark: math.Vec3
+    way: math.Vec3
+    up: f32
+    side: math.Vec3
+    /// How it was when it was last worked out, see `again`: how far apart, and which way, seen from the second body.
+    other: math.Vec3
+    dir: math.Vec3
+    far: f32
+    /// The first one of its touch.
+    starts: bool
+    faced: bool
+}
+
+/// Somebody who walks, between the steps.
+@derive(Copy)
+priv struct Person {
+    tag: u32
+    body: u32
+    /// It called since the last step.
+    fresh: bool = true
+    /// What it stands on.
+    on: u32 = NOBODY
+    /// The speed it took along from what it stood on when it left it.
+    drift: math.Vec3 = math.Vec3.ZERO
+}
+
+pub struct World {
+    pub gravity: math.Vec3
+    all: Vec<Thing> = []
+    empty: Vec<u32> = []
+    nets: Vec<Net> = []
+    empty_nets: Vec<u32> = []
+    /// The first one stands for everything that is no lump. `net_of_hull` says which net each one has.
+    hulls: Vec<Hull> = [Hull {}]
+    net_of_hull: Vec<u32> = [0]
+    empty_hulls: Vec<u32> = []
+    /// What stands still, what sleeps or is carried, and what is awake, each in a tree of its own.
+    fixed: Grove = Grove {}
+    resting: Grove = Grove {}
+    moving: Grove = Grove {}
+    /// All that falls and is awake, and all that is carried. When `mixed` they are not in order, nor are `pairs` and `met`.
+    awake: Vec<u32> = []
+    carried: Vec<u32> = []
+    mixed: bool = false
+    naps: Vec<Nap> = []
+    empty_naps: Vec<u32> = []
+    people: Vec<Person> = []
+    /// What touched in the last step and is awake, in order.
+    pairs: Vec<Pair> = []
+    kept: Vec<Kept> = []
+    /// What the walkers touched since the last step, everything that touched in it, and what is told about it.
+    felt: Vec<Bump> = []
+    met: Vec<Bump> = []
+    told: Vec<Bump> = []
+    /// The tags that touch in their sleep, in order. And those that fell asleep or woke since that was put together.
+    quiet: Vec<Quiet> = []
+    slept: Vec<u64> = []
+    woke: Vec<u64> = []
+    fields: Vec<Zone> = []
+    carts: Vec<Cart> = []
+    empty_carts: Vec<u32> = []
+    limps: Vec<Limp> = []
+    empty_limps: Vec<u32> = []
+    wind: math.Vec3 = math.Vec3.ZERO
+    /// What flies very fast in this step, for the soft things.
+    quick: Vec<u32> = []
+    links: Vec<Link> = []
+    empty_links: Vec<u32> = []
+    /// Two things each that are held together and therefore do not bump into each other, in order. And what broke in the last step.
+    apart: Vec<u64> = []
+    broke: Vec<u32> = []
+    steps: u32 = 0
+    /// Lists that are used anew in every step.
+    movers: Vec<Mover> = []
+    hefts: Vec<Heft> = []
+    airs: Vec<Air> = []
+    ties: Vec<Tie> = []
+    web: Web = Web {}
+    treads: Vec<Tread> = []
+    balances: Vec<Balance> = []
+    contacts: Vec<Contact> = []
+    dots: Vec<Dot> = []
+    now: Now = Now {}
+}
+
+pub fn World.new(gravity: math.Vec3) -> World { World { gravity } }
+
+priv fn id_of(i: u64, age: u32) -> BodyId { BodyId { n: (i.to_u32() + 1) | ((age & 1023) << 22) } }
+
+/// The place of a body in `World.all`. An id of something that was removed is not found, also when its place was used again.
+priv fn find(w: World, id: BodyId) -> Option<u64> {
+    let n = (id.n & 0x3f_ffff).to_u64()
+    if n == 0 || n > w.all.len() { return .None }
+    if !w.all[n - 1].alive || (w.all[n - 1].age & 1023) != id.n >> 22 { return .None }
+    .Some(n - 1)
+}
+
+@inline
+priv fn solid_at(t: Thing, at: math.Vec3, ax: Axes) -> Solid { Solid { form: t.form, at, ax, half: t.half, round: t.round } }
+@inline
+priv fn solid_of(t: Thing) -> Solid { solid_at(t, t.place, t.ax) }
+
+priv fn net_span(w: World, t: Thing, at: math.Vec3, ax: Axes) -> Span {
+    if t.hull != 0 { return w.hulls[t.hull.to_u64()].span_at(at, ax) }
+    if w.nets[t.net.to_u64()].tree.nodes.len() == 0 { return Span { lo: at, hi: at } }
+    span_out(at, ax, w.nets[t.net.to_u64()].tree.nodes[0].span)
+}
+
+/// The box around a thing, with the way it is about to go.
+priv fn thing_span(w: World, t: Thing) -> Span {
+    if t.cart != 0 { return wheels_span(w, t, span_of(solid_of(t))) }
+    let s = if t.form == .Surface { net_span(w, t, t.place, t.ax) } else { span_of(solid_of(t)) }
+    if !t.sent { return s }
+    let ax = axes_of(t.goal_turn)
+    both(s, if t.form == .Surface { net_span(w, t, t.goal, ax) } else { span_of(solid_at(t, t.goal, ax)) })
+}
+
+/// Takes in that a thing is somewhere else now.
+priv fn moved(mut w: World, i: u64) {
+    w.all[i].ax = axes_of(w.all[i].turn)
+    w.all[i].span = thing_span(w, w.all[i])
+    uproot(mut w, i)
+    settle(mut w, i)
+}
+
+/// All things whose box meets `s`, in no special order but always the same one.
+priv fn around(w: World, s: Span, mut out: Vec<u32>) {
+    grove_find(w.fixed, s, mut out)
+    grove_find(w.resting, s, mut out)
+    grove_find(w.moving, s, mut out)
+}
+
+priv fn wake_around(mut w: World, s: Span) {
+    let near: Vec<u32> = []
+    around(w, wider(s, 0.05), mut near)
+    for i in near { wake(mut w, i.to_u64()) }
+    rouse_around(mut w, wider(s, 0.05))
+}
+
+/// A number more than nothing, and not endless.
+priv fn some(x: f32) -> f32 { if std.f32.is_finite(x) { within(x.abs(), 0.001, 100000.0) } else { 0.5 } }
+
+priv fn keep_net(mut w: World, move net: Net) -> u32 {
+    if w.empty_nets.len() == 0 { w.nets.push(move net); return w.nets.len().to_u32() - 1 }
+    let n = w.empty_nets[w.empty_nets.len() - 1]
+    w.empty_nets.truncate(w.empty_nets.len() - 1)
+    w.nets[n.to_u64()] = move net
+    n
+}
+
+/// Takes in a lump, for `Shape.Lump`. Done once, long before: any number of bodies can have it, and adding them is no work then.
+pub fn World.learn(mut w: World, move h: Hull) -> u32 {
+    let net = keep_net(mut w, h.skin())
+    if w.empty_hulls.len() == 0 { w.hulls.push(move h); w.net_of_hull.push(net); return w.hulls.len().to_u32() - 1 }
+    let n = w.empty_hulls[w.empty_hulls.len() - 1]
+    w.empty_hulls.truncate(w.empty_hulls.len() - 1)
+    w.hulls[n.to_u64()] = move h
+    w.net_of_hull[n.to_u64()] = net
+    n
+}
+
+/// When no body has it any more.
+pub fn World.unlearn(mut w: World, n: u32) {
+    if n == 0 || n.to_u64() >= w.hulls.len() || w.hulls[n.to_u64()].flats.len() == 0 { return }
+    w.nets[w.net_of_hull[n.to_u64()].to_u64()] = Net {}
+    w.empty_nets.push(w.net_of_hull[n.to_u64()])
+    w.hulls[n.to_u64()] = Hull {}
+    w.empty_hulls.push(n)
+}
+
+pub fn World.add(mut w: World, b: Body) -> BodyId {
+    let t = Thing {
+        kind: b.kind, place: b.place, turn: b.turn.normalize_or_identity(), friction: high(b.friction, 0.0), bounce: within(b.bounce, 0.0, 1.0)
+        upright: b.upright, flat: b.flat, ghost: b.ghost, tag: b.tag, alive: true, pull: if std.f32.is_finite(b.gravity) { b.gravity } else { 1.0 }, slow: thick(b.drag)
+        clan: b.group, skips: b.ignores, loose: w.steps + b.loose, born: w.steps + 1
+    }
+    let volume: f32 = 0.0
+    // What one kilogram of it takes to turn, around each of its directions.
+    let spin = math.Vec3.ONE
+    match b.shape {
+        .Box { half } => {
+            t.form = .Box
+            t.half = math.Vec3 { x: some(half.x), y: some(half.y), z: some(half.z) }
+            volume = 8.0 * t.half.x * t.half.y * t.half.z
+            let q = t.half.mul(t.half)
+            spin = math.Vec3 { x: q.y + q.z, y: q.x + q.z, z: q.x + q.y }.scale(1.0 / 3.0)
+            t.thin = low(low(t.half.x, t.half.y), t.half.z)
+            t.big = size(t.half)
+        }
+        .Ball { radius } => {
+            t.form = .Ball
+            t.round = some(radius)
+            volume = 4.18879 * t.round * t.round * t.round
+            spin = math.Vec3.splat(0.4 * t.round * t.round)
+            t.thin = t.round
+            t.big = t.round
+        }
+        .Capsule { radius, half } => {
+            let r = some(radius)
+            t.form = .Capsule
+            t.round = r
+            t.half = math.Vec3 { x: 0.0, y: some(half), z: 0.0 }
+            let h = t.half.y
+            let bar = 6.283185 * r * r * h
+            let ends = 4.18879 * r * r * r
+            volume = bar + ends
+            let y = (bar * 0.5 + ends * 0.4) * r * r / volume
+            let x = (bar * (r * r / 4.0 + h * h / 3.0) + ends * (0.4 * r * r + h * h + 0.75 * h * r)) / volume
+            spin = math.Vec3 { x, y, z: x }
+            t.thin = r
+            t.big = r + h
+        }
+        .Cylinder { radius, half } => {
+            t.form = .Cylinder
+            t.half = math.Vec3 { x: some(radius), y: some(half), z: 0.0 }
+            let r = t.half.x; let h = t.half.y
+            volume = 6.283185 * r * r * h
+            let x = r * r / 4.0 + h * h / 3.0
+            spin = math.Vec3 { x, y: r * r * 0.5, z: x }
+            t.thin = low(r, h)
+            t.big = std.f32.sqrt(r * r + h * h)
+        }
+        .Surface { points, corners } => {
+            t.form = .Surface
+            if t.kind == .Falling { t.kind = .Still }
+            t.net = keep_net(mut w, net_of(points, corners))
+        }
+        .Lump(n) => {
+            let known = n > 0 && n.to_u64() < w.hulls.len() && w.hulls[n.to_u64()].flats.len() > 0
+            if known {
+                let h: view Hull = w.hulls[n.to_u64()]
+                t.form = .Surface
+                t.hull = n
+                t.net = w.net_of_hull[n.to_u64()]
+                volume = h.volume
+                spin = h.spin
+                t.thin = h.thin
+                t.big = h.big
+            } else { t.form = .Ball; t.round = 0.01; t.thin = 0.01; t.big = 0.01 }
+        }
+    }
+    if t.kind == .Falling {
+        if b.velocity.is_finite() { t.linear = b.velocity }
+        let mass = if b.mass > 0.0 && std.f32.is_finite(b.mass) { b.mass } else { high(volume * DENSITY, 0.05) }
+        t.light = 1.0 / mass
+        // Needles and sheets would spin like mad: never less than a tenth of what the longest way takes.
+        let least = 0.1 * high(high(spin.x, spin.y), spin.z)
+        t.spin = math.Vec3 { x: 1.0 / (high(spin.x, least) * mass), y: 1.0 / (high(spin.y, least) * mass), z: 1.0 / (high(spin.z, least) * mass) }
+    }
+    t.goal = t.place
+    t.goal_turn = t.turn
+    let i = w.all.len()
+    if w.empty.len() > 0 {
+        i = w.empty[w.empty.len() - 1].to_u64()
+        w.empty.truncate(w.empty.len() - 1)
+        t.age = w.all[i].age + 1
+        w.all[i] = t
+    } else { w.all.push(t) }
+    if t.kind != .Still { if t.kind == .Falling { w.awake.push(i.to_u32()) } else { w.carried.push(i.to_u32()) }; w.mixed = true }
+    moved(mut w, i)
+    id_of(i, t.age)
+}
+
+/// Takes it out and wakes what lay against it. A thousand of them in one step are no trouble. Bodies of walkers go by themselves.
+pub fn World.remove(mut w: World, id: BodyId) { if find(w, id) is .Some(i) { if !w.all[i].walker { drop_thing(mut w, i) } } }
+
+/// Makes a still body a carried one, or back, without waking what lies on it. A still one that game code moves should be carried: only
+/// then does it push and take along what is on it. What falls stays as it is.
+pub fn World.set_kind(mut w: World, id: BodyId, kind: Kind) {
+    let .Some(i) = find(w, id) else { return }
+    let t = w.all[i]
+    if kind == t.kind || kind == .Falling || t.kind == .Falling || t.walker { return }
+    if t.sent { put_thing(mut w, i, t.goal, t.goal_turn) }
+    // Whoever sleeps in a ghost counts differently when it is carried.
+    if t.ghost { wake_around(mut w, t.span) }
+    w.all[i].kind = kind
+    // Only what is carried or awake gets a new number in the next step.
+    w.all[i].mover = 0
+    w.all[i].linear = math.Vec3.ZERO
+    w.all[i].turning = math.Vec3.ZERO
+    if kind == .Carried { w.carried.push(i.to_u32()) }
+    w.mixed = true
+    uproot(mut w, i)
+    settle(mut w, i)
+}
+
+priv fn drop_thing(mut w: World, i: u64) {
+    let t = w.all[i]
+    wake_around(mut w, t.span)
+    if t.cart != 0 { drop_cart(mut w, t.cart.to_u64() - 1) }
+    if t.tied > 0 { for n in 0..w.links.len() { if w.links[n].alive && (w.links[n].a == i || w.links[n].b == i) { cut_link(mut w, n) } } }
+    uproot(mut w, i)
+    w.all[i].alive = false
+    // The lists forget it before the next step.
+    w.mixed = true
+    if t.ghost { w.fields.retain { z => z.body != i } }
+    if t.form == .Surface && t.hull == 0 {
+        w.nets[t.net.to_u64()] = Net {}
+        w.empty_nets.push(t.net)
+    }
+    w.empty.push(i.to_u32())
+}
+
+/// How many bodies there are.
+pub fn World.count(w: World) -> u64 {
+    let n: u64 = 0
+    for t in w.all { if t.alive && !t.walker { n += 1 } }
+    n
+}
+
+pub fn World.place(w: World, id: BodyId) -> (math.Vec3, math.Quat) {
+    if find(w, id) is .Some(i) { return (w.all[i].place, w.all[i].turn) }
+    (math.Vec3.ZERO, math.Quat.IDENTITY)
+}
+
+/// Metres per second, and radians per second around each axis of the world.
+pub fn World.velocity(w: World, id: BodyId) -> (math.Vec3, math.Vec3) {
+    if find(w, id) is .Some(i) { return (w.all[i].linear, w.all[i].turning) }
+    (math.Vec3.ZERO, math.Vec3.ZERO)
+}
+
+/// Whether it came to rest and waits for something to bump into it.
+pub fn World.asleep(w: World, id: BodyId) -> bool { if find(w, id) is .Some(i) { w.all[i].asleep } else { false } }
+
+/// Puts it there at once, standing still, and wakes what is around, before and after.
+pub fn World.put(mut w: World, id: BodyId, place: math.Vec3, turn: math.Quat) {
+    if find(w, id) is .Some(i) { put_thing(mut w, i, place, turn) }
+}
+
+priv fn put_thing(mut w: World, i: u64, place: math.Vec3, turn: math.Quat) {
+    if !place.is_finite() { return }
+    wake_around(mut w, w.all[i].span)
+    wake_tied(mut w, i)
+    w.all[i].place = place
+    w.all[i].turn = turn.normalize_or_identity()
+    w.all[i].goal = place
+    w.all[i].goal_turn = w.all[i].turn
+    w.all[i].sent = false
+    w.all[i].linear = math.Vec3.ZERO
+    w.all[i].turning = math.Vec3.ZERO
+    moved(mut w, i)
+    wake_around(mut w, w.all[i].span)
+}
+
+/// Sends a carried body somewhere: it is there after the next step, and moves what is in its way. Others are put there. Call it before
+/// `World.walk`, so that walkers go along in the same step.
+pub fn World.carry(mut w: World, id: BodyId, place: math.Vec3, turn: math.Quat) {
+    if find(w, id) is .Some(i) {
+        if w.all[i].kind != .Carried { put_thing(mut w, i, place, turn) } else { send(mut w, i, place, turn.normalize_or_identity()) }
+    }
+}
+
+priv fn send(mut w: World, i: u64, place: math.Vec3, turn: math.Quat) {
+    if !place.is_finite() { return }
+    w.all[i].goal = place
+    w.all[i].goal_turn = turn
+    w.all[i].sent = place != w.all[i].place || turn != w.all[i].turn
+    if w.all[i].sent { moved(mut w, i) }
+}
+
+/// Pushes at a point of the world, in kilograms times metres per second.
+pub fn World.push(mut w: World, id: BodyId, impulse: math.Vec3, at: math.Vec3) {
+    if find(w, id) is .Some(i) { push_thing(mut w, i, impulse, at) }
+}
+
+priv fn push_thing(mut w: World, i: u64, impulse: math.Vec3, at: math.Vec3) {
+    if w.all[i].kind != .Falling || !impulse.is_finite() { return }
+    wake(mut w, i)
+    let t = w.all[i]
+    w.all[i].linear = along(t.linear, if t.flat { math.Vec3 { z: 0.0, ..impulse } } else { impulse }, t.light)
+    w.all[i].turning = plus(t.turning, turned_by(heft_of(t), minus(at, t.place).cross(impulse)))
+}
+
+pub fn World.set_velocity(mut w: World, id: BodyId, linear: math.Vec3, turning: math.Vec3) {
+    if find(w, id) is .Some(i) {
+        if w.all[i].kind != .Falling || !linear.is_finite() || !turning.is_finite() { return }
+        wake(mut w, i)
+        w.all[i].linear = if w.all[i].flat { math.Vec3 { z: 0.0, ..linear } } else { linear }
+        w.all[i].turning = if w.all[i].flat { math.Vec3 { x: 0.0, y: 0.0, z: turning.z } } else if w.all[i].upright { math.Vec3 { x: 0.0, y: turning.y, z: 0.0 } } else { turning }
+        if w.all[i].cart != 0 { roll_along(mut w, w.all[i].cart.to_u64() - 1) }
+    }
+}
+
+/// How it gives way, turned to where it is.
+priv fn heft_of(t: Thing) -> Heft {
+    if t.kind != .Falling { return Heft {} }
+    if t.upright && !t.flat { return Heft { light: t.light, y: math.Vec3 { x: 0.0, y: t.spin.y, z: 0.0 } } }
+    if t.flat {
+        let q = math.Vec3 { x: t.ax.x.z, y: t.ax.y.z, z: t.ax.z.z }
+        return Heft { light: t.light, z: math.Vec3 { x: 0.0, y: 0.0, z: if t.upright { 0.0 } else { dot(q.mul(q), t.spin) } } }
+    }
+    let k = t.taut
+    let a = t.ax.x.scale(t.spin.x / (1.0 + k * t.spin.x)); let b = t.ax.y.scale(t.spin.y / (1.0 + k * t.spin.y)); let c = t.ax.z.scale(t.spin.z / (1.0 + k * t.spin.z))
+    Heft {
+        light: t.light
+        x: plus(plus(a.scale(t.ax.x.x), b.scale(t.ax.y.x)), c.scale(t.ax.z.x))
+        y: plus(plus(a.scale(t.ax.x.y), b.scale(t.ax.y.y)), c.scale(t.ax.z.y))
+        z: plus(plus(a.scale(t.ax.x.z), b.scale(t.ax.y.z)), c.scale(t.ax.z.z))
+    }
+}
+
+/// What touched in the last step, sleeping or not: smaller tag first, in order, each once.
+pub fn World.touches(w: World) -> Vec<Touch> {
+    let awake: Vec<u64> = Vec.with_capacity(w.met.len())
+    for m in w.met { awake.push(tags_of(m)) }
+    if w.mixed { awake.sort() }
+    let out: Vec<Touch> = Vec.with_capacity(awake.len() + w.quiet.len())
+    let a: u64 = 0; let q: u64 = 0
+    let last: u64 = 0xffff_ffff_ffff_ffff
+    while a < awake.len() || q < w.quiet.len() {
+        let key = if q >= w.quiet.len() || (a < awake.len() && awake[a] <= w.quiet[q].key) { a += 1; awake[a - 1] } else { q += 1; w.quiet[q - 1].key }
+        if key == last { continue }
+        last = key
+        out.push(Touch { a: (key >> 32).to_u32(), b: (key & 0xffff_ffff).to_u32() })
+    }
+    out
+}

@@ -1,0 +1,323 @@
+/// The place for a program from outside that plays along: the game code of a project, or a test.
+///
+/// Whoever runs the game calls the program once after every step: `game.step(input)`, then `runner.step(mut game)`. The program hears what is new
+/// from `game.told()`, and says what it wants with `game.ask(..)`. What it asks for happens at the beginning of the next step, in the
+/// order asked, before anything moves. So it can work while the picture is drawn, and the same answers always give the same game.
+/// Questions are answered at once: `scene`, `place`, `there`, `ray`, `cast`, `near`.
+///
+/// Everything is named by its number, `of`: its place in `game.scene().things`. It stays the same until `Told.anew`. The project is never changed.
+namespace play
+
+/// What is new after a step.
+pub struct Told {
+    /// Steps since the start. 60 are a second.
+    pub step: u64
+    /// The numbers stand for other things now, as in the beginning, and after the project was changed while it plays: read `scene` again.
+    pub anew: bool
+    /// The keys in this step.
+    pub input: Input
+    /// Everything that moved, and where it is now in the world.
+    pub moved: Vec<(u32, math.Mat4)>
+    /// What was made while it plays, the first thing of each copy with the others behind it, and what is gone.
+    pub came: Vec<Came>
+    pub went: Vec<u32>
+    pub touches: Vec<Contact>
+    /// The words that were sent in this step.
+    pub signals: Vec<str>
+    pub news: Vec<News>
+}
+
+/// A copy of a prefab that was made. `ticket` is the one in `Ask.Make`, 0 for one of a Spawner.
+pub struct Came { pub of: u32, pub ticket: u32 = 0, pub prefab: str = "" }
+
+@derive(Copy, Eq, Show)
+pub enum DrawShape { Line, Arrow, Ball, Text }
+
+/// Something that code draws into the scene, to see what it thinks. Only for whoever makes the game.
+pub struct Drawing {
+    pub shape: DrawShape = .Line
+    /// From here to there. A Ball and a Text are at `a`.
+    pub a: math.Vec3
+    pub b: math.Vec3 = math.Vec3.ZERO
+    pub radius: f32 = 0.0
+    pub text: str = ""
+    /// Red, green and blue from 0 to 1.
+    pub color: core.Vec3 = core.Vec3 { x: 1.0, y: 0.85, z: 0.2 }
+    /// The step in which it goes away.
+    until: u64 = 0
+}
+
+/// A value that code shows while the game runs, always the newest one.
+pub struct Watched { pub name: str, pub value: str, pub of: u32, pub step: u64 }
+
+/// Two things that touch. `NOBODY` is somebody who walks through a scene without a Player.
+@derive(Copy)
+pub struct Contact {
+    pub a: u32
+    pub b: u32
+    pub begins: bool
+    pub ends: bool
+    /// Where, which way `a` is pushed, and how fast they came at each other, in metres per second.
+    pub at: math.Vec3
+    pub way: math.Vec3
+    pub hard: f32
+}
+
+/// A change that a program wants. Numbers that stand for nothing any more are passed over.
+pub enum Ask {
+    /// To a place in the world, at once. The player stands there with its feet, and looks where `turn` says.
+    Put { of: u32, place: math.Vec3, turn: math.Quat }
+    /// Faster by so many metres per second. For what falls, for the player and for a Chaser.
+    Push { of: u32, by: math.Vec3 }
+    /// Exactly so fast. For what falls.
+    Speed { of: u32, to: math.Vec3 }
+    /// One field of a component, `value` as JSON text. What it looks like and does changes at once, what it bumps with does not.
+    Set { of: u32, component: str, field: str, value: str }
+    /// Another component, with the fields in `values`, a JSON object, and the rest at their defaults. Or none of this kind any more.
+    Give { of: u32, component: str, values: str }
+    Take { of: u32, component: str }
+    /// A copy of a prefab that the scene or `Scene.want` has ready. It is in the next `Told.came` with the same `ticket`.
+    Make { prefab: str, place: math.Vec3, turn: math.Quat, name: str, ticket: u32 }
+    Remove { of: u32 }
+    Send { signal: str }
+    /// Gives the player points, or takes them.
+    Score { points: f32 }
+    /// Takes points from a Health. Below 0 gives them back.
+    Hurt { of: u32, points: f32 }
+    /// Particles where it is, once. `kind` as in a Particles.
+    Burst { of: u32, kind: str }
+    /// Plays a sound file or a built-in sound once, from where `of` is, or in the ears for `NOBODY`.
+    Sound { name: str, of: u32 }
+    /// Words for the console and for agents, not for the player: the news with `what` at `said`. `of` is who says it, or `NOBODY`.
+    Log { level: Level, text: str, file: str, line: u32, of: u32 }
+    /// The newest value of something, for `Game.watched`.
+    Watch { name: str, value: str, of: u32 }
+    /// Something to see for `seconds`, in `Game.lines` and `Game.drawn`. 0 is one step.
+    Draw { shape: DrawShape, a: math.Vec3, b: math.Vec3, radius: f32, text: str, color: core.Vec3, seconds: f32 }
+    /// Words on the screen for some seconds. Empty takes them away.
+    Say { text: str, who: str, seconds: f32 }
+    /// Keeps a value for the next time under a name of its own, as JSON text. Empty takes it away. Read them in `Game.memory`.
+    Keep { name: str, value: str }
+    /// Saves the game: `auto`, or a slot from `1`.
+    Save { slot: str }
+    /// Goes back to a saved game. Empty is the newest. `Told.anew` is set after it.
+    Load { slot: str }
+    /// Sends a Creature to a place, on its own way there. The news `arrived` comes when it is there, `lost_way` when there is none.
+    SendTo { of: u32, place: math.Vec3 }
+    /// Frightens every Creature within `far` metres of a place.
+    Scare { at: math.Vec3, far: f32 }
+    Win { why: str }
+    Lose { why: str }
+    /// To another scene, as a Passage does.
+    Go { scene: str, arrive: str }
+}
+
+/// What a ray met.
+@derive(Copy)
+pub struct Struck { pub of: u32, pub at: math.Vec3, pub normal: math.Vec3, pub far: f32 }
+
+/// What is new since the step before. The same for everybody who asks between two steps: code, ears, a test.
+pub fn Game.told(mut g: Game) -> Told {
+    // Counted first: growing bit by bit copies a thousand places again and again.
+    let many: u64 = 0
+    for i in g.moving { if g.stirred[i] { many += 1 } }
+    let moved: Vec<(u32, math.Mat4)> = Vec.with_capacity(many)
+    for i in g.moving { if g.stirred[i] { moved.push((i.to_u32(), g.now[i])) } }
+    let touches: Vec<Contact> = []
+    for b in g.world.bumps() {
+        let (x, y) = (g.number_of(b.a), g.number_of(b.b))
+        touches.push(Contact { a: x, b: y, begins: b.when == .Begins, ends: b.when == .Ends, at: b.at, way: b.way, hard: b.speed })
+    }
+    g.anew_told = true
+    Told { step: g.steps, anew: g.anew, input: g.input, moved, came: g.came.clone(), went: g.went.clone(), touches, signals: g.sent.clone(), news: g.fresh.clone() }
+}
+
+fn Game.note_down(mut g: Game, name: str, value: str) {
+    g.memory.retain { x => x.name != name }
+    if value.len() > 0 && g.memory.len() < 10_000 { g.memory.push(Kept { name: name.clone(), value: value.clone() }) }
+}
+
+fn Game.number_of(g: Game, tag: u32) -> u32 { if g.whom(tag) is .Some(i) { i.to_u32() } else { NOBODY } }
+
+/// Has these changes made at the beginning of the next step.
+pub fn Game.ask(mut g: Game, move wishes: Vec<Ask>) { g.asked.append_move(move wishes) }
+
+/// Where something is, in the world.
+pub fn Game.place(g: Game, of: u32) -> math.Mat4 { g.now[of.to_u64()] }
+/// Whether it is still there.
+pub fn Game.there(g: Game, of: u32) -> bool { of.to_u64() < g.gone.len() && !g.gone[of.to_u64()] }
+
+/// The first solid thing along `way`, up to `far` metres. `but` are numbers that are not in the way.
+pub fn Game.ray(g: Game, from: math.Vec3, way: math.Vec3, far: f32, but: Vec<u32>) -> Option<Struck> {
+    let without: Vec<u32> = [GROUND]
+    for i in but { if i != NOBODY { without.push(if g.played == Option.Some(i.to_u64()) { PLAYER } else { i + 1 }) } }
+    let .Some(d) = way.try_normalize() else { return .None }
+    let .Some(hit) = g.world.cast(from, d, far, without) else { return .None }
+    .Some(Struck { of: g.number_of(hit.tag), at: hit.point, normal: hit.normal, far: hit.far })
+}
+
+/// Everything solid along `way`, the nearest first, up to 32 things. The player is among them.
+pub fn Game.cast(g: Game, from: math.Vec3, way: math.Vec3, far: f32) -> Vec<Struck> {
+    let out: Vec<Struck> = []
+    // The ground below everything is only there so that no visitor falls out of the scene.
+    let passed: Vec<u32> = [GROUND]
+    let .Some(d) = way.try_normalize() else { return out }
+    while out.len() < 32 {
+        let .Some(hit) = g.world.cast(from, d, far, passed) else { break }
+        passed.push(hit.tag)
+        out.push(Struck { of: g.number_of(hit.tag), at: hit.point, normal: hit.normal, far: hit.far })
+    }
+    out
+}
+
+/// Everything whose own place is within `radius` metres, the nearest first.
+pub fn Game.near(g: Game, at: math.Vec3, radius: f32) -> Vec<u32> {
+    let found: Vec<(f32, u32)> = []
+    for i in 0..g.now.len() {
+        if g.gone[i] { continue }
+        let d = stage.origin(g.now[i]).sub(at)
+        let far = d.x * d.x + d.y * d.y + d.z * d.z
+        if far <= radius * radius { found.push((far, i.to_u32())) }
+    }
+    found.sort_by { (a: (f32, u32), b: (f32, u32)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 < b.0 { .Less } else { .Greater } }
+    found.map { f => f.1 }
+}
+
+/// Makes the changes that were asked for.
+fn Game.answer(mut g: Game, mut s: stage.Scene) {
+    let all = std.mem.take(mut g.asked)
+    for a in move all {
+        match move a {
+            .Put { of, place, turn } => { if g.there(of) { g.put_there(mut s, of.to_u64(), place, turn) } }
+            .Push { of, by } => { if g.there(of) { g.shove(of.to_u64(), by) } }
+            .Speed { of, to } => {
+                if g.there(of) { if g.role[of.to_u64()] is .Falls { n } { let (_, turning) = g.world.velocity(g.fallers[n].body); g.world.set_velocity(g.fallers[n].body, to, turning) } }
+            }
+            .Set { of, component, field, value } => {
+                if g.there(of) && s.set(of.to_u64(), component, field, value) {
+                    g.touched(of.to_u64())
+                    if component == "Transform" { g.replace(s, of.to_u64()) }
+                    if component == "Vehicle" { if g.wagon_of(of.to_u64()) is .Some(w) { g.renew_wagon(s, w) } }
+                    if component == "Animation" && field == "tracks" { g.load_reel(s, of.to_u64(), false) }
+                    if (component == "Follow" || component == "LookAt") && field == "target" { g.turn_to(s, of.to_u64(), component) }
+                }
+            }
+            .Make { prefab, place, turn, name, ticket } => {
+                if s.kit(prefab) is .Some(n) { let _ = g.make(mut s, n, Pose { place, turn: turn.normalize_or_identity() }, name, ticket, .None) }
+                else { g.tell(s, .None, News { what: "said", level: .Error, text: "There is no prefab `${prefab}` ready to be made" }) }
+            }
+            .Remove { of } => { if g.there(of) && g.played != Option.Some(of.to_u64()) { g.take_out(s, of.to_u64()) } }
+            .Send { signal } => { if signal.len() > 0 && !g.heard.contains(signal) { g.tell(s, .None, News { what: "signal", word: signal.clone(), text: signal.clone() }); g.heard.push(move signal) } }
+            .Score { points } => { g.points += points }
+            .Hurt { of, points } => { if g.there(of) { if points < 0.0 { g.heal(s, -points) } else { let _ = g.hurt(s, of.to_u64(), points, math.Vec3.ZERO, 0.0, .None) } } }
+            .Say { text, who, seconds } => {
+                if text.len() > 0 { g.tell(s, .None, News { what: "said", word: who.clone(), text: text.clone() }) }
+                g.says = if text.len() == 0 { .None } else { .Some(Words { text, who, until: g.steps + steps_of(seconds) }) }
+            }
+            .Give { of, component, values } => {
+                if g.there(of) && s.give(of.to_u64(), component) {
+                    g.touched(of.to_u64())
+                    for (field, v) in core.members(std.json.Value.parse(values) ?? .Null) ?? [] { let _ = s.set(of.to_u64(), component, field, std.json.Value.encode(v)) }
+                    g.begin_part(mut s, of.to_u64(), component)
+                }
+            }
+            .Take { of, component } => { if g.there(of) && s.take(of.to_u64(), component) { g.touched(of.to_u64()); g.end_part(mut s, of.to_u64(), component) } }
+            .Burst { of, kind } => { if g.there(of) { g.burst(s, of.to_u64(), kind) } }
+            .Sound { name, of } => {
+                if g.fresh.len() < MOST_FRESH { g.tell(s, if g.there(of) { .Some(of.to_u64()) } else { .None }, News { what: "sound", word: name }) }
+            }
+            .Log { level, text, file, line, of } => { g.tell(s, if of.to_u64() < g.gone.len() { .Some(of.to_u64()) } else { .None }, News { what: "said", text, level, file, line }) }
+            .Watch { name, value, of } => {
+                let new = Watched { name, value, of, step: g.steps }
+                let old = g.watched.find_index { w => w.of == new.of && w.name == new.name }
+                if old is .Some(i) { g.watched[i] = move new } else if g.watched.len() < 500 { g.watched.push(move new) }
+            }
+            .Draw { shape, a, b, radius, text, color, seconds } => { if g.drawn.len() < 5000 { g.drawn.push(Drawing { shape, a, b, radius, text, color, until: g.steps + steps_of(seconds) }) } }
+            .Keep { name, value } => g.note_down(name, value)
+            .Save { slot } => g.want_save(slot)
+            .Load { slot } => g.loads = .Some(slot)
+            .SendTo { of, place } => { if g.there(of) { g.send_to(of.to_u64(), place) } }
+            .Scare { at, far } => { g.scare(at, far); g.startle(at, far) }
+            .Win { why } => { if g.state == .Playing { g.end(s, .Won, why, .None) } }
+            .Lose { why } => { if g.state == .Playing { g.end(s, .Lost, why, .None) } }
+            .Go { scene, arrive } => g.leave(s, Onward { scene, arrive }, .None, "")
+        }
+    }
+    if g.placed.len() > 0 || g.grown { g.catch_up(s) }
+}
+
+/// Everything that hangs on what was put somewhere comes along. Once for all wishes of a step: it looks at all that moves.
+fn Game.catch_up(mut g: Game, s: stage.Scene) {
+    if g.grown {
+        g.grown = false
+        g.moving.clear()
+        for i in 0..g.moves.len() { if g.moves[i] { g.moving.push(i) } }
+        for k in 0..g.solids.len() {
+            let x = g.solids[k]
+            if x.carried || x.of == GONE || !g.moves[x.of] { continue }
+            g.solids[k].carried = true
+            // From now on it pushes, and takes along who stands on it.
+            g.world.set_kind(x.body, .Carried)
+        }
+    }
+    g.placed.clear()
+    g.settle(s)
+    g.carry(s)
+}
+
+/// Whether something above it was put somewhere in this step, so that where it hangs is not yet known.
+fn Game.hangs_loose(g: Game, s: stage.Scene, i: u64) -> bool {
+    if g.placed.len() == 0 { return false }
+    let at = s.parent(i)
+    while at is .Some(p) {
+        if g.placed.contains(p) { return true }
+        at = s.parent(p)
+    }
+    false
+}
+
+/// Puts something at a place in the world, at its own size.
+fn Game.put_there(mut g: Game, mut s: stage.Scene, i: u64, place: math.Vec3, turn: math.Quat) {
+    if g.role[i] == .Played { let f = turn.mul_vec3(math.Vec3.NEG_Z); g.arrive(s, place, yaw_to(f)); let _ = g.placed.insert(i); return }
+    if g.hangs_loose(s, i) { g.catch_up(s) }
+    let (size, _) = sides(g.now[i])
+    let above = if s.parent(i) is .Some(p) { g.now[p].try_inverse() ?? math.Mat4.IDENTITY } else { math.Mat4.IDENTITY }
+    let new = math.Mat4.from_scale_rotation_translation(size, turn.normalize_or_identity(), place)
+    match g.role[i] {
+        .Falls { n } => {
+            // The body is where the thing would be if it had come there from its beginning.
+            let f = g.fallers[n]
+            let by = Pose { place, turn: turn.normalize_or_identity() }
+            let was = pose_of(f.start)
+            let rest = Pose { place: was.from(f.first.place), turn: was.turn.conjugate().mul(f.first.turn) }
+            let to = by.then(rest)
+            g.world.put(f.body, to.place, to.turn)
+            g.fallers[n].pose = to
+            let _ = g.placed.insert(i)
+        }
+        .Hunts { n } => { g.hunters[n].walker.feet = place; g.hunters[n].walker.velocity = math.Vec3.ZERO; let _ = g.placed.insert(i) }
+        _ => { s.put(i, above.mul(new)); g.replace(s, i) }
+    }
+}
+
+/// Something has another place beside its parent.
+fn Game.replace(mut g: Game, s: stage.Scene, i: u64) {
+    match g.role[i] {
+        .Driven { n } => { g.place_driver(s, n); g.drivers[n].changed = true }
+        .Falls { .. } | .Hunts { .. } | .Played | .Rolls { .. } => { return }
+        .Rides => ()
+    }
+    g.let_move(s, i)
+    if g.role[i] == .Rides {
+        g.now[i] = if s.parent(i) is .Some(p) { g.now[p].mul(s.things[i].local) } else { s.things[i].local }
+        g.stirred[i] = true
+    }
+    let _ = g.placed.insert(i)
+}
+
+/// From now on this may move, with everything under it, although nothing in the scene said so.
+fn Game.let_move(mut g: Game, s: stage.Scene, i: u64) {
+    // What hangs on something that may move may move too, so there is nothing to look at when it could already.
+    if g.moves[i] { return }
+    for n in i..s.end(i) { if !g.moves[n] { g.moves[n] = true; g.grown = true } }
+}

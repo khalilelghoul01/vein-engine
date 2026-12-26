@@ -1,0 +1,150 @@
+/// The inside of a model as small cubes. Whoever looks for bones looks there, so that holes, doubled surfaces and clothes over a body do not matter.
+namespace bone
+
+const FAR: u32 = 0xFFFF_FFFF
+
+/// `cells` are the cubes inside, `of` says for each cube of the whole box its place in `cells`, or `NONE`.
+struct Inside {
+    low: math.Vec3
+    cell: f32
+    n: [u64; 3]
+    of: Vec<u32>
+    cells: Vec<[u32; 3]>
+}
+
+fn Inside.middle(g: Inside, c: u32) -> math.Vec3 {
+    let k = g.cells[c.to_u64()]
+    g.low.add(math.Vec3.new(k[0].to_f32() + 0.5, k[1].to_f32() + 0.5, k[2].to_f32() + 0.5).scale(g.cell))
+}
+
+fn Inside.id(g: Inside, x: i64, y: i64, z: i64) -> u32 {
+    if x < 0 || y < 0 || z < 0 || x >= g.n[0].to_i64() || y >= g.n[1].to_i64() || z >= g.n[2].to_i64() { return NONE }
+    g.of[((y.to_u64() * g.n[2]) + z.to_u64()) * g.n[0] + x.to_u64()]
+}
+
+/// Which cube a place is in, as numbers that may lie outside.
+fn Inside.where_is(g: Inside, p: math.Vec3) -> (i64, i64, i64) {
+    let q = p.sub(g.low).scale(1.0 / g.cell)
+    (q.x.floor().to_i64(), q.y.floor().to_i64(), q.z.floor().to_i64())
+}
+
+/// The cube inside that is nearest to `p`, at most `most` cubes away.
+fn Inside.near(g: Inside, p: math.Vec3, most: i64) -> u32 {
+    let (x, y, z) = g.where_is(p)
+    let own = g.id(x, y, z)
+    if own != NONE { return own }
+    let best = NONE
+    let far: f32 = 1.0e30
+    for r in 1..=most {
+        for dy in -r..=r { for dz in -r..=r { for dx in -r..=r {
+            if std.num.max(std.num.max(dx.abs(), dy.abs()), dz.abs()) != r { continue }
+            let k = g.id(x + dx, y + dy, z + dz)
+            if k == NONE { continue }
+            let d = g.middle(k).distance(p)
+            if d < far { far = d; best = k }
+        } } }
+        if best != NONE { return best }
+    }
+    best
+}
+
+priv fn of_axis(v: math.Vec3, axis: u64) -> f32 { match axis { 0 => v.x, 1 => v.y, _ => v.z } }
+
+@derive(Copy)
+priv struct Crossing { column: u32, at: f32, out: bool }
+
+/// `fine` cubes for the height of the model.
+fn inside_of(vertices: Vec<f32>, indices: Vec<u32>, fine: u64) -> Option<Inside> {
+    let (low, high) = (math.Vec3.new(1.0e30, 1.0e30, 1.0e30), math.Vec3.new(-1.0e30, -1.0e30, -1.0e30))
+    for c in 0..vertices.len() / STRIDE { let p = corner(vertices, c); low = low.min(p); high = high.max(p) }
+    let size = high.sub(low)
+    if !(size.y > 1.0e-6) || !(size.length() < 1.0e9) { return .None }
+    // Somebody very wide gets larger cubes instead of more.
+    let cell = std.num.max(std.num.max(size.y, size.x * 0.6), size.z * 0.6) / fine.to_f32()
+    let g = Inside { low: low.sub(math.Vec3.new(cell, cell, cell)), cell, n: [(size.x / cell).ceil().to_u64() + 2, (size.y / cell).ceil().to_u64() + 2, (size.z / cell).ceil().to_u64() + 2], of: [], cells: [] }
+    let all = g.n[0] * g.n[1] * g.n[2]
+    let votes = Vec.filled<u8>(all, 0)
+    // Along each axis one line through the middle of every cube. A little beside it, so that no line meets an edge exactly.
+    for axis in 0..3u64 {
+        let (u, v) = ((axis + 1) % 3, (axis + 2) % 3)
+        let step: [u64; 3] = [1, g.n[2] * g.n[0], g.n[0]]
+        let hits: Vec<Crossing> = []
+        let (lu, lv) = (of_axis(g.low, u) + cell * 0.50137, of_axis(g.low, v) + cell * 0.49871)
+        for t in 0..indices.len() / 3 {
+            let (a, b, c) = (corner(vertices, indices[t * 3].to_u64()), corner(vertices, indices[t * 3 + 1].to_u64()), corner(vertices, indices[t * 3 + 2].to_u64()))
+            let (au, av, bu, bv, cu, cv) = ((of_axis(a, u) - lu) / cell, (of_axis(a, v) - lv) / cell, (of_axis(b, u) - lu) / cell, (of_axis(b, v) - lv) / cell, (of_axis(c, u) - lu) / cell, (of_axis(c, v) - lv) / cell)
+            let area = (bu - au) * (cv - av) - (cu - au) * (bv - av)
+            if area.abs() < 1.0e-9 { continue }
+            let (u0, u1) = (std.num.max(std.num.min(au, std.num.min(bu, cu)).ceil(), 0.0).to_u64(), std.num.max(au, std.num.max(bu, cu)).floor())
+            let (v0, v1) = (std.num.max(std.num.min(av, std.num.min(bv, cv)).ceil(), 0.0).to_u64(), std.num.max(av, std.num.max(bv, cv)).floor())
+            if u1 < 0.0 || v1 < 0.0 { continue }
+            for q in v0..=std.num.min(v1.to_u64(), g.n[v] - 1) {
+                for p in u0..=std.num.min(u1.to_u64(), g.n[u] - 1) {
+                    let (x, y) = (p.to_f32(), q.to_f32())
+                    let wa = ((bu - x) * (cv - y) - (cu - x) * (bv - y)) / area
+                    let wb = ((cu - x) * (av - y) - (au - x) * (cv - y)) / area
+                    let wc = 1.0 - wa - wb
+                    if wa < 0.0 || wb < 0.0 || wc < 0.0 { continue }
+                    hits.push(Crossing { column: (q * g.n[u] + p).to_u32(), at: (of_axis(a, axis) * wa + of_axis(b, axis) * wb + of_axis(c, axis) * wc - of_axis(g.low, axis)) / cell, out: area > 0.0 })
+                }
+            }
+        }
+        hits.sort_by { x, y => if x.column != y.column { x.column.cmp(y.column) } else if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal } }
+        let k: u64 = 0
+        while k < hits.len() {
+            let column = hits[k].column
+            let end = k
+            let sum: i32 = 0
+            while end < hits.len() && hits[end].column == column { sum += if hits[end].out { 1 } else { -1 }; end += 1 }
+            let (p, q) = (column.to_u64() % g.n[u], column.to_u64() / g.n[u])
+            // How often one has gone in and not out again, coming from below, and the same coming from above.
+            let deep: i32 = 0
+            for i in 0..g.n[axis] {
+                while k < end && hits[k].at < i.to_f32() + 0.5 { deep += if hits[k].out { -1 } else { 1 }; k += 1 }
+                let at = i * step[axis] + p * step[u] + q * step[v]
+                if deep > 0 { votes[at] += 1 }
+                if sum + deep > 0 { votes[at] += 1 }
+            }
+            k = end
+        }
+    }
+    g.of = Vec.filled<u32>(all, NONE)
+    for y in 0..g.n[1] { for z in 0..g.n[2] { for x in 0..g.n[0] {
+        let at = (y * g.n[2] + z) * g.n[0] + x
+        if votes[at] >= 3 { g.of[at] = g.cells.len().to_u32(); g.cells.push([x.to_u32(), y.to_u32(), z.to_u32()]) }
+    } } }
+    if g.cells.len() < 200 { return .None }
+    .Some(g)
+}
+
+fn corner(v: Vec<f32>, c: u64) -> math.Vec3 { math.Vec3.new(v[c * STRIDE], v[c * STRIDE + 1], v[c * STRIDE + 2]) }
+
+/// How far each cube is from `from` on the way through the inside, in tenths of a cube, `FAR` where there is no way. Only through those that are `open`.
+fn Inside.ways(g: Inside, from: Vec<u32>, open: Vec<bool>) -> Vec<u32> {
+    let out = Vec.filled<u32>(g.cells.len(), FAR)
+    // Cubes by their distance, 32 lists that are used again and again: no step is longer than 17.
+    let rings: Vec<Vec<u32>> = Vec.from_fn(32, { _ => Vec.new<u32>() })
+    let waits: u64 = 0
+    for c in from { if out[c.to_u64()] == FAR && open[c.to_u64()] { out[c.to_u64()] = 0; rings[0].push(c); waits += 1 } }
+    let d: u32 = 0
+    while waits > 0 {
+        let ring = std.mem.take(mut rings[(d % 32).to_u64()])
+        waits -= ring.len()
+        for c in ring {
+            if out[c.to_u64()] != d { continue }
+            let k = g.cells[c.to_u64()]
+            let (x, y, z) = (k[0].to_i64(), k[1].to_i64(), k[2].to_i64())
+            for dy in -1i64..=1 { for dz in -1i64..=1 { for dx in -1i64..=1 {
+                let far = dx.abs() + dy.abs() + dz.abs()
+                if far == 0 { continue }
+                let to = g.id(x + dx, y + dy, z + dz)
+                if to == NONE { continue }
+                if !open[to.to_u64()] { continue }
+                let e = d + if far == 1 { 10u32 } else if far == 2 { 14 } else { 17 }
+                if e < out[to.to_u64()] { out[to.to_u64()] = e; rings[(e % 32).to_u64()].push(to); waits += 1 }
+            } } }
+        }
+        d += 1
+    }
+    move out
+}

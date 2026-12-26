@@ -1,0 +1,52 @@
+/// Shader files for `describe`: their settings read like the fields of a component, with their notes and what they are when nobody sets them.
+namespace host
+
+/// `names` as for `command.describe`, and also `shaders` for all shader files, or one of them, such as `shaders/lava.shader`.
+fn Host.describe(h: Host, a: command.DescribeArgs) -> std.json.Value needs { std.sys.Fs } fails { core.Refused } {
+    let files = a.names.filter { n => n.starts_with("shaders") }
+    if files.len() == 0 { return command.describe(h.project.types, a)? }
+    let out: Vec<std.json.Value> = []
+    let rest = a.names.filter { n => !n.starts_with("shaders") }
+    if rest.len() > 0 { let all = command.describe(h.project.types, command.DescribeArgs { names: rest })?; for i in 0..all.len() { if all.at_view(i) is .Some(v) { out.push(v.to_owned()) } } }
+    for name in files {
+        if name != "shaders" { out.push(shader_as_type(name, h.shader_file(name)?)); continue }
+        for n in h.shader_names() {
+            let about = match try h.shader_file(n) { .Ok(s) => s.about.clone(), .Err(_) => "has a mistake" }
+            out.push(core.object([("name", core.text(n)), ("is", core.text("shader")), ("schema", core.object([("description", core.text(about))]))]))
+        }
+    }
+    core.list(move out)
+}
+
+/// Those of the project, then those that come with the engine.
+fn Host.shader_names(h: Host) -> Vec<str> needs { std.sys.Fs } {
+    let out: Vec<str> = []
+    let all = std.sys.Fs.list("${h.root}/shaders") catch { _ => [] }
+    for e in all { if shade.is_name("shaders/${e.name}") { out.push("shaders/${e.name}") } }
+    out.sort()
+    for n in shade.ready_names() { if !out.contains(n) { out.push(n.clone()) } }
+    out
+}
+
+fn Host.shader_file(h: Host, name: str) -> shade.Shader needs { std.sys.Fs } fails { core.Refused } {
+    if !shade.is_name(name) { fail refuse(name, "there is no such shader", core.suggest(name, h.shader_names())) }
+    let text = std.sys.Fs.read_text("${h.root}/${name}") catch { _ => match shade.ready(name) { .Some(t) => t, .None => fail refuse(name, "there is no such shader", core.suggest(name, h.shader_names())) } }
+    shade.read(name, text)?
+}
+
+fn shader_as_type(name: str, s: shade.Shader) -> std.json.Value {
+    let fields: Vec<(str, std.json.Value)> = []
+    let usual: Vec<(str, std.json.Value)> = []
+    for q in s.settings {
+        let three = match q.sort { .Color | .Vector => true, _ => false }
+        let kind: Vec<(str, std.json.Value)> = [("type", core.text(match q.sort { .Number => "number", .Switch => "boolean", .Color | .Vector => "array" })), ("description", core.text(q.note))]
+        if three { kind.append_move([("minItems", std.json.Value.parse("3") ?? .Null), ("maxItems", std.json.Value.parse("3") ?? .Null)]) }
+        fields.push((q.name.clone(), core.object(move kind)))
+        usual.push((q.name.clone(), q.value.clone()))
+    }
+    let first: Vec<(str, std.json.Value)> = if usual.len() > 0 { [(usual[0].0.clone(), usual[0].1.clone())] } else { [] }
+    let set = core.object([("shader", core.text(name)), ("settings", core.object(move first))])
+    core.object([("name", core.text(name)), ("is", core.text("shader")),
+        ("schema", core.object([("type", core.text("object")), ("description", core.text("${s.about} Its settings go into Mesh.settings.")), ("properties", core.object(move fields))])),
+        ("defaults", core.object(move usual)), ("example", core.object([("do", core.text("component.set")), ("entity", core.text("Rock")), ("type", core.text("Mesh")), ("set", set)]))])
+}

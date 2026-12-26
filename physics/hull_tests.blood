@@ -1,0 +1,141 @@
+namespace physics
+
+/// A box as a model has it: 12 numbers per corner, and corners of its own for each side.
+priv fn crate_skin(half: math.Vec3) -> (Vec<f32>, Vec<u32>) {
+    let points: Vec<f32> = []; let corners: Vec<u32> = []
+    let ways: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    for k in 0..6u64 {
+        let n = if k < 3 { ways[k] } else { ways[k - 3].neg() }
+        let u = ways[(k + 1) % 3]
+        let v = cross(n, u)
+        let first = (points.len() / 12).to_u32()
+        for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+            let p = plus(plus(n, times(u, x)), times(v, y)).mul(half)
+            points.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, x, y, u.x, u.y, u.z, 1.0])
+        }
+        corners.append_copy([first, first + 1, first + 2, first, first + 2, first + 3])
+    }
+    (points, corners)
+}
+priv fn broken(half: math.Vec3, grain: Grain, many: u64) -> Vec<Shard> { let (points, corners) = crate_skin(half); shards_of(points, 12, corners, [(0, 36)], grain, many, 7) }
+priv fn cube_lump(mut w: World, half: f32) -> u32 {
+    let points: Vec<f32> = []
+    for i in 0..8u32 { points.append_copy([if i & 1 == 0 { -half } else { half }, if i & 2 == 0 { -half } else { half }, if i & 4 == 0 { -half } else { half }]) }
+    if hull_of(points) is .Some(h) { w.learn(move h) } else { 0 }
+}
+
+test "a wall breaks into pieces that fit together, and they fall to rest like any heap" {
+    for grain in [Grain.Lumps, Grain.Along] {
+        let half = math.Vec3.new(1.5, 1.0, 0.1)
+        let all = broken(half, grain, 60)
+        assert all.len() > 50
+        let volume: f32 = 0.0
+        for i in 0..all.len() {
+            volume += all[i].hull.volume
+            assert all[i].next.len() > 0
+            for (k, area) in all[i].next { assert area >= 0.0 && all[k.to_u64()].next.any({ n => n.0 == i.to_u32() }) }
+        }
+        assert (volume - 1.2).abs() < 0.012
+        for net in [false, true] {
+            let w = earth()
+            let _ = w.add(if net { tiles(24) } else { block(0.0, -0.5, 0.0, 20.0, 0.5, 20.0) })
+            let ids: Vec<BodyId> = []
+            for s in all {
+                let n = w.learn(s.hull.clone())
+                let p = s.hull.middle
+                ids.push(w.add(Body { kind: .Falling, shape: .Lump { n }, place: plus(p, math.Vec3.Y), velocity: math.Vec3.new(0.0, 0.0, 4.0 * (1.0 - size(p))) }))
+            }
+            run(mut w, 600)
+            let asleep: u64 = 0
+            for i in ids {
+                let t = w.all[find(w, i) ?? 0]
+                assert t.span.lo.y > -0.02 && t.span.hi.y < 2.2 && t.place.x.abs() < 4.0 && t.place.z.abs() < 6.0
+                if t.asleep { asleep += 1 }
+            }
+            assert asleep == ids.len()
+        }
+    }
+}
+
+test "a lump with the form of a box stands on others like a box, and round things lie on it" {
+    let w = earth()
+    let _ = w.add(tiles(12))
+    let n = cube_lump(mut w, 0.25)
+    let ids: Vec<BodyId> = []
+    for i in 0..6u32 { ids.push(w.add(Body { kind: .Falling, shape: .Lump { n }, place: math.Vec3.new(0.3, 0.25 + i.to_f32() * 0.5, 0.2) })) }
+    let big = cube_lump(mut w, 1.0)
+    let _ = w.add(Body { shape: .Lump { n: big }, place: math.Vec3.new(3.0, 1.0, 0.0) })
+    let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.2 }, place: math.Vec3.new(3.0, 2.6, 0.0) })
+    let small = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(0.2) }, place: math.Vec3.new(3.5, 2.6, 0.5) })
+    run(mut w, 400)
+    for i in 0..6u32 { let p = w.place(ids[i.to_u64()]).0; assert (p.y - 0.25 - i.to_f32() * 0.5).abs() < 0.012 && (p.x - 0.3).abs() < 0.02; assert w.asleep(ids[i.to_u64()]) }
+    assert (w.place(ball).0.y - 2.2).abs() < 0.01 && (w.place(small).0.y - 2.2).abs() < 0.01
+}
+
+test "a crate falls into its boards" {
+    let all = broken(math.Vec3.splat(0.5), .Planks, 24)
+    assert all.len() >= 18
+    let volume: f32 = 0.0
+    for s in all { volume += s.hull.volume; assert s.next.len() > 0 }
+    // Only its walls: the middle is empty.
+    assert volume > 0.2 && volume < 0.4
+}
+
+test "glass splinters from where it was hit" {
+    let (points, corners) = crate_skin(math.Vec3.new(0.6, 0.9, 0.006))
+    let at = math.Vec3.new(0.3, -0.4, 0.006)
+    let all = shards_of(points, 12, corners, [(0, 36)], .Splinters { from: at }, 40, 3)
+    assert all.len() > 25
+    let (volume, near, far) = (0.0f32, 0.0f32, 0.0f32)
+    let (n, m) = (0.0f32, 0.0f32)
+    for s in all {
+        volume += s.hull.volume
+        if size(minus(s.hull.middle, at)) < 0.2 { near += s.hull.volume; n += 1.0 } else if size(minus(s.hull.middle, at)) > 0.6 { far += s.hull.volume; m += 1.0 }
+    }
+    assert (volume - 0.6 * 0.9 * 0.006 * 8.0).abs() < 0.0002
+    // Crumbs there, long pieces further away.
+    assert n > 8.0 && m > 2.0 && near / n < 0.3 * far / m
+}
+
+/// Numbers from 0 to 1 that look like chance and are the same every time.
+priv fn strewn_at(n: u64) -> f32 { (((n * 2654435761 + 12345) % 4294967296) ^ (n * 40503 % 65536)).to_f32() / 4294967296.0 }
+
+test "how far two lumps are apart is known, whichever edges are nearest" {
+    let kinds: Vec<Hull> = []
+    for s in broken(math.Vec3.new(1.0, 0.6, 0.12), .Lumps, 9) { kinds.push(s.hull.clone()) }
+    for s in broken(math.Vec3.new(1.0, 0.4, 0.4), .Along, 9) { kinds.push(s.hull.clone()) }
+    let block = Hull {}
+    let near: u32 = 0; let met: u32 = 0; let off: u32 = 0
+    for n in 0..4000u64 {
+        let ha: view Hull = kinds[n % kinds.len()]
+        let boxed = n % 5 == 0
+        let hb: view Hull = if boxed { block } else { kinds[n * 7 % kinds.len()] }
+        let turn = math.Quat { x: strewn_at(n * 11 + 1) - 0.5, y: strewn_at(n * 11 + 2) - 0.5, z: strewn_at(n * 11 + 3) - 0.5, w: strewn_at(n * 11 + 4) - 0.5 }.normalize_or_identity()
+        let a = Solid { form: .Surface, at: math.Vec3.ZERO, ax: axes_of(turn) }
+        let way = math.Vec3.new(strewn_at(n * 11 + 5) - 0.5, strewn_at(n * 11 + 6) - 0.5, strewn_at(n * 11 + 7) - 0.5).normalize_or_zero()
+        let b = Solid { form: if boxed { .Box } else { .Surface }, at: times(way, strewn_at(n * 11 + 8) * 0.9), ax: axes_of(math.Quat { x: turn.w, y: turn.x, z: turn.z, w: turn.y }), half: math.Vec3.new(0.3, 0.1, 0.05) }
+        // Every direction that can matter, asked one by one.
+        let best = Apart {}
+        for i in 0..flats_of(a, ha) { let w = flat_at(a, ha, i).0; let far = -farthest(a, ha, w) - farthest(b, hb, w.neg()); if far > best.far { best = Apart { far, way: w.neg() } } }
+        for i in 0..flats_of(b, hb) { let w = flat_at(b, hb, i).0; let far = -farthest(a, ha, w.neg()) - farthest(b, hb, w); if far > best.far { best = Apart { far, way: w } } }
+        let known = best.far
+        let rims: Vec<Rim> = []
+        if boxed { for e in box_rims(b.half) { rims.push(e) } } else { for e in hb.edges { rims.push(e) } }
+        for e in ha.edges { for f in rims {
+            let d = cross(out_of(a.ax, e.to), out_of(b.ax, f.to))
+            if size(d) < 1.0e-3 * size(e.to) * size(f.to) { continue }
+            d = unit(d, d)
+            known = high(known, high(-farthest(a, ha, d) - farthest(b, hb, d.neg()), -farthest(a, ha, d.neg()) - farthest(b, hb, d)))
+        } }
+        let ours = high(best.far, across_edges(a, ha, b, hb, math.Vec3.ZERO, best, 1.0e9).far)
+        if known > -0.05 && known <= 0.0 { near += 1 }
+        // Apart from each other, corners may be nearest, and then an edge says a little less.
+        if known > 0.0 { assert ours > -0.001; continue }
+        met += 1
+        // Two sides that are nearly one are taken as one, so a few are not known to the last hair.
+        assert (ours - known).abs() < 0.004
+        if (ours - known).abs() > 0.0005 { off += 1 }
+    }
+    assert near > 200
+    assert off < met / 20
+}

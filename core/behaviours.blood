@@ -1,0 +1,492 @@
+/// Components that do something while the scene plays, without any code. The first ones are in `components.blood`.
+///
+/// **Signals** connect them: a signal is only a word, such as `door`. A `Switch` or a `Countdown` sends it, and everything that waits for
+/// that word starts: a `Mover`, `Swing`, `Path`, `Spawner`, `Shooter`, `Particles` or `Sound`. Empty means it waits for nothing.
+namespace core
+
+/// Walks along points while the scene plays, as a guard or a train.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Path {
+    /// Where it goes, one place after the other, in metres from where it stands in the scene, along the x, y and z of its parent.
+    pub points: Vec<Vec3> = []
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// Seconds it waits at each point.
+    pub pause: f32 = 0.0
+    /// `back` returns the same way, `again` goes from the last point straight to the first, `once` stays at the last.
+    pub repeat: MoverRepeat = .Back
+    /// Looks where it goes, with its front, negative z.
+    pub turns: bool = true
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+/// Turns to an angle and back while the scene plays: doors on hinges, pendulums, hammers. The point that stays is the entity's own position.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Swing {
+    /// How far, in degrees around its own x, y and z.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 1.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.0
+    pub repeat: MoverRepeat = .Back
+    /// As for a Mover, and `walks`: legs, arms and wheels that hang on a player or a creature swing half of it to each side while that walks, the
+    /// faster the faster it goes, and hang still when it stands. `seconds` then counts at 1 metre per second. For the other leg, turn `by` round.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// Goes after another entity and keeps a distance: a pet, a drone, a balloon.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Follow {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Metres it stays away.
+    pub distance: f32 = 2.0
+    /// Metres per second.
+    pub speed: f32 = 3.0
+    /// Flies at its own height instead of standing on the ground.
+    pub flies: bool = false
+}
+
+/// The character of a Creature.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum Mind { Hunter, Guard, Shy, Calm, Herd, Friend }
+
+/// Lives by itself: an enemy that hunts, a guard, a deer that runs away, sheep that graze together, a dog that comes along. It finds its way around walls, up
+/// stairs and over bridges, sees and hears, remembers, and gets past others. Its feet are on the ground, and its front is negative z. With a Path it patrols
+/// along the points of that. It can be hurt: without a Health of its own it has one of 3 points.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Creature {
+    /// Its character. `hunter` strolls, chases its foes and searches where they were. `guard` patrols, and calls the others of its side. `shy` runs away and hides.
+    /// `calm` minds nobody until it is hurt. `herd` stays with its side and flees together. `friend` comes along with the player and fights whoever hunts it.
+    pub mind: Mind = .Hunter
+    /// What it does and when, one rule each, instead of those of its character: `sees player: chase`, `health under 0.3: flee`, `else: patrol`. The first rule
+    /// that is true counts. When: `sees foe`, `remembers foe`, `hears noise`, `hurt`, `called`, `alone`, `near player 5`, `far from home`, `signal WORD`, `health under 0.3`,
+    /// `else`, also with `not` and `and`. Then: `chase`, `flee`, `hide`, `look there`, `search`, `patrol`, `guard`, `stroll`, `graze`, `follow player`, `stand`, `go home`,
+    /// and before one of them `call` or `send WORD`.
+    pub rules: Vec<str> = []
+    /// A word for those who belong together. They do not hurt each other, and come when one of them calls. Empty is everybody of the same character.
+    pub side: str = ""
+    /// Whom it hunts or fears: `player`, the names of others or the words of their sides, with commas between them.
+    pub foes: str = "player"
+    /// Walking, in metres per second.
+    pub speed: f32 = 1.5
+    /// Hunting and fleeing, in metres per second.
+    pub runs: f32 = 5.0
+    /// How far it sees, in metres. Nothing through walls.
+    pub sees: f32 = 15.0
+    /// How wide it sees, in degrees. 360 is all around.
+    pub angle: f32 = 140.0
+    /// How well it hears. 1 hears somebody run 12 metres away, 2 twice as far, and 0 is deaf.
+    pub hears: f32 = 1.0
+    /// How near it has to be to hurt somebody, in metres between the two.
+    pub reach: f32 = 0.6
+    /// Points it takes from the Health of its foes. A player without a Health loses a life. 0 never hurts anybody.
+    pub harm: f32 = 1.0
+    /// Seconds from one attack to the next.
+    pub every: f32 = 1.2
+    /// How far from where it stands in the scene it strolls and grazes, in metres.
+    pub home: f32 = 10.0
+    /// Seconds until it gives up on somebody it does not see any more, and goes back.
+    pub forgets: f32 = 8.0
+    /// How deep it jumps down and how far it leaps over gaps on its way, in metres. 0 does neither.
+    pub jumps: f32 = 0.0
+}
+
+/// Turns its front, negative z, towards something: a turret, a sunflower, a sign that always faces the player.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct LookAt {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Degrees per second.
+    pub speed: f32 = 180.0
+    /// Turns only to the sides and stays level.
+    pub level: bool = true
+}
+
+/// How much something can take. A player without any left loses a life. Anything else breaks and is gone.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Health {
+    pub points: f32 = 3.0
+    /// Seconds after being hurt in which nothing hurts again. Shots do not wait for it, except on the player.
+    pub rest: f32 = 0.8
+    /// Points the player gets when it breaks.
+    pub worth: f32 = 0.0
+}
+
+/// Hurts what touches it. Things without a Health are not hurt. To lose at once, use Hazard.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Harm {
+    /// Points it takes from the Health.
+    pub points: f32 = 1.0
+    /// Seconds until it hurts again while the touch lasts.
+    pub every: f32 = 1.0
+    /// Pushes the one it hurts away, in metres per second.
+    pub push: f32 = 4.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum SwitchWhen { Touch, Near, Press, Weight }
+
+/// Sends a signal: a button, a pressure plate, a trip wire, a locked door's keyhole.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Switch {
+    /// The word it sends. Everything that waits for the same word starts.
+    pub sends: str = "open"
+    /// `touch` when the player touches it, `near` within 3 metres, `press` when the player is near and presses the use key,
+    /// `weight` when anything rests on it.
+    pub when: SwitchWhen = .Touch
+    /// Works only for a player who has collected a Pickup with this `key`.
+    pub needs: str = ""
+    /// Works a single time.
+    pub once: bool = true
+}
+
+/// Throws whoever steps on it into the air: a trampoline, a cannon, a jump pad.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Launcher {
+    /// Metres per second along its own x, y and z. 10 upwards is about 5 metres high.
+    pub speed: Vec3 = Vec3 { x: 0.0, y: 10.0, z: 0.0 }
+}
+
+/// Whoever touches it is somewhere else at once.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Portal {
+    /// The name of the entity to arrive at, often another portal. The way it looks, negative z, is where the player looks then.
+    pub to: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum Transition { None, Fade, Circle, Wipe, Slide, Blocks }
+
+/// Leads to another scene: the end of a level, a door into a house. Points, health, lives and keys go with the player.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Passage {
+    /// The scene, such as `scenes/level-2`.
+    pub scene: str = ""
+    /// The name of the entity to arrive at. Empty is where the player stands in that scene.
+    pub arrive: str = ""
+    /// How the picture changes over. `circle` closes around the player and opens again, `wipe` runs across, `blocks` covers it bit by bit.
+    pub change: Transition = .Fade
+    /// How long that takes in all.
+    pub seconds: f32 = 0.8
+    /// Red, green and blue from 0 to 1, of the cover.
+    pub color: Vec3 = Vec3 {}
+    /// Opens with this signal. Empty is always open.
+    pub signal: str = ""
+}
+
+/// Once touched, the player comes back here after losing a life.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Checkpoint {}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum ShooterWhen { Press, Sees, Always, Signal }
+
+/// Shoots balls out of its front, negative z. On the Player it shoots where the player looks.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Shooter {
+    /// `press` with the shoot key, for the Player. `sees` when the player is within `reach` and nothing is between. `always` without
+    /// stopping. `signal` once for each signal. With `sees` it aims at the player, as far as 30 degrees from its front.
+    pub when: ShooterWhen = .Press
+    pub signal: str = ""
+    /// Seconds between two shots.
+    pub every: f32 = 0.4
+    /// Metres per second.
+    pub speed: f32 = 20.0
+    /// How far a shot goes, in metres.
+    pub reach: f32 = 30.0
+    /// Points a shot takes from a Health.
+    pub harm: f32 = 1.0
+    /// How large a shot is, in metres.
+    pub size: f32 = 0.18
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.75, z: 0.2 }
+    /// How strongly shots fall. 0 is straight, 1 as everything falls.
+    pub falls: f32 = 0.0
+}
+
+/// Makes copies of a prefab while the scene plays: enemies, coins, falling rocks.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Spawner {
+    /// The prefab, such as `prefabs/enemy`.
+    pub prefab: str = ""
+    /// Seconds between two.
+    pub every: f32 = 3.0
+    /// How many there may be at the same time.
+    pub most: f32 = 5.0
+    /// How many in all. 0 is without end.
+    pub total: f32 = 0.0
+    /// They appear anywhere within this many metres.
+    pub around: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum CountdownThen { Lose, Win, Signal }
+
+/// A clock on the screen that runs down.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Countdown {
+    pub seconds: f32 = 60.0
+    /// What happens at 0.
+    pub then: CountdownThen = .Lose
+    /// The signal it sends, with `then` at `signal`.
+    pub sends: str = ""
+    /// Starts with this signal, and again from the beginning each time. Empty starts at once.
+    pub signal: str = ""
+    /// Shows it on the screen.
+    pub shown: bool = true
+}
+
+/// A space where moving is different, as large as its mesh, or 1 metre times its scale without one: wind, water, the moon.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Zone {
+    /// Pushes everything in it, in metres per second each second.
+    pub push: Vec3 = Vec3 {}
+    /// 1 falls as usual, 0 floats, 0.17 is the moon.
+    pub gravity: f32 = 1.0
+    /// From 0, nothing, to 1, as thick as honey.
+    pub slows: f32 = 0.0
+    /// The player swims in it: jump goes up, and it does not fall.
+    pub swim: bool = false
+}
+
+/// The player climbs it by walking against it.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Ladder {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+}
+
+/// Words on the screen while the player is near: a sign, somebody who talks.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Sign {
+    /// What it says. A new line starts the next page, turned with the use key.
+    pub text: str = ""
+    /// Who says it. Empty is nobody.
+    pub who: str = ""
+    /// How near the player has to be, in metres.
+    pub near: f32 = 2.5
+}
+
+/// The player can pick it up with the use key, carry it and throw it. It needs a falling Body.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Holdable {
+    /// How fast it is thrown, in metres per second. 0 only puts it down.
+    pub throw: f32 = 6.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum JointKind { Fixed, Hinge, Ball, Slider, Rope, Spring }
+
+/// Holds a falling Body to another thing, or to the world: hinges, ropes, wheels.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Joint {
+    /// `fixed` as if glued, `hinge` turns around `axis`, `ball` turns every way, `slider` moves along `axis`, `rope` is only a longest
+    /// distance, `spring` pulls back to `length`.
+    pub kind: JointKind = .Hinge
+    /// The name of the entity it is held to. Empty is the world. A rope or a spring ends at the place of that entity, and in the world
+    /// `length` metres above.
+    pub to: str = ""
+    /// The point that holds, in metres from this entity's position, along its own x, y and z.
+    pub at: Vec3 = Vec3 {}
+    pub axis: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// For a rope and a spring, in metres. 0 is the distance in the beginning.
+    pub length: f32 = 0.0
+    /// The lowest and highest angle in degrees, or place in metres. Both 0 is without an end.
+    pub from: f32 = 0.0
+    pub until: f32 = 0.0
+    /// Drives it, in degrees or metres per second. 0 is loose.
+    pub motor: f32 = 0.0
+    /// Breaks at this much force, in newtons. 0 never breaks.
+    pub breaks: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum SoftKind { Cloth, Jelly, Rope }
+
+/// A thing that bends: a flag, a curtain, a cushion, a hanging bridge. It needs a Mesh, and moves its corners.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Soft {
+    /// `cloth` is a sheet, `jelly` keeps its volume, `rope` hangs between its ends.
+    pub kind: SoftKind = .Cloth
+    /// From 0, silk, to 1, leather.
+    pub stiff: f32 = 0.3
+    /// Kilograms.
+    pub mass: f32 = 1.0
+    /// What holds it: `top`, `corners`, `left`, `ends`, `middle` or `none`.
+    pub held: str = "top"
+    /// How much the wind moves it, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Tears where it is pulled this many times its length. 0 never tears.
+    pub tears: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum Ease { Smooth, Even, Jump, Bounce, Elastic }
+
+/// One value at one moment of an Animation.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct KeyFrame {
+    /// Seconds after the start.
+    pub at: f32 = 0.0
+    /// One number, or three for a place, an angle, a size or a colour.
+    pub value: Vec<f32> = []
+    /// How it gets from here to the next.
+    pub ease: Ease = .Smooth
+}
+
+/// One field that an Animation changes.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Track {
+    /// The name of an entity under this one. Empty is this one.
+    pub of: str = ""
+    /// Component and field, such as `Transform.position`, `Mesh.color` or `Light.intensity`.
+    pub field: str = "Transform.position"
+    pub keys: Vec<KeyFrame> = []
+}
+
+/// Changes any number or colour over time, by moments that are set on a time line: a bouncing logo, a cut scene, a light that warns.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Animation {
+    pub tracks: Vec<Track> = []
+    /// 2 is twice as fast.
+    pub speed: f32 = 1.0
+    pub repeat: MoverRepeat = .Again
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    /// The signal it sends at its end.
+    pub sends: str = ""
+}
+
+/// Looks along a straight line and says what it meets: a laser barrier, a guard's eye, a tripwire.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Ray {
+    /// Metres it reaches along its own negative z.
+    pub reach: f32 = 10.0
+    /// How thick it is, in metres. 0 is as thin as a thread.
+    pub thick: f32 = 0.0
+    /// What it notices: `player`, `all`, or the word of a Body's `group`. Everything else that is solid stops it.
+    pub sees: str = "player"
+    /// The signal it sends when something comes into it, and when it is free again.
+    pub sends: str = ""
+    pub leaves: str = ""
+    /// Points of Health it takes per second.
+    pub harm: f32 = 0.0
+    /// How many times it is thrown back by a Mesh that is metallic and smooth.
+    pub mirrors: f32 = 0.0
+    /// Seen as a beam of light in the game.
+    pub shows: bool = true
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.2, z: 0.15 }
+    /// Is off until this signal, and changes with each one. Empty is always on.
+    pub signal: str = ""
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum SwarmMoves { Still, Drift, Flock, Chase, Flee, Orbit, Fall }
+
+/// A great many simple things at once, up to a million: birds, fish, bees, asteroids, a crowd. The graphics card moves and draws them all,
+/// so that they cost the game nothing. With `flock`, `chase` and `flee` they see each other, fly around what is in the way, and run from
+/// the player and from hunters, or after the player. For things that push each other, use a Body.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Swarm {
+    /// A model file, a built-in shape, or a creature that moves its wings or fins: `starling`, `bat`, `goose`, `butterfly`, `bee` or `fish`, 1 metre wide at a `scale` of 1.
+    pub model: str = "sphere"
+    pub count: f32 = 1000.0
+    /// They begin anywhere within this many metres, and stay about there.
+    pub around: f32 = 20.0
+    pub moves: SwarmMoves = .Drift
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// How large one is, and how much that differs, from 0 to 1.
+    pub scale: f32 = 0.2
+    pub differs: f32 = 0.3
+    /// Two colours they are mixed from. Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub other: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub glow: f32 = 0.0
+    /// They stand and run on the ground instead of flying.
+    pub ground: bool = false
+    /// How far those of a flock keep from each other, how much they stay together, and how easily they are startled. 1 is as usual, 2 twice as
+    /// much, 0 not at all.
+    pub apart: f32 = 1.0
+    pub together: f32 = 1.0
+    pub shy: f32 = 1.0
+    /// The player collects one by touching it, for this many points. 0 is not at all.
+    pub points: f32 = 0.0
+    /// Points a touch takes from the player's Health.
+    pub harm: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    pub seed: f32 = 1.0
+}
+
+/// Keeps the game for the next time: points, health, keys, where everything is, what is gone, and what game code wants to keep. The file is
+/// encrypted, lies in the player's own folder, and is refused when somebody has changed it. One in a scene is enough.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Save {
+    /// Saves at every Checkpoint.
+    pub checkpoints: bool = true
+    /// Saves again after this many seconds. 0 does not.
+    pub every: f32 = 60.0
+    /// Saves when the game is left.
+    pub leaving: bool = true
+    /// Saves at this signal, as from a Switch at a bed or a camp fire.
+    pub signal: str = ""
+    /// How many games a player can keep beside each other.
+    pub slots: f32 = 3.0
+    /// Goes on by itself where the player stopped the last time.
+    pub resumes: bool = false
+    /// The player chooses a password. Without it nobody can open the file, not even on the same computer, and nobody can help when it is forgotten.
+    pub password: bool = false
+}
+
+fn behaviours() -> Vec<ComponentType> { [
+    built_in("Path", Path {}), built_in("Swing", Swing {}), built_in("Follow", Follow {}), built_in("LookAt", LookAt {}), built_in("Creature", Creature {}),
+    built_in("Health", Health {}), built_in("Harm", Harm {}), built_in("Switch", Switch {}), built_in("Launcher", Launcher {}),
+    built_in("Portal", Portal {}), built_in("Passage", Passage {}), built_in("Checkpoint", Checkpoint {}), built_in("Shooter", Shooter {}), built_in("Spawner", Spawner {}),
+    built_in("Countdown", Countdown {}), built_in("Zone", Zone {}), built_in("Ladder", Ladder {}), built_in("Sign", Sign {}),
+    built_in("Holdable", Holdable {}), built_in("Joint", Joint {}), built_in("Swarm", Swarm {}), built_in("Soft", Soft {}), built_in("Animation", Animation {}), built_in("Ray", Ray {}), built_in("Save", Save {}),
+] }

@@ -1,0 +1,106 @@
+/// A picture over a model: the same triangles with a material of its own, made when an item first asks for it.
+namespace render
+
+/// What tells such a model from every other one. All of it goes into the material, see `material_of`.
+@derive(Copy, Eq, Hash)
+struct Dress { model: u32, picture: u32, shines: bool = false, tint: u32 = 0, bright: u32 = 0, look: u32 = 0, holes: bool = false, veil: bool = false }
+
+/// Whether it needs a model of its own.
+fn Item.dressed(i: Item) -> bool { i.picture != 0 || i.look.n != 0 || i.opacity < 1.0 }
+
+fn Dress.of(i: Item) -> Dress {
+    let d = Dress { model: i.model.n, picture: i.picture, shines: i.shines, look: i.look.n, holes: i.holes && i.picture != 0, veil: i.opacity < 1.0 && i.look.n == 0 }
+    // Paint takes colour and glow from the item itself, so that many colours share one material.
+    if i.shines {
+        for c in i.color { d.tint = d.tint << 8 | (std.num.clamp(c, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
+        d.bright = std.f32.to_bits(if i.glow > 0.0 { i.glow } else { 1.0 })
+    }
+    d
+}
+
+priv fn material_of(d: Dress) -> asset.Material {
+    if !d.shines { return if d.holes { asset.Material { cutoff: 0.5, two_sided: true } } else { asset.Material {} } }
+    let light = std.f32.from_bits(d.bright)
+    let one = light / 255.0
+    asset.Material { color: [0.0, 0.0, 0.0, 1.0], glow: [(d.tint >> 16).to_f32() * one, (d.tint >> 8 & 255).to_f32() * one, (d.tint & 255).to_f32() * one] }
+}
+
+/// The model that was made, and when a frame asked for it last.
+@derive(Copy)
+struct Worn { model: u32, last: u64 }
+
+/// So many frames without a use, and it is given back. Window, map and screens take turns, so one frame says little.
+const KEPT: u64 = 600
+
+fn Plan.dressed_as(p: Plan, i: Item) -> u32 { if p.dressed.get_view(Dress.of(i)) is .Some(w) { w.model } else { i.model.n } }
+
+/// Makes what the frame asks for and is not there yet.
+fn Renderer.dress(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    r.turn += 1
+    for i in f.items {
+        if !i.dressed() { continue }
+        let d = Dress.of(i)
+        if r.plan.dressed.get_cloned(d) is .Some(w) { r.plan.dressed.insert(d, Worn { last: r.turn, ..w }); continue }
+        let n = r.tailor(d)?
+        if n != 0 { r.plan.dressed.insert(d, Worn { model: n, last: r.turn }) }
+    }
+    let now = r.turn
+    if now % 64 == 0 { r.undress { _, w => w.last + KEPT < now } }
+}
+
+/// 0 when the model is not there, or cannot wear anything else.
+priv fn Renderer.tailor(mut r: Renderer, d: Dress) -> u32 needs { Native } fails { Error } {
+    let n = d.model.to_u64()
+    if n == 0 || n > r.models.len() { return 0 }
+    let made = if r.models[n - 1] is .Some(h) {
+        let c = h.clone()
+        c.dressed = true
+        c.pictures = []
+        c.materials = []
+        c.crowd = .None
+        c
+    } else { return 0 }
+    let map = d.picture
+    if map != 0 {
+        let id = r.material(material_of(d), if d.shines { [0, 0, 0, map] } else { [map, 0, 0, 0] })?
+        made.materials = [id]
+        for k in 0..made.pieces.len() { made.pieces[k].material = id; made.pieces[k].kind = if d.holes { CUT | TWO_SIDED } else { made.pieces[k].kind & TWO_SIDED }; made.pieces[k].through = false }
+        made.whole = !d.holes
+    }
+    if d.look != 0 { r.wear(mut made, d.look)? }
+    if d.veil {
+        for k in 0..made.pieces.len() { made.pieces[k].through = true }
+        made.whole = false
+        made.fine = .None
+        made.veil = true
+    }
+    // Their places are used again, or a game that shows and hides things would fill the list. Those of other models are not: a frame may still name one.
+    if (try r.spare.pop()).ok() is .Some(at) { r.models[at.to_u64() - 1] = .Some(move made); return at }
+    r.models.push(.Some(move made))
+    r.models.len().to_u32()
+}
+
+/// Gives back those that `old` names.
+fn Renderer.undress(mut r: Renderer, old: (Dress, Worn) -> bool) needs { Native } {
+    let all: Vec<(Dress, u32)> = []
+    for (d, w) in r.plan.dressed.entries() { if old(d, w) { all.push((d, w.model)) } }
+    for (d, n) in all {
+        let _ = r.plan.dressed.remove(d)
+        let h = r.models.replace(n.to_u64() - 1, .None) ?? .None
+        if h is .Some(x) { r.release(x) }
+        r.spare.push(n)
+    }
+}
+
+/// Copies a picture to the graphics card, for `Item.picture`: red, green, blue, alpha, as an image file has them, top row first.
+pub fn Renderer.image(r: Renderer, rgba: [u8], w: u32, h: u32) -> u32 needs { Native } fails { Error } {
+    let id = Native.picture(r.gpu, rgba, w, h, 1)
+    if id == 0 { fail problem() }
+    id
+}
+
+/// Gives it back. What wore it has its own colours again.
+pub fn Renderer.drop_image(mut r: Renderer, id: u32) needs { Native } {
+    r.undress { d, _ => d.picture == id }
+    Native.free(r.gpu, 1, id)
+}

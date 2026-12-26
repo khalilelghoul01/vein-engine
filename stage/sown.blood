@@ -1,0 +1,387 @@
+/// Scatter: many copies of a few models on the ground. Here it is decided who stands where, once, for the picture, the physics and whoever asks
+/// what is in the scene. The renderer gets a list of places for every model and draws from that.
+///
+/// First everybody gets a place by chance (strewn.blood). Then those go that stand on nothing, too steep, too high or in the way of something.
+namespace stage
+
+/// A model that Scatters use, and what it is like where it stands.
+struct Seedling {
+    id: render.ModelId = render.ModelId {}
+    /// Waits here until the renderer has it.
+    waiting: Option<asset.Model> = .None
+    /// Of a plant that has grown. It waits here for the renderer in place of `waiting`, and `coming` is its id while the renderer sends it.
+    packed: Option<asset.Packed> = .None
+    coming: render.ModelId = render.ModelId {}
+    of: Growing
+    box: math.Aabb
+    /// How wide it is close to the ground, in metres from its middle.
+    foot: f32
+    /// How far it reaches below the ground on purpose, as roots do.
+    root: f32
+    stamp: Option<(u64, i64)> = .None
+    problem: Option<core.Problem> = .None
+}
+
+/// Where its forms come from.
+enum Growing { Grass, Plant { p: core.Plant }, Model }
+
+/// Everybody of one Scatter that stands on the same kind of model.
+pub struct Row {
+    /// Its name in `Models.seedlings`.
+    pub model: str
+    pub members: Vec<render.Planted> = []
+    /// With those that had to make room for the trunk of a Plant, if there are any.
+    all: Vec<render.Planted> = []
+    planted: render.PlantedId = render.PlantedId {}
+    waits: bool = true
+}
+
+pub struct Sown {
+    /// Where the Scatter was then. The places of its members are from there.
+    pub place: math.Vec3
+    pub rows: Vec<Row> = []
+    scene: str
+    key: u64
+    /// Its places by chance, for as long as only something else changes.
+    strewn: Vec<Strewn> = []
+    strewn_key: u64 = 0
+    /// For which trunks it made room.
+    trunks_key: u64 = 0
+    /// The entity that its first member stands on.
+    soil: str = ""
+}
+
+/// The ground for all Scatters that ask the same of it.
+struct Field { on: str, clear: f32, piece: Piece, key: u64, land: Land }
+
+/// How many different plants of a kind stand in a wood.
+const VARIETY: u64 = 3
+/// More members than this in one Scatter are too many.
+pub const MOST_SOWN: f32 = 1000000.0
+
+/// Makes the places of every Scatter that has none yet, or whose surroundings changed.
+fn Models.sow(mut m: Models, s: Scene) needs { std.sys.Host } {
+    let any = false
+    for i in 0..s.things.len() { if s.things[i].parts.scatter is .Some(k) { any = true; for name in names_in(k.model) { m.bring(name) } } }
+    if !any && m.sown.len() == 0 { return }
+    let ids: Vec<str> = []
+    let fields: Vec<Field> = []
+    let places: Vec<math.Mat4> = if any { s.places([]) } else { [] }
+    let around = if any { m.surroundings_key(s, places) } else { 0 }
+    let trunks = if any { trunks_in(s, places) } else { [] }
+    for i in 0..s.things.len() {
+        let t: view Thing = s.things[i]
+        let .Some(k) = t.parts.scatter else { continue }
+        ids.push(t.id.clone())
+        let at = origin(places[i])
+        let key = Key { a: (around & 0xffffffff).to_u32(), b: (around >> 32).to_u32() }
+        for x in [at.x, at.y, at.z, k.count, k.around, k.scale, k.differs, k.seed, k.apart, k.clumps, k.steep, k.low, k.high, k.clear] { key.add(x.to_bits()) }
+        key.add_text(k.model)
+        key.add_text(k.on)
+        let same = if m.sown.get_view(t.id) is .Some(o) { o.key == key.done() && o.scene == s.doc } else { false }
+        if same {
+            if m.sown.index_of_str_opt(t.id) is .Some(n) { let all = m.sown.values_view_mut(); all[n].make_room(trunks, k) }
+            continue
+        }
+        let made = match m.sown.remove(t.id) { .Some(o) => move o, .None => Sown { place: at, scene: s.doc.clone(), key: 0 } }
+        let own = Key {}
+        for x in [k.count, k.around, k.seed, k.apart, k.clumps] { own.add(x.to_bits()) }
+        if made.strewn_key != own.done() {
+            made.strewn = strew(std.num.clamp(k.count, 0.0, MOST_SOWN).to_u32(), k.around, k.apart, k.clumps, seed_of(k.seed))
+            made.strewn_key = own.done()
+        }
+        let f = m.field(s, places, around, k)
+        made.place = at
+        made.scene = s.doc.clone()
+        made.key = key.done()
+        let on = made.settle(k, m.fields[f].land, m.seedlings)
+        made.soil = if on.to_u64() < s.things.len() { s.things[on.to_u64()].id.clone() } else { "" }
+        made.trunks_key = 0
+        made.make_room(trunks, k)
+        m.sown.insert(t.id.clone(), move made)
+    }
+    // Scatters that are gone.
+    let gone: Vec<str> = []
+    for id in m.sown.keys_view() { if m.sown.get_view(id) is .Some(x) { if x.scene == s.doc && !ids.contains(id) { gone.push(id.clone()) } } }
+    for id in gone { match m.sown.remove(id) { .Some(x) => { for r in x.rows { if r.planted.n > 0 { m.bare.push(r.planted) } } }, .None => () } }
+}
+
+/// Keeps those members that can stand where chance put them. Answers what the first of them stands on.
+fn Sown.settle(mut x: Sown, k: core.Scatter, land: Land, seedlings: Map<str, Seedling>) -> u32 {
+    let on: u32 = NONE
+    let names = names_in(k.model)
+    let rows: Vec<Row> = []
+    for name in names {
+        let old = x.rows.find_index { r => r.model == name }
+        let row = Row { model: name.clone() }
+        if old is .Some(n) { row.planted = x.rows[n].planted }
+        rows.push(row)
+    }
+    // Rows of models that are not used any more are given back empty.
+    for r in x.rows { if r.planted.n > 0 && !names.contains(r.model) { rows.push(Row { model: r.model.clone(), planted: r.planted }) } }
+    // How wide and how deep each stands, and whether it leans with the ground.
+    let looks: Vec<(f32, f32, f32, bool, bool)> = []
+    let stony: Vec<bool> = []
+    for name in names {
+        let look: (f32, f32, f32, bool, bool) = (0.0, 0.0, 0.0, false, false)
+        if seedlings.get_view(name) is .Some(q) { look = (q.foot, q.root, if q.of is .Model { 0.0 - q.box.min.y } else { 0.0 }, leans(q.of), q.of is .Grass) }
+        looks.push(look)
+        stony.push(if seedlings.get_view(name) is .Some(q) { match q.of { .Plant(p) => p.kind == .Rock, .Grass | .Model => false } } else { false })
+    }
+    let seed = seed_of(k.seed)
+    let steep = if k.steep >= 89.0 { 1.0e9 } else { std.f32.tan(std.num.clamp(k.steep, 0.0, 89.0) * TURN) }
+    let bounded = k.low != 0.0 || k.high != 0.0
+    let topped = k.high > k.low
+    // The edge of a meadow is not a line: near it one after the other stays away.
+    let fringe = if topped { std.num.min(1.0, (k.high - k.low) * 0.15) } else { 1.0 }
+    let clear = std.num.clamp(k.clear, 0.0, 100.0)
+    let differs = std.num.clamp(k.differs, 0.0, 1.0)
+    let floating = land.ground.of.len() == 0 && k.on.len() == 0
+    for p in x.strewn {
+        let (dx, dz) = (p.x.to_f32() / FINE, p.z.to_f32() / FINE)
+        let (px, pz) = (x.place.x + dx, x.place.z + dz)
+        let g = if floating { Ground { y: x.place.y, x: 0.0, z: 0.0, of: NONE } } else { match land.at(px, pz, x.place.y) { .Some(g) => g, .None => { continue } } }
+        let own = own_of(p.n, seed)
+        let rise = (g.x * g.x + g.z * g.z).sqrt()
+        let most = steep * (0.75 + 0.25 * share_of(own, 90))
+        if rise > most { continue }
+        if bounded {
+            let edge = fringe * share_of(own, 91)
+            if g.y < k.low + edge || (topped && g.y > k.high - edge) { continue }
+        }
+        if !land.free(px, pz, g, clear) { continue }
+        let n = (draw_of(own, 15).to_u64() * names.len()) >> 24
+        if land.drowned(px, pz, g.y, stony[n]) { continue }
+        let (foot, root, up, lean, grass) = looks[n]
+        // A field of grass does not end in a line either: towards the outside there are fewer tufts, and lower ones.
+        let inside = if grass { std.num.clamp((1.0 - (dx * dx + dz * dz).sqrt() / std.num.max(k.around, 0.01)) / 0.3, 0.0, 1.0) } else { 1.0 }
+        if inside < 1.0 { if share_of(own, 92) > 0.1 + 0.9 * inside { continue } }
+        if on == NONE { on = g.of }
+        let size = k.scale * (1.0 + differs * (share_of(own, 3) * 2.0 - 1.0))
+        // On a slope it stands as deep as its lower side needs.
+        let deep = if lean { 0.0 } else { std.num.max(std.num.min(rise, 2.0) * foot - root, 0.0) * size }
+        rows[n].members.push(render.Planted {
+            place: math.Vec3.new(dx, g.y - x.place.y + up * size - deep, dz), number: p.n
+            rise: if lean { [g.x, g.z] } else { [0.0, 0.0] }
+            share: if grass { std.num.clamp((most - rise) / (most * 0.4) + 0.4, 0.4, 1.0) * (0.4 + 0.6 * inside) } else { 1.0 }
+        })
+    }
+    x.rows = rows
+    on
+}
+
+/// By what the green of grass is multiplied so that it goes with the turf it stands on, whatever colour somebody gave that: blades are in the light, turf
+/// lies in their shade. On anything else than turf grass is as green as it is.
+fn Scene.greener(s: Scene, soil: str) -> [f32; 3] {
+    let .Some(i) = s.find(soil) else { return [1.0, 1.0, 1.0] }
+    let .Some(t) = s.things[i].parts.terrain else { return [1.0, 1.0, 1.0] }
+    if !is_turf(t) { return [1.0, 1.0, 1.0] }
+    let c = linear(t.grass)
+    let out: [f32; 3] = [1.0, 1.0, 1.0]
+    for k in 0u64..3 { out[k] = std.num.min(c[k] * BLADES[k], 0.7) / asset.GRASS_GREEN[k] }
+    out
+}
+fn times(a: [f32; 3], b: [f32; 3]) -> [f32; 3] { [a[0] * b[0], a[1] * b[1], a[2] * b[2]] }
+/// How much lighter than the turf blades are. More blue, as light that falls through them loses most of it.
+const BLADES: [f32; 3] = [1.9, 1.85, 2.1]
+
+/// From 0 up to 1. As `many_chance` in many.metal.
+fn share_of(own: u32, k: u32) -> f32 { draw_of(own, k).to_f32() / 16777216.0 }
+
+/// Low things follow the ground, trees grow straight up.
+fn leans(g: Growing) -> bool {
+    match g { .Grass => true, .Model => false, .Plant(p) => p.kind == .Fern || p.kind == .Flower || p.kind == .Rock || p.kind == .Litter || p.kind == .Moss || p.kind == .Log }
+}
+
+/// The plant that a name such as `oak 1` means.
+fn plant_named(name: str) -> Option<core.Plant> {
+    let words = std.text.split(name, " ")
+    if words.len() != 2 { return .None }
+    let .Some(kind) = grow.kind_of(words[0]) else { return .None }
+    .Some(core.Plant { kind, seed: (std.num.parse_u32(words[1]) ?? 1).to_f32() })
+}
+
+/// The models of a mixture. Of plants there are several of each kind, with numbers behind the word.
+fn names_in(words: str) -> Vec<str> {
+    let list: Vec<str> = []
+    for w in std.text.split(words, " ") { if w.len() > 0 { list.push(w.clone()) } }
+    if list.len() == 0 { list.push("grass") }
+    let each = std.num.clamp(12 / list.len(), 1, VARIETY)
+    let out: Vec<str> = []
+    for w in list { for v in 0..each { out.push(if grow.kind_of(w) is .Some(_) { "${w} ${v + 1}" } else { w.clone() }) } }
+    out
+}
+
+/// Reads the models of Scatters again whose files changed. `true` when any did.
+fn Models.refresh_sown(mut m: Models) -> bool needs { std.sys.Host } {
+    let changed: Vec<str> = []
+    for name in m.seedlings.keys_view() {
+        if m.seedlings.get_view(name) is .Some(q) { if q.of is .Model && !asset.shape_names().contains(name) && q.stamp != stamp_of(m.root, name) { changed.push(name.clone()) } }
+    }
+    for name in changed {
+        if m.seedlings.get_view(name) is .Some(q) { if q.id.n != 0 { m.old.push(q.id) } }
+        let q = m.seedling(name)
+        m.seedlings.insert(name.clone(), move q)
+        m.reads += 1
+    }
+    changed.len() > 0
+}
+
+/// Gets a model ready for Scatters.
+fn Models.bring(mut m: Models, name: str) needs { std.sys.Host } {
+    if m.seedlings.contains(name) { return }
+    if plant_named(name) is .Some(p) { m.want_plant(name, p); return }
+    let q = m.seedling(name)
+    m.seedlings.insert(name.clone(), move q)
+}
+
+fn Models.seedling(mut m: Models, name: str) -> Seedling needs { std.sys.Host } {
+    if name == "grass" { return seedling_of(asset.grass(), .Grass, .None, .None) }
+    if asset.shape(name) is .Some(model) { return seedling_of(model, .Model, .None, .None) }
+    let stamp = stamp_of(m.root, name)
+    try { seedling_of(asset.load(m.root, name)?, .Model, stamp, .None) } catch {
+        core.Refused { problems } => {
+            let why = if problems.len() > 0 { problems[0].clone() } else { core.Problem { at: name.clone(), reason: "cannot be read" } }
+            seedling_of(asset.shape("cube") ?? asset.Model {}, .Model, stamp, .Some(why))
+        }
+    }
+}
+
+fn seedling_of(model: asset.Model, of: Growing, stamp: Option<(u64, i64)>, problem: Option<core.Problem>) -> Seedling {
+    let box = math.Aabb.new(model.low, model.high)
+    let ground = if of is .Model { model.low.y } else { 0.0 }
+    let top = ground + (model.high.y - ground) * 0.08
+    let foot: f32 = 0.0
+    for k in 0..model.vertices.len() / asset.STRIDE {
+        let (x, y, z) = (model.vertices[k * asset.STRIDE], model.vertices[k * asset.STRIDE + 1], model.vertices[k * asset.STRIDE + 2])
+        if y <= top { foot = std.num.max(foot, x * x + z * z) }
+    }
+    Seedling { waiting: .Some(model.clone()), of: of.clone(), box, foot: foot.sqrt(), root: std.num.max(ground - model.low.y, 0.0), stamp, problem: problem.clone() }
+}
+
+/// The ground as this Scatter sees it.
+fn Models.field(mut m: Models, s: Scene, places: Vec<math.Mat4>, around: u64, k: core.Scatter) -> u64 {
+    // All that ask the same share it. So that it need not be made again while `around` is dragged, it is a little larger.
+    let clear = std.num.clamp(k.clear, 0.0, 100.0)
+    let piece = Piece { x0: 1.0e30, z0: 1.0e30, x1: -1.0e30, z1: -1.0e30 }
+    for i in 0..s.things.len() {
+        let .Some(q) = s.things[i].parts.scatter else { continue }
+        if q.on != k.on || q.clear != k.clear { continue }
+        let far: f32 = 8.0
+        while far < q.around && far < 30000.0 { far *= 2.0 }
+        let at = origin(places[i])
+        piece = Piece { x0: std.num.min(piece.x0, at.x - far - clear), z0: std.num.min(piece.z0, at.z - far - clear), x1: std.num.max(piece.x1, at.x + far + clear), z1: std.num.max(piece.z1, at.z + far + clear) }
+    }
+    let key = Key { a: (around & 0xffffffff).to_u32(), b: (around >> 32).to_u32() }
+    for x in [piece.x0, piece.z0, piece.x1, piece.z1] { key.add(x.to_bits()) }
+    let old = m.fields.find_index { f => f.on == k.on && f.clear == clear && f.key == key.done() }
+    if old is .Some(n) { return n }
+    let f = Field { on: k.on.clone(), clear, piece, key: key.done(), land: land_of(s, m, places, k.on, piece, clear) }
+    // The one it replaces, or else the oldest.
+    let same = m.fields.find_index { f => f.on == k.on }
+    if same is .Some(n) { if m.fields[n].clear == clear || m.fields.len() >= 4 { m.fields[n] = f; return n } }
+    if m.fields.len() >= 8 { m.fields[0] = f; return 0 }
+    m.fields.push(f)
+    m.fields.len() - 1
+}
+
+/// Changes when anything does that a Scatter could stand on or be stopped by.
+fn Models.surroundings_key(m: Models, s: Scene, places: Vec<math.Mat4>) -> u64 {
+    let key = Key { a: m.reads, b: 0 }
+    for i in 0..s.things.len() {
+        let p: view Parts = s.things[i].parts
+        if p.mesh is .None && p.water is .None { continue }
+        if goes(p) { continue }
+        if p.mesh is .Some(x) { if !x.visible { continue }; key.add_text(x.model); if is_slow(x.model) { key.add_text(m.shown_as(x.model)) } }
+        if p.water is .Some(w) { key.add(w.width.to_bits()); key.add(w.length.to_bits()) }
+        for v in [places[i].x_axis, places[i].y_axis, places[i].z_axis, places[i].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
+        key.add_text(s.things[i].name)
+    }
+    key.done()
+}
+
+/// A number made of others, so that one sees whether anything changed.
+struct Key { a: u32 = 1, b: u32 = 2 }
+fn Key.add(mut k: Key, x: u32) { k.a = mixed(k.a ^ x); k.b = mixed(k.b.wrapping_add(x)).wrapping_add(0x9e3779b9) }
+fn Key.add_text(mut k: Key, x: str) { for c in std.bytes.of_str(x) { k.add(c.to_u32()) }; k.add(256) }
+fn Key.done(k: Key) -> u64 { k.a.to_u64() | k.b.to_u64() << 32 }
+
+/// Hands the renderer models and places that it does not have yet.
+fn Models.send_sown(mut m: Models, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try m.bare.pop()).ok() is .Some(id) { let _ = r.plant(id, [])? }
+    if m.sown.len() == 0 && m.stands.len() == 0 { return }
+    let all: u32 = 0
+    for x in m.sown.values_view() { for row in x.rows { all += row.members.len().to_u32() } }
+    let room: u32 = 4096
+    while room < all { room *= 2 }
+    let q = m.seedlings.values_view_mut()
+    for i in 0..q.len() {
+        let id = if q[i].waiting is .Some(model) {
+            let id = r.put(model)?
+            match q[i].of { .Grass => r.crowd(id, model, asset.grass_forms(), room)?, _ => r.crowd_model(id, model, room)? }
+            id
+        } else { continue }
+        q[i].id = id
+        q[i].waiting = .None
+    }
+    m.send_plants(mut r, room)?
+    let sown = m.sown.values_view_mut()
+    for i in 0..sown.len() { for n in 0..sown[i].rows.len() {
+        if !sown[i].rows[n].waits { continue }
+        sown[i].rows[n].planted = r.plant(sown[i].rows[n].planted, sown[i].rows[n].members)?
+        sown[i].rows[n].waits = false
+    } }
+}
+
+/// Puts the members of a Scatter into a picture. `who` and `tall`: the player, that grass bends away from.
+fn Models.show_sown(m: Models, s: Scene, id: str, k: core.Scatter, at: math.Vec3, tag: u32, seconds: f64, who: math.Vec4, tall: f32, mut f: render.Frame) {
+    let .Some(x) = m.sown.get_view(id) else { return }
+    let color = linear(k.color)
+    for row in x.rows {
+        if row.members.len() == 0 || row.planted.n == 0 { continue }
+        let .Some(q) = m.seedlings.get_view(row.model) else { continue }
+        let c = if q.problem is .Some { PINK } else { match q.of { .Plant(p) => grow.tint(p.kind, color), .Grass => times(color, s.greener(x.soil)), .Model => color } }
+        f.many.push(render.Many {
+            model: q.id, planted: row.planted, place: at, scale: std.num.max(k.scale, 0.0), differs: k.differs, color: c, other: c
+            wind: k.wind, player: who, tall, seed: seed_of(k.seed), time: seconds, tag
+        })
+    }
+}
+
+/// The middle of the player and how wide it is, and half its height. All 0 without one.
+fn Models.walker_in(m: Models, s: Scene, places: Vec<math.Mat4>) -> (math.Vec4, f32) {
+    let .Some(i) = s.things.find_index { t => t.parts.player is .Some } else { return (math.Vec4.ZERO, 0.0) }
+    let who = s.things[i].parts.player ?? core.Player {}
+    let half = std.num.clamp(who.height, 0.2, 20.0) * 0.5
+    let feet = origin(places[i])
+    if s.things[i].parts.mesh is .Some(mesh) {
+        let b = math.Aabb.EMPTY
+        for c in corners(m.box(mesh.model)) { b = b.expand(places[i].transform_point3(c)) }
+        if !b.is_empty() { feet = math.Vec3.new(b.center().x, b.min.y, b.center().z) }
+    }
+    (math.Vec4.new(feet.x, feet.y + half, feet.z, half * 0.34), half)
+}
+
+/// More lists of plants than a picture can show: the last ones would be missing without a word.
+fn Models.crowded(m: Models) -> Option<core.Problem> {
+    let scenes: Map<str, u64> = Map.new()
+    let all = m.sown.values_view()
+    for i in 0..all.len() {
+        let some: u64 = 0
+        for k in 0..all[i].rows.len() { if all[i].rows[k].members.len() > 0 { some += 1 } }
+        scenes.insert(all[i].scene.clone(), (scenes.get_cloned(all[i].scene) ?? 0) + some)
+    }
+    let forms: Map<str, bool> = Map.new()
+    for x in m.stands.values_view() {
+        let name = "${x.scene} ${x.shows}"
+        if x.shows.len() == 0 || forms.contains(name) { continue }
+        forms.insert(name, true)
+        scenes.insert(x.scene.clone(), (scenes.get_cloned(x.scene) ?? 0) + 1)
+    }
+    for (scene, n) in scenes.entries() {
+        if n > render.MOST_SWARMS {
+            return .Some(core.Problem { at: scene.clone(), reason: "has ${n} lists of plants, but a picture shows only ${render.MOST_SWARMS}, so some plants are missing. Every word in `model` of a Scatter needs up to 3 lists: use fewer words, or fewer and wider Scatters" })
+        }
+    }
+    .None
+}

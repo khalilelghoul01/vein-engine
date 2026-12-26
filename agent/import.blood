@@ -1,0 +1,36 @@
+/// The tool that brings model files into the project.
+namespace agent
+
+const IMPORT: str = """
+    Bring a 3D model file from this computer into the project, as `assets/NAME.glb`. Takes .glb, and .gltf with its other files
+    next to it. The answer has its size in metres, its box around its own origin, its materials, and warnings about what is left
+    out. Then show it with an entity whose `Mesh.model` is the `model` in the answer. A damaged file is refused and nothing is
+    copied. Without `file`, lists the models that are already there.
+    """
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+struct ImportArgs {
+    /// The full path of the file, or one from the project's folder.
+    file: str = ""
+    /// What to call it, such as `sofa` or `furniture/sofa`. Its file's name if left out.
+    @std.Json(rename: "as") name: str = ""
+    /// Whether it may take the place of a model that has this name already.
+    replace: bool = false
+}
+
+fn import_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("asset_import", tidy(IMPORT), mcp.Schema.from_value(core.Shape.shape<ImportArgs>())?) }
+
+fn Desk.import(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { std.sys.Host } {
+    try {
+        let args = std.json.decode<ImportArgs>(arguments) catch {
+            std.json.Bad { field, expected, .. } => {
+                let why = if expected == "a known field" { "is not something this tool takes" } else { "is of the wrong kind" }
+                fail core.Refused.one(field ?? "arguments", why, "It takes `file` and `as`, which are text, and `replace`, which is true or false")
+            }
+        }
+        if d.link.root.len() == 0 { d.link.root = client.find(d.given)? }
+        if args.file.len() == 0 { return mcp.Tool.Result.text("{\"models\":${std.json.encode(asset.list(d.link.root)?)}}") }
+        mcp.Tool.Result.text(std.json.encode(asset.import_apart(d.link.root, args.file, args.name, args.replace)?))
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}

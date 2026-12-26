@@ -1,0 +1,243 @@
+/// Materials and pictures of a glTF file.
+namespace asset
+
+/// The side of the largest picture that is kept. Larger ones are made smaller.
+priv const MAX_SIDE: u32 = 4096
+priv const MAX_PIXELS: u64 = 268_435_456
+
+/// The pictures of the model so far, and what each was made from, so that none is there twice.
+priv struct Paints { pictures: Vec<Picture> = [], made_from: std.Map<str, u32>, pixels: u64 = 0 }
+
+/// A material, and where on the pictures its vertices are.
+priv struct Look {
+    material: Material
+    /// Which of the vertices' picture coordinates it uses.
+    set: u64 = 0
+    /// u = a u + b v + c, v = d u + e v + f
+    shift: [f32; 6] = [1.0, 0.0, 0.0, 0.0, 1.0, 0.0]
+}
+
+@derive(Copy)
+priv struct Link { image: u64, set: u64, shift: [f32; 6] }
+
+priv fn warn(mut warnings: Vec<str>, text: str) { if !warnings.contains(text) && warnings.len() < 50 { warnings.push(text.clone()) } }
+
+priv fn read_look(s: Source, t: Tables, i: u64, mut paints: Paints, mut warnings: Vec<str>) -> Look fails { core.Refused } {
+    let v = entry(s, "materials", i)?
+    let none: std.json.Value = .Null
+    let pbr = v.get_view("pbrMetallicRoughness") ?? none
+    let extra = v.get_view("extensions") ?? none
+    let m = Material { name: text_of(v, "name"), metallic: 1.0 }
+    let color = numbers_of(pbr, "baseColorFactor", [1.0, 1.0, 1.0, 1.0], s.at)?
+    m.metallic = one_of(pbr, "metallicFactor", 1.0, s.at)?
+    m.roughness = one_of(pbr, "roughnessFactor", 1.0, s.at)?
+    m.two_sided = if v.get_view("doubleSided") is .Some(d) { d.as_bool() ?? false } else { false }
+
+    let color_link = link_of(s, pbr, "baseColorTexture", mut warnings)?
+    let metal_link = link_of(s, pbr, "metallicRoughnessTexture", mut warnings)?
+    if extra.get_view("KHR_materials_pbrSpecularGlossiness") is .Some(old) {
+        // An older way to describe materials. Plain ones look the same, polished metal does not.
+        color = numbers_of(old, "diffuseFactor", [1.0, 1.0, 1.0, 1.0], s.at)?
+        color_link = link_of(s, old, "diffuseTexture", mut warnings)?
+        metal_link = .None
+        m.metallic = 0.0
+        m.roughness = 1.0 - one_of(old, "glossinessFactor", 1.0, s.at)?
+        warn(mut warnings, "Uses an old kind of material (specular and glossiness). Metal may look different.")
+    }
+    let normal_link = link_of(s, v, "normalTexture", mut warnings)?
+    let shade_link = link_of(s, v, "occlusionTexture", mut warnings)?
+    let glow_link = link_of(s, v, "emissiveTexture", mut warnings)?
+
+    let out = Look { material: Material {} }
+    let first: Option<Link> = .None
+    for one in [color_link, normal_link, metal_link, glow_link, shade_link] {
+        let .Some(l) = one else { continue }
+        match first {
+            .None => { first = .Some(l); out.set = l.set; out.shift = l.shift }
+            .Some(f) => if f.set != l.set || f.shift != l.shift { warn(mut warnings, "The pictures of a material lie on it in different ways. All of them are laid like its colour.") }
+        }
+    }
+
+    let strength: f32 = if extra.get_view("KHR_materials_emissive_strength") is .Some(e) { number_of(e, "emissiveStrength", 1.0, s.at)? } else { 1.0 }
+    let glow = numbers_of(v, "emissiveFactor", [0.0, 0.0, 0.0], s.at)?
+    for c in 0..3 { m.glow[c] = std.num.clamp(glow[c] * strength, 0.0, 100000.0) }
+    for c in 0..4 { m.color[c] = std.num.clamp(color[c], 0.0, 1.0) }
+
+    if color_link is .Some(l) { m.color_map = picture(s, t, l.image, "colour", 1.0, .None, mut paints, mut warnings)? }
+    if normal_link is .Some(l) {
+        let deep: f32 = if v.get_view("normalTexture") is .Some(n) { number_of(n, "scale", 1.0, s.at)? } else { 1.0 }
+        m.normal_map = picture(s, t, l.image, "normal", deep, .None, mut paints, mut warnings)?
+    }
+    if m.glow != [0.0, 0.0, 0.0] { if glow_link is .Some(l) { m.glow_map = picture(s, t, l.image, "colour", 1.0, .None, mut paints, mut warnings)? } }
+    let shade: Option<u64> = if shade_link is .Some(l) { .Some(l.image) } else { .None }
+    let dark: f32 = if v.get_view("occlusionTexture") is .Some(o) { one_of(o, "strength", 1.0, s.at)? } else { 1.0 }
+    if metal_link is .Some(l) { m.orm_map = picture(s, t, l.image, "metal", dark, shade, mut paints, mut warnings)? }
+    else if shade_link is .Some(l) { m.orm_map = picture(s, t, l.image, "shade", dark, .None, mut paints, mut warnings)? }
+
+    match text_of(v, "alphaMode") {
+        "MASK" => { m.cutoff = std.num.clamp(number_of(v, "alphaCutoff", 0.5, s.at)?, 0.001, 1.0) }
+        "BLEND" => { m.see_through = true }
+        _ => { m.color[3] = 1.0 }
+    }
+    if extra.get_view("KHR_materials_transmission") is .Some(e) {
+        let clear = one_of(e, "transmissionFactor", 0.0, s.at)?
+        if clear > 0.0 {
+            m.see_through = true
+            m.color[3] *= 1.0 - 0.85 * clear
+            warn(mut warnings, "Clear glass is shown as a see-through surface that does not bend light.")
+        }
+    }
+    if extra.get_view("KHR_materials_unlit") is .Some(_) {
+        // Its colour is what shows, whatever the light: that is a glow.
+        m.glow = [m.color[0], m.color[1], m.color[2]]
+        m.color = [0.0, 0.0, 0.0, m.color[3]]
+        m.glow_map = m.color_map
+        m.metallic = 0.0
+        m.roughness = 1.0
+    }
+    let left_out: Vec<str> = []
+    for (name, _) in core.members(extra) ?? [] {
+        match name {
+            "KHR_materials_clearcoat" | "KHR_materials_sheen" | "KHR_materials_iridescence" | "KHR_materials_anisotropy" | "KHR_materials_dispersion" | "KHR_materials_diffuse_transmission" => left_out.push(name[14..name.len()].clone())
+            _ => ()
+        }
+    }
+    if left_out.len() > 0 { warn(mut warnings, "Effects of materials that are left out: ${std.text.join(left_out, ", ")}.") }
+    out.material = move m
+    out
+}
+
+priv fn number_of(v: std.json.Value, key: str, missing: f32, at: str) -> f32 fails { core.Refused } {
+    let .Some(x) = v.get_view(key) else { return missing }
+    let n = (x.as_f64() ?? std.f64.NAN).to_f32()
+    if !std.f32.is_finite(n) { fail wrong(at, "is damaged: `${key}` cannot be ${short(x)}") }
+    n
+}
+
+priv fn one_of(v: std.json.Value, key: str, missing: f32, at: str) -> f32 fails { core.Refused } { std.num.clamp(number_of(v, key, missing, at)?, 0.0, 1.0) }
+
+/// A list with as many numbers as `missing`, which stands in for one that is not there.
+priv fn numbers_of(v: std.json.Value, key: str, missing: Vec<f32>, at: str) -> Vec<f32> fails { core.Refused } {
+    let .Some(x) = v.get_view(key) else { return missing.clone() }
+    let out: Vec<f32> = []
+    for i in 0..x.len() {
+        let .Some(one) = x.at_view(i) else { break }
+        let n = (one.as_f64() ?? std.f64.NAN).to_f32()
+        if std.f32.is_finite(n) { out.push(n) }
+        if out.len() > missing.len() { break }
+    }
+    if out.len() != missing.len() { fail wrong(at, "is damaged: `${key}` should be ${missing.len()} numbers") }
+    out
+}
+
+/// The picture behind a member such as `baseColorTexture`, unless it is in a format that cannot be read.
+priv fn link_of(s: Source, v: std.json.Value, key: str, mut warnings: Vec<str>) -> Option<Link> fails { core.Refused } {
+    let .Some(info) = v.get_view(key) else { return .None }
+    let texture = entry(s, "textures", whole(info, "index", MAX_WHOLE, s.at)?)?
+    let none: std.json.Value = .Null
+    let other = (texture.get_view("extensions") ?? none).get_view("EXT_texture_webp") ?? none
+    let image = whole(other, "source", whole(texture, "source", MAX_WHOLE, s.at)?, s.at)?
+    if image == MAX_WHOLE {
+        warn(mut warnings, "Pictures in a format for graphics cards (KTX2 or Basis) are left out. Export the model with PNG or JPEG pictures to have them.")
+        return .None
+    }
+    let l = Link { image, set: whole(info, "texCoord", 0, s.at)?, shift: [1.0, 0.0, 0.0, 0.0, 1.0, 0.0] }
+    if (info.get_view("extensions") ?? none).get_view("KHR_texture_transform") is .Some(e) {
+        let by = numbers_of(e, "offset", [0.0, 0.0], s.at)?
+        let size = numbers_of(e, "scale", [1.0, 1.0], s.at)?
+        let (sine, cosine) = std.f32.sin_cos(number_of(e, "rotation", 0.0, s.at)?)
+        l.set = whole(e, "texCoord", l.set, s.at)?
+        l.shift = [cosine * size[0], sine * size[1], by[0], -sine * size[0], cosine * size[1], by[1]]
+    }
+    .Some(l)
+}
+
+/// Adds image `i`, made ready for its `use`, and answers its place.
+/// `metal` gets `shade` (or no shade) in its red. `shade` alone leaves metal and roughness to the material.
+priv fn picture(s: Source, t: Tables, i: u64, use: str, amount: f32, shade: Option<u64>, mut paints: Paints, mut warnings: Vec<str>) -> Option<u32> fails { core.Refused } {
+    let from = "${use} ${i} ${amount} ${if shade is .Some(o) { "${o}" } else { "" }}"
+    if paints.made_from.lookup(from) is .Some(at) { return .Some(at) }
+    let .Some(p) = decode(s, t, i, mut paints, mut warnings)? else { return .None }
+    let count = p.rgba.len() / 4
+    match use {
+        "normal" => if amount != 1.0 {
+            for k in 0..count {
+                let n = math.Vec3.new((p.rgba[k * 4].to_f32() / 127.5 - 1.0) * amount, (p.rgba[k * 4 + 1].to_f32() / 127.5 - 1.0) * amount, p.rgba[k * 4 + 2].to_f32() / 127.5 - 1.0).normalize_or_zero()
+                p.rgba[k * 4] = byte_of(n.x * 0.5 + 0.5)
+                p.rgba[k * 4 + 1] = byte_of(n.y * 0.5 + 0.5)
+                p.rgba[k * 4 + 2] = byte_of(n.z * 0.5 + 0.5)
+            }
+        }
+        "metal" => match shade {
+            .None => for k in 0..count { p.rgba[k * 4] = 255 }
+            .Some(o) => {
+                if o != i {
+                    match decode(s, t, o, mut paints, mut warnings)? {
+                        .None => for k in 0..count { p.rgba[k * 4] = 255 }
+                        .Some(other) => {
+                            let fit = resized(s, other, p.w, p.h)?
+                            for k in 0..count { p.rgba[k * 4] = fit.rgba[k * 4] }
+                        }
+                    }
+                }
+                lighten(mut p, amount)
+            }
+        }
+        "shade" => {
+            for k in 0..count { p.rgba[k * 4 + 1] = 255; p.rgba[k * 4 + 2] = 255 }
+            lighten(mut p, amount)
+        }
+        _ => ()
+    }
+    let at = paints.pictures.len().to_u32()
+    paints.pictures.push(p)
+    paints.made_from.insert(from, at)
+    .Some(at)
+}
+
+priv fn lighten(mut p: Picture, amount: f32) {
+    if amount == 1.0 { return }
+    for k in 0..p.rgba.len() / 4 { p.rgba[k * 4] = byte_of(1.0 + amount * (p.rgba[k * 4].to_f32() / 255.0 - 1.0)) }
+}
+
+priv fn byte_of(x: f32) -> u8 { (x * 255.0 + 0.5).to_u8() }
+
+priv fn decode(s: Source, t: Tables, i: u64, mut paints: Paints, mut warnings: Vec<str>) -> Option<Picture> fails { core.Refused } {
+    let v = entry(s, "images", i)?
+    let name = "picture ${i}${if text_of(v, "name").len() > 0 { " (${text_of(v, "name")})" } else { "" }}"
+    let uri = text_of(v, "uri")
+    let own: Vec<u8> = if uri.len() > 0 { linked(s, uri)? } else { [] }
+    let bytes: [u8] = if uri.len() > 0 { own } else {
+        let (block, from, len, _) = open_view(s, t, whole(v, "bufferView", MAX_WHOLE, s.at)?, 0)?
+        bytes_in(s, t, block)[from..from + len]
+    }
+    let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+    let got = try {
+        let head = image.inspect(bytes, caps)?
+        // Bytes count too, or one long file used in many ways would keep us busy for hours.
+        paints.pixels += head.w.to_u64() * head.h.to_u64() + bytes.len() / 4
+        if paints.pixels > MAX_PIXELS { fail wrong(s.at, "has more than ${MAX_PIXELS / 1_000_000} million pixels in its pictures") }
+        image.decode(bytes, caps)?
+    } catch {
+        image.Error.Unsupported => {
+            warn(mut warnings, "The format of ${name} cannot be read, so it is left out. PNG, JPEG and WebP work.")
+            return .None
+        }
+        image.Error.PixelLimit { w, h } => fail wrong(s.at, "has a ${name} of ${w} x ${h} pixels, which is too large")
+        image.Error.Malformed => fail wrong(s.at, "is damaged: ${name} cannot be read")
+        core.Refused { problems } => fail core.Refused { problems }
+    }
+    let p = Picture { w: got.w, h: got.h, rgba: move got.pixels }
+    let side = std.num.max(p.w, p.h)
+    if side <= MAX_SIDE { return .Some(p) }
+    warn(mut warnings, "Pictures larger than ${MAX_SIDE} pixels are made smaller.")
+    let w = std.num.max((p.w.to_u64() * MAX_SIDE.to_u64() / side.to_u64()).to_u32(), 1)
+    let h = std.num.max((p.h.to_u64() * MAX_SIDE.to_u64() / side.to_u64()).to_u32(), 1)
+    .Some(resized(s, p, w, h)?)
+}
+
+priv fn resized(s: Source, p: Picture, w: u32, h: u32) -> Picture fails { core.Refused } {
+    if p.w == w && p.h == h { return p.clone() }
+    let out = image.resize(image.Image { w: p.w, h: p.h, pixels: p.rgba.clone() }, w, h) catch { _ => fail wrong(s.at, "has a picture whose size cannot be changed") }
+    Picture { w: out.w, h: out.h, rgba: move out.pixels }
+}

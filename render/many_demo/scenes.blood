@@ -1,0 +1,202 @@
+namespace many_demo
+
+fn names() -> Vec<str> { ["empty", "dots", "spheres", "flock", "belt", "snow", "crowd", "wood", "hills", "blizzard", "lawn", "meadow", "coins", "bees", "mob", "shy"] }
+
+struct Kit { floor: render.ModelId, sphere: render.ModelId, cube: render.ModelId, stone: render.ModelId, bird: render.ModelId, tree: render.ModelId, hills: render.ModelId, grass: render.ModelId }
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native, asset.Cook } fails { render.Error } {
+    let most: u32 = 1_000_000
+    let sphere = asset.shape("sphere") ?? asset.Model {}
+    let cube = asset.shape("cube") ?? asset.Model {}
+    let k = Kit { floor: r.put(floor())?, sphere: r.put(sphere)?, cube: r.put(cube)?, stone: r.put(stone())?, bird: r.put(bird())?, tree: r.put(tree())?, hills: r.put(hills())?, grass: r.put(asset.grass())? }
+    r.crowd(k.sphere, sphere, asset.forms_of(sphere), most)?
+    r.crowd(k.cube, cube, asset.forms_of(cube), most)?
+    r.crowd(k.stone, stone(), asset.forms_of(stone()), most)?
+    r.crowd(k.bird, bird(), asset.forms_of(bird()), most)?
+    r.crowd(k.grass, asset.grass(), asset.grass_forms(), most)?
+    r.crowd(k.tree, tree(), asset.forms_of(tree()), most)?
+    k
+}
+
+fn floor() -> asset.Model {
+    let m = asset.shape("plane") ?? asset.Model {}
+    m.materials = [asset.Material { color: [0.24, 0.27, 0.2, 1.0], roughness: 0.9 }]
+    m
+}
+
+fn hill(x: f32, z: f32) -> f32 {
+    let r = std.f32.sqrt(x * x + z * z)
+    let rise = std.f32.clamp((r - 18.0) / 40.0, 0.0, 1.0)
+    (std.f32.sin(x * 0.035 + 1.0) * std.f32.cos(z * 0.04) * 9.0 + std.f32.sin(x * 0.11 + z * 0.07) * 2.5 + 7.0) * rise * rise * (3.0 - 2.0 * rise)
+}
+
+/// 200 m of hills, level in the middle.
+fn hills() -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.2, 0.27, 0.12, 1.0], roughness: 0.95 }] }
+    let n: u32 = 160
+    for j in 0..n + 1 {
+        for i in 0..n + 1 {
+            let x = (i.to_f32() / n.to_f32() - 0.5) * 200.0
+            let z = (j.to_f32() / n.to_f32() - 0.5) * 200.0
+            let d = math.Vec3.new(hill(x - 0.2, z) - hill(x + 0.2, z), 0.4, hill(x, z - 0.2) - hill(x, z + 0.2)).normalize_or_zero()
+            m.vertices.append_copy([x, hill(x, z), z, d.x, d.y, d.z, x, z, 1.0, 0.0, 0.0, 1.0])
+            if i < n && j < n { let a = j * (n + 1) + i; m.indices.append_copy([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]) }
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+fn noise(p: math.Vec3) -> f32 {
+    std.f32.sin(p.x * 5.1 + 1.0) * std.f32.sin(p.y * 4.3 + 2.0) * std.f32.sin(p.z * 4.7 + 0.5) * 0.5
+        + std.f32.sin(p.x * 11.3 + p.y * 3.0) * std.f32.sin(p.z * 9.1 - p.y * 5.0) * 0.2
+}
+
+fn dented(p: math.Vec3) -> math.Vec3 { math.Vec3.new(p.x, p.y * 0.72, p.z * 0.85).scale(1.0 + noise(p.scale(2.0)) * 0.35) }
+
+/// A stone of 7,600 triangles.
+fn stone() -> asset.Model {
+    let m = asset.shape("sphere") ?? asset.Model {}
+    let n = m.vertices.len() / asset.STRIDE
+    for k in 0..n {
+        let v = k * asset.STRIDE
+        let d = math.Vec3.new(m.vertices[v + 3], m.vertices[v + 4], m.vertices[v + 5])
+        let a = if d.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }
+        let x = a.cross(d).normalize_or_zero()
+        let y = d.cross(x)
+        let p = dented(d.scale(0.5))
+        let q = dented(d.add(x.scale(0.01)).normalize_or_zero().scale(0.5)).sub(p).cross(dented(d.add(y.scale(0.01)).normalize_or_zero().scale(0.5)).sub(p)).normalize_or_zero()
+        m.vertices[v] = p.x
+        m.vertices[v + 1] = p.y
+        m.vertices[v + 2] = p.z
+        m.vertices[v + 3] = q.x
+        m.vertices[v + 4] = q.y
+        m.vertices[v + 5] = q.z
+    }
+    asset.measure(mut m)
+    m.materials = [asset.Material { color: [0.42, 0.39, 0.36, 1.0], roughness: 0.85 }]
+    m
+}
+
+/// A bird with spread wings that looks along -z, one metre from wing to wing.
+fn bird() -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.9, 0.9, 0.92, 1.0], roughness: 0.7, two_sided: true }] }
+    let tris: [[math.Vec3; 3]; 8] = [
+        [math.Vec3.new(0.0, 0.05, -0.28), math.Vec3.new(-0.06, 0.0, 0.0), math.Vec3.new(0.06, 0.0, 0.0)],
+        [math.Vec3.new(0.0, 0.05, -0.28), math.Vec3.new(0.0, -0.06, 0.0), math.Vec3.new(-0.06, 0.0, 0.0)],
+        [math.Vec3.new(0.0, 0.05, -0.28), math.Vec3.new(0.06, 0.0, 0.0), math.Vec3.new(0.0, -0.06, 0.0)],
+        [math.Vec3.new(-0.06, 0.0, 0.0), math.Vec3.new(0.0, 0.02, 0.3), math.Vec3.new(0.06, 0.0, 0.0)],
+        [math.Vec3.new(-0.05, 0.01, -0.1), math.Vec3.new(-0.27, 0.09, 0.02), math.Vec3.new(-0.05, 0.01, 0.1)],
+        [math.Vec3.new(-0.05, 0.01, -0.1), math.Vec3.new(-0.5, 0.03, 0.08), math.Vec3.new(-0.27, 0.09, 0.02)],
+        [math.Vec3.new(0.05, 0.01, -0.1), math.Vec3.new(0.05, 0.01, 0.1), math.Vec3.new(0.27, 0.09, 0.02)],
+        [math.Vec3.new(0.05, 0.01, -0.1), math.Vec3.new(0.27, 0.09, 0.02), math.Vec3.new(0.5, 0.03, 0.08)],
+    ]
+    for t in tris {
+        let n = t[1].sub(t[0]).cross(t[2].sub(t[0])).normalize_or_zero()
+        for p in t {
+            m.indices.push((m.vertices.len() / asset.STRIDE).to_u32())
+            m.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0])
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+/// A tree of 5,000 triangles, 6 m high: a trunk, a few boughs, and leaves that stand in balls around them.
+fn tree() -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.2, 0.13, 0.08, 1.0], roughness: 0.9 }, asset.Material { color: [0.13, 0.3, 0.06, 1.0], roughness: 0.6, two_sided: true }] }
+    let boughs: Vec<(math.Vec3, math.Vec3, f32, f32)> = [(math.Vec3.ZERO, math.Vec3.new(0.1, 3.6, 0.0), 0.2, 0.1)]
+    let balls: Vec<(math.Vec3, f32)> = [(math.Vec3.new(0.1, 4.7, 0.0), 1.3)]
+    for i in 0u32..6 {
+        let a = i.to_f32() * 2.4
+        let from = math.Vec3.new(0.08, 2.0 + i.to_f32() * 0.25, 0.0)
+        let to = from.add(math.Vec3.new(std.f32.cos(a) * 1.4, 1.0 + i.to_f32() * 0.12, std.f32.sin(a) * 1.4))
+        boughs.push((from, to, 0.08, 0.03))
+        balls.push((to, 0.95))
+    }
+    for (from, to, wide, thin) in boughs {
+        let up = to.sub(from).normalize_or_zero()
+        let x = up.cross(math.Vec3.new(0.3, 0.1, 0.9)).normalize_or_zero()
+        let z = x.cross(up)
+        let base = (m.vertices.len() / asset.STRIDE).to_u32()
+        for k in 0u32..=10 {
+            let a = k.to_f32() * 0.62832
+            let n = x.scale(std.f32.cos(a)).add(z.scale(std.f32.sin(a)))
+            for (p, r) in [(from, wide), (to, thin)] {
+                let q = p.add(n.scale(r))
+                m.vertices.append_copy([q.x, q.y, q.z, n.x, n.y, n.z, a, 0.0, 1.0, 0.0, 0.0, 1.0])
+            }
+            if k < 10 { let b = base + k * 2; m.indices.append_copy([b, b + 1, b + 2, b + 2, b + 1, b + 3]) }
+        }
+    }
+    let wood = m.indices.len().to_u32()
+    let s: u32 = 1
+    for (middle, r) in balls {
+        for k in 0..(r * r * 380.0).to_u32() {
+            let c: [f32; 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0u64..5 { s = (s * 1103 + 12345) % 1000003; c[i] = (s % 10007).to_f32() / 10007.0 }
+            let y = c[0] * 2.0 - 1.0
+            let a = c[1] * 6.2832
+            let w = std.f32.sqrt(1.0 - y * y)
+            let n = math.Vec3.new(std.f32.cos(a) * w, y, std.f32.sin(a) * w)
+            let p = middle.add(n.scale(r * std.f32.sqrt(0.35 + 0.65 * c[2])))
+            let side = n.cross(math.Vec3.new(c[3] - 0.5, 0.6, c[4] - 0.5)).normalize_or_zero()
+            let down = side.cross(n).add(n.scale(c[3] - 0.5)).normalize_or_zero()
+            let b = (m.vertices.len() / asset.STRIDE).to_u32()
+            for q in [p, p.add(side.scale(0.06)).add(down.scale(0.1)), p.add(down.scale(0.22)), p.add(side.scale(-0.06)).add(down.scale(0.1))] {
+                m.vertices.append_copy([q.x, q.y, q.z, n.x, n.y, n.z, 0.0, 0.0, side.x, side.y, side.z, 1.0])
+            }
+            m.indices.append_copy([b, b + 2, b + 1, b, b + 3, b + 2])
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: wood, material: 0 }, asset.Part { first: wood, count: m.indices.len().to_u32() - wood, material: 1 }]
+    asset.measure(mut m)
+    m
+}
+
+/// One moment of a scene. `walk`: seconds that the camera has walked.
+fn build(scene: str, k: Kit, aspect: f32, seconds: f64, walk: f32) -> render.Frame {
+    let eye = math.Vec3.new(std.f32.sin(walk * 0.7) * 1.5, 1.7, 30.0 - walk * 2.0)
+    let to = math.Vec3.new(0.0, 6.0, 0.0)
+    let many = render.Many { model: k.sphere, count: 1_000_000, place: math.Vec3.new(0.0, 14.0, 0.0), around: 60.0, time: seconds, tag: 7 }
+    match scene {
+        "dots" => { many.scale = 0.05; many.color = [0.9, 0.45, 0.12]; many.other = [0.2, 0.4, 0.9] }
+        "spheres" => { many.color = [0.8, 0.3, 0.1]; many.other = [0.9, 0.8, 0.6]; many.roughness = 0.4 }
+        "flock" => { many.model = k.bird; many.moves = .Flock; many.scale = 0.7; many.speed = 9.0; many.around = 150.0; many.place.y = 60.0; many.color = [0.5, 0.5, 0.55]; many.other = [1.0, 0.95, 0.9]; to.y = 30.0 }
+        "belt" => { many.model = k.stone; many.moves = .Orbit; many.scale = 0.8; many.differs = 0.8; many.around = 220.0; many.speed = 3.0; many.place.y = 14.0; to.y = 12.0 }
+        "snow" => { many.moves = .Fall; many.scale = 0.03; many.speed = 1.5; many.around = 40.0; many.place.y = 30.0 }
+        "crowd" => { many.model = k.cube; many.ground = true; many.count = 200_000; many.scale = 0.5; many.around = 120.0; many.place.y = 0.0; many.color = [0.8, 0.2, 0.15]; many.other = [0.2, 0.5, 0.8]; to.y = 0.0; eye.y = 5.0 }
+        "wood" => { many.model = k.tree; many.ground = true; many.wind = 0.4; many.moves = .Still; many.count = 100_000; many.differs = 0.3; many.around = 600.0; many.place.y = 0.0; many.color = [1.0, 1.0, 1.0]; many.other = [1.2, 0.9, 0.6]; to.y = 2.0; eye.y = 7.0 }
+        "hills" => { many.model = k.cube; many.ground = true; many.count = 60_000; many.scale = 0.7; many.around = 95.0; many.place.y = 0.0; many.speed = 4.0; many.color = [0.8, 0.2, 0.15]; many.other = [0.2, 0.5, 0.8]; to.y = 2.0; eye.y = 9.0 }
+        "blizzard" => { many.moves = .Fall; many.scale = 0.12; many.speed = 3.0; many.around = 45.0; many.place.y = 20.0; many.count = 400_000; to.y = 2.0; eye.y = 7.0 }
+        "lawn" => { many.model = k.grass; many.ground = true; many.moves = .Still; many.count = 6250; many.scale = 1.0; many.around = 16.0; many.place = math.Vec3.new(0.0, 0.0, 18.0); many.color = [1.0, 1.0, 1.0]; many.other = many.color; many.wind = 0.4; to.y = 0.0 }
+        "meadow" => { many.model = k.grass; many.ground = true; many.moves = .Still; many.count = 300_000; many.scale = 1.2; many.around = 95.0; many.place.y = 0.0; many.color = [1.0, 1.0, 1.0]; many.other = many.color; many.wind = 0.4; many.player = math.Vec4.new(0.9, hill(0.9, 24.0 - walk * 2.0) + 0.9, 24.0 - walk * 2.0, 0.35); to.y = 1.0; eye.y = hill(eye.x, eye.z) + 1.7 }
+        "coins" => { many.model = k.sphere; many.ground = true; many.moves = .Still; many.scale = 0.15; many.around = 80.0; many.place.y = 0.0; many.color = [1.0, 0.7, 0.1]; many.other = many.color; many.metallic = 1.0; many.roughness = 0.3; many.touch = .Collect; many.player = math.Vec4.new(0.9, 0.9, 24.0 - walk * 2.0, 0.35); to.y = 0.0; eye.y = 5.0 }
+        "bees" => { many.model = k.bird; many.moves = .Chase; many.count = 3000; many.scale = 0.25; many.around = 40.0; many.speed = 6.0; many.place.y = 6.0; many.color = [0.9, 0.6, 0.1]; many.other = [0.2, 0.15, 0.1]; many.touch = .Count; many.player = math.Vec4.new(0.0, 1.6, 22.0 - walk * 2.0, 0.35); to.y = 2.0; eye.y = 3.0 }
+        "mob" => { many.model = k.cube; many.moves = .Chase; many.ground = true; many.count = 20_000; many.scale = 0.4; many.around = 70.0; many.speed = 5.0; many.place.y = 0.0; many.color = [0.8, 0.2, 0.15]; many.other = [0.2, 0.5, 0.8]; many.touch = .Count; many.player = math.Vec4.new(0.0, 0.9, 18.0 - walk * 2.0, 0.35); to.y = 0.0; eye.y = 14.0 }
+        "shy" => { many.model = k.cube; many.moves = .Flee; many.ground = true; many.count = 30_000; many.scale = 0.3; many.around = 50.0; many.speed = 3.0; many.place.y = 0.0; many.color = [0.9, 0.8, 0.3]; many.other = [0.8, 0.3, 0.2]; many.player = math.Vec4.new(0.0, 0.9, 20.0 - walk * 2.0, 0.35); to.y = 0.0; eye.y = 12.0 }
+        _ => { many.count = 0 }
+    }
+    let hilly = scene == "hills" || scene == "blizzard" || scene == "meadow"
+    let items: Vec<render.Item> = [render.Item { model: if hilly { k.hills } else { k.floor }, world: if hilly { math.Mat4.IDENTITY } else { math.Mat4.from_scale(math.Vec3.new(600.0, 1.0, 600.0)) }, roughness: 0.9, tag: 1, ground: true }]
+    if hilly {
+        // A table to stand on, and a roof on four posts to walk under.
+        items.push(render.Item { model: k.cube, tag: 30, ground: true, color: [0.5, 0.3, 0.2], world: math.Mat4.from_translation(math.Vec3.new(-5.0, 0.5, 20.0)).mul(math.Mat4.from_scale(math.Vec3.new(5.0, 1.0, 3.0))) })
+        items.push(render.Item { model: k.cube, tag: 31, ground: true, color: [0.5, 0.3, 0.2], world: math.Mat4.from_translation(math.Vec3.new(5.0, 4.0, 18.0)).mul(math.Mat4.from_scale(math.Vec3.new(7.0, 0.3, 6.0))) })
+    }
+    for i in 0u32..12 {
+        let a = i.to_f32() * 0.5236
+        items.push(render.Item { model: k.cube, tag: 10 + i, ground: true, color: [0.75, 0.7, 0.62], roughness: 0.8,
+            world: math.Mat4.from_translation(math.Vec3.new(std.f32.sin(a) * 14.0, 3.0, std.f32.cos(a) * 14.0)).mul(math.Mat4.from_scale(math.Vec3.new(1.6, 6.0, 1.6))) })
+    }
+    render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y)
+        projection: math.Mat4.perspective_rh_zo(1.0, aspect, 0.1, 1000.0)
+        eye
+        lamps: [render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.5, -0.7, -0.45).normalize_or_zero(), color: [3.2, 3.0, 2.7], shadows: true }]
+        items
+        many: if many.count > 0 { [many] } else { [] }
+    }
+}

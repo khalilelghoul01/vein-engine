@@ -1,0 +1,403 @@
+/// Turns a glTF 2.0 file into one model: every node of its scene in place, one part per material.
+namespace asset
+
+priv const MAX_CORNERS: u64 = 30_000_000
+priv const MAX_VERTICES: u64 = 16_000_000
+priv const MAX_NODES: u64 = 1_000_000
+
+/// A model and what a person should know about how it was read.
+pub struct Reading { pub model: Model, pub warnings: Vec<str> = [] }
+
+/// Reads a `.glb`, or a `.gltf` with the files next to it.
+pub fn read_file(path: str) -> Model needs { std.sys.Host } fails { core.Refused } { read(open_source(path, path)?)?.model }
+
+/// The triangles of one material.
+priv struct Pile { look: Look, indices: Vec<u32> = [] }
+
+/// How the bones of a skin move its vertices: where each one brings them, and its hold in the figure.
+priv struct Bones { places: Vec<math.Mat4>, holds: Vec<u32> = [] }
+
+priv struct Work {
+    tables: Tables
+    paints: Paints = Paints { made_from: std.Map.new() }
+    warnings: Vec<str> = []
+    piles: Vec<Pile> = []
+    /// The pile for a material and a colour.
+    pile_of: std.Map<str, u64>
+    /// By skin, and by list of colours, so that neither is worked out for every node that uses it.
+    skins: Vec<Option<Bones>> = []
+    tints: std.Map<u64, [f32; 4]>
+    parts: u64 = 0
+    vertices: Vec<f32> = []
+    corners: u64 = 0
+    /// Where every node is in the model.
+    worlds: Vec<math.Mat4> = []
+    rig: Rigging
+}
+
+priv fn read(move s: Source) -> Reading fails { core.Refused } {
+    if s.root.is_null() { s.root = read_root(s)? }
+    let w = Work { tables: Tables { blocks: [] }, pile_of: std.Map.new(), tints: std.Map.new(), rig: Rigging { held: std.Map.new() } }
+    for _ in 0..how_many(s, "skins") { w.skins.push(.None) }
+    check_needs(s, mut w)?
+    w.tables = open_tables(s)?
+    let (worlds, parents) = place_nodes(s)?
+    w.worlds = move worlds
+    w.rig = open_rigging(s, move parents)?
+    for n in scene_nodes(s)? { add_node(s, mut w, n)? }
+    if w.piles.len() == 0 { fail core.Refused.one(s.at, "has no triangles to show", "Check that the export includes the meshes, not only lines, points or animations") }
+    for (list, what) in [("cameras", "Cameras are")] { if how_many(s, list) > 0 { warn(mut w.warnings, "${what} left out.") } }
+    if w.rig.moves() { read_clips(s, mut w)?; unbend(mut w.rig.figure, w.vertices) } else if w.rig.full { warn(mut w.warnings, "It has more than ${MAX_HOLDS} bones. It is shown in its resting pose and cannot move.") }
+    let none: std.json.Value = .Null
+    if (s.root.get_view("extensions") ?? none).get_view("KHR_lights_punctual") is .Some(_) { warn(mut w.warnings, "Lights in the file are left out. Add Light entities instead.") }
+
+    let m = Model { vertices: std.mem.take(mut w.vertices), pictures: std.mem.take(mut w.paints.pictures) }
+    for p in move w.piles {
+        let first = m.indices.len().to_u32()
+        m.parts.push(Part { first, count: p.indices.len().to_u32(), material: m.materials.len().to_u32() })
+        m.indices.append_move(move p.indices)
+        m.materials.push(p.look.material)
+    }
+    if w.rig.moves() { m.figure = .Some(std.mem.replace(mut w.rig.figure, bone.Figure {})) }
+    measure(mut m)
+    Reading { model: m, warnings: move w.warnings }
+}
+
+/// Refuses files that cannot be shown without an extension that is not here.
+priv fn check_needs(s: Source, mut w: Work) fails { core.Refused } {
+    let .Some(list) = s.root.get_view("extensionsRequired") else { return }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let name = one.as_str() ?? ""
+        match name {
+            "KHR_texture_transform" | "KHR_mesh_quantization" | "EXT_texture_webp" | "KHR_texture_basisu" | "KHR_lights_punctual" => ()
+            "KHR_draco_mesh_compression" => fail draco(s)
+            "EXT_meshopt_compression" | "KHR_meshopt_compression" => fail core.Refused.one(s.at, "is compressed with meshopt, which cannot be read", "Export it without mesh compression")
+            _ => {
+                if name.starts_with("KHR_materials_") { continue }
+                fail core.Refused.one(s.at, "needs the glTF extension ${name}, which is not supported", "Export it without that")
+            }
+        }
+    }
+}
+
+priv fn draco(s: Source) -> core.Refused { core.Refused.one(s.at, "is compressed with Draco, which cannot be read", "Export it without mesh compression") }
+
+/// The world place of every node. A node with two parents, or one that is its own ancestor, is refused.
+priv fn place_nodes(s: Source) -> (Vec<math.Mat4>, Vec<u64>) fails { core.Refused } {
+    let count = how_many(s, "nodes")
+    if count > MAX_NODES { fail wrong(s.at, "is too large: it has ${count} nodes") }
+    let parents: Vec<u64> = Vec.filled(count, std.u64.MAX)
+    for n in 0..count {
+        let .Some(children) = entry(s, "nodes", n)?.get_view("children") else { continue }
+        for i in 0..children.len() {
+            let child = child_at(s, children, i, count)?
+            if parents[child] != std.u64.MAX { fail wrong(s.at, "is damaged: node ${child} is in two places of its tree") }
+            parents[child] = n
+        }
+    }
+    let worlds: Vec<math.Mat4> = Vec.filled(count, math.Mat4.IDENTITY)
+    let next: Vec<u64> = []
+    for n in 0..count { if parents[n] == std.u64.MAX { next.push(n) } }
+    let done: u64 = 0
+    while next.try_pop() is .Some(n) {
+        let v = entry(s, "nodes", n)?
+        let own = place_of(s, v)?
+        worlds[n] = if parents[n] == std.u64.MAX { own } else { worlds[parents[n]].mul(own) }
+        done += 1
+        if v.get_view("children") is .Some(children) { for i in 0..children.len() { next.push(child_at(s, children, i, count)?) } }
+    }
+    if done != count { fail wrong(s.at, "is damaged: a node in its tree is above itself") }
+    (move worlds, move parents)
+}
+
+priv fn child_at(s: Source, list: std.json.Value, i: u64, count: u64) -> u64 fails { core.Refused } {
+    let n: Option<u64> = if list.at_view(i) is .Some(v) { v.as_u64() } else { .None }
+    let .Some(n) = n else { fail wrong(s.at, "is damaged: a node in a list is not a number") }
+    if n >= count { fail wrong(s.at, "is damaged: it points to node ${n}, and has ${count}") }
+    n
+}
+
+priv fn place_of(s: Source, v: std.json.Value) -> math.Mat4 fails { core.Refused } {
+    if v.get_view("matrix") is .Some(_) {
+        let n = numbers_of(v, "matrix", [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0], s.at)?
+        return matrix(n)
+    }
+    let t = numbers_of(v, "translation", [0.0, 0.0, 0.0], s.at)?
+    let r = numbers_of(v, "rotation", [0.0, 0.0, 0.0, 1.0], s.at)?
+    let size = numbers_of(v, "scale", [1.0, 1.0, 1.0], s.at)?
+    math.Mat4.from_scale_rotation_translation(math.Vec3.new(size[0], size[1], size[2]), math.Quat.from_xyzw(r[0], r[1], r[2], r[3]).normalize_or_identity(), math.Vec3.new(t[0], t[1], t[2]))
+}
+
+priv fn matrix(n: Vec<f32>) -> math.Mat4 {
+    math.Mat4.from_cols(math.Vec4.new(n[0], n[1], n[2], n[3]), math.Vec4.new(n[4], n[5], n[6], n[7]), math.Vec4.new(n[8], n[9], n[10], n[11]), math.Vec4.new(n[12], n[13], n[14], n[15]))
+}
+
+/// The nodes of the default scene, from the top down. Without a scene, all of them.
+priv fn scene_nodes(s: Source) -> Vec<u64> fails { core.Refused } {
+    let count = how_many(s, "nodes")
+    if how_many(s, "scenes") == 0 { return Vec.from_fn(count, { i => i }) }
+    let next: Vec<u64> = []
+    if entry(s, "scenes", whole(s.root, "scene", 0, s.at)?)?.get_view("nodes") is .Some(top) {
+        for i in 0..top.len() { next.push(child_at(s, top, top.len() - 1 - i, count)?) }
+    }
+    let seen: Vec<bool> = Vec.filled(count, false)
+    let out: Vec<u64> = []
+    while next.try_pop() is .Some(n) {
+        if seen[n] { continue }
+        seen[n] = true
+        out.push(n)
+        if entry(s, "nodes", n)?.get_view("children") is .Some(list) { for i in 0..list.len() { next.push(child_at(s, list, list.len() - 1 - i, count)?) } }
+    }
+    out
+}
+
+priv fn add_node(s: Source, mut w: Work, n: u64) fails { core.Refused } {
+    let v = entry(s, "nodes", n)?
+    if v.get_view("extensions") is .Some(e) { if e.get_view("EXT_mesh_gpu_instancing") is .Some(_) { warn(mut w.warnings, "Copies made by the graphics card are left out: only one of each is there.") } }
+    if v.get_view("mesh") is .None { return }
+    let mesh = entry(s, "meshes", whole(v, "mesh", 0, s.at)?)?
+    let skin: Option<u64> = if v.get_view("skin") is .Some(_) { .Some(whole(v, "skin", 0, s.at)?) } else { .None }
+    if skin is .Some(k) {
+        let _ = entry(s, "skins", k)?
+        if w.skins[k] is .None { w.skins[k] = .Some(bones_of(s, mut w, k)?) }
+    }
+    let bones: Option<Bones> = if skin is .Some(k) { w.skins[k].clone() } else { .None }
+    let .Some(list) = mesh.get_view("primitives") else { return }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        w.parts += 1
+        if w.parts > MAX_NODES { fail wrong(s.at, "is too large: more than ${MAX_NODES} parts") }
+        add_part(s, mut w, one, n, bones)?
+    }
+}
+
+priv fn bones_of(s: Source, mut w: Work, i: u64) -> Bones fails { core.Refused } {
+    let v = entry(s, "skins", i)?
+    let .Some(joints) = v.get_view("joints") else { fail wrong(s.at, "is damaged: a skin has no joints") }
+    let back: Option<Numbers> = if v.get_view("inverseBindMatrices") is .Some(_) { .Some(open_numbers(s, mut w.tables, whole(v, "inverseBindMatrices", 0, s.at)?, [16], "bones")?) } else { .None }
+    let places: Vec<math.Mat4> = []
+    let holds: Vec<u32> = []
+    for j in 0..joints.len() {
+        let node = child_at(s, joints, j, w.worlds.len())?
+        let world = w.worlds[node]
+        let way = math.Mat4.IDENTITY
+        if back is .Some(b) {
+            if j >= b.count { fail wrong(s.at, "is damaged: a skin has ${joints.len()} joints and ${b.count} places for them") }
+            let n: Vec<f32> = Vec.from_fn(16, { c => number_at(s, w.tables, b, j, c) })
+            way = matrix(n)
+            world = world.mul(way)
+        }
+        places.push(world)
+        holds.push(w.rig.hold_of((i << 32) + j, w.rig.joint_of[node], way))
+    }
+    Bones { places, holds }
+}
+
+priv fn attribute(s: Source, mut w: Work, list: std.json.Value, name: str, widths: Vec<u64>, count: u64, what: str) -> Option<Numbers> fails { core.Refused } {
+    if list.get_view(name) is .None { return .None }
+    let n = open_numbers(s, mut w.tables, whole(list, name, 0, s.at)?, widths, what)?
+    if n.count < count { fail wrong(s.at, "is damaged: it has ${count} vertices and only ${n.count} ${what}") }
+    .Some(n)
+}
+
+/// One primitive: its triangles go to the pile of its material, its vertices to the end of the list.
+priv fn add_part(s: Source, mut w: Work, v: std.json.Value, node: u64, bones: Option<Bones>) fails { core.Refused } {
+    let mode = whole(v, "mode", 4, s.at)?
+    if mode < 4 { warn(mut w.warnings, "Points and lines are left out."); return }
+    if mode > 6 { fail wrong(s.at, "is damaged: there is no kind of shape with number ${mode}") }
+    let .Some(list) = v.get_view("attributes") else { fail wrong(s.at, "is damaged: a shape has no vertices") }
+    if v.get_view("extensions") is .Some(e) {
+        // Files may carry an uncompressed copy, which has a place for its data.
+        if e.get_view("KHR_draco_mesh_compression") is .Some(_) { if list.get_view("POSITION") is .Some(p) { if entry(s, "accessors", p.as_u64() ?? 0)?.get_view("bufferView") is .None { fail draco(s) } } }
+    }
+    if v.get_view("targets") is .Some(_) { warn(mut w.warnings, "Shapes for animation (morph targets) are left out.") }
+    if list.get_view("POSITION") is .None { return }
+    let places = open_numbers(s, mut w.tables, whole(list, "POSITION", 0, s.at)?, [3], "vertices")?
+    let corners = corners_of(s, mut w, v, mode, places.count)?
+    if corners.len() == 0 { return }
+
+    let normals = attribute(s, mut w, list, "NORMAL", [3], places.count, "normals")?
+    let slot = pile_for(s, mut w, v, list, places.count)?
+    let look = w.piles[slot].look.clone()
+    let uvs = attribute(s, mut w, list, "TEXCOORD_${look.set}", [2], places.count, "picture coordinates")?
+    let mapped = look.material.normal_map is .Some && uvs is .Some
+    // Tangents from the file fit its own coordinates, so they do not survive a turned picture.
+    let straight = look.shift[1] == 0.0 && look.shift[3] == 0.0 && look.shift[0] > 0.0 && look.shift[4] > 0.0
+    let tangents: Option<Numbers> = if normals is .Some && straight { attribute(s, mut w, list, "TANGENT", [4], places.count, "tangents")? } else { .None }
+    let joints: Option<Numbers> = if bones is .Some { attribute(s, mut w, list, "JOINTS_0", [4], places.count, "bone numbers")? } else { .None }
+    let weights: Option<Numbers> = if bones is .Some { attribute(s, mut w, list, "WEIGHTS_0", [4], places.count, "bone weights")? } else { .None }
+
+    // Without normals every triangle is flat, and shares no vertex with its neighbours.
+    let used: Vec<u32> = []
+    let indices: Vec<u32> = []
+    if normals is .Some { join_corners(corners, places.count, mut used, mut indices) } else { indices = Vec.from_fn(corners.len(), { i => i.to_u32() }); used = move corners }
+
+    let start = w.vertices.len() / STRIDE
+    if start + used.len() > MAX_VERTICES { fail wrong(s.at, "is too large: more than ${MAX_VERTICES} vertices") }
+    let mirrored = false
+    let place = w.worlds[node]
+    let turn = turn_of(place)
+    let rigid = if w.rig.moves() && bones is .None { w.rig.whole_of(node, w.worlds) } else { 0 }
+    if bones is .None { mirrored = turn.1 < 0.0 }
+    for g32 in used {
+        let g = g32.to_u64()
+        if bones is .Some(b) { if joints is .Some(j) { if weights is .Some(k) {
+            place = posed(s, w.tables, b, j, k, g)?
+            turn = turn_of(place)
+            mirrored = turn.1 < 0.0
+            let (on, by) = held_by(s, w.tables, b, j, k, g)?
+            w.rig.figure.on.push(on)
+            w.rig.figure.by.push(by)
+        } } }
+        if w.rig.moves() && w.rig.figure.on.len() * STRIDE == w.vertices.len() { w.rig.figure.on.push(rigid); w.rig.figure.by.push(255) }
+        let p = place.transform_point3(math.Vec3.new(number_at(s, w.tables, places, g, 0), number_at(s, w.tables, places, g, 1), number_at(s, w.tables, places, g, 2)))
+        if !p.is_finite() || p.abs().x > 1.0e15 || p.abs().y > 1.0e15 || p.abs().z > 1.0e15 { fail wrong(s.at, "is damaged: a vertex is not at a real place") }
+        let n = math.Vec3.ZERO
+        if normals is .Some(x) { n = turn.0.mul_vec3(math.Vec3.new(number_at(s, w.tables, x, g, 0), number_at(s, w.tables, x, g, 1), number_at(s, w.tables, x, g, 2))).normalize_or_zero() }
+        let u: f32 = 0.0
+        let h: f32 = 0.0
+        if uvs is .Some(x) {
+            let (a, b) = (number_at(s, w.tables, x, g, 0), number_at(s, w.tables, x, g, 1))
+            u = look.shift[0] * a + look.shift[1] * b + look.shift[2]
+            h = look.shift[3] * a + look.shift[4] * b + look.shift[5]
+            if !std.f32.is_finite(u) || !std.f32.is_finite(h) { u = 0.0; h = 0.0 }
+        }
+        let tangent = math.Vec4.ZERO
+        if tangents is .Some(x) {
+            let along = place.transform_vector3(math.Vec3.new(number_at(s, w.tables, x, g, 0), number_at(s, w.tables, x, g, 1), number_at(s, w.tables, x, g, 2)))
+            let side: f32 = if number_at(s, w.tables, x, g, 3) < 0.0 { -1.0 } else { 1.0 }
+            tangent = along.extend(if turn.1 < 0.0 { -side } else { side })
+        }
+        w.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, u, h, tangent.x, tangent.y, tangent.z, tangent.w])
+    }
+    if mirrored { for t in 0..indices.len() / 3 { indices.swap(t * 3 + 1, t * 3 + 2) } }
+    for i in 0..indices.len() { indices[i] += start.to_u32() }
+    finish_normals(mut w.vertices, start, indices)
+    let twins = finish_tangents(mut w.vertices, start, mut indices, mapped && tangents is .None)
+    if w.rig.moves() { for k in twins { w.rig.figure.on.push(w.rig.figure.on[k]); w.rig.figure.by.push(w.rig.figure.by[k]) } }
+    w.piles[slot].indices.append_copy(indices)
+}
+
+/// How normals turn at a place, and whether the place is a mirror image (below 0).
+priv fn turn_of(m: math.Mat4) -> (math.Mat3, f32) {
+    let a = math.Mat3.from_mat4(m)
+    let side: f32 = if a.determinant() < 0.0 { -1.0 } else { 1.0 }
+    // Not divided by the determinant, so that a flat scale works too. The length does not matter.
+    (math.Mat3.from_cols(a.y_axis.cross(a.z_axis).scale(side), a.z_axis.cross(a.x_axis).scale(side), a.x_axis.cross(a.y_axis).scale(side)), side)
+}
+
+/// Where the bones put vertex `g`.
+priv fn posed(s: Source, t: Tables, b: Bones, joints: Numbers, weights: Numbers, g: u64) -> math.Mat4 fails { core.Refused } {
+    let sum: f32 = 0.0
+    for c in 0..4 { sum += number_at(s, t, weights, g, c) }
+    let out = math.Mat4.ZERO
+    for c in 0..4 {
+        let k = if sum > 0.0 { number_at(s, t, weights, g, c) / sum } else if c == 0 { 1.0 } else { 0.0 }
+        if k == 0.0 { continue }
+        let j = whole_at(s, t, joints, g, c).to_u64()
+        if j >= b.places.len() { fail wrong(s.at, "is damaged: a vertex hangs on bone ${j}, and there are ${b.places.len()}") }
+        let m = b.places[j]
+        out = math.Mat4.from_cols(out.x_axis.add(m.x_axis.scale(k)), out.y_axis.add(m.y_axis.scale(k)), out.z_axis.add(m.z_axis.scale(k)), out.w_axis.add(m.w_axis.scale(k)))
+    }
+    out
+}
+
+/// The same as numbers for the figure, see `bone.packed`.
+priv fn held_by(s: Source, t: Tables, b: Bones, joints: Numbers, weights: Numbers, g: u64) -> (u32, u32) fails { core.Refused } {
+    let ids: [u32; 4] = [0, 0, 0, 0]
+    let much: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for c in 0..4u64 { much[c] = number_at(s, t, weights, g, c); if much[c] > 0.0 { ids[c] = b.holds[whole_at(s, t, joints, g, c).to_u64()] } }
+    bone.packed(ids, much)
+}
+
+/// The vertices of every triangle, three by three.
+priv fn corners_of(s: Source, mut w: Work, v: std.json.Value, mode: u64, count: u64) -> Vec<u32> fails { core.Refused } {
+    let list: Vec<u32> = []
+    let total = count
+    let places: Option<Numbers> = .None
+    if v.get_view("indices") is .Some(_) {
+        let n = open_numbers(s, mut w.tables, whole(v, "indices", 0, s.at)?, [1], "corners")?
+        if n.kind != 5121 && n.kind != 5123 && n.kind != 5125 { fail wrong(s.at, "is damaged: its corners are not whole numbers") }
+        total = n.count
+        places = .Some(n)
+    }
+    w.corners += if mode == 4 { total } else { total * 3 }
+    if w.corners > MAX_CORNERS { fail wrong(s.at, "is too large: more than ${MAX_CORNERS / 3} triangles") }
+    list.reserve(total)
+    for i in 0..total {
+        let n = if places is .Some(p) { whole_at(s, w.tables, p, i, 0) } else { i.to_u32() }
+        if n >= count { fail wrong(s.at, "is damaged: a triangle uses vertex ${n}, and there are ${count}") }
+        list.push(n)
+    }
+    if mode == 4 {
+        if total % 3 != 0 { fail wrong(s.at, "is damaged: ${total} corners do not make whole triangles") }
+        return list
+    }
+    let out: Vec<u32> = []
+    for i in 2..total {
+        let (a, b, c) = if mode == 6 { (list[0], list[i - 1], list[i]) } else if i % 2 == 0 { (list[i - 2], list[i - 1], list[i]) } else { (list[i - 1], list[i - 2], list[i]) }
+        if a != b && b != c && a != c { out.append_copy([a, b, c]) }
+    }
+    out
+}
+
+/// Gives every vertex that is used once a number of its own. Files may share one long list of vertices between
+/// many parts, so the work has to follow the corners, not the list.
+priv fn join_corners(corners: Vec<u32>, count: u64, mut used: Vec<u32>, mut indices: Vec<u32>) {
+    indices.reserve(corners.len())
+    if count <= corners.len() * 8 {
+        let number: Vec<u32> = Vec.filled(count, std.u32.MAX)
+        for c in corners {
+            let at = c.to_u64()
+            if number[at] == std.u32.MAX { number[at] = used.len().to_u32(); used.push(c) }
+            indices.push(number[at])
+        }
+        return
+    }
+    let number: std.Map<u32, u32> = std.Map.new()
+    for c in corners {
+        match number.lookup(c) {
+            .Some(n) => indices.push(n)
+            .None => { let n = used.len().to_u32(); number.insert(c, n); used.push(c); indices.push(n) }
+        }
+    }
+}
+
+/// The pile for a primitive's material and the colour its vertices share.
+priv fn pile_for(s: Source, mut w: Work, v: std.json.Value, list: std.json.Value, count: u64) -> u64 fails { core.Refused } {
+    let tint: [f32; 4] = if list.get_view("COLOR_0") is .Some(_) { tint_of(s, mut w, list, count)? } else { [1.0, 1.0, 1.0, 1.0] }
+    let material: Option<u64> = if v.get_view("material") is .Some(_) { .Some(whole(v, "material", 0, s.at)?) } else { .None }
+    let name = "${if material is .Some(i) { "${i}" } else { "none" }} ${tint[0]} ${tint[1]} ${tint[2]} ${tint[3]}"
+    if w.pile_of.lookup(name) is .Some(at) { return at }
+    let look = if material is .Some(i) { read_look(s, w.tables, i, mut w.paints, mut w.warnings)? } else { Look { material: Material {} } }
+    if w.piles.len() >= 10000 { fail wrong(s.at, "is too large: more than 10000 parts with different looks") }
+    for c in 0..4 { look.material.color[c] *= tint[c] }
+    let at = w.piles.len()
+    w.piles.push(Pile { look })
+    w.pile_of.insert(name, at)
+    at
+}
+
+/// The colour that a primitive's vertices have, or their average.
+priv fn tint_of(s: Source, mut w: Work, list: std.json.Value, count: u64) -> [f32; 4] fails { core.Refused } {
+    let which = whole(list, "COLOR_0", 0, s.at)?
+    if w.tints.lookup(which) is .Some(known) { return known }
+    let tint: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    if attribute(s, mut w, list, "COLOR_0", [3, 4], count, "colours")? is .Some(colors) {
+        let same = true
+        for c in 0..colors.width {
+            let sum: f64 = 0.0
+            let first = number_at(s, w.tables, colors, 0, c)
+            for k in 0..colors.count {
+                let x = number_at(s, w.tables, colors, k, c)
+                sum += if std.f32.is_finite(x) { x.to_f64() } else { 1.0 }
+                if (x - first).abs() > 0.004 { same = false }
+            }
+            tint[c] = std.num.clamp((sum / colors.count.to_f64()).to_f32(), 0.0, 1.0)
+        }
+        if !same { warn(mut w.warnings, "Colours painted on single vertices are left out: each part gets their average colour.") }
+    }
+    w.tints.insert(which, tint)
+    tint
+}

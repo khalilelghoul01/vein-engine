@@ -1,0 +1,950 @@
+/// A scene while it plays. It works on its own copy of the scene and never changes the project.
+///
+/// One step: what drives itself, who hunts, the player, then the world of physics, and last what touches what and what comes of it.
+/// A signal that is sent in one step is heard in the next.
+namespace play
+
+/// Steps per second. The game only ever advances by whole steps, so the same input gives the same game.
+pub const RATE: u64 = 60
+
+/// What the person, or an agent, does during one step.
+@derive(Copy)
+pub struct Input {
+    /// To the right and forward, from -1 to 1.
+    pub right: f32 = 0.0
+    pub forward: f32 = 0.0
+    /// How far the view turns during this step, in degrees: to the right, and up.
+    pub turn: f32 = 0.0
+    pub tilt: f32 = 0.0
+    pub jump: bool = false
+    pub run: bool = false
+    /// Presses what is near, picks up, puts down and turns a page.
+    pub use: bool = false
+    /// Fires a Shooter on the Player as long as it is held. The letter `f` does the same.
+    pub shoot: bool = false
+    /// The letters that are down, one bit each: `a` is the first. `use` is the letter `e`.
+    pub keys: u32 = 0
+    /// Clicked with the mouse, in this step only.
+    pub click: Option<Pointed> = .None
+}
+
+/// A place in the picture, as a line through the world.
+@derive(Copy)
+pub struct Pointed { pub from: math.Vec3, pub way: math.Vec3 }
+
+@derive(Copy, Eq, Show)
+pub enum State { Playing, Won, Lost }
+
+/// `News.of` when it is about nobody in particular.
+pub const NOBODY: u32 = 0xffff_ffff
+
+/// How much something that was said matters.
+@derive(Copy, Eq, Show)
+pub enum Level { Note, Warning, Error }
+
+/// Something that happened, for the person's screen, for sounds and dust, for code and for agents.
+pub struct News {
+    /// Seconds after the start.
+    pub at: f32 = 0.0
+    /// `started`, `won`, `lost`, `died`: a life is gone, and `points` are left, `checkpoint`,
+    /// `collected`, `healed`, `hurt`, `broke`, `too_early`: at the Goal with `points` missing,
+    /// `switched`, `answered`: a Prompt got its key, `locked`: the key `word` is missing, `signal`: `word` was sent,
+    /// `jumped`, `landed`, `bumped`,
+    /// `exploded`: a Blast that reaches `strength` metres. `broke` has in `word` what a Breakable is `like`, and comes again when more of it breaks.
+    /// `said`: `text` is what code or a component says, or what cannot work in this scene.
+    /// Only in `Game.fresh`: `stepped`, a foot was set down, `knocked`, two things bumped into each other, `noticed`: a Ray sees the one in
+    /// `word`, `moves` and `stops`, a Mover or
+    /// Swing, `sound`: code plays the one in `word`.
+    pub what: str
+    /// The entity it happened to, if any.
+    pub id: str = ""
+    pub name: str = ""
+    pub points: f32 = 0.0
+    /// The word of a signal or a key.
+    pub word: str = ""
+    /// What was said, or the word of the signal once more.
+    pub text: str = ""
+    pub level: Level = .Note
+    /// Where in the game code, if it was there.
+    pub file: str = ""
+    pub line: u32 = 0
+    /// Its number in `scene().things`.
+    pub of: u32 = NOBODY
+    /// Where, in the world.
+    pub place: math.Vec3 = math.Vec3.ZERO
+    /// How hard, in metres per second, for what bumps, lands, steps or jumps. Points for what hurts. 1 for the rest.
+    pub strength: f32 = 1.0
+}
+
+/// Words on the screen.
+pub struct Words {
+    pub text: str
+    /// Who says them. Empty is nobody.
+    pub who: str = ""
+    /// Which page of how many this is, for a Sign with several: the use key turns them.
+    pub page: u64 = 1
+    pub pages: u64 = 1
+    /// The Sign, or `NOBODY` for what code says.
+    pub sign: u32 = NOBODY
+    /// The step in which they go away.
+    until: u64
+}
+
+pub struct Game {
+    pub state: State = .Playing
+    /// Why it ended, in a few words for a person.
+    pub reason: str = ""
+    pub points: f32 = 0.0
+    /// All points there are to collect.
+    pub most: f32 = 0.0
+    pub steps: u64 = 0
+    /// Microseconds the latest step took, where `timed` was used.
+    pub took: u64 = 0
+    pub news: Vec<News> = []
+    /// What happened in the latest step, with the small things that `news` leaves out.
+    pub fresh: Vec<News> = []
+    /// How often the player may still come to harm, this time counted in.
+    pub lives: f32 = 1.0
+    /// What the player's Health has left, and what it had in the beginning. 0 and 0 without one.
+    pub health: f32 = 0.0
+    pub most_health: f32 = 0.0
+    /// The words on the keys it has collected.
+    pub keys: Vec<str> = []
+    /// What stands on the screen now.
+    pub says: Option<Words> = .None
+    /// Values and drawings of code, for whoever makes the game.
+    pub watched: Vec<Watched> = []
+    pub drawn: Vec<Drawing> = []
+    /// There is no Player in the scene, so somebody just walks through it from where the camera is.
+    pub visitor: bool = false
+    /// Its own copy of the scene. Empty only in the middle of a step.
+    copy: stage.Scene
+    /// The entities as the project had them last, to see which ones a person changes while it plays.
+    given: Vec<stage.Parts> = []
+    /// Where everything was one step ago and is now, one per entity of the scene, in the world.
+    before: Vec<math.Mat4> = []  // Saved, or worked out by one `settle`
+    now: Vec<math.Mat4> = []  // Saved
+    gone: Vec<bool> = []  // Saved
+    hidden: Vec<u64> = []
+    /// Moved in the latest step.
+    stirred: Vec<bool> = []  // Not saved: the next step begins with it cleared
+    /// What the world was built from, to see what a change means.
+    made: Vec<Made> = []
+    models: Map<str, (u64, math.Aabb)>
+    /// How wide the images of sprites are for their height.
+    cards: Map<str, f32>
+    world: physics.World
+    role: Vec<Role> = []  // Saved where code changed it, else made again
+    /// What each entity belongs to that does something when it is touched: a Pickup, Goal, Hazard, Switch and so on.
+    prize: Vec<u32> = []  // Saved where code changed it, else made again
+    /// Wide enough to hide the player from the camera.
+    bulky: Vec<bool> = []
+    /// What each entity belongs to that has a Health.
+    frail: Vec<u32> = []  // Saved where code changed it, else made again
+    /// What a Health has left, and the step until which nothing hurts it again.
+    life: Vec<f32> = []  // Saved
+    calm: Vec<u64> = []  // Saved
+    /// The entities that can move, parents first.
+    moving: Vec<u64> = []
+    /// The same for each entity, whether `moving` has to be made anew from it, and what was put somewhere since the last `settle`.
+    moves: Vec<bool> = []  // Saved: code may have moved what stood still
+    grown: bool = false  // Not saved: false after every step
+    placed: std.Set<u64> = std.Set.new()  // Not saved: empty after every step
+    solids: Vec<Solid> = []  // Not saved: made again with the scene and its copies
+    /// The first of its solids for each entity, and the free places in `solids`.
+    solid: Vec<u32> = []
+    empty: Vec<u32> = []
+    /// The words of the groups of bodies. The first is number 1.
+    groups: Vec<str> = []
+    fallers: Vec<Faller> = []  // Saved, with the speeds in the world of physics
+    drivers: Vec<Driver> = []  // Saved
+    /// Legs that swing with the steps of whoever walks.
+    strides: Vec<Stride> = []  // Not saved: only seen
+    hunters: Vec<Hunter> = []  // Saved
+    /// Creatures, each with its number in `hunters`, and the maps they walk on, one for each size.
+    brains: Vec<Brain> = []  // Saved
+    grounds: Vec<mind.Ground> = []  // Saved: which tiles there are and who waits for a way. The tiles are made again
+    /// What all creatures share. Saved: what lies still, the rest is worked out in every step.
+    life_of_all: Life = Life {}
+    to_find: u64 = 0  // Not saved: worked out from `found`, also of the Spawners
+    /// Which of the Pickups in the scene the player has collected.
+    found: Vec<u64> = []  // Saved
+    has_goal: bool = false
+    /// Below this, somebody has fallen out of the scene.
+    lowest: f32 = 0.0
+    /// Where it goes on. From then on it makes no more steps: see `leaves` and `enter`.
+    pub next: Option<Onward> = .None  // Saved
+    /// What the player had when this scene began, and how many of its points are not from here.
+    brought: Luggage = Luggage {}  // Saved
+    credit: f32 = 0.0  // Not saved: worked out from `brought`
+    here: f32 = 1.0e9  // The points there are in this scene by itself. Not saved: worked out with `credit`
+    /// Every Passage.
+    exits: Vec<Exit> = []  // Saved
+    /// The scene that comes next is not there, so a Goal ends the game.
+    stuck: bool = false  // Not saved: it is found out again
+    /// Which parts of the map are discovered, as the interface wrote it down for a saved game.
+    pub map: str = ""
+    /// What code keeps for the next time, by its own names.
+    pub memory: Vec<Kept> = []  // Saved
+    /// The slots it should be saved in now, for whoever runs it: see Keeper. Not saved, like the entity with a Save and the step of the latest saving.
+    pub saves: Vec<str> = []
+    pub loads: Option<str> = .None
+    saver: Option<u64> = .None
+    saved_at: u64 = 0
+    /// What the player touched in the latest step.
+    met: Vec<u64> = []  // Not saved: worked out in every step
+    /// Around every mesh that hurts or ends the game, in the beginning, and whose place it goes with. `go_to` keeps out of them.
+    dangers: Vec<(u64, math.Aabb)> = []
+    /// The step in which the player last bumped into each entity.
+    bumped: Vec<u64> = []  // Saved
+    /// Seconds in something harmful.
+    harm: f32 = 0.0  // Saved
+    /// When it last stood at a Goal without the points.
+    refused: u64 = 0  // Saved
+    /// What code wants to have changed at the beginning of the next step.
+    asked: Vec<Ask> = []  // Saved: it happens in the next step
+    /// See swarms.blood.
+    brushes: Vec<Brush> = []  // Not saved: from the picture before
+    flocks: Vec<render.FlockNow> = []  // the same
+    /// The code asked for a flock.
+    flocks_asked: bool = false
+    bangs: Vec<Bang> = []  // Not saved: a tenth of a second
+    caught: Vec<(u32, u32)> = []  // the same: which Swarm lost how many, to be told in the next step
+    called: Vec<u32> = []  // Saved
+    /// What was made and what went away in the latest step, for code. `anew` says that every number may stand for something else now.
+    came: Vec<Came> = []  // Not saved: only for the step before
+    went: Vec<u32> = []  // Not saved: only for the step before
+    anew: bool = true  // Not saved: true after loading, so that code reads everything again
+    anew_told: bool = false
+    input: Input = Input {}
+    /// Signals that were sent in this step, and in the one before.
+    sent: Vec<str> = []  // Saved: heard in the next step
+    heard: Vec<str> = []  // Not saved: every step begins with what was sent in the one before
+    knobs: Vec<Knob> = []  // Saved: `down` and `done`
+    /// Every Prompt, the thing that asks now, what the use key could do before this step, and the letters that were down in it.
+    questions: Vec<Question> = []  // Saved: `done` and `clicked`. A key that was half held begins again.
+    asking: Option<u64> = .None  // Not saved: found again in every step
+    offered: Vec<Offer> = []  // Not saved: found again in every step
+    keys_were: u32 = 0  // Not saved: after loading a key counts when it is pressed anew
+    /// Launchers, Ladders, Signs, Portals and Zones.
+    pads: Vec<Site> = []
+    ladders: Vec<Site> = []
+    boards: Vec<Board> = []  // Saved: `page`, `shut` and `open`
+    doors: Vec<Door> = []
+    airs: Vec<Air> = []  // Not saved: `field` is told to physics again
+    /// Who came out of which Portal and is still in it, and who was thrown by a Launcher in which step.
+    passes: Vec<Pass> = []  // Saved
+    tossed: Vec<(u64, u64)> = []  // Saved
+    /// The Ladder the player is on, until when it does not take hold again, and metres climbed since a hand was set.
+    climbing: Option<u64> = .None  // Saved
+    let_go: u64 = 0  // Saved
+    rung: f32 = 0.0  // Saved
+    /// The latest step in which the player swam, and how fast the wind carries it, in metres per second.
+    wet: u64 = 0  // Saved
+    blown: math.Vec3 = math.Vec3.ZERO  // Saved
+    effects: Effects = Effects {}  // Saved: which Particles got their signal. The rest is over in a moment
+    /// What is in the water, and the waves there.
+    wets: Waters = Waters {}  // Saved: the waves of pools and what is in the water
+    /// What is in the player's hands, and what has just left them, until which step.
+    carries: Option<Carried> = .None  // Saved
+    leaving: Vec<(Carried, u64)> = []  // Saved
+    has_holdable: bool = false
+    /// Vehicles, their wheels, and in which one the player sits.
+    wagons: Vec<Wagon> = []  // Saved: `over`
+    rims: Vec<Rim> = []  // Not saved: physics says it after the next step
+    seat: Option<Seat> = .None  // Saved
+    /// How far the pedal is down, for the sound of the motor.
+    gas: f32 = 0.0  // Not saved: only heard
+    /// How many things belong to the scene itself. After them come those that were made, each with its copy in `part_of`.
+    base: u64 = 0
+    part_of: Vec<u32> = []  // Not saved: made again with `copies`
+    /// Where each of them was made, in the world.
+    born: Vec<math.Mat4> = []  // Saved
+    /// Whose components code has changed, and perhaps changed back. For copies it is noted in `copies`.
+    altered: std.Set<u64> = std.Set.new()  // Not saved: what is different is saved
+    /// What bends, in the order of the things.
+    softs: Vec<Limb> = []
+    /// Models with bones, and who moves with one, in the order of the things.
+    figures: Vec<Cast> = []  // Not saved: read again from the models
+    actors: Vec<Actor> = []  // Not saved: they go on from how they move
+    wears: Vec<Wearing> = []  // Not saved: the scene says it
+    /// What can break, in the order of the things, what it falls into, what can go off, and what is hit now or in a moment. See breaks.blood.
+    frags: Vec<Frag> = []  // Not saved: cut again
+    cuts: Vec<Cut> = []  // Not saved: cut again
+    free_cuts: Vec<u32> = []
+    bombs: Vec<Bomb> = []  // Saved
+    /// How much the picture shakes. No step looks at it, so it is not saved.
+    jolt: f32 = 0.0
+    blows: Vec<Blow> = []  // Not saved
+    /// What is left of what broke, how many pieces there are, how many came in this step, whose light goes out, and what is cut finer next.
+    wrecks: Vec<Wreck> = []  // Not saved: after loading it is gone
+    chips: u64 = 0
+    new_chips: u64 = 0
+    dark: Vec<u64> = []
+    chore: u64 = 0
+    chore_at: u64 = 0
+    /// Things with a Camera, which may show some of that.
+    lenses: Vec<u64> = []
+    copies: Vec<Copied> = []  // Saved, in this order: made again one after the other they get the same numbers
+    moulds: Vec<Mould> = []  // Not saved, except the order of `free`
+    nests: Vec<Nest> = []  // Saved
+    /// Every Animation, and the time lines they play.
+    reels: Vec<Reel> = []  // Saved
+    tapes: Vec<Tape> = []  // Not saved: read again from the scene
+    /// Every Cutscene, the one that runs, whether the person wants to skip it, and how often the picture has jumped.
+    plots: Vec<Plot> = []  // Saved: `begun`
+    film: Option<Film> = .None  // Saved: which one, `age`, `shown` and `spoke`
+    skips: bool = false
+    jumps: u64 = 0
+    /// Copies that are gone, since which step.
+    resting: Vec<(u64, u64)> = []  // Saved
+    full: bool = false  // Not saved
+    /// Only in a mould: what its bodies are made of, and which of the fallers they are.
+    casting: bool = false
+    casts: Vec<physics.Body> = []
+    drops: Vec<(u64, physics.Body)> = []
+    /// The one source of chance, so that the same input gives the same game.
+    chance: Dice = Dice {}  // Saved, or everything after it is another game
+    /// Every Ray.
+    eyes: Vec<Beam> = []  // Saved: `on`, `busy`, `sees` and `hurt`
+    /// Every Shooter, and every shot that is on its way.
+    guns: Vec<Gun> = []  // Saved: `wait`
+    shots: Vec<Bullet> = []  // Saved
+    /// Every Joint and every Countdown.
+    ties: Vec<Tie> = []  // Saved: `broke`, and `rest` of those that are `late`
+    clocks: Vec<Clock> = []  // Saved
+    day: Option<Day> = .None  // Saved
+    /// Somebody wants to know what touches what, besides the player.
+    minds: bool = false
+    goals: Vec<u64> = []
+    sores: Vec<Sore> = []  // Saved
+    /// Goals that have sent their signal.
+    reached: Vec<u64> = []  // Saved
+    back: Back = Back {}  // Saved
+    /// The use key was down in the step before.
+    using: bool = false  // Saved
+    /// F was pressed for a Prompt, and does not shoot until it is let go of.
+    parried: bool = false  // Saved
+    /// Steps in which a push still carries the player along.
+    thrown: u64 = 0  // Saved
+    /// Upwards in the next step, in metres per second.
+    toss: f32 = 0.0  // Saved
+    /// Metres walked since a foot was set down.
+    stride: f32 = 0.0  // Saved
+    /// Where things went through the fog, and the fogs themselves.
+    trails: stage.Trails = stage.Trails.none()  // Not saved: gone after a few seconds
+    veils: Vec<stage.Veil> = []  // Not saved: read again every second
+
+    /// The player. Everything from here on is saved, except `played`, `start` and `root`, which are as in the scene.
+    played: Option<u64> = .None
+    walker: physics.Walker
+    /// The player's own entity and its feet in the beginning.
+    start: math.Mat4 = math.Mat4.IDENTITY
+    root: math.Vec3 = math.Vec3.ZERO
+    pace: math.Vec3 = math.Vec3.ZERO
+    /// Degrees around y that the player's body looks to.
+    facing: f32 = 0.0
+    /// Steps since it stood on something, and since jump was pressed.
+    airborne: u64 = 0
+    wished: u64 = 1000
+    held: bool = false
+    leapt: bool = false
+    /// Jumps in the air since it stood on something.
+    sprung: u64 = 0
+    /// Where it was highest since it left the ground.
+    top: f32 = 0.0
+    look: Sight = Sight {}
+    earlier: Sight = Sight {}
+}
+
+/// A jump still counts this many steps after an edge, and this many before landing.
+const GRACE: u64 = 6
+/// Falling pulls this much more than rising, which makes a jump feel quick instead of floating.
+const HEAVIER: f32 = 0.45
+pub const DT: f32 = 1.0 / 60.0
+/// Metres from the player's eyes to the camera.
+const BEHIND: f32 = 3.2
+const ABOVE: f32 = 9.0
+const ASIDE: f32 = 9.0
+const ABOVE_TILT: f32 = -55.0
+/// Nearer than this, the camera sees the player's own figure from inside of its head.
+const TOO_NEAR: f32 = 1.0
+/// Half the width of what is too narrow to hide somebody.
+const SLIM: f32 = 0.3
+/// How near the player is to something that starts when somebody comes, in metres.
+const NEAR: f32 = 3.0
+/// Small events in one step. Nobody hears more.
+const MOST_FRESH: u64 = 200
+/// Metres from one foot to the next.
+const STRIDE: f32 = 0.8
+
+/// The scene from its beginning. `models` has read what the scene needs.
+pub fn Game.start(s: stage.Scene, models: stage.Models) -> Game {
+    let g = build(s, models)
+    g.tell(s, g.played, News { what: "started" })
+    g
+}
+
+/// Its own copy of the scene, with what was made while it plays at the end. For `stage.build_at`.
+pub fn Game.scene(g: Game) -> view stage.Scene { g.copy }
+
+/// How long the game has been going on, also in the scenes before this one.
+pub fn Game.seconds(g: Game) -> f32 { g.age().to_f32() / RATE.to_f32() }
+/// Where the player's feet are, and which way it looks, length 1.
+pub fn Game.player(g: Game) -> (math.Vec3, math.Vec3) { (g.walker.feet, g.gaze()) }
+pub fn Game.on_ground(g: Game) -> bool { g.walker.on_ground }
+
+/// Where it looks: through its eyes in first person and from behind, else to where its body is turned.
+fn Game.gaze(g: Game) -> math.Vec3 { way_of(if g.look.boom > BEHIND + 0.5 { g.facing } else { g.look.yaw }, if g.look.boom > BEHIND + 0.5 { 0.0 } else { g.look.pitch }) }
+
+/// The direction of two angles in degrees, length 1.
+fn way_of(yaw: f32, pitch: f32) -> math.Vec3 { stage.spin(core.Vec3 { x: pitch, y: yaw }).mul_vec3(math.Vec3.NEG_Z) }
+
+/// Notes something down. Who it is about is filled in here, and the place where nothing else is said.
+fn Game.tell(mut g: Game, s: stage.Scene, who: Option<u64>, move n: News) {
+    n.at = g.seconds()
+    if who is .Some(i) {
+        n.id = s.things[i].id.clone()
+        n.name = s.things[i].name.clone()
+        n.of = i.to_u32()
+        if n.place == math.Vec3.ZERO { n.place = stage.origin(g.now[i]) }
+    } else if n.place == math.Vec3.ZERO { n.place = g.walker.feet }
+    g.fresh.push(n.clone())
+    // Somebody who hops around for an hour does not fill the memory.
+    if g.news.len() >= 2000 && (n.what == "jumped" || n.what == "landed" || n.what == "bumped" || n.what == "noticed" || n.what == "signal" || n.what == "said" || n.what == "sound") { return }
+    g.news.push(move n)
+}
+
+/// Something small that is heard or seen, and not worth remembering.
+fn Game.whisper(mut g: Game, what: str, of: u64, place: math.Vec3, strength: f32) {
+    if g.fresh.len() < MOST_FRESH { g.fresh.push(News { at: g.seconds(), what: what.clone(), of: of.to_u32(), place, strength }) }
+}
+
+/// Sends a signal. Everything that waits for this word hears it in the next step.
+pub fn Game.send(mut g: Game, word: str) { if word.len() > 0 && !g.sent.contains(word) { g.sent.push(word.clone()) } }
+
+fn Game.hears(g: Game, word: str) -> bool { word.len() > 0 && g.heard.contains(word) }
+
+/// One step of 1/60 second. After it is won or lost, things keep moving and the player stands still.
+pub fn Game.step(mut g: Game, i: Input) {
+    let s = std.mem.replace(mut g.copy, stage.Scene.new(""))
+    g.advance(mut s, i)
+    g.copy = move s
+}
+
+/// The same, and notes how long it took.
+pub fn Game.timed(mut g: Game, i: Input) needs { std.sys.Clock } {
+    let from = std.sys.Clock.now()
+    g.step(i)
+    g.took = (std.sys.Clock.now() - from) / 1000
+}
+
+/// How many falling bodies are not at rest.
+pub fn Game.awake(g: Game) -> u64 {
+    let n: u64 = 0
+    for f in g.fallers { if !f.lost && !g.world.asleep(f.body) { n += 1 } }
+    n
+}
+
+/// Says something that everybody can read: in the console, and in what an agent gets back from `play`.
+pub fn Game.say(mut g: Game, of: Option<u32>, level: Level, text: str) {
+    let who: Option<u64> = if of is .Some(i) { if i.to_u64() < g.gone.len() { .Some(i.to_u64()) } else { .None } } else { .None }
+    let s = std.mem.replace(mut g.copy, stage.Scene.new(""))
+    g.tell(s, who, News { what: "said", text: text.clone(), level })
+    g.copy = move s
+}
+
+fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
+    g.steps += 1
+    let i = g.trigger(s, i)
+    g.input = i
+    g.fresh.clear()
+    g.came.clear()
+    g.went.clear()
+    if g.anew_told { g.anew = false; g.anew_told = false }
+    std.mem.swap(mut g.heard, mut g.sent)
+    g.sent.clear()
+    for n in g.moving { if g.stirred[n] { g.before[n] = g.now[n]; g.stirred[n] = false } }
+    g.earlier = g.look
+    if g.jolt > 0.0 { g.jolt = if g.jolt > 0.02 { g.jolt * 0.92 } else { 0.0 } }
+    if g.drawn.len() > 0 { let now = g.steps; g.drawn.retain { d => d.until >= now } }
+    if g.day is .Some { g.pass_time(mut s) }
+    if g.nests.len() + g.resting.len() > 0 { g.hatch(mut s) }
+    if g.asked.len() > 0 { g.answer(mut s) }
+    if g.brushes.len() > 0 { g.count_brushes(s) }
+    if g.caught.len() > 0 { g.tell_caught(s) }
+    if g.heard.len() > 0 { g.call_swarms(s) }
+    if g.reels.len() > 0 { g.animate(mut s) }
+    if g.plots.len() > 0 { g.roll(s) }
+    if g.says is .Some(w) { if g.steps > w.until { g.says = .None } }
+    if g.ties.len() > 0 { g.mind_ties(s) }
+    let who = g.who(s)
+    let input = if g.state == .Playing && g.film is .None { i } else { Input {} }
+    if g.drivers.len() > 0 {
+        for n in 0..g.drivers.len() { g.drive(s, n) }
+        g.settle(s)
+        g.carry(s)
+    }
+    for n in 0..g.hunters.len() { g.hunt(s, n) }
+    if g.brains.len() > 0 || g.life_of_all.begun { g.live(s) }
+    if g.airs.len() > 0 { g.blow(s) }
+    g.wade(s)
+    if g.seat is .Some { g.drive_on(s, who, input) } else { g.walk(s, who, input) }
+    if g.carries is .Some || g.leaving.len() > 0 { g.carry_it() }
+    g.mind_softs(s)
+    g.world.step(DT)
+    if g.ties.len() > 0 { g.see_ties(s) }
+    g.read_fallers(s)
+    if g.wagons.len() > 0 { g.turn_wheels(); g.sit() }
+    g.settle(s)
+    if g.strides.len() > 0 { g.stride(s) }
+    g.carry_followers()
+    if g.actors.len() > 0 { g.act(s) }
+    if g.wears.len() > 0 { g.wear(s) }
+    g.mind_breaks(mut s)
+    g.listen()
+    g.judge(s, input)
+    if g.shots.len() > 0 { g.fly(s) }
+    if g.guns.len() > 0 { g.shoot(mut s, input) }
+    if g.clocks.len() > 0 { g.run_clocks(s) }
+    // Whoever gets into a car in the first person sees it from behind at once.
+    let who = g.who(s)
+    g.watch(who)
+    g.hide(s, who.view)
+    g.leave_trails(s)
+    g.stir_dust(s)
+    g.overhear()
+    if g.bangs.len() + g.fresh.len() > 0 { g.startle_all(s) }
+    g.mind_saving(s)
+}
+
+fn Game.drive(mut g: Game, s: stage.Scene, n: u64) {
+    let d = g.drivers[n]
+    let p: view stage.Parts = s.things[d.of].parts
+    let still = if g.role[d.of] is .Driven { n: k } { k == n } else { false }
+    if g.gone[d.of] || !still { return }
+    if p.spin is .Some(k) {
+        let turn = math.Vec3.new(k.turn.x, k.turn.y, k.turn.z)
+        let speed = turn.length()
+        if speed > 0.0 { d.turned = math.Quat.from_axis_angle(turn.scale(1.0 / speed), speed * TURN * DT).mul(d.turned).normalize_or_identity() }
+    }
+    let went = d.go.along + d.sway.along
+    let on = d.on
+    if p.mover is .Some(m) { advance(mut d.go, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
+    if p.swing is .Some(m) { advance(mut d.sway, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
+    let trail = d.trail
+    if p.path is .Some || p.look_at is .Some { g.aim(s, mut d) }
+    d.on = d.go.along + d.sway.along != went || d.trail.far != trail.far || d.trail.from != trail.from
+    if d.on != on { g.whisper(if d.on { "moves" } else { "stops" }, d.of, stage.origin(g.now[d.of]), 1.0) }
+    g.drivers[n] = d
+    g.place_driver(s, n)
+}
+
+/// Its place beside its parent, after how far it has come and how it is turned.
+fn Game.place_driver(mut g: Game, s: stage.Scene, n: u64) {
+    let d = g.drivers[n]
+    let p: view stage.Parts = s.things[d.of].parts
+    let new = s.things[d.of].local
+    if p.path is .Some || p.look_at is .Some {
+        let (size, _) = sides(new)
+        let by = if p.path is .Some(k) { d.trail.place(k).0.mul(d.measure) } else { math.Vec3.ZERO }
+        new = math.Mat4.from_scale_rotation_translation(size, d.aim, stage.origin(new).add(by))
+    }
+    if p.spin is .Some || p.swing is .Some {
+        let at = stage.origin(new)
+        let turn = d.turned
+        if p.swing is .Some(m) {
+            // Around its own directions, in its own place, so that a door turns on its hinge however it stands.
+            let own = pose_of(new).turn
+            let f = d.sway.part(m.repeat)
+            turn = turn.mul(own).mul(stage.spin(core.Vec3 { x: m.by.x * f, y: m.by.y * f, z: m.by.z * f })).mul(own.conjugate())
+        }
+        new = math.Mat4.from_translation(at).mul(math.Mat4.from_quat(turn)).mul(math.Mat4.from_translation(at.neg())).mul(new)
+    }
+    if p.mover is .Some(m) { new = math.Mat4.from_translation(math.Vec3.new(m.by.x, m.by.y, m.by.z).scale(d.go.part(m.repeat)).mul(d.measure)).mul(new) }
+    g.drivers[n].changed = new != d.local
+    g.drivers[n].local = new
+}
+
+/// How far of the whole way it is. Soft at both ends, except for what starts over from the beginning.
+fn Way.part(w: Way, repeat: core.MoverRepeat) -> f32 { if repeat == .Again { w.along } else { w.along * w.along * (3.0 - 2.0 * w.along) } }
+
+/// Its signal: the next one sends it back again, also from the middle of the way.
+fn call(mut w: Way, repeat: core.MoverRepeat) { if w.begun && repeat == .Back { w.back = !w.back }; w.begun = true }
+
+/// One step along the way. `called` says that its signal was sent.
+fn advance(mut w: Way, repeat: core.MoverRepeat, starts: core.MoverStart, seconds: f32, wait: f32, near: bool, called: bool) {
+    let part = 1.0 / std.num.max(seconds * RATE.to_f32(), 1.0)
+    let pause = steps_of(wait)
+    w.leapt = false
+    if starts == .Near && repeat != .Again {
+        // A door: open while somebody is there, or for good.
+        if near { w.along += part; w.wait = pause } else if repeat == .Once { if w.along > 0.0 { w.along += part } }
+        else if w.wait > 0 { w.wait -= 1 } else { w.along -= part }
+        w.along = std.num.clamp(w.along, 0.0, 1.0)
+        return
+    }
+    if starts == .Signal {
+        if called { call(mut w, repeat) }
+        if repeat != .Again {
+            if w.begun { w.along = std.num.clamp(if w.back { w.along - part } else { w.along + part }, 0.0, 1.0) }
+            return
+        }
+    }
+    if ((starts == .Touch || starts == .Signal) && !w.begun) || (starts == .Near && !near) { return }
+    if w.wait > 0 { w.wait -= 1; return }
+    if w.back {
+        w.along -= part
+        if w.along <= 0.0001 { w.along = 0.0; w.back = false; w.wait = pause }
+    } else if w.along >= 1.0 {
+        if repeat == .Again { w.along = 0.0; w.leapt = true; w.wait = pause } else if repeat == .Back { w.back = true; w.along -= part }
+    } else {
+        w.along += part
+        if w.along >= 0.9999 { w.along = 1.0; w.back = repeat == .Back; w.wait = pause }
+    }
+}
+
+/// Whether the player is within 3 metres of something, where it was in the beginning, `box`, or is now.
+fn Game.nears(g: Game, of: u64, box: math.Aabb) -> bool { g.far_from(of, box) < NEAR }
+
+fn Game.far_from(g: Game, of: u64, box: math.Aabb) -> f32 {
+    let me = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))
+    let moved = stage.origin(g.now[of]).sub(stage.origin(g.made_place(of)))
+    let there = math.Aabb.new(box.min.add(moved), box.max.add(moved))
+    std.num.min(me.distance(me.clamp(box.min, box.max)), me.distance(me.clamp(there.min, there.max)))
+}
+
+/// Where an entity was in the beginning.
+fn Game.made_place(g: Game, i: u64) -> math.Mat4 {
+    if i >= g.base { return g.born[i - g.base] }
+    let p = g.made[i].parent
+    if p == NONE { g.made[i].place } else { g.made_place(p.to_u64()).mul(g.made[i].place) }
+}
+
+/// Works out where everything that can move is now.
+fn Game.settle(mut g: Game, s: stage.Scene) {
+    for i in g.moving {
+        let up = s.parent(i)
+        let (above, stir) = if up is .Some(u) { (g.now[u], g.stirred[u]) } else { (math.Mat4.IDENTITY, false) }
+        let new = match g.role[i] {
+            .Falls { n } => g.fallers[n].now()
+            .Rolls { n } => g.rims[n].now()
+            .Driven { n } => if stir || g.drivers[n].changed { above.mul(g.drivers[n].local) } else { continue }
+            .Hunts { n } => turned_about(g.hunters[n].start, g.hunters[n].feet, g.hunters[n].turned, g.hunters[n].walker.feet)
+            .Played => turned_about(g.start, g.root, g.facing - yaw_of(g.start), g.walker.feet)
+            .Rides => if stir { above.mul(s.things[i].local) } else { continue }
+        }
+        if new != g.now[i] {
+            // Nobody sees a jump as a quick flight through everything in between.
+            if far_off(stage.origin(g.now[i]), stage.origin(new)) { g.before[i] = new }
+            g.now[i] = new
+            g.stirred[i] = true
+        }
+        if g.role[i] is .Driven { n } { if g.drivers[n].go.leapt || g.drivers[n].sway.leapt { g.before[i] = new } }
+    }
+}
+
+/// `m` turned around a point on the ground by degrees, and moved so that this point comes to `to`.
+fn turned_about(m: math.Mat4, from: math.Vec3, degrees: f32, to: math.Vec3) -> math.Mat4 {
+    math.Mat4.from_rotation_translation(math.Quat.from_rotation_y(degrees * TURN), to).mul(math.Mat4.from_translation(from.neg())).mul(m)
+}
+
+/// Tells the world where the carried ones go in this step.
+fn Game.carry(mut g: Game, s: stage.Scene) {
+    for x in g.solids {
+        if !x.carried || x.of == GONE || !g.stirred[x.of] { continue }
+        let p = pose_of(g.now[x.of]).then(x.at)
+        // What jumps takes nobody along and pushes nothing: sent there, it would come with thousands of metres per second.
+        if g.leaps(s, x.of) || far_off(g.world.place(x.body).0, p.place) { g.world.put(x.body, p.place, p.turn) } else { g.world.carry(x.body, p.place, p.turn) }
+    }
+}
+
+/// Further than anything moves in one step: 90 metres per second.
+fn far_off(a: math.Vec3, b: math.Vec3) -> bool { a.distance(b) > 1.5 }
+
+fn Game.leaps(g: Game, s: stage.Scene, i: u64) -> bool {
+    if g.role[i] is .Driven { n } { if g.drivers[n].go.leapt || g.drivers[n].sway.leapt { return true } }
+    if s.parent(i) is .Some(u) { g.leaps(s, u) } else { false }
+}
+
+/// What hangs on something that falls or walks comes along one step later. Nothing solid does, only what is touched.
+fn Game.carry_followers(mut g: Game) {
+    if g.fallers.len() == 0 { return }
+    for x in g.solids {
+        if !x.carried || x.of == GONE || !g.stirred[x.of] { continue }
+        let p = pose_of(g.now[x.of]).then(x.at)
+        let (old, _) = g.world.place(x.body)
+        if far_off(old, p.place) { g.world.put(x.body, p.place, p.turn) } else if old.distance(p.place) > 0.0005 { g.world.carry(x.body, p.place, p.turn) }
+    }
+}
+
+fn Game.read_fallers(mut g: Game, s: stage.Scene) {
+    for n in 0..g.fallers.len() {
+        if g.fallers[n].lost { continue }
+        let (place, turn) = g.world.place(g.fallers[n].body)
+        g.fallers[n].pose = Pose { place, turn }
+        if place.y < g.lowest - 10.0 {
+            // A Vehicle is needed again.
+            if g.wagon_of(g.fallers[n].of) is .Some(w) { g.go_home(w); continue }
+            g.fallers[n].lost = true
+            g.take_out(s, g.fallers[n].of)
+        }
+    }
+}
+
+/// Runs after the player.
+fn Game.hunt(mut g: Game, s: stage.Scene, n: u64) {
+    let h = g.hunters[n].clone()
+    if !g.hunts(h) || s.things[h.of].parts.creature is .Some { return }
+    if s.things[h.of].parts.chaser is .None { if s.things[h.of].parts.follow is .Some(k) { g.tag_along(s, n, k); return } }
+    let c = s.things[h.of].parts.chaser ?? core.Chaser {}
+    let to = g.walker.feet.sub(h.walker.feet)
+    let level = math.Vec3.new(to.x, 0.0, to.z)
+    let near = to.length() < c.sees && g.state == .Playing
+    // It stops when it has the player, instead of pushing on.
+    let close = level.length() < h.walker.radius + g.walker.radius + 0.02 && to.y.abs() < h.walker.height
+    let way = if h.ghost { to.add(math.Vec3.Y.scale((g.walker.height - h.walker.height) * 0.5)) } else { level }.normalize_or_zero()
+    let want = if near && !close { way.scale(std.num.clamp(c.speed, 0.0, 50.0)) } else { math.Vec3.ZERO }
+    h.pace = toward(h.pace, want, std.num.max(c.speed, 1.0) * 5.0 * DT)
+    let was = h.walker.feet
+    if h.ghost { h.walker.feet = was.add(h.pace.scale(DT)) } else { g.world.walk(mut h.walker, h.pace, h.toss, DT); h.toss = 0.0 }
+    if h.walker.feet.y < g.lowest { g.take_out(s, h.of) }
+    if near && level.length() > 0.05 {
+        let aim = std.f32.atan2(-level.x, -level.z) / TURN - yaw_of(h.start)
+        h.turned = h.turned + rest_of(aim - h.turned) * 0.15
+    }
+    g.hunters[n] = h
+}
+
+/// `a`, at most `most` nearer to `b`.
+fn toward(a: math.Vec3, b: math.Vec3, most: f32) -> math.Vec3 {
+    let d = b.sub(a)
+    let far = d.length()
+    if far <= most || far == 0.0 { b } else { a.add(d.scale(most / far)) }
+}
+
+/// Degrees, brought between -180 and 180.
+fn rest_of(d: f32) -> f32 { d - std.f32.round(d / 360.0) * 360.0 }
+
+fn Game.walk(mut g: Game, s: stage.Scene, who: core.Player, i: Input) {
+    let k = g.look
+    k.yaw = rest_of(k.yaw - i.turn)
+    k.pitch = std.num.clamp(k.pitch + i.tilt, if who.view == .Behind { -75.0 } else { -89.0 }, if who.view == .Behind { 50.0 } else { 89.0 })
+    if who.view == .Side { k.yaw = 0.0 }
+    let right = std.num.clamp(i.right, -1.0, 1.0)
+    let ahead = if who.view == .Side { 0.0 } else { std.num.clamp(i.forward, -1.0, 1.0) }
+    let (sin, cos) = (std.f32.sin(k.yaw * TURN), std.f32.cos(k.yaw * TURN))
+    let way = math.Vec3.new(right * cos - ahead * sin, 0.0, -right * sin - ahead * cos)
+    if way.length() > 1.0 { way = way.normalize_or_zero() }
+    let speed = std.num.clamp(who.speed, 0.0, 100.0) * (if i.run { std.num.clamp(who.run, 0.0, 20.0) } else { 1.0 })
+    let want = way.scale(speed)
+    if g.thrown > 30 && g.walker.on_ground && g.toss == 0.0 { g.thrown = 0 }
+    let held: Option<Held> = if g.ladders.len() + g.airs.len() + g.wets.ponds.len() > 0 { g.held_by(s, who, i, way, speed, k.pitch) } else { .None }
+    if held is .Some(h) { want = h.want }
+    let air = if g.airs.len() > 0 { g.world.field_at(g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))) } else { physics.Field {} }
+    // Whoever a Launcher threw flies on by itself. The keys steer it and hold it back, but letting go of them does not stop it.
+    if g.thrown > 30 && held is .None {
+        let along = g.pace.normalize_or_zero()
+        let with = want.dot(along)
+        if with >= 0.0 && with < g.pace.length() { want = want.add(along.scale(g.pace.length() - with)) }
+    }
+    let thick = thickness(air.slows)
+    want = want.scale(1.0 / (1.0 + thick * 0.5))
+    // Full speed after a tenth of a second on the ground, and only some say in the air.
+    let grip = std.num.max(speed, std.num.max(who.speed, 1.0)) * (if g.thrown > 0 { 1.5 } else if g.walker.on_ground || held is .Some { 11.0 } else { 3.5 })
+    if g.thrown > 0 { g.thrown -= 1 }
+    g.pace = toward(g.pace, want, grip * DT)
+    if who.view == .Side { g.pace.z = std.num.clamp((g.root.z - g.walker.feet.z) * 10.0, -2.0, 2.0) }
+
+    g.wished = if i.jump && !g.held { 0 } else { g.wished + 1 }
+    g.held = i.jump
+    let up: f32 = 0.0
+    if held is .None && g.wished <= GRACE && g.airborne <= GRACE && who.jump > 0.0 && g.state == .Playing {
+        up = std.f32.sqrt(2.0 * GRAVITY * who.jump)
+        g.wished = 1000
+        // Not a second time from the air.
+        g.airborne = 1000
+        g.leapt = true
+        g.tell(s, .None, News { what: "jumped", strength: up })
+    } else if held is .None && g.wished == 0 && g.airborne > GRACE && who.jump > 0.0 && g.sprung.to_f32() < who.extra_jumps && g.state == .Playing {
+        up = std.f32.sqrt(2.0 * GRAVITY * who.jump)
+        g.wished = 1000
+        g.sprung += 1
+        g.leapt = true
+        g.top = g.walker.feet.y
+        g.tell(s, .None, News { what: "jumped", strength: up })
+    }
+    if g.toss > 0.0 { up = std.num.max(up, g.toss); g.toss = 0.0; g.airborne = 1000 }
+    let was = g.walker.feet
+    let stood = g.walker.on_ground
+    let pull = std.num.max(air.gravity, 0.0)
+    if held is .Some(h) {
+        // Neither falling nor jumping: up and down as fast as it wants.
+        if h.up > 0.0 { up = h.up } else if !stood { g.walker.velocity.y = h.up + GRAVITY * DT }
+        g.wished = 1000
+        g.airborne = if h.leaves { 1000 } else { 0 }
+        g.sprung = 0
+        g.top = g.walker.feet.y
+        g.leapt = h.leaves
+        g.thrown = 0
+    } else {
+        if !stood && g.walker.velocity.y < 0.0 { g.walker.velocity.y = std.num.max(g.walker.velocity.y - GRAVITY * HEAVIER * pull * DT, -55.0) }
+        if g.airs.len() > 0 {
+            let rises = air.push.y - GRAVITY * air.gravity
+            // Up from the ground, where falling counts for nothing, it needs a little help.
+            if stood && rises > 0.0 { up = std.num.max(up, 0.3) }
+            if !stood {
+                let slow = thick + (if air.push.y != 0.0 { 0.4 } else { 0.0 })
+                g.walker.velocity.y = (g.walker.velocity.y + (rises + GRAVITY) * DT) / (1.0 + slow * DT)
+            }
+        }
+    }
+    g.blown = g.blown.add(flat(air.push).scale(DT)).scale(1.0 / (1.0 + ((if stood { 3.0 } else { 0.7 }) + thick) * DT))
+    if g.blown.length() < 0.01 { g.blown = math.Vec3.ZERO }
+    let lift = if stood { let (v, _) = g.world.velocity(g.walker.under); v.y * DT } else { 0.0 }
+    g.world.walk(mut g.walker, g.pace.add(g.blown), up, DT)
+
+    let rise = g.walker.feet.y - was.y - lift
+    if stood && g.walker.on_ground && up == 0.0 && rise.abs() > 0.03 { k.lag = std.num.clamp(k.lag - rise, -0.6, 0.6) }
+    k.lag *= 0.82
+    k.aside = k.aside.scale(0.86)
+    k.wide *= 0.9
+    if g.walker.on_ground {
+        let fell = std.num.max(g.top - g.walker.feet.y, 0.0)
+        if !stood && (g.leapt || fell > 0.5) { g.tell(s, .None, News { what: "landed", strength: std.f32.sqrt(2.0 * GRAVITY * fell) }) }
+        let pace = g.pace.length()
+        g.stride += pace * DT
+        if pace < 0.2 { g.stride = STRIDE * 0.6 } else if g.stride > STRIDE * (1.0 + pace * 0.06) { g.stride = 0.0; g.whisper("stepped", g.whose(g.walker.under), g.walker.feet, pace) }
+        g.airborne = 0
+        g.sprung = 0
+        g.leapt = false
+        g.top = g.walker.feet.y
+    } else {
+        g.airborne += 1
+        g.top = std.num.max(g.top, g.walker.feet.y)
+    }
+    k.feet = g.walker.feet
+    if who.view == .First { g.facing = k.yaw } else if way.length() > 0.1 {
+        let aim = std.f32.atan2(-way.x, -way.z) / TURN
+        g.facing = rest_of(g.facing + rest_of(aim - g.facing) * 0.22)
+    }
+    g.look = k
+}
+
+
+// Seeing.
+
+fn boom_of(v: core.PlayerView) -> f32 { match v { .First => 0.0, .Behind => BEHIND, .Above => ABOVE / 0.81915, .Side => ASIDE } }
+
+/// The point the camera looks from in first person, and looks at otherwise.
+fn Game.head(g: Game, k: Sight) -> math.Vec3 { k.feet.add(k.aside).add(math.Vec3.Y.scale(g.walker.height * 0.93 + k.lag)) }
+
+fn tilt_of_view(v: core.PlayerView, k: Sight) -> f32 {
+    match v { .Above => std.num.max(ABOVE_TILT - k.rise, STEEPEST), .Side => 0.0, .Behind => std.num.max(k.pitch - k.rise, std.num.min(k.pitch, STEEPEST)), .First => k.pitch }
+}
+
+/// Straight down has no upside.
+const STEEPEST: f32 = -84.0
+
+/// How far back the camera can go before it is in a wall. What falls, hunts or is slim does not push it away: it passes by, and nobody
+/// wants the view to jump for that.
+fn Game.free_boom(g: Game, v: core.PlayerView, k: Sight) -> f32 {
+    let most = g.boom_most(v)
+    if v is .First | .Side { return most }
+    let back = way_of(k.yaw, tilt_of_view(v, k)).neg()
+    let passed: Vec<u32> = [PLAYER]
+    while passed.len() < 12 {
+        let .Some(hit) = g.world.sweep_ball(g.head(k), back, most, 0.18, passed) else { return most }
+        if g.whom(hit.tag) is .Some(i) {
+            if g.role[i] is .Falls { .. } | .Hunts { .. } || !g.bulky[i] { passed.push(hit.tag); continue }
+        }
+        return std.num.clamp(hit.far, 0.3, most)
+    }
+    most
+}
+
+/// Keeps the camera free to see. When something is behind the player it goes up and looks over the head, rather than into it, and it comes
+/// back when there is room again. It always glides, and only the player turns it to the side.
+fn Game.watch(mut g: Game, who: core.Player) {
+    let most = g.boom_most(who.view)
+    if who.view is .First | .Side { g.look.boom = most; g.look.rise = 0.0; return }
+    let best: f32 = 0.0
+    let level = g.free_boom(who.view, Sight { rise: 0.0, ..g.look })
+    if level < most * 0.75 {
+        let score = level
+        for n in 1..7 {
+            let rise = n.to_f32() * 12.0
+            // Not to and fro between two that are as good.
+            let kept = if (rise - g.look.rise).abs() < 7.0 { 0.35 } else { 0.0 }
+            let s = g.free_boom(who.view, Sight { rise, ..g.look }) - rise * 0.012 + kept
+            if s > score + 0.05 { score = s; best = rise }
+        }
+    }
+    g.look.rise += (best - g.look.rise) * 0.12
+    let free = g.free_boom(who.view, g.look)
+    g.look.boom += (free - g.look.boom) * (if free < g.look.boom { 0.35 } else { 0.08 })
+}
+
+/// Where everything is between the step before, 0, and the latest one, 1. For `stage.build_at`.
+pub fn Game.places(g: Game, between: f32) -> Vec<math.Mat4> {
+    let out = g.now.clone()
+    if between >= 1.0 { return out }
+    for i in g.moving { if g.stirred[i] { out[i] = mix(g.before[i], g.now[i], between) } }
+    out
+}
+
+/// So little turns in one step that the way between is as good as straight.
+fn mix(a: math.Mat4, b: math.Mat4, t: f32) -> math.Mat4 {
+    math.Mat4.from_cols(a.x_axis.lerp(b.x_axis, t), a.y_axis.lerp(b.y_axis, t), a.z_axis.lerp(b.z_axis, t), a.w_axis.lerp(b.w_axis, t))
+}
+
+/// What is not there any more, or should not be seen, as the player's own mesh when looking through its eyes.
+pub fn Game.gone(g: Game) -> Vec<bool> {
+    let out = g.gone.clone()
+    // What is left of it is drawn in its place.
+    for w in g.wrecks { if w.left > 0 { out[w.of] = false } }
+    for i in g.hidden { out[i] = true }
+    out
+}
+
+/// The player's own meshes, while looking through its eyes. What it holds in front of its camera stays, and so does a light.
+fn Game.hide(mut g: Game, s: stage.Scene, v: core.PlayerView) {
+    // From the back it goes away when the camera is nearly in its head, and comes back a little later than it went.
+    let near = v == .First || g.seat is .Some || (v != .Side && g.look.boom < (if g.hidden.len() > 0 { TOO_NEAR * 1.15 } else { TOO_NEAR }))
+    g.hidden.clear()
+    // In a cut scene the player is one of those who are seen.
+    if g.film is .Some { return }
+    let .Some(p) = g.played else { return }
+    if !near { return }
+    let held: u64 = 0
+    for i in p..s.end(p) {
+        if s.things[i].parts.camera is .Some { held = std.num.max(held, s.end(i)) }
+        if i >= held && (s.things[i].parts.mesh is .Some || s.things[i].parts.sprite is .Some) { g.hidden.push(i) }
+    }
+}
+
+/// The camera that the player carries.
+fn Game.own_camera(g: Game, s: stage.Scene) -> Option<core.Camera> {
+    let .Some(p) = g.played else { return .None }
+    for i in p..s.end(p) { if s.things[i].parts.camera is .Some(own) { if own.active { return .Some(own.clone()) } } }
+    .None
+}
+/// Degrees it sees from top to bottom.
+fn Game.lens(g: Game, s: stage.Scene) -> f32 { if g.own_camera(s) is .Some(own) { own.fov } else if g.who(s).view == .First { 70.0 } else { 60.0 } }
+
+/// What the player sees.
+pub fn Game.view(g: Game, between: f32, w: f32, h: f32) -> stage.View {
+    let s: view stage.Scene = g.copy
+    let (a, b) = (g.earlier, g.look)
+    let t = std.num.clamp(between, 0.0, 1.0)
+    let k = Sight { feet: a.feet.lerp(b.feet, t), aside: a.aside.lerp(b.aside, t), lag: a.lag + (b.lag - a.lag) * t, yaw: a.yaw + rest_of(b.yaw - a.yaw) * t, pitch: a.pitch + (b.pitch - a.pitch) * t, boom: a.boom + (b.boom - a.boom) * t, rise: a.rise + (b.rise - a.rise) * t }
+    let v = g.who(s).view
+    let c = core.Camera { fov: std.num.clamp(g.lens(s) + a.wide + (b.wide - a.wide) * t, 1.0, 170.0), near: 0.05 }
+    if g.own_camera(s) is .Some(own) { c.far = own.far; c.flat = own.flat; c.edges = own.edges; c.detail = own.detail; c.layers = own.layers.clone() }
+    let tilt = tilt_of_view(v, k)
+    let eye = g.head(k).sub(way_of(k.yaw, tilt).scale(k.boom))
+    let lens = g.film_lens(t, g.jolted(Lens { place: eye, turn: stage.spin(core.Vec3 { x: tilt, y: k.yaw }), kind: c }, t))
+    let out = stage.camera_view(math.Mat4.from_rotation_translation(lens.turn, lens.place), lens.kind, w, h)
+    out.seconds = (g.steps.to_f64() - 1.0 + t.to_f64()) / RATE.to_f64()
+    out
+}

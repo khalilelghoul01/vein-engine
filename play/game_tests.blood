@@ -1,0 +1,202 @@
+namespace play
+
+/// A scene written down as it is in a file: name, and components as JSON.
+priv fn scene(things: Vec<(str, str)>) -> stage.Scene {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    for (id, text) in things { put(mut m, id, text) }
+    stage.Scene.of(m, "scenes/s")
+}
+
+/// `parent/name` hangs under `parent`.
+priv fn put(mut m: mirror.Mirror, path: str, text: str) { put_at(mut m, "scenes/s", path, text) }
+priv fn put_at(mut m: mirror.Mirror, d: str, path: str, text: str) {
+    let parts = std.text.split(path, "/")
+    let id = parts[parts.len() - 1].clone()
+    m.tree.write(doc.entity_key(d, id), .Some("true"))
+    m.tree.write(doc.attr_key(d, id, "name"), .Some("\"${id}\""))
+    if parts.len() > 1 { m.tree.write(doc.attr_key(d, id, "parent"), .Some("\"${parts[0]}\"")) }
+    for (name, v) in core.members(std.json.Value.parse(text) ?? .Null) ?? [] {
+        m.tree.write(doc.component_key(d, id, name), .Some("true"))
+        for (field, x) in core.members(v) ?? [] { m.tree.write(doc.field_key(d, id, name, field), .Some(std.json.Value.encode(x))) }
+    }
+}
+
+priv fn models_of(s: stage.Scene) -> stage.Models needs { std.sys.Host } {
+    let models = stage.Models.new("")
+    models.read(s)
+    models
+}
+
+priv fn go(mut g: Game, seconds: f32, i: Input) { for _n in 0..steps_of(seconds) { g.step(i) } }
+priv fn at(g: Game, s: stage.Scene, id: str) -> math.Vec3 { stage.origin(g.now[s.find(id) ?? 0]) }
+priv fn count(g: Game, what: str) -> u64 { let n: u64 = 0; for x in g.news { if x.what == what { n += 1 } }; n }
+
+const FLOOR: str = r#"{"Transform":{"position":[0,-0.5,0],"scale":[40,1,40]},"Mesh":{"model":"cube"}}"#
+const COIN: str = r#"{"Transform":{"position":[0,0.8,ZZ],"scale":[0.5,0.1,0.5]},"Mesh":{"model":"cylinder"},"Spin":{},"Pickup":{"points":2}}"#
+const LAVA: str = r#"{"Transform":{"position":[0,0.05,-3],"scale":[2,0.1,2]},"Mesh":{},"Hazard":{"patience":PP}}"#
+const ME: str = r#"{"Transform":{"position":[0,0,0]},"Player":{}}"#
+
+test "a crate falls and rests, and a child comes along" {
+    let s = scene([("floor", FLOOR), ("crate", r#"{"Transform":{"position":[0,3,-5]},"Mesh":{},"Body":{}}"#), ("crate/lid", r#"{"Transform":{"position":[0,0.6,0],"scale":[1,0.2,1]},"Mesh":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 3.0, Input {})
+    assert (at(g, s, "crate").y - 0.5).abs() < 0.03
+    assert (at(g, s, "lid").y - at(g, s, "crate").y - 0.6).abs() < 0.001
+    let still = at(g, s, "crate")
+    go(mut g, 1.0, Input {})
+    assert at(g, s, "crate").distance(still) < 0.002
+}
+
+test "a coin is collected once and counts, and the goal waits for its points" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("coin", COIN.replace("ZZ", "-3")), ("second", COIN.replace("ZZ", "3")), ("flag", r#"{"Transform":{"position":[0,1,-6]},"Mesh":{},"Goal":{"points":4}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    assert !g.visitor && g.most == 4.0
+    go(mut g, 2.0, Input { forward: 1.0 })
+    assert g.points == 2.0 && count(g, "collected") == 1 && g.gone()[s.find("coin") ?? 0]
+    assert g.state == .Playing && count(g, "too_early") == 1
+    go(mut g, 3.0, Input { forward: -1.0 })
+    assert g.points == 4.0
+    go(mut g, 3.0, Input { forward: 1.0 })
+    assert g.state == .Won && count(g, "won") == 1
+}
+
+test "without a goal, collecting everything wins" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("coin", r#"{"Transform":{"position":[0,0.8,-2],"scale":[0.5,0.5,0.5]},"Mesh":{"model":"sphere"},"Pickup":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 1.5, Input { forward: 1.0 })
+    assert g.state == .Won
+}
+
+test "a hazard loses, a patient one later, and falling out too" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("lava", LAVA.replace("PP", "0"))])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 0.2, Input { forward: 1.0 })
+    assert g.state == .Playing
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert g.state == .Lost && g.reason == "You touched lava"
+    let s = scene([("floor", FLOOR), ("me", ME), ("lava", LAVA.replace("PP", "1"))])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 0.7, Input { forward: 1.0 })
+    assert g.state == .Playing
+    go(mut g, 1.1, Input {})
+    assert g.state == .Lost
+    let s = scene([("me", r#"{"Player":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 5.0, Input {})
+    assert g.state == .Lost && g.reason == "You fell down"
+}
+
+test "a lift carries the player" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0.2,0]},"Player":{}}"#), ("lift", r#"{"Transform":{"position":[0,0.1,0],"scale":[2,0.2,2]},"Mesh":{},"Mover":{"by":[0,3,0],"seconds":2,"pause":1}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 3.5, Input {})
+    assert (at(g, s, "lift").y - 3.1).abs() < 0.001
+    assert (g.walker.feet.y - 3.2).abs() < 0.06 && g.on_ground()
+    go(mut g, 2.6, Input {})
+    assert (g.walker.feet.y - 0.2).abs() < 0.06 && g.on_ground()
+}
+
+test "a door opens while somebody is near, and closes again" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("door", r#"{"Transform":{"position":[0,1,-6],"scale":[1,2,0.1]},"Mesh":{},"Mover":{"by":[1.2,0,0],"seconds":0.5,"pause":0.5,"starts":"near"}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 0.5, Input {})
+    assert at(g, s, "door").x == 0.0
+    go(mut g, 1.0, Input { forward: 1.0 })
+    go(mut g, 0.6, Input {})
+    assert (at(g, s, "door").x - 1.2).abs() < 0.001
+    go(mut g, 1.5, Input { forward: -1.0 })
+    go(mut g, 1.5, Input {})
+    assert at(g, s, "door").x.abs() < 0.001
+}
+
+test "a jump is as high as it says" {
+    let s = scene([("floor", FLOOR), ("me", ME)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 0.2, Input {})
+    let top: f32 = 0.0
+    for _i in 0..60 { g.step(Input { jump: true }); top = std.num.max(top, g.walker.feet.y) }
+    assert (top - 1.1).abs() < 0.05
+    // Holding the key is one jump.
+    assert count(g, "jumped") == 1 && count(g, "landed") == 1
+}
+
+test "a chaser comes, and catches when it is a hazard" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("guard", r#"{"Transform":{"position":[0,0.5,-6]},"Mesh":{"model":"sphere"},"Chaser":{},"Hazard":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 4.0, Input {})
+    assert g.state == .Lost && g.reason == "guard caught you"
+}
+
+test "a visitor starts under the camera and not inside things" {
+    let box: str = r#"{"Transform":{"position":[0,1,0],"scale":[2,2,2]},"Mesh":{}}"#
+    let s = scene([("floor", FLOOR), ("box", box.clone()), ("camera", r#"{"Transform":{"position":[0,1.6,4]},"Camera":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    let (feet, looks) = g.player()
+    assert g.visitor && (feet.z - 4.0).abs() < 0.01 && feet.y.abs() < 0.05 && looks.z < -0.99
+    // A camera inside the box, and none at all.
+    let s = scene([("floor", FLOOR), ("box", box.clone()), ("camera", r#"{"Transform":{"position":[0,1.6,0]},"Camera":{}}"#)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    let (feet, _) = g.player()
+    assert std.num.max(feet.x.abs(), feet.z.abs()) > 1.2 || feet.y > 1.9
+    let s = scene([("box", box)])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    let (feet, looks) = g.player()
+    assert std.num.max(feet.x.abs(), feet.z.abs()) > 1.2 && looks.dot(feet.neg().normalize_or_zero()) > 0.9
+    go(mut g, 2.0, Input {})
+    assert g.on_ground() && g.state == .Playing
+}
+
+test "the same input twice gives the same game" {
+    let list: Vec<(str, str)> = [("floor", FLOOR), ("me", ME), ("mill", r#"{"Transform":{"position":[2,0.5,-4],"scale":[3,0.3,0.3]},"Mesh":{},"Spin":{}}"#)]
+    for i in 0..8 { list.push(("crate${i}", r#"{"Transform":{"position":[0.1,YY,-3]},"Mesh":{},"Body":{}}"#.replace("YY", "${i + 1}"))) }
+    let s = scene(list)
+    let ends: Vec<Vec<math.Mat4>> = []
+    for _k in 0..2 {
+        let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+        for i in 0u64..240 { g.step(Input { forward: 1.0, turn: if i % 7 == 0 { 3.0 } else { -0.5 }, jump: i % 50 == 0 }) }
+        ends.push(g.places(1.0))
+    }
+    assert ends[0] == ends[1]
+}
+
+test "changes to the scene do not restart the game" {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    put(mut m, "floor", FLOOR)
+    put(mut m, "me", ME)
+    put(mut m, "coin", r#"{"Transform":{"position":[0,0.8,-1.5],"scale":[0.5,0.5,0.5]},"Mesh":{"model":"sphere"},"Pickup":{}}"#)
+    put(mut m, "other", r#"{"Transform":{"position":[5,0.8,0],"scale":[0.5,0.5,0.5]},"Mesh":{"model":"sphere"},"Pickup":{}}"#)
+    put(mut m, "crate", r#"{"Transform":{"position":[3,4,-5]},"Mesh":{},"Body":{}}"#)
+    let s = stage.Scene.of(m, "scenes/s")
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 0.6, Input { forward: 1.0 })
+    assert g.points == 1.0
+    let (feet, crate, steps) = (g.walker.feet, at(g, s, "crate"), g.steps)
+    // A colour, a speed and something new.
+    m.tree.write(doc.field_key("scenes/s", "crate", "Mesh", "color"), .Some("[1,0,0]"))
+    m.tree.write(doc.field_key("scenes/s", "me", "Player", "speed"), .Some("8"))
+    put(mut m, "wall", r#"{"Transform":{"position":[0,1,-12],"scale":[10,2,0.2]},"Mesh":{}}"#)
+    let s = stage.Scene.of(m, "scenes/s")
+    provide { std.sys.Host } { g.follow(s, models_of(s)) }
+    assert g.steps == steps && g.points == 1.0 && g.walker.feet == feet && at(g, s, "crate").distance(crate) < 0.001 && g.gone()[s.find("coin") ?? 0]
+    let (fall, _) = g.world.velocity(g.fallers[0].body)
+    assert fall.y < -1.0
+    go(mut g, 2.0, Input { forward: 1.0 })
+    // The new wall holds, and the crate came down.
+    assert g.walker.feet.z > -11.8 && g.walker.feet.z < -11.0 && (at(g, s, "crate").y - 0.5).abs() < 0.03
+    // Placed anew, and one taken away.
+    m.tree.write(doc.field_key("scenes/s", "crate", "Transform", "position"), .Some("[-3,0.5,4]"))
+    m.tree.write(doc.entity_key("scenes/s", "wall"), .None)
+    let s = stage.Scene.of(m, "scenes/s")
+    provide { std.sys.Host } { g.follow(s, models_of(s)) }
+    assert at(g, s, "crate").distance(math.Vec3.new(-3.0, 0.5, 4.0)) < 0.001
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert g.walker.feet.z < -13.0 && g.points == 1.0
+}
+
+test "a player whose mesh is not seen stands where it was put" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,1,0]},"Mesh":{"model":"cylinder","visible":false},"Player":{}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 1.0, Input {})
+    assert g.walker.on_ground && g.walker.feet.y.abs() < 0.05
+}

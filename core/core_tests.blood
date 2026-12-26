@@ -1,0 +1,31 @@
+namespace core
+
+test "types come from the structs, and a wrong value is explained" {
+    let t = Types.engine()
+    let .Some(light) = t.find("Light") else { assert false; return }
+    dbg(std.json.Value.encode(light.schema))
+    dbg(std.json.Value.encode(light.defaults))
+    let out: Vec<Problem> = []
+    let v = std.json.Value.parse(r#"{"kind":"moon","color":[1,2],"intensity":"high","rangee":3}"#)?
+    t.check_fields("Light", members(v) ?? [], mut out)
+    t.check_fields("Ligt", [], mut out)
+    dbg(Refused { problems: out.clone() }.text())
+    assert out.len() == 5
+}
+
+test "a number no field can hold is refused" {
+    let types = Types.engine()
+    for text in ["1e999", "-1e999", "1e39"] {
+        let out: Vec<Problem> = []
+        types.check_fields("Light", [("intensity", std.json.Value.parse(text)?)], mut out)
+        assert out.len() == 1
+    }
+}
+
+test "a colour above 1 is refused, with a hint what to use instead" {
+    let out: Vec<Problem> = []
+    Types.engine().check_fields("Mesh", [("color", std.json.Value.parse("[1,0.9,1.9]")?)], mut out)
+    Types.engine().check_fields("Mesh", [("color", std.json.Value.parse("[1,0.9,0]")?)], mut out)
+    assert out.len() == 1
+    assert std.text.contains(out[0].fix, "glow")
+}

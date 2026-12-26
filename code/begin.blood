@@ -1,0 +1,75 @@
+/// The first lines of code in a project.
+namespace code
+
+/// Writes a small file that works, `src/NAME.blood`, with a component of that name, or with the rules of the whole game when the name is `game`.
+/// Returns its path in the project. In a project without code this also agrees that its code may run here: nobody else wrote any.
+pub fn begin(root: str, name: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    let (file, title) = names_of(if name.len() > 0 { name } else { "game" })
+    if title.len() == 0 { fail core.Refused.one("name", "\"${name}\" cannot name a component", "Take letters and digits, a letter first, such as sliding_door") }
+    let path = "src/${file}.blood"
+    if core.Types.engine().find(title) is .Some(_) { fail core.Refused.one("name", "${title} is a component of the engine already", "Use that one, or choose another name, such as my_${file}") }
+    for f in scan(read_sources(root)?).components { if f.title == title { fail core.Refused.one("src", "there is a component ${title} already", "Choose another name") } }
+    let first = !has_code(root)
+    try {
+        if std.sys.Fs.exists("${root}/${path}")? { fail core.Refused.one(path, "is there already", "Choose another name, or go on in that file") }
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/${path}", if title == "Game" { RULES } else { std.text.replace(PART, "NAME", title) })?
+    } catch {
+        std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be written: ${kind.message()}", "")
+        core.Refused { problems } => fail core.Refused { problems }
+    }
+    if first { agree(root)? }
+    path
+}
+
+/// `Sliding door` is `sliding_door` and `SlidingDoor`. Nothing when a name cannot be made of it.
+fn names_of(text: str) -> (str, str) {
+    let file = ""
+    let title = ""
+    let up = true
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if c == '_' || c == ' ' || c == '-' { up = true; continue }
+        let large = c >= 'A' && c <= 'Z'
+        if !(large || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9' && title.len() > 0)) { return ("", "") }
+        if (up || large) && file.len() > 0 { file.push("_") }
+        file.push(std.text.lower(text[i..i + 1]))
+        title.push(if up { std.text.upper(text[i..i + 1]) } else { text[i..i + 1].clone() })
+        up = false
+    }
+    (file, title)
+}
+
+test "names" {
+    assert names_of("Sliding door") == ("sliding_door", "SlidingDoor") && names_of("CodeDoor") == ("code_door", "CodeDoor")
+    assert names_of("../up").1 == "" && names_of("1a").1 == "" && names_of("level2") == ("level2", "Level2")
+}
+
+const PART: str = r#"namespace code
+
+/// Say here what a NAME does.
+@derive(game.Component)
+struct NAME {
+    /// Degrees per second.
+    speed: f32 = 90.0
+}
+
+/// Runs 60 times a second for every entity with a NAME.
+fn NAME.step(mut it: NAME, me: game.Entity, mut s: game.Scene) {
+    s.turn(me, it.speed)
+}
+"#
+
+const RULES: str = r#"/// The rules of the game.
+namespace code
+
+/// Runs once, when a scene begins.
+fn start(mut s: game.Scene) {
+    s.say("Collect ten")
+}
+
+/// Runs 60 times a second.
+fn step(mut s: game.Scene) {
+    if s.points >= 10.0 { s.win("You have them all") }
+}
+"#

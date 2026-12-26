@@ -1,0 +1,66 @@
+/// Pictures of skies, see `Sky.picture`: read once, sent to the renderer once, read again when the file changes.
+namespace stage
+
+struct Dome {
+    name: str
+    is: Option<render.SkyPicture> = .None
+    /// The bytes of its file, until the renderer has it.
+    waiting: Vec<u8> = []
+    stamp: Option<(u64, i64)> = .None
+    problem: Option<core.Problem> = .None
+}
+
+struct Domes {
+    root: str
+    all: Vec<Dome> = []
+    /// What the renderer can forget.
+    old: Vec<render.SkyId> = []
+}
+
+fn Domes.want_all(mut d: Domes, things: Vec<Thing>) needs { std.sys.Host } {
+    for t in things {
+        let .Some(k) = t.parts.sky else { continue }
+        if k.picture.len() > 0 && !d.all.any({ x => x.name == k.picture }) { let x = read_dome(d.root, k.picture); d.all.push(move x) }
+    }
+}
+
+fn read_dome(root: str, name: str) -> Dome needs { std.sys.Host } {
+    let x = Dome { name: name.clone(), stamp: stamp_of(root, name) }
+    try {
+        if name.starts_with("/") || name.contains(":") || std.text.split(name, "/").contains("..") { fail core.Refused.one(name, "is not a file of this project", "Name it from the folder of the project, as in assets/sunset.hdr") }
+        x.waiting = std.sys.Fs.read("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such picture", "Put the file there, or name one that is there, as in assets/sunset.hdr") }
+    } catch { core.Refused { problems } => { x.problem = problems.get_cloned(0) } }
+    x
+}
+
+/// `true` when a file changed, appeared or disappeared.
+fn Domes.refresh(mut d: Domes) -> bool needs { std.sys.Host } {
+    let any = false
+    for k in 0..d.all.len() {
+        if d.all[k].stamp == stamp_of(d.root, d.all[k].name) { continue }
+        if d.all[k].is is .Some(p) { d.old.push(p.id) }
+        let x = read_dome(d.root, d.all[k].name)
+        d.all[k] = move x
+        any = true
+    }
+    any
+}
+
+fn Domes.send(mut d: Domes, mut r: render.Renderer) needs { render.Native } {
+    while (try d.old.pop()).ok() is .Some(id) { r.drop_sky(id) }
+    for x in mut d.all {
+        if x.waiting.len() == 0 { continue }
+        match try r.put_sky(x.waiting) {
+            .Ok(p) => { x.is = .Some(p) }
+            .Err(render.Error { reason }) => { x.problem = .Some(core.Problem { at: x.name.clone(), reason, fix: "Take a picture that is twice as wide as high, such as a panorama saved as HDR, EXR, PNG or JPEG" }) }
+        }
+        x.waiting = []
+    }
+}
+
+/// What the renderer has for it. None as long as there is nothing to show, then the colours stand in.
+fn Domes.of(d: Domes, name: str) -> Option<render.SkyPicture> {
+    if name.len() == 0 { return .None }
+    for x in d.all { if x.name == name { return x.is } }
+    .None
+}

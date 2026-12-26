@@ -1,0 +1,41 @@
+namespace stage
+
+priv fn put_box(mut m: mirror.Mirror, id: str, model: str, at: core.Vec3, turned: core.Vec3, size: core.Vec3) {
+    write_place(mut m.tree, id, "", core.Transform { position: at, rotation: turned, scale: size })
+    m.tree.write(doc.attr_key("scenes/s", id, "name"), .Some("\"The ${id}\""))
+    m.tree.write(doc.component_key("scenes/s", id, "Mesh"), .Some("true"))
+    m.tree.write(doc.field_key("scenes/s", id, "Mesh", "model"), .Some("\"${model}\""))
+}
+
+/// Without graphics only the first half runs.
+test "the list says what is on the picture, and what hides what" {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    put_box(mut m, "wall", "cube", core.Vec3 { z: 0.0, y: 1.0 }, core.Vec3 {}, core.Vec3 { x: 3.0, y: 2.0, z: 0.2 })
+    put_box(mut m, "ball", "sphere", core.Vec3 { x: 0.3, y: 0.8, z: -2.0 }, core.Vec3 {}, core.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    put_box(mut m, "side", "cube", core.Vec3 { x: 5.5, y: 1.5, z: -1.0 }, core.Vec3 { x: 20.0, y: 35.0, z: 10.0 }, core.Vec3 { x: 1.0, y: 2.0, z: 1.5 })
+    put_box(mut m, "back", "cube", core.Vec3 { z: 30.0 }, core.Vec3 {}, core.Vec3 { x: 1.0, y: 1.0, z: 1.0 })
+    let args = ObserveArgs { from: .Some(core.Vec3 { y: 1.0, z: 8.0 }), at: .Some(core.Vec3 { y: 1.0 }), size: "640x480" }
+    let s = Scene.of(m, "scenes/s")
+    let models = Models.new("")
+    provide { std.sys.Host } { models.read(s) }
+    let (v, _, _) = view_of(s, models, args, 640.0, 480.0) catch { _ => { assert false; return } }
+    let out = Observed { scene: "", from: [], at: [], width: 640, height: 480 }
+    let plain = groups_of(s, models, v, mut out).map { g => plain_row(s, models, s.places([]), v, g) }
+    assert plain.len() == 3 && out.outside == .Some(1)
+    // 480 pixels are 2 * tan(25 degrees) * 7.9 metres high at the wall's front.
+    let wall = plain.find { r => r.id == "wall" } ?? Seen { name: "", id: "" }
+    assert (wall.w.to_f32() - 3.0 * 480.0 / (2.0 * std.f32.tan(25.0 * TURN) * 7.9)).abs() < 2.0
+    assert (wall.x + wall.w / 2 - 320).abs() <= 1 && (wall.y + wall.h / 2 - 240).abs() <= 1
+    provide { std.sys.Host, render.Native } {
+        let (seen, png) = observe(m, "", args, |mut _s, _m, _w, _h| Still {}) catch { _ => { assert false; return } }
+        if seen.no_picture.len() > 0 { return }
+        assert png.len() > 1000 && seen.objects.len() == 3
+        for r in seen.objects {
+            let p = plain.find { q => q.id == r.id } ?? Seen { name: "", id: "" }
+            assert (r.x - p.x).abs() <= 2 && (r.y - p.y).abs() <= 2 && (r.w - p.w).abs() <= 3 && (r.h - p.h).abs() <= 3
+            assert r.cut_off == p.cut_off
+            if r.id == "ball" { assert r.visible == .Some(0) && (r.hidden_by ?? Named { name: "", id: "" }).id == "wall" } else { assert r.visible == .Some(100) }
+        }
+    }
+}

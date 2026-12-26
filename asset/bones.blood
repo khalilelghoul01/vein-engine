@@ -1,0 +1,284 @@
+/// The joints and movements of a glTF file, see `bone.Figure`.
+namespace asset
+
+/// More than this many bones that corners hang on do not fit into a byte.
+priv const MAX_HOLDS: u64 = 256
+priv const MAX_TIMES: u64 = 4_000_000
+/// Curves become straight pieces this long, in seconds.
+priv const FINE: f32 = 0.033333
+
+/// What moves in the file, while it is read.
+struct Rigging {
+    figure: bone.Figure = bone.Figure {}
+    /// For each node its joint, `bone.NONE` for one that stands still.
+    joint_of: Vec<u32> = []
+    parents: Vec<u64> = []
+    /// The hold for a skin and one of its joints, or for a node that moves as a whole.
+    held: std.Map<u64, u32>
+    /// The hold for everything that never moves.
+    still: Option<u32> = .None
+    /// It has more than can be told apart, so it stays as it is.
+    full: bool = false
+}
+
+fn Rigging.moves(r: Rigging) -> bool { r.figure.joints.len() > 0 && !r.full }
+
+/// Every node that a skin or a movement names, with all above it.
+priv fn open_rigging(s: Source, move parents: Vec<u64>) -> Rigging fails { core.Refused } {
+    let count = parents.len()
+    let r = Rigging { joint_of: Vec.filled<u32>(count, bone.NONE), held: std.Map.new() }
+    let named = Vec.filled<bool>(count, false)
+    for i in 0..how_many(s, "skins") {
+        let .Some(joints) = entry(s, "skins", i)?.get_view("joints") else { fail wrong(s.at, "is damaged: a skin has no joints") }
+        for j in 0..joints.len() { named[child_at(s, joints, j, count)?] = true }
+    }
+    for i in 0..how_many(s, "animations") {
+        let .Some(list) = entry(s, "animations", i)?.get_view("channels") else { continue }
+        for c in 0..list.len() {
+            let .Some(one) = list.at_view(c) else { continue }
+            let .Some(to) = one.get_view("target") else { continue }
+            if to.get_view("node") is .None || text_of(to, "path") == "weights" { continue }
+            let n = whole(to, "node", 0, s.at)?
+            if n >= count { fail wrong(s.at, "is damaged: a movement is for node ${n}, and there are ${count}") }
+            named[n] = true
+        }
+    }
+    let deep = Vec.filled<u32>(count, 0)
+    let list: Vec<(u32, u64)> = []
+    for n in 0..count {
+        if !named[n] { continue }
+        let at = n
+        while parents[at] != std.u64.MAX && !named[parents[at]] { at = parents[at]; named[at] = true }
+    }
+    for n in 0..count {
+        if !named[n] { continue }
+        let at = n
+        while parents[at] != std.u64.MAX { at = parents[at]; deep[n] += 1 }
+        list.push((deep[n], n))
+    }
+    // From the top down, so that each joint comes after the one that it hangs on.
+    list.sort_by { a, b => if a.0 != b.0 { a.0.cmp(b.0) } else { a.1.cmp(b.1) } }
+    for (_, n) in list {
+        let v = entry(s, "nodes", n)?
+        r.joint_of[n] = r.figure.joints.len().to_u32()
+        let above = if parents[n] == std.u64.MAX { bone.NONE } else { r.joint_of[parents[n]] }
+        r.figure.joints.push(bone.Joint { name: text_of(v, "name"), above, rest: local_of(s, v)? })
+    }
+    r.parents = move parents
+    r
+}
+
+priv fn local_of(s: Source, v: std.json.Value) -> bone.Local fails { core.Refused } {
+    if v.get_view("matrix") is .Some(_) { return apart(place_of(s, v)?) }
+    let t = numbers_of(v, "translation", [0.0, 0.0, 0.0], s.at)?
+    let r = numbers_of(v, "rotation", [0.0, 0.0, 0.0, 1.0], s.at)?
+    let size = numbers_of(v, "scale", [1.0, 1.0, 1.0], s.at)?
+    bone.Local { place: math.Vec3.new(t[0], t[1], t[2]), turn: math.Quat.from_xyzw(r[0], r[1], r[2], r[3]).normalize_or_identity(), size: math.Vec3.new(size[0], size[1], size[2]) }
+}
+
+/// A matrix as place, turn and size. What is slanted becomes straight.
+priv fn apart(m: math.Mat4) -> bone.Local { bone.local_of(m) }
+
+/// The hold for joint `j` of skin `k`, whose way back is `back`.
+fn Rigging.hold_of(mut r: Rigging, key: u64, joint: u32, back: math.Mat4) -> u32 {
+    if r.held.get_cloned(key) is .Some(n) { return n }
+    if r.figure.holds.len() >= MAX_HOLDS { r.full = true; return 0 }
+    let n = r.figure.holds.len().to_u32()
+    r.figure.holds.push(bone.Hold { joint, back })
+    let _ = r.held.insert(key, n)
+    n
+}
+
+/// The hold for what is on node `n` as a whole.
+fn Rigging.whole_of(mut r: Rigging, n: u64, worlds: Vec<math.Mat4>) -> u32 {
+    let at = n
+    while r.joint_of[at] == bone.NONE {
+        if r.parents[at] == std.u64.MAX {
+            if r.still is .Some(h) { return h }
+            r.figure.joints.push(bone.Joint { name: "", above: bone.NONE })
+            let h = r.hold_of(1 << 60, (r.figure.joints.len() - 1).to_u32(), math.Mat4.IDENTITY)
+            r.still = .Some(h)
+            return h
+        }
+        at = r.parents[at]
+    }
+    r.hold_of((1 << 50) + at, r.joint_of[at], worlds[at].try_inverse() ?? math.Mat4.IDENTITY)
+}
+
+/// All movements of the file.
+priv fn read_clips(s: Source, mut w: Work) fails { core.Refused } {
+    let room = MAX_TIMES
+    for i in 0..how_many(s, "animations") {
+        let v = entry(s, "animations", i)?
+        let clip = bone.Clip { name: text_of(v, "name") }
+        if clip.name.len() == 0 { clip.name = "movement ${i + 1}" }
+        let (Option.Some(channels), Option.Some(samplers)) = (v.get_view("channels"), v.get_view("samplers")) else { continue }
+        for c in 0..channels.len() {
+            let .Some(one) = channels.at_view(c) else { continue }
+            let .Some(to) = one.get_view("target") else { continue }
+            if to.get_view("node") is .None { continue }
+            let path = text_of(to, "path")
+            let what: bone.What = match path { "rotation" => .Turn, "translation" => .Place, "scale" => .Size, _ => { warn(mut w.warnings, "Movements of shapes (morph targets) are left out."); continue } }
+            let k = whole(one, "sampler", 0, s.at)?
+            let .Some(how) = samplers.at_view(k) else { fail wrong(s.at, "is damaged: a movement has no numbers") }
+            let times = open_numbers(s, mut w.tables, whole(how, "input", 0, s.at)?, [1], "times")?
+            let wide: u64 = if what is .Turn { 4 } else { 3 }
+            let values = open_numbers(s, mut w.tables, whole(how, "output", 0, s.at)?, [wide], "values of a movement")?
+            let kind = text_of(how, "interpolation")
+            let curved = kind == "CUBICSPLINE"
+            let n = std.num.min(times.count, values.count / if curved { 3 } else { 1 })
+            if n == 0 { continue }
+            if n > room { fail wrong(s.at, "is too large: its movements have more than ${MAX_TIMES} moments") }
+            room -= n
+            let track = bone.Track { joint: w.rig.joint_of[whole(to, "node", 0, s.at)?], what, steps: kind == "STEP" }
+            for g in 0..n {
+                let t = number_at(s, w.tables, times, g, 0)
+                if !(t.is_finite()) || (g > 0 && t < track.times[track.times.len() - 1]) { fail wrong(s.at, "is damaged: the times of a movement go backwards") }
+                if curved && g > 0 {
+                    // The curve between two moments, as straight pieces.
+                    let from = number_at(s, w.tables, times, g - 1, 0)
+                    let span = t - from
+                    let pieces = std.num.min((span / FINE).ceil().to_u64(), 600)
+                    if pieces > room { fail wrong(s.at, "is too large: its movements have more than ${MAX_TIMES} moments") }
+                    room -= pieces
+                    for q in 1..pieces {
+                        let u = q.to_f32() / pieces.to_f32()
+                        let (u2, u3) = (u * u, u * u * u)
+                        track.times.push(from + span * u)
+                        for x in 0..wide {
+                            let (a, b) = (number_at(s, w.tables, values, (g - 1) * 3 + 1, x), number_at(s, w.tables, values, g * 3 + 1, x))
+                            let (out, into) = (number_at(s, w.tables, values, (g - 1) * 3 + 2, x), number_at(s, w.tables, values, g * 3, x))
+                            track.values.push((2.0 * u3 - 3.0 * u2 + 1.0) * a + span * (u3 - 2.0 * u2 + u) * out + (3.0 * u2 - 2.0 * u3) * b + span * (u3 - u2) * into)
+                        }
+                    }
+                }
+                track.times.push(t)
+                for x in 0..wide { track.values.push(number_at(s, w.tables, values, if curved { g * 3 + 1 } else { g }, x)) }
+            }
+            for x in track.values { if !x.is_finite() { fail wrong(s.at, "is damaged: a movement goes nowhere") } }
+            clip.long = std.num.max(clip.long, track.times[track.times.len() - 1])
+            clip.tracks.push(move track)
+        }
+        if clip.tracks.len() > 0 { w.rig.figure.clips.push(move clip) }
+    }
+}
+
+/// Works out how the corners are before any bone moves them, from how the model shows them.
+priv fn unbend(mut f: bone.Figure, vertices: Vec<f32>) {
+    let rows = f.rows(f.worlds(f.rest()))
+    // When every bone rests where the skin was put on, there is nothing to keep.
+    let plain = true
+    for h in 0..f.holds.len() { for n in 0..12u64 { if (rows[h * 12 + n] - if n % 5 == 0 { 1.0 } else { 0.0 }).abs() > 1.0e-5 { plain = false } } }
+    if plain { return }
+    f.plain = vertices.clone()
+    for c in 0..f.on.len() {
+        let m: [f32; 12] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        for k in 0..4u32 {
+            let part = ((f.by[c] >> (k * 8)) & 255).to_f32() / 255.0
+            let h = ((f.on[c] >> (k * 8)) & 255).to_u64() * 12
+            for n in 0..12 { m[n] += rows[h + n] * part }
+        }
+        let whole = math.Mat4.from_cols(math.Vec4.new(m[0], m[4], m[8], 0.0), math.Vec4.new(m[1], m[5], m[9], 0.0), math.Vec4.new(m[2], m[6], m[10], 0.0), math.Vec4.new(m[3], m[7], m[11], 1.0))
+        let .Some(back) = whole.try_inverse() else { continue }
+        put_at(mut f.plain, c, 0, back.transform_point3(vec_at(vertices, c, 0)))
+        // As `Figure.bend` turns them: with the matrix itself.
+        put_at(mut f.plain, c, 3, back.transform_vector3(vec_at(vertices, c, 3)).normalize_or_zero())
+        put_at(mut f.plain, c, 8, back.transform_vector3(vec_at(vertices, c, 8)).normalize_or_zero())
+    }
+}
+
+priv fn push_floats(mut out: Vec<u8>, list: Vec<f32>) {
+    out.push_u64_le(list.len())
+    let at = out.len()
+    let _ = out.write_zeroed_u8(list.len() * 4, { mut dst => dst.len() })
+    let all: [u8] = out.view_of_mut()
+    for i in 0..list.len() { std.bytes.store_u32_le_slice(mut all, at + i * 4, list[i].to_bits()) }
+}
+
+priv fn floats(mut r: std.bytes.Reader) -> Option<Vec<f32>> {
+    let n = r.u64_le()?
+    if n > r.remaining() / 4 { return .None }
+    let bytes: [u8] = r.take(n * 4)?
+    let out: Vec<f32> = Vec.filled(n, 0.0)
+    for i in 0..n { out[i] = std.f32.from_bits(std.bytes.load_u32_le(bytes, i * 4)) }
+    .Some(out)
+}
+
+priv fn push_name(mut out: Vec<u8>, name: str) { out.push_u32_le(name.len().to_u32()); out.push_bytes(std.bytes.of_str(name)) }
+
+priv fn name_in(mut r: std.bytes.Reader) -> Option<str> {
+    let name: [u8] = r.take(r.u32_le()?.to_u64())?
+    .Some(std.text.from_utf8_lossy(name))
+}
+
+priv fn pack_figure(mut out: Vec<u8>, f: bone.Figure) {
+    for n in [f.joints.len(), f.holds.len(), f.clips.len()] { out.push_u64_le(n) }
+    for j in f.joints {
+        push_name(mut out, j.name)
+        out.push_u32_le(j.above)
+        let l = j.rest
+        for x in [l.place.x, l.place.y, l.place.z, l.turn.x, l.turn.y, l.turn.z, l.turn.w, l.size.x, l.size.y, l.size.z] { out.push_u32_le(x.to_bits()) }
+    }
+    for h in f.holds {
+        out.push_u32_le(h.joint)
+        for v in [h.back.x_axis, h.back.y_axis, h.back.z_axis, h.back.w_axis] { for x in [v.x, v.y, v.z, v.w] { out.push_u32_le(x.to_bits()) } }
+    }
+    push_words(mut out, f.on)
+    push_words(mut out, f.by)
+    push_floats(mut out, f.plain)
+    for c in f.clips {
+        push_name(mut out, c.name)
+        out.push_u32_le(c.long.to_bits())
+        out.push_u64_le(c.tracks.len())
+        for k in c.tracks {
+            out.push_u32_le(k.joint)
+            out.push(match k.what { .Place => 0, .Turn => 1, .Size => 2 })
+            out.push(if k.steps { 1 } else { 0 })
+            push_floats(mut out, k.times)
+            push_floats(mut out, k.values)
+        }
+    }
+}
+
+/// `None` when a number points to something that is not there. `corners` is how many the model has.
+priv fn unpack_figure(mut r: std.bytes.Reader, corners: u64) -> Option<bone.Figure> {
+    let counts: [u64; 3] = [r.u64_le()?, r.u64_le()?, r.u64_le()?]
+    for n in counts { if n > r.remaining() { return .None } }
+    let f = bone.Figure {}
+    for j in 0..counts[0] {
+        let name = name_in(mut r)?
+        let above = r.u32_le()?
+        if above != bone.NONE && above.to_u64() >= j { return .None }
+        let place = math.Vec3.new(float(mut r)?, float(mut r)?, float(mut r)?)
+        let turn = math.Quat.from_xyzw(float(mut r)?, float(mut r)?, float(mut r)?, float(mut r)?)
+        f.joints.push(bone.Joint { name, above, rest: bone.Local { place, turn, size: math.Vec3.new(float(mut r)?, float(mut r)?, float(mut r)?) } })
+    }
+    for _ in 0..counts[1] {
+        let joint = r.u32_le()?
+        if joint.to_u64() >= counts[0] { return .None }
+        let x = math.Vec4.new(float(mut r)?, float(mut r)?, float(mut r)?, float(mut r)?)
+        let y = math.Vec4.new(float(mut r)?, float(mut r)?, float(mut r)?, float(mut r)?)
+        let z = math.Vec4.new(float(mut r)?, float(mut r)?, float(mut r)?, float(mut r)?)
+        f.holds.push(bone.Hold { joint, back: math.Mat4.from_cols(x, y, z, math.Vec4.new(float(mut r)?, float(mut r)?, float(mut r)?, float(mut r)?)) })
+    }
+    f.on = words(mut r)?
+    f.by = words(mut r)?
+    f.plain = floats(mut r)?
+    if f.on.len() != corners || f.by.len() != corners || (f.plain.len() != 0 && f.plain.len() != corners * STRIDE) { return .None }
+    for c in 0..corners { for k in 0..4u32 { if ((f.on[c] >> (k * 8)) & 255).to_u64() >= counts[1] { return .None } } }
+    for _ in 0..counts[2] {
+        let c = bone.Clip { name: name_in(mut r)?, long: float(mut r)? }
+        let many = r.u64_le()?
+        if many > r.remaining() { return .None }
+        for _ in 0..many {
+            let joint = r.u32_le()?
+            let what: bone.What = match r.u8()? { 0 => .Place, 1 => .Turn, 2 => .Size, _ => { return .None } }
+            let wide: u64 = if what is .Turn { 4 } else { 3 }
+            let k = bone.Track { joint, what, steps: r.u8()? != 0, times: floats(mut r)?, values: floats(mut r)? }
+            if joint.to_u64() >= counts[0] || k.values.len() != k.times.len() * wide { return .None }
+            c.tracks.push(k)
+        }
+        f.clips.push(c)
+    }
+    .Some(f)
+}

@@ -1,0 +1,549 @@
+/// Turns a `Frame` into the flat lists that gpu.c runs: who is visible from where, and what is drawn together.
+namespace render
+
+const CUT: u32 = 1
+const TWO_SIDED: u32 = 2
+const MIRRORED: u32 = 4
+/// A heavy model in clusters, see detail.h.
+const DETAIL: u32 = 8
+
+/// One part of a model on the graphics card. `lamp`: how many of its first indices belong to a lamp in the model. `part`: which one
+/// it is in the model.
+@derive(Copy)
+priv struct Piece { first: u32, count: u32, material: u32, kind: u32, through: bool, lamp: u32, part: u32 }
+
+/// The same model with fewer triangles, `error` metres away from it at most. `first`, `count`: its indices. `parts`: the same for each part.
+priv struct Form { error: f32, first: u32, count: u32, parts: Vec<(u32, u32)> }
+
+/// A model on the graphics card.
+priv struct Held {
+    mesh: u32
+    count: u32
+    pieces: Vec<Piece>
+    /// Without holes, so a shadow can be drawn in one go.
+    whole: bool
+    /// Some of it glows by itself.
+    glows: bool
+    materials: Vec<u32>
+    pictures: Vec<u32>
+    middle: math.Vec3
+    half: math.Vec3
+    /// Only for heavy models. The mesh is then a coarse stand-in with the see-through parts.
+    fine: Option<Fine>
+    /// For usual models with many triangles, from fine to coarse.
+    forms: Vec<Form>
+    /// Only when swarms use it.
+    crowd: Option<Crowd> = .None
+    /// It wears a picture: its triangles belong to another model, see dress.blood.
+    dressed: bool = false
+    /// One sees through all of it, and it still throws a shadow, see `Item.opacity`.
+    veil: bool = false
+}
+
+/// Objects of one model that are drawn together: `sorted[first..first + count]`.
+@derive(Copy)
+priv struct Group { model: u64, first: u64, count: u64, mirrored: bool }
+
+@derive(Copy)
+priv struct Through { depth: f32, item: u32, model: u64, piece: u64, mirrored: bool }
+
+/// The lists of one frame, kept between frames so that nothing is allocated again.
+struct Plan {
+    globals: Vec<f32> = []
+    instances: Vec<f32> = []
+    tags: Vec<u32> = []
+    /// Six numbers per item: the middle and half the size of the box around it.
+    boxes: Vec<f32> = []
+    /// How many times smaller than its model each item is, along the side that is stretched the most.
+    shrunk: Vec<f32> = []
+    order: Vec<u32> = []
+    /// Eight numbers per record: see `Draw` in gpu.c.
+    draws: Vec<u32> = []
+    /// See `Ranges` in gpu.c.
+    ranges: Vec<u32> = []
+    lamps: Vec<f32> = []
+    shadows: Vec<f32> = []
+    views: Vec<u32> = []
+    masks: Vec<u32> = []
+    lines: Vec<f32> = []
+    /// Per instance the model that rays meet there, 0 for none.
+    which: Vec<u32> = []
+    /// Which items wear a look: the place of the item, and the look.
+    worn: Vec<u32> = []
+    /// All lamps, seen or not, as in `lamps`: light bounces into the picture from outside of it.
+    lights: Vec<f32> = []
+    /// Fogs, 32 numbers for each, see air.blood, and how much each of `lamps` shows in them.
+    air: Vec<f32> = []
+    shows: Vec<f32> = []
+    wakes: Vec<f32> = []
+    specks: Vec<f32> = []
+    /// Items that a coarser form is enough for, until they are recorded: which form, and the item.
+    small: Vec<(u32, u32)> = []
+    sorted: Vec<u32> = []
+    groups: Vec<Group> = []
+    through: Vec<Through> = []
+    /// How near and far the visible things are.
+    near: f32 = 0.1
+    far: f32 = 100.0
+    /// For heavy models: what the graphics card looks through, and for whom. See `DetailJob` and `DetailView` in detail.metal.
+    jobs: Vec<u32> = []
+    lookers: Vec<f32> = []
+    bins: u32 = 0
+    /// The first of `bins`, which belong to the camera.
+    camera_bins: u32 = 0
+    /// The sun's pictures may stay where they are, see `Plan.keep`.
+    hold: bool = false
+    kept: Vec<Ball> = []
+    /// Swarms, see many.blood: 128 numbers for each, its model and the ball around it, eight numbers per form that may be drawn, and the lists for them.
+    many: Vec<u32> = []
+    many_of: Vec<(u64, math.Vec4)> = []
+    /// All swarms of the frame, and from `alone` on those that `Renderer.stand` made of plants that stand alone.
+    crowds: Vec<Many> = []
+    alone: u64 = 0
+    /// And from this one on those that `Renderer.gather` made of people.
+    folks: u64 = 0
+    many_args: Vec<u32> = []
+    many_lists: u32 = 0
+    /// See flock.blood.
+    flocks: Vec<u32> = []
+    /// The plants that rays meet, and what they were chosen for.
+    solid: Vec<SolidOne> = []
+    solid_for: Vec<u32> = []
+    /// 80 numbers for each layer of particles, see `Plan.dusts`.
+    dust: Vec<u32> = []
+    /// See flat.blood: 28 numbers for each flat picture, first those that the camera sees.
+    flats: Vec<f32> = []
+    flats_seen: u32 = 0
+    scares: Vec<u32> = []
+    wood: u64 = 0
+    /// Twelve numbers for each piece of ground under them, see `Land` in many.c.
+    lands: Vec<u32> = []
+    /// The models that stand in for those with a picture over them, see dress.blood.
+    dressed: Map<Dress, Worn>
+    /// The model of each thing in `Frame.bent`, see bent.blood.
+    bent: Vec<u32> = []
+}
+
+/// What the camera's matrices say about it. `corner`: how far the farthest corner of the picture is from straight ahead, at one metre, squared.
+/// The picture need not be centred.
+@derive(Copy)
+priv struct Lens { clip: math.Mat4, flat: bool, near: f32, far: f32, high: f32, corner: f32, forward: math.Vec3, eye: math.Vec3 }
+
+priv fn Lens.of(f: Frame) -> Lens {
+    let v = f.view_from
+    let p = f.projection
+    let flat = p.w_axis.w.abs() > 0.5
+    let near = p.w_axis.z / p.z_axis.z
+    let far = if flat { near - 1.0 / p.z_axis.z } else if p.z_axis.z + 1.0 < -1.0e-7 { p.w_axis.z / (p.z_axis.z + 1.0) } else { 1.0e6 }
+    let forward = math.Vec3.new(-v.x_axis.z, -v.y_axis.z, -v.z_axis.z)
+    let high = 1.0 / p.y_axis.y.abs()
+    let aside = if flat { p.w_axis } else { p.z_axis }
+    let x = (1.0 + aside.x.abs()) / p.x_axis.x.abs()
+    let y = (1.0 + aside.y.abs()) * high
+    Lens { clip: p.mul(v), flat, near, far, high, corner: x * x + y * y, forward, eye: f.eye }
+}
+
+priv fn push_mat(mut out: Vec<f32>, m: math.Mat4) {
+    let a = m.x_axis
+    let b = m.y_axis
+    let c = m.z_axis
+    let d = m.w_axis
+    out.append_copy([a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w, c.x, c.y, c.z, c.w, d.x, d.y, d.z, d.w])
+}
+
+/// The six sides of what a clip matrix shows; a box is outside when it is fully behind one.
+priv fn sides(m: math.Mat4) -> [math.Vec4; 6] {
+    let x = math.Vec4.new(m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x)
+    let y = math.Vec4.new(m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y)
+    let z = math.Vec4.new(m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z)
+    let w = math.Vec4.new(m.x_axis.w, m.y_axis.w, m.z_axis.w, m.w_axis.w)
+    [w.add(x), w.sub(x), w.add(y), w.sub(y), w.sub(z), z]
+}
+
+/// Puts what an item says into the lists, and measures its box. `held` is none for an unknown model.
+fn Plan.add(mut p: Plan, world: math.Mat4, middle: math.Vec3, half: math.Vec3, color: [f32; 3], extra: [f32; 4], tag: u32) -> bool {
+    let a = world.x_axis
+    let b = world.y_axis
+    let c = world.z_axis
+    let d = world.w_axis
+    let ax = a.truncate()
+    let bx = b.truncate()
+    let cx = c.truncate()
+    let mirrored = ax.dot(bx.cross(cx)) < 0.0
+    let side: f32 = if mirrored { -1.0 } else { 1.0 }
+    let na = bx.cross(cx).scale(side)
+    let nb = cx.cross(ax).scale(side)
+    let nc = ax.cross(bx).scale(side)
+    p.instances.append_copy([
+        a.x, b.x, c.x, d.x, a.y, b.y, c.y, d.y, a.z, b.z, c.z, d.z,
+        na.x, nb.x, nc.x, color[0], na.y, nb.y, nc.y, color[1], na.z, nb.z, nc.z, color[2],
+        extra[0], extra[1], extra[2], extra[3],
+    ])
+    p.shrunk.push(1.0 / std.f32.sqrt(ax.dot(ax).max(bx.dot(bx)).max(cx.dot(cx)).max(1.0e-24)))
+    p.tags.push(tag)
+    let m = world.transform_point3(middle)
+    p.boxes.append_copy([
+        m.x, m.y, m.z,
+        ax.x.abs() * half.x + bx.x.abs() * half.y + cx.x.abs() * half.z,
+        ax.y.abs() * half.x + bx.y.abs() * half.y + cx.y.abs() * half.z,
+        ax.z.abs() * half.x + bx.z.abs() * half.y + cx.z.abs() * half.z,
+    ])
+    mirrored
+}
+
+fn Plan.shows(p: Plan, item: u32, s: [math.Vec4; 6], count: u64) -> bool {
+    let at = item.to_u64() * 6
+    let b: [f32] = p.boxes[at..at + 6]
+    for k in 0..count {
+        let q = s[k]
+        if q.x * b[0] + q.y * b[1] + q.z * b[2] + q.w + q.x.abs() * b[3] + q.y.abs() * b[4] + q.z.abs() * b[5] < 0.0 { return false }
+    }
+    true
+}
+
+fn Plan.record(mut p: Plan, kind: u32, mesh: u32, first: u32, count: u32, material: u32, order: u64, copies: u64) {
+    p.draws.append_copy([kind, mesh, first, count, material, order.to_u32(), copies.to_u32(), 0])
+}
+
+/// The error of a coarser form that nobody sees, in pixels of the picture, and in those of a shadow picture, whose edges are soft anyway.
+const FORM_ERROR: f32 = 0.5
+const FORM_SHADOW_ERROR: f32 = 1.0
+/// What glows this strongly is light and not a thing, such as a laser beam, and throws no shadow.
+const PURE_LIGHT: f32 = 6.0
+
+/// Puts an item where it will be drawn from: into `order`, or into `small` when a coarser form is enough from where it is seen.
+priv fn Plan.place(mut p: Plan, h: Held, l: Looker, item: u32) {
+    let form: u32 = 0
+    if h.forms.len() > 0 {
+        let room = (if l.front { FORM_ERROR } else { FORM_SHADOW_ERROR }) / l.pixels * p.shrunk[item.to_u64()]
+        if l.eye.w > 0.0 {
+            let b = item.to_u64() * 6
+            let half = math.Vec3.new(p.boxes[b + 3], p.boxes[b + 4], p.boxes[b + 5])
+            room *= math.Vec3.new(p.boxes[b], p.boxes[b + 1], p.boxes[b + 2]).sub(l.eye.truncate()).length() - half.length()
+        }
+        for f in h.forms { if f.error <= room { form += 1 } else { break } }
+    }
+    if form == 0 { p.order.push(item) } else { p.small.push((form, item)) }
+}
+
+/// Records what `place` put aside. `kinds`: what counts of a part's kind. `more`: added to it.
+priv fn Plan.record_small(mut p: Plan, h: Held, kinds: u32, more: u32, together: bool) {
+    if p.small.len() == 0 { return }
+    for n in 0..h.forms.len() {
+        let first = p.order.len()
+        for (form, item) in p.small { if form.to_u64() == n + 1 { p.order.push(item) } }
+        let copies = p.order.len() - first
+        if copies == 0 { continue }
+        if together { p.record(more, h.mesh, h.forms[n].first, h.forms[n].count, 0, first, copies); continue }
+        for q in h.pieces {
+            let (from, count) = h.forms[n].parts[q.part.to_u64()]
+            if !q.through && count > 0 { p.record(q.kind & kinds | more, h.mesh, from, count, q.material, first, copies) }
+        }
+    }
+    p.small.clear()
+}
+
+priv fn Plan.draws_len(p: Plan) -> u32 { (p.draws.len() / 8).to_u32() }
+
+/// Items by model, so that copies of one model are next to each other.
+priv fn Plan.sort(mut p: Plan, f: Frame, models: Vec<Option<Held>>) {
+    let starts: Vec<u32> = Vec.filled<u32>(models.len() * 2 + 1, 0)
+    let keys: Vec<u32> = Vec.with_capacity(f.items.len())
+    let none = (models.len() * 2).to_u32()
+    for i in f.items {
+        let n = (if i.bent != 0 { p.bent_as(i) } else if !i.dressed() { i.model.n } else { p.dressed_as(i) }).to_u64()
+        if n == 0 || n > models.len() || !i.world.is_finite() {
+            keys.push(none)
+            p.instances.append_copy([0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            p.boxes.append_copy([0.0, 0.0, 0.0, 0.0, 0.0, 0.0])
+            p.shrunk.push(1.0)
+            p.tags.push(0)
+            p.which.push(0)
+            continue
+        }
+        match models[n - 1] {
+            .Some(h) => {
+                // Rays do not see a picture, only its light as a whole. For the eye the colour of what shines is black, so this changes nothing there.
+                let most = std.num.max(i.sheds[0], std.num.max(i.sheds[1], i.sheds[2]))
+                let rays = if i.shines && most > 0.0 { [i.sheds[0] / most, i.sheds[1] / most, i.sheds[2] / most] } else { i.color }
+                let mirrored = p.add(i.world, h.middle, h.half, rays, [i.metallic, i.roughness, if i.shines { most } else { i.glow }, if i.opacity < 1.0 { std.num.max(i.opacity, 0.0) } else { 1.0 + f.sheer(i) }], i.tag)
+                let key = (n.to_u32() - 1) * 2 + if mirrored { 1u32 } else { 0u32 }
+                if i.look.n != 0 { p.worn.append_copy([p.which.len().to_u32(), i.look.n]) }
+                // Light that bounces goes through what is hardly there.
+                p.which.push(if i.opacity < 0.5 { 0 } else { h.mesh })
+                keys.push(key)
+                starts[key.to_u64()] += 1
+            }
+            .None => {
+                p.which.push(0)
+                keys.push(none)
+                let _ = p.add(math.Mat4.IDENTITY, math.Vec3.ZERO, math.Vec3.ZERO, i.color, [0.0, 0.0, 0.0, 0.0], 0)
+            }
+        }
+    }
+    let at: u32 = 0
+    for k in 0..models.len() * 2 {
+        let n = starts[k]
+        if n > 0 { p.groups.push(Group { model: k / 2, first: at.to_u64(), count: n.to_u64(), mirrored: k % 2 == 1 }) }
+        starts[k] = at
+        at += n
+    }
+    p.sorted = Vec.filled<u32>(at.to_u64(), 0)
+    for i in 0..keys.len() {
+        let k = keys[i]
+        if k == none { continue }
+        p.sorted[starts[k.to_u64()].to_u64()] = i.to_u32()
+        starts[k.to_u64()] += 1
+    }
+}
+
+/// The items a shadow falls from, for one view of a light. Returns the draw records made.
+/// `lamp`: its place, and how far a thing reaches that belongs to it; none for the sun. What glows around a lamp is the lamp itself, such
+/// as its shade and bulb, and does not stand in its way, and neither does a small thing right next to it. It is all of a part or
+/// nothing: half a lampshade would throw a patch of shadow on the wall.
+fn Plan.cast(mut p: Plan, models: Vec<Option<Held>>, from_where: Looker, lamp: Option<math.Vec4>) -> (u32, u32) {
+    let from = p.draws_len()
+    let view: Option<u32> = .None
+    let around: Vec<u32> = []
+    for g in 0..p.groups.len() {
+        let group = p.groups[g]
+        let first = p.order.len()
+        around.clear()
+        let .Some(h) = models[group.model] else { continue }
+        for k in group.first..group.first + group.count {
+            let item = p.sorted[k]
+            if !p.shows(item, from_where.sides, from_where.count) { continue }
+            if p.instances[item.to_u64() * 28 + 26] >= PURE_LIGHT { continue }
+            if lamp is .Some(l) {
+                let b = item.to_u64() * 6
+                let away = [(l.x - p.boxes[b]).abs(), (l.y - p.boxes[b + 1]).abs(), (l.z - p.boxes[b + 2]).abs()]
+                let half = [p.boxes[b + 3], p.boxes[b + 4], p.boxes[b + 5]]
+                if away[0] + half[0] <= l.w && away[1] + half[1] <= l.w && away[2] + half[2] <= l.w { continue }
+                if away[0] <= half[0] && away[1] <= half[1] && away[2] <= half[2] {
+                    if p.instances[item.to_u64() * 28 + 26] > 0.0 { continue }
+                    if h.glows { around.push(item); continue }
+                }
+            }
+            p.place(h, from_where, item)
+        }
+        let copies = p.order.len() - first
+        if h.fine is .Some(d) {
+            let v = view ?? p.looker(from_where)
+            view = .Some(v)
+            if copies > 0 {
+                let list = p.ask(h, d, from_where, v, first, h.whole)
+                if h.whole { p.draws.append_copy([DETAIL, 0, list, 1, 0, 0, 1, 0]) } else { p.record_fine(h, list, 0, false) }
+            }
+            if around.len() > 0 {
+                let first = p.order.len()
+                p.order.append_copy(around)
+                let list = p.ask(h, d, from_where, v, first, false)
+                p.record_fine(h, list, 0, true)
+            }
+            continue
+        }
+        if copies > 0 {
+            if h.whole { p.record(0, h.mesh, 0, h.count, 0, first, copies) } else {
+                for q in h.pieces { if !q.through || h.veil { p.record(if h.veil { CUT } else { q.kind & CUT }, h.mesh, q.first, q.count, q.material, first, copies) } }
+            }
+        }
+        p.record_small(h, CUT, 0, h.whole)
+        if around.len() > 0 {
+            let first = p.order.len()
+            p.order.append_copy(around)
+            for q in h.pieces {
+                if !q.through && q.lamp < q.count { p.record(q.kind & CUT, h.mesh, q.first + q.lamp, q.count - q.lamp, q.material, first, around.len()) }
+            }
+        }
+    }
+    p.cast_swarms(models, from_where)
+    (from, p.draws_len() - from)
+}
+
+/// What the camera sees: solid parts together by model, see-through parts one by one from far to near, marked objects once more.
+priv fn Plan.look(mut p: Plan, f: Frame, models: Vec<Option<Held>>, l: Lens, high: u32) {
+    let s = sides(l.clip)
+    let eye = l.looker(s, high)
+    let view: Option<u32> = .None
+    let near: f32 = 1.0e9
+    let far: f32 = 0.0
+    let marked: Vec<Group> = []
+    for g in 0..p.groups.len() {
+        let group = p.groups[g]
+        let first = p.order.len()
+        let turn = if group.mirrored { MIRRORED } else { 0u32 }
+        let .Some(h) = models[group.model] else { continue }
+        let any_through = h.pieces.any { q => q.through }
+        let any_mark = false
+        for k in group.first..group.first + group.count {
+            let item = p.sorted[k]
+            if f.items[item.to_u64()].unseen || !p.shows(item, s, 6) { continue }
+            // A marked thing is whole: its outline is drawn from the whole one too.
+            if f.items[item.to_u64()].mark % 4 != 0 { p.order.push(item) } else { p.place(h, eye, item) }
+            let at = item.to_u64() * 6
+            let depth = (p.boxes[at] - l.eye.x) * l.forward.x + (p.boxes[at + 1] - l.eye.y) * l.forward.y + (p.boxes[at + 2] - l.eye.z) * l.forward.z
+            let deep = p.boxes[at + 3] * l.forward.x.abs() + p.boxes[at + 4] * l.forward.y.abs() + p.boxes[at + 5] * l.forward.z.abs()
+            near = near.min(depth - deep)
+            far = far.max(depth + deep)
+            if f.items[item.to_u64()].mark % 4 != 0 { any_mark = true }
+            if any_through {
+                for q in 0..h.pieces.len() {
+                    if h.pieces[q].through { p.through.push(Through { depth, item, model: group.model, piece: q, mirrored: group.mirrored }) }
+                }
+            }
+        }
+        let copies = p.order.len() - first
+        if any_mark { marked.push(group) }
+        if copies == 0 { p.record_small(h, CUT | TWO_SIDED, turn, false); continue }
+        if h.fine is .Some(d) {
+            let v = view ?? p.looker(eye)
+            view = .Some(v)
+            let list = p.ask(h, d, eye, v, first, false)
+            p.record_fine(h, list, turn, false)
+            continue
+        }
+        for q in h.pieces { if !q.through { p.record(q.kind | turn, h.mesh, q.first, q.count, q.material, first, copies) } }
+        p.record_small(h, CUT | TWO_SIDED, turn, false)
+    }
+    let (near, far) = p.look_at_swarms(models, l, near, far)
+    let (near, far) = p.see_flats(f, l, s, near, far)
+    p.near = near.max(l.near)
+    p.far = far.min(l.far).max(p.near * 1.01)
+    let solid = p.draws_len()
+    p.camera_bins = p.bins
+    // An outline also shows what is hidden.
+    eye.hide = false
+    view = .None
+
+    p.through.sort_by { (a: Through, b: Through) -> Ordering => b.depth.cmp(a.depth) }
+    for t in p.through {
+        if t.model == FLAT { p.lay_flats(f, t); continue }
+        let first = p.order.len()
+        p.order.push(t.item)
+        let .Some(h) = models[t.model] else { continue }
+        let q = h.pieces[t.piece]
+        p.draws.append_copy([q.kind | if t.mirrored { MIRRORED } else { 0u32 }, h.mesh, q.first, q.count, q.material, first.to_u32(), 1, 0])
+    }
+    let all = p.draws_len()
+
+    for group in marked {
+        let first = p.order.len()
+        for k in group.first..group.first + group.count {
+            let item = p.sorted[k]
+            let mark = f.items[item.to_u64()].mark % 4
+            if mark != 0 && !f.items[item.to_u64()].unseen && p.shows(item, s, 6) { p.order.push(item | mark << 30) }
+        }
+        let copies = p.order.len() - first
+        let .Some(h) = models[group.model] else { continue }
+        if h.fine is .Some(d) {
+            let v = view ?? p.looker(eye)
+            view = .Some(v)
+            let list = p.ask(h, d, eye, v, first, false)
+            p.record_fine(h, list, if group.mirrored { MIRRORED } else { 0u32 }, false)
+            for q in h.pieces { if q.through { p.record(q.kind | if group.mirrored { MIRRORED } else { 0u32 }, h.mesh, q.first, q.count, q.material, first, copies) } }
+            continue
+        }
+        for q in h.pieces { p.record(q.kind | if group.mirrored { MIRRORED } else { 0u32 }, h.mesh, q.first, q.count, q.material, first, copies) }
+    }
+    p.outline_plants(f, models)
+    p.ranges = [0, solid, solid, all - solid, all, p.draws_len() - all]
+}
+
+priv fn Plan.handles(mut p: Plan, f: Frame, models: Vec<Option<Held>>) {
+    let from = p.draws_len()
+    for h in f.handles {
+        let n = h.model.n.to_u64()
+        if n == 0 || n > models.len() || !h.world.is_finite() { continue }
+        let .Some(m) = models[n - 1] else { continue }
+        let item = p.tags.len().to_u32()
+        let _ = p.add(h.world, m.middle, m.half, [h.color[0], h.color[1], h.color[2]], [0.0, 1.0, 0.0, h.color[3]], h.tag)
+        p.which.push(0)
+        let first = p.order.len()
+        p.order.push(item)
+        p.record(0, m.mesh, 0, m.count, 0, first, 1)
+    }
+    p.ranges.push(from)
+    p.ranges.push(p.draws_len() - from)
+}
+
+priv fn Plan.lines_of(mut p: Plan, f: Frame) {
+    for pass in 0u32..2 {
+        let from = p.lines.len()
+        for l in f.lines {
+            if l.on_top != (pass == 1) || !l.a.is_finite() || !l.b.is_finite() { continue }
+            p.lines.append_copy([l.a.x, l.a.y, l.a.z, l.width, l.b.x, l.b.y, l.b.z, 0.0, l.color[0], l.color[1], l.color[2], l.color[3]])
+        }
+        p.ranges.push(((p.lines.len() - from) / 12).to_u32())
+    }
+}
+
+priv fn Plan.clear(mut p: Plan) {
+    p.globals.clear()
+    p.instances.clear()
+    p.tags.clear()
+    p.boxes.clear()
+    p.shrunk.clear()
+    p.order.clear()
+    p.draws.clear()
+    p.ranges.clear()
+    p.lamps.clear()
+    p.shadows.clear()
+    p.views.clear()
+    p.masks.clear()
+    p.lines.clear()
+    p.which.clear()
+    p.worn.clear()
+    p.lights.clear()
+    p.shows.clear()
+    p.sorted.clear()
+    p.groups.clear()
+    p.through.clear()
+    p.flats.clear()
+    p.flats_seen = 0
+    p.jobs.clear()
+    p.lookers.clear()
+    p.bins = 0
+    p.camera_bins = 0
+}
+
+/// Everything of one frame. `lit` is false for the id picture, which needs no light.
+fn Plan.make(mut p: Plan, f: Frame, models: Vec<Option<Held>>, planted: Vec<Option<PlantedList>>, w: u32, h: u32, lit: bool) {
+    p.clear()
+    let l = Lens.of(f)
+    p.sort(f, models)
+    // Some of them are models and make swarms.
+    p.dusts(f)
+    p.swarms(f, models, planted)
+    p.look(f, models, l, h)
+    p.handles(f, models)
+    p.lines_of(f)
+    p.ranges.push(if f.grid { 1 } else { 0 })
+    p.ranges.push(p.draws_len())
+    p.ranges.push(p.order.len().to_u32())
+    let lights = if lit { p.light(f, models, l) } else { Lights {} }
+    p.under_swarms(f, models)
+    p.cast_flats(f)
+    p.ranges.push((p.views.len() / 6).to_u32())
+    p.write_globals(f, l, w, h, lights)
+}
+
+priv fn Plan.write_globals(mut p: Plan, f: Frame, l: Lens, w: u32, h: u32, lights: Lights) {
+    push_mat(mut p.globals, l.clip)
+    push_mat(mut p.globals, f.view_from)
+    push_mat(mut p.globals, f.projection.try_inverse() ?? math.Mat4.IDENTITY)
+    let a = f.around
+    let e = if l.flat { l.forward.neg().extend(0.0) } else { f.eye.extend(1.0) }
+    let s = a.strength.max(0.0)
+    let star = a.star ?? Star { way: lights.sun.neg(), color: lights.color }
+    p.globals.append_copy([
+        e.x, e.y, e.z, e.w,
+        w.to_f32(), h.to_f32(), 1.0 / w.to_f32(), 1.0 / h.to_f32(),
+        a.top[0] * s, a.top[1] * s, a.top[2] * s, if a.picture.n > 0 { s } else { std.num.clamp(a.clouds, 0.0, 1.0) },
+        a.horizon[0] * s, a.horizon[1] * s, a.horizon[2] * s, a.fog.max(0.0),
+        a.ground[0] * s, a.ground[1] * s, a.ground[2] * s, 1.0,
+        star.way.x, star.way.y, star.way.z, if lights.suns > 0 || a.star is .Some(_) { 1.0 } else { 0.0 },
+        star.color[0], star.color[1], star.color[2], if a.turn.is_finite() { a.turn } else { 0.0 },
+        std.f32.from_bits(lights.suns), std.f32.from_bits(lights.others), std.f32.from_bits(lights.cascades), std.f32.from_bits(a.picture.n),
+        std.f32.from_bits(ACROSS), std.f32.from_bits(DOWN), std.f32.from_bits(BINS), 0.0,
+    ])
+}

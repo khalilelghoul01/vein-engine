@@ -1,0 +1,241 @@
+/// Movements that a body can do without any from a file. They are made from a few rules about legs, not from recordings, so that every size walks with
+/// its own steps, and a foot that stands on the ground stays where it is at every speed.
+namespace bone
+
+/// Metres per second per second.
+const FALL: f32 = 9.81
+const ROUND: f32 = std.f32.TAU
+
+/// What a body is doing.
+@derive(Copy)
+pub struct Doing {
+    /// Metres per second over the ground, in the size of the model.
+    pub speed: f32 = 0.0
+    /// Where it is in its steps, from 0 to 1: `pace` says how fast that goes.
+    pub step: f32 = 0.0
+    /// Seconds that it has been there, for breathing and looking around.
+    pub time: f32 = 0.0
+    /// How far it leans and looks to its left, in radians.
+    pub lean: f32 = 0.0
+}
+
+/// How long two steps are, in lengths of the leg, and how much of that time a foot is on the ground. Animals from a mouse to an elephant follow the
+/// same rule, by speed and length of the leg alone.
+priv fn gait(speed: f32, leg: f32) -> (f32, f32) {
+    let f = std.num.max(speed * speed / (FALL * leg), 0.0)
+    (std.num.max(2.3 * std.f32.pow(f, 0.3), 0.3), blend(0.64, 0.34, smooth((f - 0.35) / 1.2)))
+}
+
+/// How much further `Doing.step` goes in a second.
+pub fn Body.pace(b: Body, speed: f32) -> f32 {
+    let (long, _) = gait(speed, b.leg)
+    speed / (long * b.leg)
+}
+
+/// Standing, walking and running, all by speed.
+pub fn Body.going(b: Body, d: Doing) -> Stance {
+    let still = b.standing(d)
+    let speed = std.num.max(d.speed, 0.0)
+    let k = smooth(speed / std.f32.sqrt(FALL * b.leg) / 0.12)
+    if k <= 0.0 { return still }
+    let s = b.stepping(d, speed)
+    if k >= 1.0 { s } else { still.toward(s, k) }
+}
+
+/// At ease: breathing, the weight now on one leg and now on the other.
+fn Body.standing(b: Body, d: Doing) -> Stance {
+    let breath = std.f32.sin(d.time * ROUND / 3.7)
+    let sway = std.f32.sin(d.time * ROUND / 9.1) + 0.4 * std.f32.sin(d.time * ROUND / 5.3 + 1.0)
+    let look = std.f32.sin(d.time * ROUND / 13.0) * 0.12 + std.f32.sin(d.time * ROUND / 7.7 + 2.0) * 0.05
+    let s = Stance { shift: math.Vec3.new(sway * 0.012, -0.012 - sway.abs() * 0.002, 0.0) }
+    s.hips = turned(0.0, 0.0, sway * 0.018)
+    s.waist = turned(0.01, 0.0, -sway * 0.012)
+    s.chest = turned(0.02 - breath * 0.012, look * 0.15, -sway * 0.02)
+    s.neck = turned(-0.02, look * 0.4, 0.0)
+    s.head = turned(-0.01 + breath * 0.004, look, sway * 0.01)
+    let (l, r) = (0.10 + breath * 0.012, 0.10 + breath * 0.012)
+    s.left = Side { arm: arm_out(0.03 + sway * 0.01, l, false), elbow: arm_out(0.20 + breath * 0.01, l * 0.5, false), hand: arm_out(0.24, l * 0.3, false), open: 0.12, step: math.Vec3.new(-0.01, 0.0, 0.01), foot: turned(0.0, 0.10, 0.0), toes: turned(0.0, 0.10, 0.0) }
+    s.right = Side { arm: arm_out(0.05 - sway * 0.01, r, true), elbow: arm_out(0.24 - breath * 0.01, r * 0.5, true), hand: arm_out(0.28, r * 0.3, true), open: 0.12, step: math.Vec3.new(0.01, 0.0, -0.01), foot: turned(0.0, -0.10, 0.0), toes: turned(0.0, -0.10, 0.0) }
+    s
+}
+
+fn Body.stepping(b: Body, d: Doing, speed: f32) -> Stance {
+    let f = speed * speed / (FALL * b.leg)
+    let (long, duty) = gait(speed, b.leg)
+    // 0 walks, 1 runs, more than that sprints.
+    let run = smooth((f - 0.35) / 1.2)
+    let fast = smooth((f - 1.5) / 5.0)
+    let (l, r) = (d.step - d.step.floor(), d.step + 0.5 - (d.step + 0.5).floor())
+    // The hips are highest over a leg that stands when it walks, and lowest there when it runs.
+    let mid = (l - duty * 0.5) * 2.0 * ROUND
+    let bob = std.f32.cos(mid) * blend(0.016, -0.045, run) * std.num.min(1.0, 0.4 + f * 2.0)
+    let small = std.num.min(1.0, 0.3 + f * 3.0)
+    let s = Stance { shift: math.Vec3.new(std.f32.sin((l - duty * 0.5 + 0.25) * ROUND) * -blend(0.035, 0.012, run) * small, -blend(0.028, 0.085, run) + bob, 0.0) }
+    // The hip goes ahead with its leg, and drops on the side whose foot is in the air.
+    let ahead = std.f32.cos(l * ROUND)
+    let lean = blend(0.03, 0.14, run) + fast * 0.10
+    let list = std.f32.sin((l - duty * 0.5 + 0.25) * ROUND)
+    s.hips = turned(-lean * 0.7, -ahead * blend(0.09, 0.14, run) * small, -list * blend(0.05, 0.03, run) * small + d.lean * 0.5)
+    s.waist = turned(-lean, 0.0, d.lean * 0.7)
+    s.chest = turned(-lean, ahead * blend(0.10, 0.20, run) * small, list * 0.025 * small + d.lean)
+    s.neck = turned(-lean * 0.5, d.lean * 0.6, d.lean * 0.4)
+    s.head = turned(std.f32.cos(mid) * 0.015, d.lean * 1.2, d.lean * 0.2)
+    s.left = b.side(l, long, duty, run, fast, ahead * small, false)
+    s.right = b.side(r, long, duty, run, fast, -ahead * small, true)
+    s
+}
+
+/// One leg and the arm above it. `p` is 0 when the heel comes down.
+priv fn Body.side(b: Body, p: f32, long: f32, duty: f32, run: f32, fast: f32, ahead: f32, right: bool) -> Side {
+    let (step, tilt) = b.foot_at(p, long, duty, run, fast)
+    // The feet come closer to the middle than the hips are, the more so the faster.
+    let width = blend(0.03, 0.07, run) * if right { -1.0 } else { 1.0 }
+    let out = Side { step: math.Vec3.new(width, step.y, step.z), open: blend(0.08, 0.02, run), foot: turned(tilt, if right { -0.06 } else { 0.06 }, 0.0) }
+    // The toes stay on the ground while the heel rises.
+    let on = p < duty
+    out.toes = if on && tilt < 0.0 { turned(0.0, if right { -0.06 } else { 0.06 }, 0.0) } else { out.foot }
+    // The arm goes against its leg.
+    let swing = -ahead * blend(0.38, 0.75, run) * (1.0 + fast * 0.25) + blend(0.02, -0.12, run)
+    let bend = blend(0.22 + std.num.max(-ahead, 0.0) * 0.25, 1.55 + ahead * -0.25, run)
+    let wide = blend(0.10, 0.16, run)
+    let inward = blend(0.0, 0.35, run)
+    out.arm = arm_out(swing, wide, right)
+    out.elbow = arm_out(swing + bend, wide * 0.4 - inward, right)
+    out.hand = arm_out(swing + bend + 0.08, wide * 0.2 - inward, right)
+    out
+}
+
+/// Where the ankle is, in lengths of the leg from where it stands, and how far the toes point up, in radians.
+priv fn Body.foot_at(b: Body, p: f32, long: f32, duty: f32, run: f32, fast: f32) -> (math.Vec3, f32) {
+    let reach = long * duty
+    // A runner puts the foot down closer under the body and leaves it farther behind.
+    let front = reach * blend(0.5, 0.40, run)
+    let (strike, push) = (blend(0.32, 0.10, run), blend(0.75, 0.95, run))
+    if p < duty {
+        let q = p / duty
+        let tilt = if q < 0.18 { strike * (1.0 - smooth(q / 0.18)) } else if q > 0.55 { -push * ((q - 0.55) / 0.45) * ((q - 0.55) / 0.45) } else { 0.0 }
+        return (b.rolled(-(front - reach * q), tilt), tilt)
+    }
+    let q = (p - duty) / (1.0 - duty)
+    let (from, to) = (b.rolled(reach - front, -push), b.rolled(-front, strike))
+    // It leaves the ground and comes back to it as fast as the ground goes by.
+    let slope = long * (1.0 - duty)
+    let z = hermite(from.z, to.z, slope, slope, q)
+    let lift = blend(0.07, 0.34, run) + fast * 0.18
+    let up = blend(0.55, 0.72, run)
+    let y = from.y + (to.y - from.y) * smooth(q) + lift * std.f32.sin(std.f32.PI * std.f32.pow(q, up))
+    let tilt = blend(-push * (1.0 + run * 0.25), strike, smooth(q * 1.25 - 0.12))
+    (math.Vec3.new(0.0, y, z), tilt)
+}
+
+/// The place of the ankle when the foot stands at `z` and is tilted: around the heel when the toes point up, else around the ball.
+priv fn Body.rolled(b: Body, z: f32, tilt: f32) -> math.Vec3 {
+    let k = 1.0 / b.leg
+    let (high, around) = (b.sole * k, if tilt > 0.0 { b.heel * k } else { -b.ball * k })
+    let (sin, cos) = (std.f32.sin(tilt), std.f32.cos(tilt))
+    // From the point that stays on the ground to the ankle: up by `high`, back by `-around`.
+    let (y, back) = (high, -around)
+    math.Vec3.new(0.0, y * cos - back * sin - high, z + around + (back * cos + y * sin))
+}
+
+/// In the air: `up` is how fast it rises, in metres per second, below 0 when it falls.
+pub fn Body.flying(b: Body, d: Doing, up: f32) -> Stance {
+    let v = up / std.f32.sqrt(FALL * b.leg)
+    let s = b.going(d)
+    let rise = smooth(v / 0.9)
+    let fall = smooth(-v / 1.6)
+    let flail = std.f32.sin(d.time * 9.0) * 0.18 * smooth((-v - 1.8) / 2.0)
+    let o = Stance { shift: math.Vec3.new(0.0, 0.02, 0.0) }
+    o.hips = turned(-0.10 + fall * 0.12, 0.0, 0.0)
+    o.waist = turned(-0.14 + fall * 0.10, 0.0, 0.0)
+    o.chest = turned(-0.12 * rise - 0.04, 0.0, 0.0)
+    o.neck = turned(-0.04, 0.0, 0.0)
+    o.head = turned(0.10 * rise - 0.18 * fall, 0.0, 0.0)
+    let tuck = 0.10 + 0.26 * (1.0 - rise) * (1.0 - fall)
+    o.left = Side { arm: arm_out(0.5 * rise + 0.25 * fall + flail, 0.35 + 1.0 * fall, false), elbow: arm_out(1.2 * rise + 0.7 + flail, 0.3 + 1.15 * fall, false), hand: arm_out(1.3, 0.3 + 1.2 * fall, false)
+        step: math.Vec3.new(-0.02 - 0.05 * fall, tuck + 0.12, -0.24), foot: turned(-0.35, 0.05, 0.0), toes: turned(-0.35, 0.05, 0.0), open: 0.1 }
+    o.right = Side { arm: arm_out(0.3 * rise - 0.35 + 0.35 * fall - flail, 0.35 + 1.0 * fall, true), elbow: arm_out(0.9 * rise + 0.2 + 0.4 * fall - flail, 0.3 + 1.15 * fall, true), hand: arm_out(0.8, 0.3 + 1.2 * fall, true)
+        step: math.Vec3.new(0.02 + 0.05 * fall, tuck * 0.5 + 0.02, 0.20 - 0.08 * fall), foot: turned(-0.75 + 0.3 * fall, -0.05, 0.0), toes: turned(-0.75 + 0.3 * fall, -0.05, 0.0), open: 0.1 }
+    // Somebody who jumps while running keeps the legs of the run a little.
+    s.toward(o, 0.85)
+}
+
+/// After a landing: `k` from 1, just now, to 0, over.
+pub fn Stance.landed(move s: Stance, k: f32) -> Stance {
+    let low = k * 0.22
+    s.shift.y -= low
+    s.hips = turned(-0.35 * k, 0.0, 0.0).mul(s.hips)
+    s.waist = turned(-0.45 * k, 0.0, 0.0).mul(s.waist)
+    s.chest = turned(-0.40 * k, 0.0, 0.0).mul(s.chest)
+    s.shift.z += 0.06 * k
+    s
+}
+
+/// On a seat as high as the knees.
+pub fn Body.sitting(b: Body, d: Doing) -> Stance {
+    let s = b.standing(d)
+    s.shift = math.Vec3.new(0.0, -0.50, 0.42)
+    s.hips = turned(0.12, 0.0, 0.0)
+    s.waist = turned(0.02, 0.0, 0.0)
+    s.left.step = math.Vec3.new(-0.02, 0.0, -0.06); s.right.step = math.Vec3.new(0.02, 0.0, -0.02)
+    s.left.arm = arm_out(0.42, 0.10, false); s.left.elbow = arm_out(1.32, -0.10, false); s.left.hand = arm_out(1.35, -0.10, false)
+    s.right.arm = arm_out(0.40, 0.10, true); s.right.elbow = arm_out(1.30, -0.08, true); s.right.hand = arm_out(1.35, -0.08, true)
+    s
+}
+
+/// The right hand up and to and fro, over whatever the body does.
+pub fn Stance.waving(move s: Stance, time: f32) -> Stance {
+    let w = std.f32.sin(time * ROUND * 1.55)
+    // Out to the side, a little ahead, and from the elbow straight up.
+    s.right.arm = turned(0.25, 0.0, 1.45)
+    s.right.elbow = turned(0.12, 0.0, std.f32.PI - 0.12 + w * 0.34)
+    s.right.hand = turned(0.08, 0.0, std.f32.PI - 0.10 + w * 0.60)
+    s.chest = turned(0.0, 0.0, 0.05).mul(s.chest)
+    s.head = turned(0.0, -0.08, 0.05).mul(s.head)
+    s
+}
+
+/// Hands and head go along with words.
+pub fn Stance.talking(move s: Stance, time: f32) -> Stance {
+    let t = time * ROUND
+    let (a, b, c) = (std.f32.sin(t * 0.83), std.f32.sin(t * 0.61 + 1.3), std.f32.sin(t * 1.27 + 0.4))
+    let some = 0.5 + 0.5 * std.f32.sin(t * 0.21)
+    s.left.arm = arm_out(0.25 + 0.10 * a * some, 0.16, false)
+    s.left.elbow = arm_out(1.25 + 0.30 * a * some, -0.10 + 0.22 * b, false)
+    s.left.hand = arm_out(1.45 + 0.35 * c * some, -0.05 + 0.25 * b, false)
+    s.right.arm = arm_out(0.30 + 0.14 * b, 0.18, true)
+    s.right.elbow = arm_out(1.40 + 0.34 * b, -0.08 + 0.26 * a, true)
+    s.right.hand = arm_out(1.60 + 0.40 * c, -0.02 + 0.30 * a, true)
+    s.head = turned(0.05 * c + 0.03 * a, 0.10 * b, 0.03 * a).mul(s.head)
+    s.chest = turned(0.02 * a, 0.05 * b, 0.0).mul(s.chest)
+    s
+}
+
+/// From one way to stand to another, `k` from 0 to 1.
+pub fn Stance.toward(a: Stance, b: Stance, k: f32) -> Stance {
+    Stance { shift: a.shift.lerp(b.shift, k), hips: a.hips.nlerp(b.hips, k), waist: a.waist.nlerp(b.waist, k), chest: a.chest.nlerp(b.chest, k), neck: a.neck.nlerp(b.neck, k), head: a.head.nlerp(b.head, k)
+        left: a.left.toward(b.left, k), right: a.right.toward(b.right, k) }
+}
+
+priv fn Side.toward(a: Side, b: Side, k: f32) -> Side {
+    Side { arm: a.arm.nlerp(b.arm, k), elbow: a.elbow.nlerp(b.elbow, k), hand: a.hand.nlerp(b.hand, k), step: a.step.lerp(b.step, k), foot: a.foot.nlerp(b.foot, k), toes: a.toes.nlerp(b.toes, k), open: a.open + (b.open - a.open) * k }
+}
+
+/// Back, to the left, and over to the left, in radians.
+fn turned(back: f32, left: f32, over: f32) -> math.Quat {
+    math.Quat.from_rotation_y(left).mul(math.Quat.from_rotation_x(back)).mul(math.Quat.from_rotation_z(over))
+}
+
+/// An arm that hangs, swung `ahead` and then `out` to its own side, in radians.
+priv fn arm_out(ahead: f32, out: f32, right: bool) -> math.Quat {
+    math.Quat.from_rotation_x(ahead).mul(math.Quat.from_rotation_z(if right { out } else { -out }))
+}
+
+fn blend(a: f32, b: f32, k: f32) -> f32 { a + (b - a) * k }
+fn smooth(x: f32) -> f32 { let k = std.num.clamp(x, 0.0, 1.0); k * k * (3.0 - 2.0 * k) }
+
+/// A curve from `a` to `b` with these slopes at its ends.
+fn hermite(a: f32, b: f32, from: f32, to: f32, k: f32) -> f32 {
+    let (k2, k3) = (k * k, k * k * k)
+    a * (2.0 * k3 - 3.0 * k2 + 1.0) + from * (k3 - 2.0 * k2 + k) + b * (3.0 * k2 - 2.0 * k3) + to * (k3 - k2)
+}

@@ -1,0 +1,87 @@
+/// Normals and tangents for vertices that came without.
+namespace asset
+
+priv fn vec_at(v: Vec<f32>, vertex: u64, from: u64) -> math.Vec3 {
+    let at = vertex * STRIDE + from
+    math.Vec3.new(v[at], v[at + 1], v[at + 2])
+}
+
+priv fn put_at(mut v: Vec<f32>, vertex: u64, from: u64, x: math.Vec3) {
+    let at = vertex * STRIDE + from
+    v[at] = x.x
+    v[at + 1] = x.y
+    v[at + 2] = x.z
+}
+
+/// Any direction along a surface.
+priv fn along(n: math.Vec3) -> math.Vec3 {
+    let other = if n.x.abs() > 0.9 { math.Vec3.Z } else { math.Vec3.X }
+    other.sub(n.scale(n.dot(other))).normalize_or_zero()
+}
+
+/// Vertices from `start` on whose normal is zero get that of a triangle they are in.
+priv fn finish_normals(mut v: Vec<f32>, start: u64, indices: Vec<u32>) {
+    for t in 0..indices.len() / 3 {
+        let (a, b, c) = (indices[t * 3].to_u64(), indices[t * 3 + 1].to_u64(), indices[t * 3 + 2].to_u64())
+        let missing = false
+        for i in [a, b, c] { if vec_at(v, i, 3) == math.Vec3.ZERO { missing = true } }
+        if !missing { continue }
+        let n = vec_at(v, b, 0).sub(vec_at(v, a, 0)).cross(vec_at(v, c, 0).sub(vec_at(v, a, 0))).normalize_or_zero()
+        for i in [a, b, c] { if vec_at(v, i, 3) == math.Vec3.ZERO { put_at(mut v, i, 3, n) } }
+    }
+    for i in start..v.len() / STRIDE { if vec_at(v, i, 3) == math.Vec3.ZERO { put_at(mut v, i, 3, math.Vec3.Y) } }
+}
+
+/// Makes tangents fit the normals. With `from_picture` they are worked out from the picture coordinates first, and
+/// a vertex on the seam of a mirrored picture becomes two.
+priv fn finish_tangents(mut v: Vec<f32>, start: u64, mut indices: Vec<u32>, from_picture: bool) -> Vec<u64> {
+    let twins: Vec<u64> = []
+    if from_picture {
+        let count = v.len() / STRIDE - start
+        let right: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+        let left: Vec<math.Vec3> = Vec.filled(count, math.Vec3.ZERO)
+        let sides: Vec<bool> = Vec.with_capacity(indices.len() / 3)
+        for t in 0..indices.len() / 3 {
+            let (a, b, c) = (indices[t * 3].to_u64(), indices[t * 3 + 1].to_u64(), indices[t * 3 + 2].to_u64())
+            let p = vec_at(v, a, 0)
+            let (d, e) = (vec_at(v, b, 0).sub(p), vec_at(v, c, 0).sub(p))
+            let (u, h) = (v[a * STRIDE + 6], v[a * STRIDE + 7])
+            let (du, dh, eu, eh) = (v[b * STRIDE + 6] - u, v[b * STRIDE + 7] - h, v[c * STRIDE + 6] - u, v[c * STRIDE + 7] - h)
+            let area = du * eh - eu * dh
+            // Counter-clockwise on the surface is clockwise in a picture that is not mirrored, whose v goes down.
+            let mirrored = area > 0.0
+            sides.push(mirrored)
+            if area == 0.0 { continue }
+            let dir = d.scale(eh).sub(e.scale(dh)).scale(if mirrored { 1.0 } else { -1.0 }).normalize_or_zero().scale(d.cross(e).length())
+            for i in [a, b, c] {
+                let k = i - start
+                if mirrored { left[k] = left[k].add(dir) } else { right[k] = right[k].add(dir) }
+            }
+        }
+        let twin: Vec<u32> = Vec.filled(count, 0)
+        for k in 0..count {
+            let one = if right[k] == math.Vec3.ZERO { left[k] } else { right[k] }
+            put_at(mut v, start + k, 8, one)
+            v[(start + k) * STRIDE + 11] = if right[k] == math.Vec3.ZERO && left[k] != math.Vec3.ZERO { -1.0 } else { 1.0 }
+            if right[k] != math.Vec3.ZERO && left[k] != math.Vec3.ZERO {
+                twin[k] = (v.len() / STRIDE).to_u32()
+                v.append_copy(v.slice((start + k) * STRIDE, (start + k + 1) * STRIDE))
+                put_at(mut v, twin[k].to_u64(), 8, left[k])
+                v[twin[k].to_u64() * STRIDE + 11] = -1.0
+                twins.push(start + k)
+            }
+        }
+        for i in 0..indices.len() {
+            let other = twin[indices[i].to_u64() - start]
+            if other != 0 && sides[i / 3] { indices[i] = other }
+        }
+    }
+    for i in start..v.len() / STRIDE {
+        let n = vec_at(v, i, 3)
+        let t = vec_at(v, i, 8)
+        let flat = t.sub(n.scale(n.dot(t))).normalize_or_zero()
+        put_at(mut v, i, 8, if flat == math.Vec3.ZERO { along(n) } else { flat })
+        if v[i * STRIDE + 11] == 0.0 { v[i * STRIDE + 11] = 1.0 }
+    }
+    move twins
+}

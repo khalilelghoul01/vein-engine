@@ -1,0 +1,289 @@
+/// Walking somewhere by itself, for agents that say where to go instead of which keys to press.
+namespace play
+
+/// Somebody on the way.
+struct Trip {
+    /// The entity to reach, if it is not just a point.
+    thing: Option<u64>
+    point: math.Vec3
+    run: bool = false
+    /// Degrees it goes aside of the straight way around something, and for how many steps more.
+    aside: f32 = 0.0
+    keep: u64 = 0
+    /// Where a jump should come down.
+    landing: Option<math.Vec3> = .None
+    /// Steps without coming nearer, and the nearest so far.
+    stuck: u64 = 0
+    nearest: f32 = 1.0e9
+    /// What is in the way.
+    why: str = ""
+    /// The way that was found, which place comes next, and how old it is in steps.
+    spots: Vec<Spot> = []
+    next: u64 = 0
+    age: u64 = 0
+    /// How near it came to the next place, and the steps since it last came nearer.
+    close: f32 = 1.0e9
+    late: u64 = 0
+    /// The lift to take first, and whether the way leads onto the top of the thing instead of beside it.
+    lift: Option<u64> = .None
+    onto: bool = false
+    beside: bool = false
+    /// Whether the way ends on the lift itself, which has to stay for that long.
+    boards: bool = false
+    /// Which of the places is the first one on the lift.
+    first_on: u64 = 0
+    /// How often it looked for a way in vain, one time after the other.
+    vain: u64 = 0
+    /// Floors that move, which are no way to anywhere.
+    shaky: Vec<(u64, u64)> = []
+    /// In a car: it goes backwards out of a corner now.
+    back: bool = false
+}
+
+@derive(Copy)
+struct Ground { y: f32, by: u32 }
+
+fn flat(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0, v.z) }
+/// Degrees around y of a direction.
+fn yaw_to(d: math.Vec3) -> f32 { std.f32.atan2(-d.x, -d.z) / TURN }
+
+/// Where an entity is, as a person would point at it: the middle of what is seen of it.
+fn Game.middle(g: Game, s: stage.Scene, models: stage.Models, i: u64) -> math.Aabb {
+    let box = box_under(s, models, g.now, i)
+    if box.is_empty() { let o = stage.origin(g.now[i]); math.Aabb.new(o, o) } else { box }
+}
+
+/// Whether the player is where it wanted to go.
+fn Game.arrived(g: Game, s: stage.Scene, t: Trip, box: math.Aabb) -> bool {
+    let me = g.walker.feet
+    let far = flat(t.point.sub(me)).length()
+    let .Some(i) = t.thing else { return far < (if g.seat is .Some(k) { g.wagons[k.wagon].half.z + 1.0 } else { 0.25 }) && g.walker.on_ground && (t.point.y - me.y).abs() < 1.5 }
+    if g.gone[i] { return true }
+    let touches = false
+    for m in g.met { if m >= i && m < s.end(i) { touches = true } }
+    if g.seat is .Some(k) {
+        // As near as something so large gets.
+        let edge = me.clamp(box.min, box.max)
+        if g.prize[i] == NONE { return touches || g.far_from_wagon(k.wagon, math.Vec3.new(edge.x, me.y + g.wagons[k.wagon].stands, edge.z)) < 1.5 }
+    }
+    if g.prize[i] != NONE { return touches && s.things[g.prize[i].to_u64()].parts.pickup is .None }
+    let half = std.num.min(box.max.x - box.min.x, box.max.z - box.min.z) * 0.5
+    // On top of something small it goes on to the middle, which is the better place to go on from.
+    if touches && g.walker.on_ground { return me.y < box.max.y - 0.2 || half > 1.2 || far < std.num.max(half * 0.4, 0.15) }
+    let edge = flat(me.sub(me.clamp(box.min, box.max))).length()
+    edge < g.walker.radius + 0.15 && me.y > box.min.y - 0.5 && me.y < box.max.y - 0.2
+}
+
+/// What is to stand on below a point near the player, or nothing when it is too deep or harmful there.
+fn Game.ground_at(g: Game, s: stage.Scene, t: Trip, p: math.Vec3, up: f32, deep: f32) -> Option<Ground> {
+    let from = math.Vec3.new(p.x, g.walker.feet.y + up, p.z)
+    let .Some(hit) = g.world.cast(from, math.Vec3.NEG_Y, up + deep, g.unseen_ghosts()) else { return .None }
+    if hit.normal.y < 0.6 { return .None }
+    // A floor inside of something else is none: things are often put into each other.
+    if !g.world.room(hit.point.add(math.Vec3.new(0.0, 0.03, 0.0)), 0.05, 0.25) { return .None }
+    if g.harmful(s, t, hit.point) { return .None }
+    .Some(Ground { y: hit.point.y, by: hit.tag })
+}
+
+/// Whether somebody with the feet here would be in something that hurts, unless that is where to go.
+fn Game.harmful(g: Game, s: stage.Scene, t: Trip, p: math.Vec3) -> bool { g.harm_at(s, t, p) is .Some(_) }
+
+/// What hurts there, or ends the game.
+fn Game.harm_at(g: Game, s: stage.Scene, t: Trip, p: math.Vec3) -> Option<u64> {
+    for (i, b) in g.dangers {
+        if g.gone[i] { continue }
+        if t.thing is .Some(n) { if i >= n && i < s.end(n) { continue } }
+        // What comes and goes is let pass, see `beware`.
+        if g.mover_of(s, i) is .Some(n) { if g.restless(s, n) { continue } }
+        // As wide as the player, and a hand more, since nobody walks along an edge to the centimetre.
+        let r = g.walker.radius + NEARLY + 0.08
+        let moved = stage.origin(g.now[i]).sub(stage.origin(g.made_place(i)))
+        let (low, high) = (b.min.add(moved), b.max.add(moved))
+        // Somebody who is near it already may leave, but not come nearer.
+        let now = flat(g.walker.feet.sub(g.walker.feet.clamp(low, high))).length()
+        r = std.num.clamp(now - 0.02, 0.0, r)
+        if p.x > low.x - r && p.x < high.x + r && p.z > low.z - r && p.z < high.z + r && p.y < high.y + NEARLY && p.y + g.walker.height > low.y - NEARLY { return .Some(i) }
+    }
+    .None
+}
+
+/// Something dangerous on the straight way, for saying why it stopped.
+fn Game.danger_ahead(g: Game, s: stage.Scene, t: Trip) -> Option<u64> {
+    let me = g.walker.feet
+    let to = flat(t.point.sub(me))
+    let far = std.num.min(to.length(), 12.0)
+    let way = to.normalize_or_zero()
+    for n in 1..60 {
+        let d = n.to_f32() * 0.2
+        if d > far { break }
+        let p = me.add(way.scale(d))
+        if g.harm_at(s, t, p) is .Some(i) { return .Some(i) }
+        // Lower down as well, for somebody who stands on a stone in it.
+        if g.world.cast(p.add(math.Vec3.new(0.0, 0.5, 0.0)), math.Vec3.NEG_Y, 4.0, g.unseen_ghosts()) is .Some(hit) {
+            if g.harm_at(s, t, hit.point) is .Some(i) { return .Some(i) }
+        }
+    }
+    .None
+}
+
+/// The player and everything that lets it through.
+fn Game.unseen_ghosts(g: Game) -> Vec<u32> {
+    let out: Vec<u32> = [PLAYER]
+    for h in g.hunters { out.push(h.of.to_u32() + 1) }
+    out
+}
+
+/// How far it is free to walk in a direction, up to `far`, and what ends it. Low things it climbs do not count.
+fn Game.free_way(g: Game, s: stage.Scene, t: Trip, way: math.Vec3, far: f32, low: f32) -> (f32, u32) {
+    let k = g.walker
+    let r = k.radius * 0.9
+    let best: (f32, u32) = (far, 0)
+    for h in [low + r, std.num.max(k.height - k.radius, low + r)] {
+        if g.world.sweep_ball(k.feet.add(math.Vec3.Y.scale(h)), way, far, r, g.unseen_ghosts()) is .Some(hit) {
+            if t.thing is .Some(n) { let i = hit.tag.to_u64(); if i > n && i <= s.end(n) { continue } }
+            // A slope that it can walk up.
+            if hit.normal.y > 0.7 { continue }
+            if hit.far < best.0 { best = (hit.far, hit.tag) }
+        }
+    }
+    best
+}
+
+fn Game.label(g: Game, s: stage.Scene, tag: u32) -> str {
+    if tag == 0 || tag.to_u64() > g.now.len() { return "the ground" }
+    let i = tag.to_u64() - 1
+    let id = stage.whole(s.things[i].id)
+    if s.find(id) is .Some(n) { s.things[n].name.clone() } else { s.things[i].name.clone() }
+}
+
+/// What to press in this step to get there.
+fn Game.steer(g: Game, s: stage.Scene, mut t: Trip) -> Input {
+    let who = g.who(s)
+    let me = g.walker.feet
+    let to = flat(t.point.sub(me))
+    if who.view == .Side { to.z = 0.0 }
+    let far = to.length()
+    if far < t.nearest - 0.05 { t.nearest = far; t.stuck = 0 } else { t.stuck += 1 }
+    let out = Input { run: t.run }
+    if far < 0.02 { return out }
+    let straight = to.scale(1.0 / far)
+    let speed = std.num.max(who.speed * (if t.run { who.run } else { 1.0 }), 0.1)
+    if !g.walker.on_ground {
+        let aim = flat((t.landing ?? t.point).sub(me))
+        let need = aim.length()
+        // Slower when it would fly too far.
+        return g.press(who, aim.normalize_or_zero(), std.num.clamp(need / (speed * 0.12), 0.0, 1.0), out)
+    }
+    t.landing = .None
+    let deep: f32 = if t.point.y < me.y - 1.0 { 5.0 } else { 1.2 }
+    let ahead = std.num.min(1.1, far)
+    if t.keep > 0 { t.keep -= 1 } else { t.aside = 0.0 }
+    let blocked: Option<u32> = .None
+    let open: Option<f32> = .None
+    let turns: [f32; 11] = [t.aside, 0.0, 25.0, -25.0, 50.0, -50.0, 75.0, -75.0, 100.0, -100.0, 0.0]
+    let (d0, by0) = g.free_way(s, t, straight, ahead, g.walker.step + 0.02)
+    if d0 < ahead { blocked = .Some(by0) }
+    if blocked is .Some && who.jump > 0.0 {
+        // Low enough to jump on or over.
+        let (d1, _) = g.free_way(s, t, straight, std.num.min(ahead, d0 + g.walker.radius * 2.0 + 0.3), who.jump * 0.85)
+        let safe = g.harm_at(s, t, me.add(straight.scale(d0 + 0.3))) is .None && g.harm_at(s, t, me.add(straight.scale(d0 + g.walker.radius + 0.6))) is .None
+        if d1 > d0 + 0.2 && t.keep == 0 && safe {
+            t.why = "jumping over ${g.label(s, by0)}"
+            t.landing = .Some(me.add(straight.scale(d0 + g.walker.radius + 0.6)))
+            out.jump = d0 < 0.45
+            return g.press(who, straight, 1.0, out)
+        }
+    }
+    let hole = false
+    for n in 0..10 {
+        if who.view == .Side && n > 1 { break }
+        let way = math.Quat.from_rotation_y(turns[n] * TURN).mul_vec3(straight)
+        let (d, _) = if n == 1 { (d0, by0) } else { g.free_way(s, t, way, ahead, g.walker.step + 0.02) }
+        if d < ahead * 0.95 { continue }
+        let floor = true
+        for f in [g.walker.radius * 1.2, 0.75] {
+            if f > far { continue }
+            if g.ground_at(s, t, me.add(way.scale(f)), g.walker.step + 0.1, deep) is .None { floor = false }
+        }
+        if !floor { if n <= 1 { hole = true }; continue }
+        open = .Some(turns[n])
+        break
+    }
+    if hole && (open ?? 180.0).abs() > 30.0 {
+        // The floor ends straight ahead: over it, if there is something to land on.
+        if g.landing(s, t, who, straight, speed) is .Some((spot, quick)) {
+            t.landing = .Some(spot)
+            t.why = "jumping across a gap"
+            out.run = quick
+            let way = flat(spot.sub(me)).normalize_or_zero()
+            out.jump = g.ground_at(s, t, me.add(way.scale(g.walker.radius * 0.8 + 0.1)), g.walker.step + 0.1, deep) is .None
+            return g.press(who, way, 1.0, out)
+        }
+        // Something may come, such as a lift.
+        t.why = "there is no floor ahead"
+        if open is .None || t.keep == 0 { return out }
+    }
+    let .Some(turn) = open else {
+        t.why = if blocked is .Some(tag) { "${g.label(s, tag)} is in the way" } else { "there is no way on" }
+        // Pushing helps with a crate, but not over an edge: a wall may be a lift away.
+        let near = me.add(straight.scale(d0 + g.walker.radius * 0.5))
+        return if hole || g.ground_at(s, t, near, g.walker.step + 0.1, deep) is .None { out } else { g.press(who, straight, 1.0, out) }
+    }
+    if turn != 0.0 {
+        if t.keep == 0 { t.keep = 25 }
+        t.aside = turn
+        if blocked is .Some(tag) { t.why = "going around ${g.label(s, tag)}" }
+    } else { t.why = "" }
+    let way = math.Quat.from_rotation_y(turn * TURN).mul_vec3(straight)
+    g.press(who, way, std.num.clamp(far / (speed * 0.12), 0.25, 1.0), out)
+}
+
+/// The best place to come down after a jump, near the straight way, and whether it needs a run.
+fn Game.landing(g: Game, s: stage.Scene, t: Trip, who: core.Player, straight: math.Vec3, speed: f32) -> Option<(math.Vec3, bool)> {
+    if who.jump <= 0.0 { return .None }
+    let up = std.f32.sqrt(2.0 * GRAVITY * who.jump) / GRAVITY
+    let best: Option<(f32, math.Vec3, bool)> = .None
+    for turn in [0.0f32, 10.0, -10.0, 20.0, -20.0, 30.0, -30.0, 45.0, -45.0] {
+        if who.view == .Side && turn != 0.0 { break }
+        let way = math.Quat.from_rotation_y(turn * TURN).mul_vec3(straight)
+        // Only what comes after the hole counts.
+        let hole = false
+        let run: f32 = 0.0
+        for n in 2..45 {
+            let d = n.to_f32() * 0.2
+            let p = g.walker.feet.add(way.scale(d))
+            let there = g.ground_at(s, t, p, who.jump * 0.85, 4.0)
+            let .Some(ground) = there else { hole = true; run = 0.0; continue }
+            // Nor is one without room to stand.
+            if !g.world.room(math.Vec3.new(p.x, ground.y + 0.02, p.z), g.walker.radius * 0.6, g.walker.height) { hole = true; run = 0.0; continue }
+            if !hole { continue }
+            run += 0.2
+            let drop = std.num.max(g.walker.feet.y + who.jump - ground.y, 0.05)
+            let air = up + std.f32.sqrt(2.0 * drop / (GRAVITY * (1.0 + HEAVIER)))
+            let quick = d > who.speed * air * 0.85
+            let reach = (if quick { who.speed * std.num.max(who.run, 1.0) } else { speed }) * air * 0.9
+            if d > reach { break }
+            if run < 0.35 { continue }
+            // Hopping about without coming nearer is no way.
+            if flat(t.point.sub(p)).length() > flat(t.point.sub(g.walker.feet)).length() - 0.3 { continue }
+            let cost = flat(t.point.sub(p)).length() + turn.abs() * 0.03 + (if quick { 1.0 } else { 0.0 }) - std.num.min(run, 0.7)
+            if best is .Some((least, _, _)) { if cost >= least { if run > 0.9 { break }; continue } }
+            best = .Some((cost, math.Vec3.new(p.x, ground.y, p.z), quick))
+            if run > 0.9 { break }
+        }
+    }
+    if best is .Some((_, p, quick)) { .Some((p, quick)) } else { .None }
+}
+
+/// The keys that walk in a direction of the world, turning the view along where it is the player's.
+fn Game.press(g: Game, who: core.Player, way: math.Vec3, how: f32, input: Input) -> Input {
+    let out = input
+    if way.length() < 0.5 { return out }
+    let yaw = g.look.yaw
+    if who.view == .First || who.view == .Behind { out.turn = -std.num.clamp(rest_of(yaw_to(way) - yaw), -9.0, 9.0) }
+    let to = (yaw - out.turn - yaw_to(way)) * TURN
+    if who.view == .Side { to = (0.0 - yaw_to(way)) * TURN }
+    out.forward = std.f32.cos(to) * how
+    out.right = std.f32.sin(to) * how
+    out
+}

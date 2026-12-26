@@ -1,0 +1,84 @@
+namespace play
+
+priv fn making(list: Vec<(str, str)>, kits: Vec<(str, Vec<(str, str)>)>) -> Game needs { std.sys.Host } {
+    let s = scene(list)
+    for (name, things) in kits { s.kits.push(stage.Kit { name: name.clone(), things: scene(things).things.clone() }) }
+    Game.start(s, models_of(s))
+}
+priv fn make_one(mut g: Game, prefab: str, at: math.Vec3, turn: math.Quat) -> u64 {
+    g.ask([.Make { prefab: prefab.clone(), place: at, turn, name: "", ticket: 7 }])
+    g.step(Input {})
+    let t = g.told()
+    assert t.came.len() == 1 && t.came[0].ticket == 7 && t.came[0].prefab == prefab
+    t.came[0].of.to_u64()
+}
+
+/// Something of everything, around a thing that is turned itself.
+priv fn camp(root: str) -> Vec<(str, str)> {
+    [("camp", root.clone()), ("camp/crate", box_at(2.0, 3.0, 0.0, ",\"Body\":{}")), ("camp/lift", box_at(-3.0, 1.0, 1.0, ",\"Mover\":{\"by\":[0,2,1],\"seconds\":1}"))
+        ("lift/lamp", box_at(0.5, 1.5, 0.0, "")), ("camp/fan", box_at(0.0, 5.0, 3.0, ",\"Spin\":{\"turn\":[0,90,40]}")), ("camp/guard", box_at(5.0, 1.0, 4.0, ",\"Path\":{\"points\":[[2,0,0],[2,0,3]],\"speed\":3}"))
+        ("camp/dog", box_at(-5.0, 0.5, -3.0, ",\"Chaser\":{\"sees\":50,\"speed\":2}")), ("camp/ball", r#"{"Transform":{"position":[4,2,-4]},"Mesh":{"model":"sphere"},"Body":{"velocity":[1,0,2]}}"#)]
+}
+
+test "a copy made while it plays does what the same things in the scene do" {
+    // The same twice: in the scene from the beginning, and made in the first step, somewhere else, turned.
+    let there = provide { std.sys.Host } { making(list_with([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,14]},"Player":{}}"#)], camp(r#"{"Transform":{"position":[3,0,-4],"rotation":[0,40,0]}}"#)), []) }
+    let g = provide { std.sys.Host } { making([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,14]},"Player":{}}"#)], [("prefabs/camp", camp(r#"{"Transform":{"position":[1,2,0],"rotation":[0,10,0]}}"#))]) }
+    let first = make_one(mut g, "prefabs/camp", math.Vec3.new(3.0, 0.0, -4.0), math.Quat.from_rotation_y(30.0 * TURN))
+    there.step(Input {})
+    for n in 0..150 {
+        g.step(Input {})
+        there.step(Input {})
+        // Turned boxes that fall add up their rounding, which is not the same around another beginning.
+        let ids = ["camp", "crate", "lift", "lamp", "fan", "guard", "dog", "ball"]
+        for i in 0..ids.len() {
+            let id = ids[i]
+            let a = g.now[if i == 0 { first } else { g.scene().find("~${first}.${id}") ?? 0 }].transform_point3(math.Vec3.new(0.3, 0.2, 0.1))
+            let b = there.now[of(there, id)].transform_point3(math.Vec3.new(0.3, 0.2, 0.1))
+            if a.distance(b) > 0.05 { dbg("step ${n} ${id}: ${a.distance(b)}") }
+            assert a.distance(b) <= 0.05
+        }
+    }
+}
+
+test "what is gone leaves its place to the next one, which is as good as new" {
+    let coin: Vec<(str, str)> = [("coin", box_at(0.0, 0.0, 0.0, ",\"Pickup\":{\"points\":3},\"Health\":{\"points\":2}")), ("coin/glow", box_at(0.0, 1.0, 0.0, ""))]
+    let g = provide { std.sys.Host } { making([("floor", FLOOR), ("me", ME), ("flag", box_at(30.0, 0.5, 9.0, ",\"Goal\":{}"))], [("prefabs/coin", coin)]) }
+    let one = make_one(mut g, "prefabs/coin", math.Vec3.new(0.0, 0.5, -6.0), math.Quat.IDENTITY)
+    let two = make_one(mut g, "prefabs/coin", math.Vec3.new(4.0, 0.5, -6.0), math.Quat.IDENTITY)
+    assert one != two && g.scene().find("~${two}") == Option.Some(two)
+    g.ask([.Set { of: one.to_u32(), component: "Mesh", field: "color", value: "[1,0,0]" }, .Hurt { of: one.to_u32(), points: 1.0 }, .Remove { of: one.to_u32() }])
+    g.step(Input {})
+    assert g.gone[one] && g.gone[one + 1] && !g.gone[two] && g.told().went.len() == 2
+    go(mut g, 0.5, Input {})
+    let three = make_one(mut g, "prefabs/coin", math.Vec3.new(0.0, 0.5, -3.0), math.Quat.IDENTITY)
+    assert three == one && !g.gone[one + 1] && g.life[one] == 2.0
+    assert g.scene().things[one].parts == g.scene().things[two].parts
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert g.points == 3.0 && g.state == .Playing && g.gone[one] && g.gone[one + 1]
+}
+
+test "a spawner makes one after the other, never too many, and somewhere around it" {
+    let crate: Vec<(str, str)> = [("crate", box_at(0.0, 0.0, 0.0, ",\"Body\":{}"))]
+    let g = provide { std.sys.Host } { making([("floor", FLOOR), ("me", ME), ("nest", r#"{"Transform":{"position":[8,4,-8]},"Spawner":{"prefab":"prefabs/crate","every":0.5,"most":3,"total":5,"around":2}}"#)], [("prefabs/crate", crate)]) }
+    go(mut g, 0.1, Input {})
+    assert g.copies.len() == 1
+    go(mut g, 0.5, Input {})
+    assert g.copies.len() == 2
+    go(mut g, 3.0, Input {})
+    assert g.copies.len() == 3 && g.nests[0].there == 3
+    let a = g.place(g.copies[0].first.to_u32())
+    let b = g.place(g.copies[1].first.to_u32())
+    assert stage.origin(a).distance(stage.origin(b)) > 0.05 && flat(stage.origin(a).sub(math.Vec3.new(8.0, 0.0, -8.0))).length() < 3.0
+    // Two have room again, half a second later each, and then it has made its five.
+    g.ask([.Remove { of: g.copies[0].first.to_u32() }, .Remove { of: g.copies[1].first.to_u32() }])
+    go(mut g, 0.3, Input {})
+    assert g.nests[0].there == 1
+    go(mut g, 4.0, Input {})
+    assert g.nests[0].made == 5 && g.nests[0].there == 3 && g.copies.len() == 3
+    g.ask([.Remove { of: g.copies[2].first.to_u32() }])
+    go(mut g, 2.0, Input {})
+    assert g.nests[0].there == 2
+}
+
+priv fn list_with(a: Vec<(str, str)>, b: Vec<(str, str)>) -> Vec<(str, str)> { let out = a.clone(); for x in b { out.push(x.clone()) }; out }

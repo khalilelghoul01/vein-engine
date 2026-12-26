@@ -1,0 +1,69 @@
+/// Clocks that run down.
+namespace play
+
+/// So many seconds before the end one hears it tick.
+const TICKS: f32 = 10.0
+
+/// A Countdown and how far it is.
+@derive(Copy)
+struct Clock {
+    of: u64
+    on: bool = false
+    done: bool = false
+    /// Steps it has run. Whole numbers, so that an hour is an hour.
+    age: u64 = 0
+}
+
+fn Clock.left(c: Clock, k: core.Countdown) -> f32 { std.num.max(k.seconds - c.age.to_f32() / RATE.to_f32(), 0.0) }
+
+/// After everything else in a step, so that whoever reaches the Goal with the last second has made it. A cut scene takes no time away.
+fn Game.run_clocks(mut g: Game, s: stage.Scene) {
+    for n in 0..g.clocks.len() {
+        if g.state != .Playing || g.film is .Some { return }
+        let c = g.clocks[n]
+        if g.gone[c.of] { continue }
+        let .Some(k) = s.things[c.of].parts.countdown.clone() else { continue }
+        // Every signal starts it again from the beginning: that is how a Checkpoint gives new time.
+        if k.signal.len() > 0 { if g.hears(k.signal) { c = Clock { of: c.of, on: true } } }
+        else if !c.done { c.on = true }
+        if !c.on { g.clocks[n] = c; continue }
+        let before = c.left(k)
+        c.age += 1
+        let left = c.left(k)
+        if left > 0.0 {
+            if k.shown && left <= TICKS && before.ceil() != left.ceil() { g.whisper("ticked", c.of, g.head(g.look), left) }
+            g.clocks[n] = c
+            continue
+        }
+        c.on = false
+        c.done = true
+        g.clocks[n] = c
+        match k.then {
+            .Lose => g.end(s, .Lost, "Time is up", .Some(c.of))
+            .Win => g.end(s, .Won, "You held out until the time was up", .Some(c.of))
+            .Signal => g.call(s, k.sends, .Some(c.of))
+        }
+    }
+}
+
+/// What is left of the Countdown that ends first, and what it began with. `seen` are only those that want to stand on the screen.
+fn Game.time_left(g: Game, seen: bool) -> Option<(f32, f32)> {
+    let out: Option<(f32, f32)> = .None
+    for c in g.clocks {
+        if !c.on || g.gone[c.of] { continue }
+        let .Some(k) = g.copy.things[c.of].parts.countdown.clone() else { continue }
+        if seen && !k.shown { continue }
+        let left = c.left(k)
+        let first = if out is .Some((x, _)) { left < x } else { true }
+        if first { out = .Some((left, k.seconds)) }
+    }
+    out
+}
+
+/// The scene was built anew while somebody plays: no clock starts again.
+fn Game.clocks_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    for c in g.clocks {
+        let .Some(of) = now_at[c.of] else { continue }
+        if n.clocks.find_index({ x => x.of == of }) is .Some(a) { n.clocks[a] = Clock { of, ..c } }
+    }
+}

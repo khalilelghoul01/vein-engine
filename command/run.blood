@@ -1,0 +1,374 @@
+/// What each command does, written as edits.
+namespace command
+
+struct Ref { doc: str, id: str }
+
+fn refuse(at: str, reason: str, fix: str) -> core.Refused { core.Refused.one(at, reason, fix) }
+
+fn Project.run(mut p: Project, mut plan: Plan, c: Command) fails { core.Refused } {
+    match c {
+        .ProjectSet { set } => p.project_set(mut plan, set)?
+        .SceneCreate { scene } => {
+            let d = p.new_doc(scene, "scenes/")?
+            p.put(mut plan, d, .Some("true"))?
+        }
+        .SceneDelete { scene } => {
+            let d = p.find_doc(scene, "scenes/")?
+            if p.tree.get("project@main_scene") == Option.Some(core.quoted(d)) { p.put(mut plan, "project@main_scene", .None)? }
+            p.drop_doc(mut plan, d)?
+        }
+        .EntityCreate { name, scene, alias, parent, prefab, components } => p.entity_create(mut plan, name, scene, alias, parent, prefab, components)?
+        .EntityDelete { entity } => {
+            let r = p.find(plan, entity)?
+            if doc.is_prefab(r.doc) && p.tree.root(r.doc) == Option.Some(r.id.clone()) { fail refuse(entity, "is the top of its prefab, which a prefab must have", "Use prefab.delete to delete the whole prefab") }
+            p.drop_entity(mut plan, r)?
+        }
+        .EntityDuplicate { entity, name, alias } => p.entity_duplicate(mut plan, entity, name, alias)?
+        .EntityRename { entity, name } => {
+            if name.len() == 0 { fail refuse("name", "is empty", "") }
+            let r = p.find(plan, entity)?
+            p.own(mut plan, r)?
+            p.put(mut plan, doc.attr_key(r.doc, r.id, "name"), .Some(core.quoted(name)))?
+        }
+        .EntityReparent { entity, parent } => {
+            let r = p.find(plan, entity)?
+            if doc.split_id(r.id) is .Some { fail refuse(entity, "is part of a prefab copy, so it stays where the prefab puts it", "Detach the copy first, or change the prefab") }
+            let key = doc.attr_key(r.doc, r.id, "parent")
+            if parent.len() == 0 { p.put(mut plan, key, .None)? } else {
+                let up = p.find(plan, parent)?
+                if up.doc != r.doc { fail refuse(parent, "is in ${up.doc}, not in ${r.doc}", "A parent has to be in the same scene") }
+                p.put(mut plan, key, .Some(core.quoted(up.id)))?
+            }
+        }
+        .ComponentAdd { entity, kind, set } => {
+            let r = p.find(plan, entity)?
+            if p.tree.has(r.doc, r.id, kind) { fail refuse("${entity}.${kind}", "is already there", "Use component.set to change its fields") }
+            p.set_fields(mut plan, r, kind, set, true)?
+        }
+        .ComponentSet { entity, kind, set } => {
+            let r = p.find(plan, entity)?
+            if !p.tree.has(r.doc, r.id, kind) {
+                if p.types.find(kind) is .None { fail refuse(kind, "no such component", core.suggest(kind, p.types.names())) }
+                fail refuse("${entity}.${kind}", "is not there", "Use component.add. It has: ${std.text.join(p.tree.components(r.doc, r.id), ", ")}")
+            }
+            p.set_fields(mut plan, r, kind, set, false)?
+        }
+        .ComponentRemove { entity, kind } => {
+            let r = p.find(plan, entity)?
+            if !p.tree.has(r.doc, r.id, kind) { fail refuse("${entity}.${kind}", "is not there", "It has: ${std.text.join(p.tree.components(r.doc, r.id), ", ")}") }
+            for f in p.tree.own_fields(r.doc, r.id, kind) { p.put(mut plan, doc.field_key(r.doc, r.id, kind, f.0), .None)? }
+            let mark: Option<str> = if p.tree.inherits(r.doc, r.id, kind) { .Some("false") } else { .None }
+            if mark is .Some { p.own(mut plan, r)? }
+            p.put(mut plan, doc.component_key(r.doc, r.id, kind), mark)?
+        }
+        .ComponentReset { entity, kind, fields } => {
+            let r = p.find(plan, entity)?
+            if !p.tree.has(r.doc, r.id, kind) { fail refuse("${entity}.${kind}", "is not there", "It has: ${std.text.join(p.tree.components(r.doc, r.id), ", ")}") }
+            if p.types.find(kind) is .Some(t) {
+                let known = core.field_names(t.schema)
+                for f in fields { if !known.contains(f) { fail refuse("${kind}.${f}", "no such field", core.suggest(f, known)) } }
+            }
+            for f in p.tree.own_fields(r.doc, r.id, kind) {
+                if fields.len() == 0 || fields.contains(f.0) { p.put(mut plan, doc.field_key(r.doc, r.id, kind, f.0), .None)? }
+            }
+        }
+        .PrefabCreate { entity, prefab } => p.prefab_create(mut plan, entity, prefab)?
+        .PrefabApply { entity } => p.prefab_apply(mut plan, entity)?
+        .PrefabDetach { entity } => p.prefab_detach(mut plan, entity)?
+        .PrefabDelete { prefab } => {
+            let d = p.find_doc(prefab, "prefabs/")?
+            p.drop_doc(mut plan, d)?
+        }
+    }
+}
+
+fn Project.project_set(mut p: Project, mut plan: Plan, set: str) fails { core.Refused } {
+    let .Some(fields) = core.members(core.parse(set, "set")?) else { fail refuse("set", "should be an object", "") }
+    for (name, v) in fields {
+        match name {
+            "name" => {
+                if (v.as_str() ?? "").len() == 0 { fail refuse("name", "should be text", "") }
+                p.put(mut plan, "project@name", .Some(std.json.Value.encode(v)))?
+            }
+            "main_scene" => {
+                if v.is_null() { p.put(mut plan, "project@main_scene", .None)?; continue }
+                let d = p.find_doc(v.as_str() ?? "", "scenes/")?
+                p.put(mut plan, "project@main_scene", .Some(core.quoted(d)))?
+            }
+            _ => fail refuse(name, "no such setting", core.suggest(name, ["name", "main_scene"]))
+        }
+    }
+}
+
+/// `level-1` and `scenes/level-1` both name the same scene.
+fn full_path(name: str, folder: str) -> str { if std.text.starts_with(name, folder) { name.clone() } else { "${folder}${name}" } }
+
+fn Project.new_doc(p: Project, name: str, folder: str) -> str fails { core.Refused } {
+    let d = full_path(name, folder)
+    if !doc.is_doc(d) || "${name}/" == folder { fail refuse(name, "is not a usable path", "Use letters, digits, `_`, `-` and `/`, as in ${folder}level-1") }
+    if p.tree.live(d) { fail refuse(d, "already exists", "") }
+    d
+}
+
+fn Project.find_doc(p: Project, name: str, folder: str) -> str fails { core.Refused } {
+    let d = if doc.is_doc(name) { name.clone() } else { full_path(name, folder) }
+    if p.tree.live(d) { return d }
+    let known = p.tree.docs_in(folder)
+    fail refuse(name, if known.len() == 0 { "not found, there is nothing in ${folder} yet" } else { "not found" }, core.suggest(d, known))
+}
+
+fn Project.drop_doc(mut p: Project, mut plan: Plan, d: str) fails { core.Refused } {
+    for kv in p.tree.under("${d}#") { p.put(mut plan, kv.0, .None)? }
+    p.put(mut plan, d, .None)?
+}
+
+/// Finds an entity by `$alias`, id, unique name, or `scene#id-or-name`.
+pub fn Project.find(p: Project, plan: Plan, text: str) -> Ref fails { core.Refused } {
+    if std.text.starts_with(text, "$$") {
+        for m in plan.made { if m.alias == text { return Ref { doc: m.scene.clone(), id: m.entity.clone() } } }
+        fail refuse(text, "no earlier command of this request made that name", "Give an entity.create command \"as\": \"${text}\"")
+    }
+    p.look_up(text)?
+}
+
+pub fn Project.look_up(p: Project, text: str) -> Ref fails { core.Refused } {
+    if text.len() == 0 { fail refuse("entity", "is empty", "") }
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    let who = text.clone()
+    if std.text.contains(text, "#") {
+        let parts = std.text.splitn(text, "#", 2)
+        docs = [p.find_doc(parts[0], "scenes/")?]
+        who = parts[1].clone()
+    }
+    let found: Vec<Ref> = []
+    for d in docs { if p.tree.exists(d, who) { found.push(Ref { doc: d.clone(), id: who.clone() }) } }
+    if found.len() == 0 {
+        for d in docs { for id in p.tree.named(d, who) { found.push(Ref { doc: d.clone(), id: id.clone() }) } }
+    }
+    // A plain name means the one in a scene, even when a prefab has the same name inside.
+    if found.len() > 1 {
+        let placed: Vec<Ref> = []
+        for r in found { if doc.is_scene(r.doc) { placed.push(Ref { doc: r.doc.clone(), id: r.id.clone() }) } }
+        if placed.len() > 0 { found = placed }
+    }
+    if found.len() == 1 { return Ref { doc: found[0].doc.clone(), id: found[0].id.clone() } }
+    if found.len() > 1 {
+        let list: Vec<str> = []
+        for r in found { if list.len() < 5 { list.push("${r.doc}#${r.id}") } }
+        fail refuse(text, "${found.len()} entities match", "Say which one: ${std.text.join(list, ", ")}")
+    }
+    for d in docs {
+        let rev = p.tree.rev(doc.entity_key(d, who))
+        if rev > 0 { fail refuse(text, "was deleted by ${p.author(rev)} at revision ${rev}", "Undo that change, or leave this entity out") }
+    }
+    fail refuse(text, "no entity has this id or name", "Use query to find it")
+}
+
+/// Makes sure the entity has an entry of its own, so that something can be stored on it.
+fn Project.own(mut p: Project, mut plan: Plan, r: Ref) fails { core.Refused } {
+    let key = doc.entity_key(r.doc, r.id)
+    if !p.tree.live(key) { p.put(mut plan, key, .Some("true"))? }
+}
+
+fn Project.set_fields(mut p: Project, mut plan: Plan, r: Ref, kind: str, set: str, adding: bool) fails { core.Refused } {
+    let .Some(fields) = core.members(core.parse(set, "set")?) else { fail refuse("set", "should be an object with fields, not ${set}", "") }
+    if !adding { for i in 0..fields.len() { if fields[i].1.is_object() { fields[i].1 = p.merged(mut plan, r, kind, fields[i].0, fields[i].1)? } } }
+    let problems: Vec<core.Problem> = []
+    p.types.check_fields(kind, fields, mut problems)
+    if problems.len() > 0 { fail core.Refused { problems } }
+    if fields.len() == 0 && !adding { return }
+    p.own(mut plan, r)?
+    p.put(mut plan, doc.component_key(r.doc, r.id, kind), .Some("true"))?
+    for (name, v) in fields { p.put(mut plan, doc.field_key(r.doc, r.id, kind, name), .Some(std.json.Value.encode(v)))? }
+}
+
+/// A field that is an object takes over only the members that are named. `null` takes one out, and an empty object clears it.
+fn Project.merged(p: Project, mut plan: Plan, r: Ref, kind: str, field: str, new: std.json.Value) -> std.json.Value fails { core.Refused } {
+    let named = core.members(new) ?? []
+    if named.len() == 0 { return new.clone() }
+    let out: Vec<(str, std.json.Value)> = []
+    for f in p.tree.fields(r.doc, r.id, kind) { if f.0 == field { out = members_of(.Some(f.1.clone())) } }
+    for (name, v) in named {
+        let at = out.find_index({ m => m.0 == name })
+        if v.is_null() { out = out.filter { m => m.0 != name } } else if at is .Some(i) { out[i] = (name.clone(), v.clone()) } else { out.push((name.clone(), v.clone())) }
+    }
+    // What others did to it since: other members are not in the way, a named one is. Looking at who wrote the field last is not enough here.
+    let key = doc.field_key(r.doc, r.id, kind, field)
+    if plan.careful && !plan.written.contains(key) && p.tree.rev(key) > plan.base {
+        for i in plan.base..p.changes.len() {
+            let c = p.changes[i]
+            if c.by == plan.by { continue }
+            for e in c.edits { if e.key == key {
+                let (a, b) = (members_of(e.before), members_of(e.after))
+                for (name, _) in named { if member(a, name) != member(b, name) {
+                    let now = member(members_of(p.tree.get(key)), name)
+                    fail refuse("${p.say(key)}.${name}", "${c.by} changed this at revision ${c.revision}, and you last saw revision ${plan.base}. ${if now.len() > 0 { "It is now ${now}" } else { "It is gone now" }}", "Send the command again if you still want your value")
+                } }
+            } }
+        }
+        plan.written.insert(key)
+    }
+    core.object(move out)
+}
+
+fn members_of(json: Option<str>) -> Vec<(str, std.json.Value)> {
+    let .Some(text) = json else { return [] }
+    core.members(std.json.Value.parse(text) ?? .Null) ?? []
+}
+
+fn member(all: Vec<(str, std.json.Value)>, name: str) -> str {
+    for m in all { if m.0 == name { return std.json.Value.encode(m.1) } }
+    ""
+}
+
+fn check_alias(plan: Plan, alias: str) fails { core.Refused } {
+    if alias.len() == 0 { return }
+    if !std.text.starts_with(alias, "$$") || alias.len() < 2 { fail refuse("as", "`${alias}` should start with $$", "For example $$lamp") }
+    for m in plan.made { if m.alias == alias { fail refuse("as", "${alias} is used twice in this request", "") } }
+}
+
+fn Project.entity_create(mut p: Project, mut plan: Plan, name: str, scene: str, alias: str, parent: str, prefab: str, components: str) fails { core.Refused } {
+    check_alias(plan, alias)?
+    let up: Option<Ref> = if parent.len() > 0 { .Some(p.find(plan, parent)?) } else { .None }
+    let d = p.home(scene, up)?
+    let id = p.new_id(d)
+    let r = Ref { doc: d.clone(), id: id.clone() }
+    p.put(mut plan, doc.entity_key(d, id), .Some("true"))?
+    if up is .Some(u) {
+        if u.doc != d { fail refuse(parent, "is in ${u.doc}, not in ${d}", "A parent has to be in the same scene") }
+        p.put(mut plan, doc.attr_key(d, id, "parent"), .Some(core.quoted(u.id)))?
+    }
+    if prefab.len() > 0 {
+        let source = p.find_doc(prefab, "prefabs/")?
+        p.put(mut plan, doc.attr_key(d, id, "prefab"), .Some(core.quoted(source)))?
+    } else if name.len() == 0 { fail refuse("name", "missing", "Give the entity a name") }
+    if name.len() > 0 { p.put(mut plan, doc.attr_key(d, id, "name"), .Some(core.quoted(name)))? }
+    let .Some(list) = core.members(core.parse(components, "components")?) else { fail refuse("components", "should be an object", r#"For example {"Light": {"intensity": 2}}"#) }
+    for (kind, set) in list { p.set_fields(mut plan, r, kind, std.json.Value.encode(set), true)? }
+    if !p.tree.has(d, id, "Transform") { p.set_fields(mut plan, r, "Transform", "{}", true)? }
+    plan.made.push(Made { alias: alias.clone(), entity: id, scene: d })
+}
+
+/// The document a new entity goes to.
+fn Project.home(p: Project, scene: str, parent: Option<Ref>) -> str fails { core.Refused } {
+    if scene.len() > 0 { return p.find_doc(scene, "scenes/")? }
+    if parent is .Some(r) { return r.doc.clone() }
+    let scenes = p.tree.docs_in("scenes/")
+    if scenes.len() == 1 { return scenes[0].clone() }
+    if p.tree.get("project@main_scene") is .Some(m) { if core.unquoted(m) is .Some(d) { if p.tree.live(d) { return d } } }
+    if scenes.len() == 0 { fail refuse("scene", "this project has no scene yet", "Send scene.create first") }
+    fail refuse("scene", "missing", "Say which one: ${std.text.join(scenes, ", ")}")
+}
+
+/// The entity and everything under it. One request can ask this for hundreds of entities.
+fn Project.family(p: Project, mut plan: Plan, r: Ref) -> Vec<str> {
+    if plan.kin_of.insert(r.doc.clone()) {
+        for kv in p.tree.parents(r.doc) { plan.kin.push_entry(doc.entity_key(r.doc, kv.1), kv.0.clone()) }
+    }
+    // The same for what is inside prefab copies, for the copies on the way.
+    let copied: std.Map<str, Vec<str>> = std.Map.new()
+    let opened: std.Set<str> = std.Set.new()
+    let out: Vec<str> = [r.id.clone()]
+    let seen: std.Set<str> = std.Set.new()
+    seen.insert(r.id.clone())
+    let at: u64 = 0
+    while at < out.len() {
+        let id = out[at].clone()
+        at += 1
+        let copy = if doc.split_id(id) is .Some(parts) { parts.0.clone() } else { id.clone() }
+        if opened.insert(copy.clone()) {
+            for c in p.tree.copied(r.doc, copy) { if p.tree.parent(r.doc, c) is .Some(up) { copied.push_entry(up, c.clone()) } }
+        }
+        let under: Vec<str> = plan.kin.get(doc.entity_key(r.doc, id)) ?? []
+        under.append_move(copied.get(id) ?? [])
+        for c in under {
+            if seen.contains(c) || !p.tree.exists(r.doc, c) || p.tree.parent(r.doc, c) != Option.Some(id.clone()) { continue }
+            seen.insert(c.clone())
+            out.push(c.clone())
+        }
+    }
+    out
+}
+
+/// Everything stored for one entity: itself, its attributes, its components, and changes inside it when it is a prefab copy.
+fn Project.stored(p: Project, d: str, id: str) -> Vec<(str, str)> {
+    let key = doc.entity_key(d, id)
+    let out: Vec<(str, str)> = []
+    if p.tree.get(key) is .Some(v) { out.push((key.clone(), v)) }
+    for prefix in ["${key}@", "${key}:", "${key}."] { out.append_move(p.tree.under(prefix)) }
+    out
+}
+
+fn Project.drop_entity(mut p: Project, mut plan: Plan, r: Ref) fails { core.Refused } {
+    let family = p.family(mut plan, r)
+    for id in family {
+        for kv in p.stored(r.doc, id) { p.put(mut plan, kv.0, .None)? }
+    }
+    // Something that belongs to a prefab copy is marked as removed, unless the whole copy goes.
+    for id in family {
+        let .Some(parts) = doc.split_id(id) else { continue }
+        if p.tree.exists(r.doc, parts.0) { p.put(mut plan, doc.entity_key(r.doc, id), .Some("false"))? }
+    }
+}
+
+fn Project.entity_duplicate(mut p: Project, mut plan: Plan, entity: str, name: str, alias: str) fails { core.Refused } {
+    check_alias(plan, alias)?
+    let r = p.find(plan, entity)?
+    if doc.split_id(r.id) is .Some { fail refuse(entity, "is part of a prefab copy", "Duplicate the whole copy, or detach it first") }
+    if doc.is_prefab(r.doc) && p.tree.root(r.doc) == Option.Some(r.id.clone()) { fail refuse(entity, "is the top of its prefab, and a prefab has only one", "") }
+    let called = if name.len() > 0 { name.clone() } else { p.next_name(mut plan, r.doc, p.tree.name(r.doc, r.id)) }
+    let fresh = p.fresh_ids(mut plan, r, r.doc)
+    let renamed = map_of(fresh)
+    for (old, new) in fresh {
+        for kv in p.stored(r.doc, old) {
+            let rest = kv.0[doc.entity_key(r.doc, old).len()..kv.0.len()].clone()
+            let value = kv.1.clone()
+            if rest == "@parent" && old != r.id { value = core.quoted(moved(core.unquoted(value) ?? "", renamed)) }
+            if rest == "@name" && old == r.id { value = core.quoted(called) }
+            p.put(mut plan, "${doc.entity_key(r.doc, new)}${rest}", .Some(value))?
+        }
+    }
+    let top = fresh[0].1.clone()
+    if p.tree.own_text(r.doc, top, "name") is .None { p.put(mut plan, doc.attr_key(r.doc, top, "name"), .Some(core.quoted(called)))? }
+    plan.made.push(Made { alias: alias.clone(), entity: top, scene: r.doc.clone() })
+}
+
+/// What a copy is called: `Coin 6` gives `Coin 7`, or the first number that nothing in the document has yet, and `Lamp` gives `Lamp 2`.
+fn Project.next_name(mut p: Project, mut plan: Plan, d: str, name: str) -> str {
+    if !plan.numbers_of.contains(d) {
+        for kv in p.tree.numbers(d) { plan.numbers.insert("${d}#${kv.0}", kv.1) }
+        plan.numbers_of.insert(d.clone())
+    }
+    let (end, _) = doc.tail(name)
+    let key = "${d}#${name[0..end]}"
+    let n = std.num.max(plan.numbers.get(key) ?? 1, 1) + 1
+    plan.numbers.insert(key, n)
+    // `lamp2` has no space before its number, and gets none.
+    let close = end < name.len() && name.byte(end) != ' '
+    "${name[0..end]}${if close { "" } else { " " }}${n}"
+}
+
+/// A new id in `d` for the entity and for everything under it, the entity first. What is inside a prefab copy keeps its name.
+fn Project.fresh_ids(mut p: Project, mut plan: Plan, r: Ref, d: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for id in p.family(mut plan, r) { if doc.split_id(id) is .None { out.push((id.clone(), p.new_id(d))) } }
+    out
+}
+
+fn map_of(list: Vec<(str, str)>) -> std.Map<str, str> {
+    let out: std.Map<str, str> = std.Map.new()
+    for kv in list { out.insert(kv.0.clone(), kv.1.clone()) }
+    out
+}
+
+/// An id after its entities were given new ones. Works for `copy.child` too: the longest part that has a new id counts.
+fn moved(id: str, fresh: std.Map<str, str>) -> str {
+    if fresh.get_view(id) is .Some(new) { return new.to_owned() }
+    for back in 1..id.len() {
+        let dot = id.len() - back
+        if id.byte(dot) != '.' { continue }
+        if fresh.get_view(id[0..dot]) is .Some(new) { return "${new}${id[dot..id.len()]}" }
+    }
+    id.clone()
+}

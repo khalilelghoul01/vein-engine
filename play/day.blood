@@ -1,0 +1,82 @@
+/// The hour of the day, `core.Daytime`. Whoever draws the sky takes it from the scene, where `Daytime.hour` is always the hour as it is now.
+namespace play
+
+pub const SUNRISE: u64 = 6
+pub const SUNSET: u64 = 18
+
+/// The Daytime of the scene.
+@derive(Copy)
+struct Day {
+    of: u64
+    /// Not worked out from the steps, as a scene can be entered at any hour, and code may change how fast it goes.
+    hour: f64
+    /// What stands in the scene. Something else there was set by somebody.
+    shown: f32
+}
+
+fn begin_day(s: stage.Scene) -> Option<Day> {
+    for i in 0..s.things.len() { if s.things[i].parts.daytime is .Some(k) { let h = hour_of(k.hour.to_f64()); return .Some(Day { of: i, hour: h, shown: k.hour }) } }
+    .None
+}
+
+/// From 0 to 24, whatever was asked for. 25 is one o'clock.
+fn hour_of(h: f64) -> f64 { if h != h || h > 1.0e6 || h < -1.0e6 { return 0.0 }; let x = h - (h / 24.0).floor() * 24.0; if x >= 24.0 { 0.0 } else { x } }
+
+/// At the start of a step, so that everything in it has the same hour.
+///
+/// Every full hour is a signal, such as `hour 8`, and four of them have names: `sunrise` at 6, `noon`, `sunset` at 18 and `midnight`.
+fn Game.pass_time(mut g: Game, mut s: stage.Scene) {
+    let .Some(d) = g.day else { return }
+    let .Some(k) = s.things[d.of].parts.daytime.clone() else { return }
+    if k.hour != d.shown { d.hour = hour_of(k.hour.to_f64()) }
+    let was = d.hour
+    if g.steps <= 1 && g.brought.hour is .None && dark(was) { g.call(s, "sunset", .Some(d.of)) }
+    if k.minutes > 0.0 {
+        // The shortest day takes about a second, or hours would be left out.
+        d.hour = hour_of(was + 24.0 / (std.num.max(k.minutes.to_f64(), 0.02) * 60.0 * RATE.to_f64()))
+        if d.hour.floor() != was.floor() {
+            let h = d.hour.floor().to_u64()
+            if name_of(h) is .Some(w) { g.call(s, w, .Some(d.of)) }
+            g.send("hour ${h}")
+        }
+    }
+    d.shown = d.hour.to_f32()
+    if d.shown != k.hour { s.things[d.of].parts.daytime = .Some(core.Daytime { hour: d.shown, ..k }) }
+    g.day = .Some(d)
+}
+
+fn dark(h: f64) -> bool { h < SUNRISE.to_f64() || h >= SUNSET.to_f64() }
+
+fn name_of(h: u64) -> Option<str> { if h == SUNRISE { .Some("sunrise") } else if h == 12 { .Some("noon") } else if h == SUNSET { .Some("sunset") } else if h == 0 { .Some("midnight") } else { .None } }
+
+/// The hour of the day, from 0 to 24. Nothing without a Daytime.
+pub fn Game.hour(g: Game) -> Option<f32> { if g.day is .Some(d) { .Some(d.shown) } else { .None } }
+
+/// Which signals a Daytime sends, for `wrong`.
+fn hours_of(k: core.Daytime) -> Vec<str> {
+    let out: Vec<str> = []
+    if k.minutes > 0.0 { for h in 0u64..24 { out.push("hour ${h}"); if name_of(h) is .Some(w) { out.push(w) } } } else if dark(hour_of(k.hour.to_f64())) { out.push("sunset") }
+    out
+}
+
+/// For the next scene. A Daytime that stands still has an hour that its scene needs, so it neither gives nor takes one.
+fn Game.hour_to_take(g: Game) -> Option<f64> {
+    if g.day is .Some(d) { if g.copy.things[d.of].parts.daytime is .Some(k) { if k.minutes > 0.0 { return .Some(d.hour) } } }
+    g.brought.hour
+}
+
+fn Game.arrive_in_time(mut g: Game, mut s: stage.Scene, hour: f64) {
+    let .Some(d) = g.day else { return }
+    let .Some(k) = s.things[d.of].parts.daytime.clone() else { return }
+    if k.minutes > 0.0 { g.set_hour(mut s, hour) }
+}
+
+/// The hour as it was, after loading or when the scene was built anew while somebody plays.
+fn Game.set_hour(mut g: Game, mut s: stage.Scene, hour: f64) {
+    let .Some(d) = g.day else { return }
+    let .Some(k) = s.things[d.of].parts.daytime.clone() else { return }
+    d.hour = hour_of(hour)
+    d.shown = d.hour.to_f32()
+    s.things[d.of].parts.daytime = .Some(core.Daytime { hour: d.shown, ..k })
+    g.day = .Some(d)
+}

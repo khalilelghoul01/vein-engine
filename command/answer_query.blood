@@ -1,0 +1,256 @@
+/// Finding entities. Every filter looks at what an entity really is: its own values on top of its
+/// prefab's, on top of the defaults.
+namespace command
+
+const MOST_FOUND: u64 = 500
+
+/// One `where`, checked against the component's schema.
+struct Condition { component: str, field: str, op: str, value: std.json.Value, default: Option<std.json.Value> }
+
+/// {total, entities: [..], next}. `next` is there when more follow, and goes back as `after`.
+pub fn Project.query(p: Project, args: QueryArgs) -> std.json.Value fails { core.Refused } {
+    if args.limit < 1 || args.limit > MOST_FOUND { fail refuse("limit", "should be from 1 to ${MOST_FOUND}, not ${args.limit}", "Use `after` to get the rest") }
+    if args.detail != "ids" && args.detail != "brief" && args.detail != "full" { fail refuse("detail", "`${args.detail}` is not a choice here", "Use ids, brief or full") }
+    // A prefab stands nowhere until it is placed, so places in the world are looked for in scenes.
+    let docs = if args.near is .Some(_) { p.tree.docs_in("scenes/") } else { p.all_docs() }
+    if args.scene.len() > 0 { docs = [p.find_doc(args.scene, if doc.is_prefab(args.scene) { "prefabs/" } else { "scenes/" })?] }
+    let within: Option<std.Set<str>> = .None
+    if args.entity.len() > 0 {
+        let r = p.look_up(if args.scene.len() > 0 && !std.text.contains(args.entity, "#") { "${docs[0]}#${args.entity}" } else { args.entity.clone() })?
+        if args.scene.len() > 0 && r.doc != docs[0] { fail refuse("entity", "${args.entity} is in ${r.doc}, not in ${docs[0]}", "Leave out `scene`") }
+        within = .Some(p.under_entity(r))
+        docs = [r.doc.clone()]
+    }
+    if args.component.len() > 0 && p.types.find(args.component) is .None && !p.is_used(args.component) {
+        fail refuse(args.component, "no such component", core.suggest(args.component, p.types.names()))
+    }
+    let conditions = p.read_conditions(args.conditions)?
+    if args.near is .Some(n) {
+        if n.position.len() != 3 { fail refuse("near.position", "should be three numbers, not ${n.position.len()}", "For example [0, 1.5, 0]") }
+        if !(n.radius >= 0.0) { fail refuse("near.radius", "should be 0 or more, not ${n.radius}", "") }
+    }
+    let after: Option<Ref> = .None
+    if args.after.len() > 0 {
+        let parts = std.text.splitn(args.after, "#", 2)
+        if parts.len() != 2 || !doc.is_doc(parts[0]) { fail refuse("after", "should be the `next` of the previous answer, not ${args.after}", "") }
+        after = .Some(Ref { doc: parts[0].clone(), id: parts[1].clone() })
+    }
+    let wanted = std.text.lower(args.name)
+    let total: u64 = 0
+    let more = false
+    let last = ""
+    let found: Vec<std.json.Value> = []
+    let worlds: std.Map<str, math.Mat4> = std.Map.new()
+    for d in docs {
+        for id in p.tree.ids(d) {
+            if within is .Some(set) { if !set.contains(id) { continue } }
+            if wanted.len() > 0 && !std.text.contains(std.text.lower(p.tree.name(d, id)), wanted) { continue }
+            if args.component.len() > 0 && !p.tree.has(d, id, args.component) { continue }
+            if !p.meets(d, id, conditions) { continue }
+            let far: Option<f64> = .None
+            if args.near is .Some(n) {
+                let away = p.distance(mut worlds, d, id, n.position)
+                if !(away <= n.radius) { continue }
+                far = .Some(away)
+            }
+            total += 1
+            if after is .Some(a) { if !comes_after(d, id, a) { continue } }
+            if found.len() == args.limit { more = true; continue }
+            last = "${d}#${id}"
+            found.push(if args.detail == "ids" { core.text(last) } else { p.show_entity(d, id, args.detail == "full", far) })
+        }
+    }
+    let out: Vec<(str, std.json.Value)> = [("total", whole(total)), ("entities", core.list(move found))]
+    if more { out.push(("next", core.text(last))) }
+    core.object(move out)
+}
+
+/// Whether `d#id` comes after `a` in the order of `all_docs` and `Tree.ids`. It does not need `a` to
+/// exist still, so deleting entities between two pages neither skips nor repeats others.
+fn comes_after(d: str, id: str, a: Ref) -> bool {
+    if d != a.doc {
+        if doc.is_prefab(d) != doc.is_prefab(a.doc) { return doc.is_prefab(d) }
+        return std.text.cmp(d, a.doc) is .Greater
+    }
+    // The parts inside a copy follow the copy itself, so a dot sorts before everything else.
+    for i in 0..std.num.min(id.len(), a.id.len()) {
+        let x = id.byte(i)
+        let y = a.id.byte(i)
+        if x == y { continue }
+        return y == '.' || (x != '.' && x > y)
+    }
+    id.len() > a.id.len()
+}
+
+/// The entity and everything under it.
+fn Project.under_entity(p: Project, r: Ref) -> std.Set<str> {
+    let children: std.Map<str, Vec<str>> = std.Map.new()
+    for id in p.tree.ids(r.doc) { if p.tree.parent(r.doc, id) is .Some(up) { children.push_entry(up, id.clone()) } }
+    let seen: std.Set<str> = std.Set.new()
+    let todo: Vec<str> = [r.id.clone()]
+    while todo.try_pop() is .Some(id) {
+        if seen.contains(id) { continue }
+        if children.get_view(id) is .Some(list) { for i in 0..list.len() { todo.push(list[i].clone()) } }
+        seen.insert(id)
+    }
+    seen
+}
+
+/// Whether a component that has no known type is stored somewhere.
+fn Project.is_used(p: Project, component: str) -> bool {
+    for d in p.all_docs() { for id in p.tree.stored_ids(d) { if p.tree.stored_components(d, id).contains(component) { return true } } }
+    false
+}
+
+/// How far the entity is from a point, in the world. `worlds` keeps the parents' matrices for its siblings,
+/// so that a query does not walk the same parents again for each child.
+fn Project.distance(p: Project, mut worlds: std.Map<str, math.Mat4>, d: str, id: str, to: Vec<f64>) -> f64 {
+    let at = match p.tree.parent(d, id) {
+        .None => p.tree.position(p.types, d, id)
+        .Some(up) => {
+            let key = doc.entity_key(d, up)
+            if !worlds.contains(key) { worlds.insert(key.clone(), p.tree.world(p.types, d, up)) }
+            let set = p.value_of(d, id, "Transform", "position") ?? "[0,0,0]"
+            let own = std.json.decode<core.Vec3>(set) ?? core.Vec3 {}
+            (worlds.get_cloned(key) ?? math.Mat4.IDENTITY).transform_point3(math.Vec3.new(own.x, own.y, own.z))
+        }
+    }
+    let x = at.x.to_f64() - to[0]
+    let y = at.y.to_f64() - to[1]
+    let z = at.z.to_f64() - to[2]
+    (x * x + y * y + z * z).sqrt()
+}
+
+fn Project.read_conditions(p: Project, list: Vec<Where>) -> Vec<Condition> fails { core.Refused } {
+    let out: Vec<Condition> = []
+    let problems: Vec<core.Problem> = []
+    for w in list {
+        try { out.push(p.read_condition(w)?) } catch { core.Refused { problems: ps } => { for q in ps { problems.push(q.clone()) } } }
+    }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    out
+}
+
+fn Project.read_condition(p: Project, w: Where) -> Condition fails { core.Refused } {
+    let parts = std.text.splitn(w.field, ".", 2)
+    if parts.len() != 2 { fail refuse(w.field, "should name a component and a field", "For example Light.intensity") }
+    let component = parts[0].clone()
+    let field = parts[1].clone()
+    let .Some(kind) = p.types.find(component) else { fail refuse(w.field, "no such component", core.suggest(component, p.types.names())) }
+    let props = kind.schema.get_view("properties")
+    let schema: Option<view std.json.Value> = if props is .Some(ps) { ps.get_view(field) } else { .None }
+    let .Some(schema) = schema else { fail refuse(w.field, "no such field", core.suggest(field, core.field_names(kind.schema))) }
+    let value = core.parse(w.value, "value of ${w.field}")?
+    let is = if schema.get_view("type") is .Some(t) { t.as_str() ?? "" } else { "" }
+    let number = is == "number" || is == "integer"
+    match w.op {
+        "=" | "!=" => {
+            // Only the type counts: looking for a value outside the allowed range is a fair question.
+            if number { if !value.is_number() { fail refuse(w.field, "is a number, so it cannot be compared with ${w.value}", "") } }
+            else {
+                let problems: Vec<core.Problem> = []
+                core.check(schema, value, w.field, mut problems)
+                if problems.len() > 0 { fail core.Refused { problems } }
+            }
+        }
+        "<" | "<=" | ">" | ">=" => {
+            if !number { fail refuse(w.field, "is not a number, so `${w.op}` cannot be used on it", "Use =, != or contains. For places in the world use `near`") }
+            if !value.is_number() { fail refuse(w.field, "is a number, so it cannot be compared with ${w.value}", "") }
+        }
+        "contains" => {
+            if is == "string" { if !value.is_str() { fail refuse(w.field, "is text, so it cannot contain ${w.value}", "Put the value in quotes") } }
+            else if is == "array" {
+                if schema.get_view("items") is .Some(item) {
+                    let problems: Vec<core.Problem> = []
+                    core.check(item, value, w.field, mut problems)
+                    if problems.len() > 0 { fail core.Refused { problems } }
+                }
+            } else { fail refuse(w.field, "is not text or a list, so `contains` cannot be used on it", "") }
+        }
+        _ => fail refuse("op", "`${w.op}` is not a choice here", "Use one of = != < <= > >= contains")
+    }
+    let default: Option<std.json.Value> = if kind.defaults.get_view(field) is .Some(v) { .Some(v.to_owned()) } else { .None }
+    Condition { component, field, op: w.op.clone(), value, default }
+}
+
+/// An entity without the component meets no condition on it, not even `!=`.
+fn Project.meets(p: Project, d: str, id: str, conditions: Vec<Condition>) -> bool {
+    for c in conditions {
+        if !p.tree.has(d, id, c.component) { return false }
+        let set: Option<std.json.Value> = if p.value_of(d, id, c.component, c.field) is .Some(json) { .Some(std.json.Value.parse(json) ?? .Null) } else { c.default.clone() }
+        let .Some(v) = move set else { return false }
+        if !holds(v, c.op, c.value) { return false }
+    }
+    true
+}
+
+/// One field as `Tree.fields` finds it, without collecting the others.
+fn Project.value_of(p: Project, d: str, id: str, component: str, field: str) -> Option<str> {
+    let at = (d.clone(), id.clone())
+    for _step in 0..16 {
+        if p.tree.get(doc.field_key(at.0, at.1, component, field)) is .Some(v) { return .Some(v) }
+        let .Some(b) = p.tree.base(at.0, at.1) else { return .None }
+        if !p.tree.has(b.0, b.1, component) { return .None }
+        at = b
+    }
+    .None
+}
+
+fn holds(v: std.json.Value, op: str, want: std.json.Value) -> bool {
+    match op {
+        "=" => return same(v, want)
+        "!=" => return !same(v, want)
+        "contains" => {
+            if v.as_str() is .Some(s) { return std.text.contains(std.text.lower(s), std.text.lower(want.as_str() ?? "")) }
+            for i in 0..v.len() { if v.at_view(i) is .Some(one) { if same(one, want) { return true } } }
+            return false
+        }
+        _ => ()
+    }
+    let .Some(a) = v.as_f64() else { return false }
+    let .Some(b) = want.as_f64() else { return false }
+    match op { "<" => a < b, "<=" => a <= b, ">" => a > b, _ => a >= b }
+}
+
+/// Equal as values: 3 and 3.0 are the same number.
+fn same(a: std.json.Value, b: std.json.Value) -> bool {
+    if a.as_f64() is .Some(x) { if b.as_f64() is .Some(y) { return x == y } }
+    if a.is_array() && b.is_array() {
+        if a.len() != b.len() { return false }
+        for i in 0..a.len() {
+            let .Some(x) = a.at_view(i) else { return false }
+            let .Some(y) = b.at_view(i) else { return false }
+            if !same(x, y) { return false }
+        }
+        return true
+    }
+    std.json.Value.encode(a) == std.json.Value.encode(b)
+}
+
+/// {id, scene, name, parent, parent_name, prefab, components}. With `full`, `components` holds every value, and a prefab
+/// copy also gets `own` (what it sets itself) and `removed` (components it took off).
+fn Project.show_entity(p: Project, d: str, id: str, full: bool, far: Option<f64>) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = [("id", core.text(id)), ("scene", core.text(d)), ("name", core.text(p.tree.name(d, id)))]
+    if p.tree.parent(d, id) is .Some(up) { out.push(("parent", core.text(up))); out.push(("parent_name", core.text(p.tree.name(d, up)))) }
+    if p.tree.prefab(d, id) is .Some(source) { out.push(("prefab", core.text(source))) }
+    if far is .Some(m) { out.push(("distance", std.json.Value.from_f64((m * 1000.0).round() / 1000.0))) }
+    let kinds = p.tree.components(d, id)
+    if !full {
+        out.push(("components", core.list(kinds.map { c => core.text(c) })))
+        return core.object(move out)
+    }
+    out.push(("components", core.object(kinds.map { c => (c.clone(), p.tree.full(p.types, d, id, c)) })))
+    if p.tree.base(d, id) is .Some(_) {
+        let own: Vec<std.json.Value> = []
+        let removed: Vec<std.json.Value> = []
+        if p.tree.own_text(d, id, "name") is .Some(_) { own.push(core.text("name")) }
+        for c in p.tree.stored_components(d, id) {
+            if !p.tree.has(d, id, c) { removed.push(core.text(c)); continue }
+            if !p.tree.inherits(d, id, c) { own.push(core.text(c)) }
+            for f in p.tree.own_fields(d, id, c) { own.push(core.text("${c}.${f.0}")) }
+        }
+        out.push(("own", core.list(move own)))
+        if removed.len() > 0 { out.push(("removed", core.list(move removed))) }
+    }
+    core.object(move out)
+}

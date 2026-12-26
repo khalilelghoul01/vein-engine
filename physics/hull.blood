@@ -1,0 +1,566 @@
+/// Lumps with flat sides and no hollows: what something breaks into. They fall and lie like boxes, and everything else sees their triangles.
+namespace physics
+
+/// More corners than this no lump has: what is rounder loses some.
+priv const CORNERS: u64 = 24
+/// More corners than this no side has.
+priv const RING: u64 = 16
+
+/// A flat side of a lump. Its corners go around it, `first` and `n` count in `Hull.rings`. `on` has a bit for every corner that is on it.
+@derive(Copy)
+priv struct Flat { way: math.Vec3, level: f32, first: u32, n: u32, on: u64 }
+
+/// An edge from `at` to `at + to`, between two sides that look along `a` and `b`. It runs so that `b` cross `a` goes along `to`.
+@derive(Copy)
+priv struct Rim { at: math.Vec3 = math.Vec3.ZERO, to: math.Vec3 = math.Vec3.ZERO, a: math.Vec3 = math.Vec3.ZERO, b: math.Vec3 = math.Vec3.ZERO }
+/// Eight of them. Where there are fewer, the rest are zeros and never count.
+@derive(Copy)
+priv struct Arcs { at: Fours, to: Fours, a: Fours, b: Fours }
+
+/// Made once and long before it falls, see `hull_of`.
+pub struct Hull {
+    /// Where its middle of weight was among the points it was made of. Everything else is seen from there.
+    pub middle: math.Vec3 = math.Vec3.ZERO
+    /// Cubic metres.
+    pub volume: f32 = 0.0
+    /// How far its farthest corner is from its middle.
+    pub big: f32 = 0.0
+    corners: Vec<math.Vec3> = []
+    /// The same, four together: all their x, then y, then z.
+    lanes: Vec<simd<f32, 4>> = []
+    flats: Vec<Flat> = []
+    rings: Vec<u32> = []
+    /// From each corner to its neighbours: those of corner `i` are `next[starts[i]..starts[i + 1]]`.
+    next: Vec<u32> = []
+    starts: Vec<u32> = []
+    /// Its edges one by one, and eight together.
+    edges: Vec<Rim> = []
+    arcs: Vec<Arcs> = []
+    /// What one kilogram of it takes to turn, around x, y and z.
+    spin: math.Vec3 = math.Vec3.ONE
+    /// The biggest ball around its middle that fits.
+    thin: f32 = 0.0
+}
+
+/// The lump around some points, three numbers each. Nothing when they are all in one plane.
+pub fn hull_of(points: Vec<f32>) -> Option<Hull> {
+    let all = far_ones(points)
+    if all.len() < 4 { return .None }
+    let box = Span { lo: all[0], hi: all[0] }
+    for p in all { box = both(box, Span { lo: p, hi: p }) }
+    let wide = size(minus(box.hi, box.lo))
+    // So near a side counts as on it.
+    let near = wide * 0.002
+    let h = Hull {}
+    // Which corners each side has, one bit each.
+    let sides: Vec<u64> = []
+    for i in 0..all.len() { for j in i + 1..all.len() { for k in j + 1..all.len() {
+        let these = (1u64 << i) | (1u64 << j) | (1u64 << k)
+        if sides.any({ s => s & these == these }) { continue }
+        let n = cross(minus(all[j], all[i]), minus(all[k], all[i]))
+        let l = size(n)
+        // Three that are nearly in one line say nothing.
+        if l < near * high(high(size(minus(all[j], all[i])), size(minus(all[k], all[i]))), size(minus(all[k], all[j]))) { continue }
+        let way = times(n, 1.0 / l)
+        let level = dot(way, all[i])
+        let (above, below, on) = (false, false, 0u64)
+        for m in 0..all.len() {
+            let far = dot(way, all[m]) - level
+            if far > near { above = true } else if far < -near { below = true } else { on |= 1u64 << m }
+            if above && below { break }
+        }
+        if above == below { continue }
+        if above { way = way.neg() }
+        // A side that is nearly in the plane of another one.
+        if sides.any({ s => s & on == on }) { continue }
+        sides.push(on)
+        let first = h.rings.len()
+        ring_of(all, on, way, mut h.rings)
+        if h.rings.len() < first + 3 { h.rings.truncate(first); continue }
+        let far: f32 = -1.0e30
+        for m in first..h.rings.len() { far = high(far, dot(way, all[h.rings[m].to_u64()])) }
+        h.flats.push(Flat { way, level: far, first: first.to_u32(), n: (h.rings.len() - first).to_u32(), on })
+    } } }
+    if h.flats.len() < 4 { return .None }
+    weigh(mut h, all)
+    if !(h.volume > wide * wide * wide * 1.0e-7) { return .None }
+    for p in all { h.corners.push(minus(p, h.middle)); h.big = high(h.big, size(minus(p, h.middle))) }
+    h.thin = 1.0e30
+    for f in mut h.flats { f.level -= dot(f.way, h.middle); h.thin = low(h.thin, f.level) }
+    h.thin = high(h.thin, h.big * 0.02)
+    let n = h.corners.len()
+    for i in 0..(n + 3) / 4 { for axis in 0..3u64 {
+        let v: [f32; 4] = [0.0; 4]
+        for k in 0..4u64 {
+            let p = h.corners[std.num.min(i * 4 + k, n - 1)]
+            v[k] = if axis == 0 { p.x } else if axis == 1 { p.y } else { p.z }
+        }
+        h.lanes.push(std.simd.f32x4.from_array(v))
+    } }
+    let ends: Vec<(u32, u32)> = []
+    for f in h.flats { for k in 0..f.n {
+        let a = h.rings[(f.first + k).to_u64()]
+        let b = h.rings[(f.first + (k + 1) % f.n).to_u64()]
+        ends.push((a, b)); ends.push((b, a))
+    } }
+    ends.sort()
+    ends.dedup()
+    for i in 0..n.to_u32() {
+        h.starts.push(h.next.len().to_u32())
+        for (a, b) in ends { if a == i { h.next.push(b) } }
+    }
+    h.starts.push(h.next.len().to_u32())
+    // Two sides with two corners in common have the edge between them. Not from the rings: those leave out corners in the middle of an edge.
+    for f in 0..h.flats.len() { for g in f + 1..h.flats.len() {
+        let both_on = h.flats[f].on & h.flats[g].on
+        let (a, b, far) = (0u64, 0u64, 0.0f32)
+        for i in 0..n { for k in i + 1..n {
+            if both_on >> i & 1 == 0 || both_on >> k & 1 == 0 { continue }
+            let l = minus(h.corners[k], h.corners[i]).length_sq()
+            if l > far { far = l; a = i; b = k }
+        } }
+        if far > 0.0 { h.edges.push(rim_between(h.corners[a], h.corners[b], h.flats[f].way, h.flats[g].way)) }
+    } }
+    let e: u64 = 0
+    while e < h.edges.len() {
+        let all: [Rim; 8] = [Rim {}; 8]
+        for k in 0..8u64 { if e + k < h.edges.len() { all[k] = h.edges[e + k] } }
+        h.arcs.push(arcs_of(all))
+        e += 8
+    }
+    .Some(move h)
+}
+
+priv fn rim_between(p: math.Vec3, q: math.Vec3, a: math.Vec3, b: math.Vec3) -> Rim {
+    let to = minus(q, p)
+    if dot(cross(b, a), to) >= 0.0 { Rim { at: p, to, a, b } } else { Rim { at: q, to: to.neg(), a, b } }
+}
+
+priv fn arcs_of(r: [Rim; 8]) -> Arcs {
+    Arcs {
+        at: fours([r[0].at, r[1].at, r[2].at, r[3].at, r[4].at, r[5].at, r[6].at, r[7].at])
+        to: fours([r[0].to, r[1].to, r[2].to, r[3].to, r[4].to, r[5].to, r[6].to, r[7].to])
+        a: fours([r[0].a, r[1].a, r[2].a, r[3].a, r[4].a, r[5].a, r[6].a, r[7].a])
+        b: fours([r[0].b, r[1].b, r[2].b, r[3].b, r[4].b, r[5].b, r[6].b, r[7].b])
+    }
+}
+
+/// The edges of a box.
+priv fn box_rims(half: math.Vec3) -> [Rim; 12] {
+    let out: [Rim; 12] = [Rim {}; 12]
+    let ways: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    for i in 0..3u64 { for k in 0..4u64 {
+        let u = ways[(i + 1) % 3]; let v = ways[(i + 2) % 3]
+        let a = if k & 1 == 0 { u } else { u.neg() }
+        let b = if k & 2 == 0 { v } else { v.neg() }
+        let mid = plus(a, b)
+        out[i * 4 + k] = rim_between(minus(mid, ways[i]).mul(half), plus(mid, ways[i]).mul(half), a, b)
+    } }
+    out
+}
+
+/// The edges of a triangle, which is a body with two sides and nothing between them. Each edge counts twice, as the side out of its plane
+/// would be the third.
+priv fn sheet_rims(p: [math.Vec3; 3], n: math.Vec3) -> [Rim; 8] {
+    let out: [Rim; 8] = [Rim {}; 8]
+    for k in 0..3u64 {
+        let a = p[k]; let b = p[(k + 1) % 3]
+        let side = cross(minus(b, a), n)
+        if dot(side, minus(p[(k + 2) % 3], a)) > 0.0 { side = side.neg() }
+        out[k * 2] = rim_between(a, b, n, side)
+        out[k * 2 + 1] = rim_between(a, b, side, n.neg())
+    }
+    out
+}
+
+@inline
+priv fn arcs_into(ax: Axes, by: math.Vec3, r: Arcs) -> Arcs {
+    let x = Fours { x: all_same(ax.x.x), y: all_same(ax.x.y), z: all_same(ax.x.z) }
+    let y = Fours { x: all_same(ax.y.x), y: all_same(ax.y.y), z: all_same(ax.y.z) }
+    let z = Fours { x: all_same(ax.z.x), y: all_same(ax.z.y), z: all_same(ax.z.z) }
+    Arcs {
+        at: pluses(turned_eight(x, y, z, r.at), Fours { x: all_same(by.x), y: all_same(by.y), z: all_same(by.z) })
+        to: turned_eight(x, y, z, r.to), a: turned_eight(x, y, z, r.a), b: turned_eight(x, y, z, r.b)
+    }
+}
+@inline(always)
+priv fn turned_eight(x: Fours, y: Fours, z: Fours, v: Fours) -> Fours { alongs(alongs(timeses(x, v.x), y, v.y), z, v.z) }
+
+/// Two edges that touch or nearly do, and how far they are apart. `way` goes out of the first.
+@derive(Copy)
+priv struct Across { far: f32 = -1.0e30, way: math.Vec3 = math.Vec3.ZERO, p: Rim = Rim {}, q: Rim = Rim {} }
+
+/// Tries the direction across every edge of the first and every one of the second that can be the nearest places of the two at all: seen
+/// from outside, the sides of the one edge have to be on both sides of the other. That is true for few, and those few are known exactly, so
+/// nothing is missed. `out` is the side a sheet pushes to, seen from the first one, or nothing. `known` is below 0 and what is known already,
+/// and `mine` and `yours` are places of the two that are near each other: an edge that looks away from the other's says less than that.
+priv fn try_edges(own: [Rim], r: Arcs, out: math.Vec3, mine: math.Vec3, yours: math.Vec3, known: f32, margin: f32, mut best: Across) {
+    let sheet = out != math.Vec3.ZERO
+    let least = all_same(known)
+    let off = minuses(Fours { x: all_same(mine.x), y: all_same(mine.y), z: all_same(mine.z) }, r.at)
+    let looks = (dots(off, r.a) > least) | (dots(off, r.b) > least)
+    if !any_of(looks) { return }
+    for e in own {
+        let to_you = minus(yours, e.at)
+        if dot(to_you, e.a) <= known && dot(to_you, e.b) <= known { continue }
+        let to = Fours { x: all_same(e.to.x), y: all_same(e.to.y), z: all_same(e.to.z) }
+        let ca = dots(r.a, to); let cb = dots(r.b, to)
+        let da = dots(r.to, Fours { x: all_same(e.a.x), y: all_same(e.a.y), z: all_same(e.a.z) })
+        let db = dots(r.to, Fours { x: all_same(e.b.x), y: all_same(e.b.y), z: all_same(e.b.z) })
+        let these = std.simd.boolx8.bitmask((ca * cb < ZEROS) & (da * db < ZEROS) & (ca * db < ZEROS) & looks)
+        while these != 0 {
+            let i = these.trailing_zeros().to_u64()
+            these = these & (these - 1)
+            let f = one_of(r.to, i)
+            let d = cross(e.to, f)
+            let l = dot(d, d)
+            if l < 1.0e-6 * dot(e.to, e.to) * dot(f, f) { continue }
+            d = times(d, (if dot(d, plus(e.a, e.b)) >= 0.0 { 1.0 } else { -1.0 }) / std.f32.sqrt(l))
+            let at = one_of(r.at, i)
+            let far = dot(d, minus(at, e.at))
+            if far <= best.far || (sheet && !pushes(-dot(d, out), far)) { continue }
+            best = Across { far, way: d, p: e, q: Rim { at, to: f } }
+            if far > margin { return }
+        }
+    }
+}
+
+/// `try_edges` for all edges of two solids without anything round. Everything is seen from the first one.
+priv fn across_edges(a: Solid, ha: Hull, b: Solid, hb: Hull, out: math.Vec3, flat: Apart, margin: f32) -> Across {
+    let best = Across {}
+    let block = if a.form == .Box { box_rims(a.half) } else { [Rim {}; 12] }
+    let own = if a.form == .Box { block[0..12] } else { ha.edges.view_of() }
+    let by = into(a.ax, minus(b.at, a.at))
+    let mine = into(a.ax, minus(rim_at(a, ha, flat.way.neg()).0, a.at))
+    let yours = into(a.ax, minus(rim_at(b, hb, flat.way).0, a.at))
+    let known = low(flat.far, 0.0) - 1.0e-5
+    if b.form == .Triangle {
+        let p: [math.Vec3; 3] = [by, into(a.ax, minus(b.ax.x, a.at)), into(a.ax, minus(b.ax.y, a.at))]
+        try_edges(own, arcs_of(sheet_rims(p, into(a.ax, b.ax.z))), into(a.ax, out), mine, yours, known, margin, mut best)
+        return best
+    }
+    let ax = Axes { x: into(a.ax, b.ax.x), y: into(a.ax, b.ax.y), z: into(a.ax, b.ax.z) }
+    if b.form == .Box {
+        let r = box_rims(b.half)
+        try_edges(own, arcs_into(ax, by, arcs_of([r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]])), math.Vec3.ZERO, mine, yours, known, margin, mut best)
+        if best.far <= margin { try_edges(own, arcs_into(ax, by, arcs_of([r[8], r[9], r[10], r[11], Rim {}, Rim {}, Rim {}, Rim {}])), math.Vec3.ZERO, mine, yours, known, margin, mut best) }
+        return best
+    }
+    for r in hb.arcs { if best.far > margin { return best }; try_edges(own, arcs_into(ax, by, r), math.Vec3.ZERO, mine, yours, known, margin, mut best) }
+    best
+}
+
+/// The points that are farthest out in many directions, each once.
+priv fn far_ones(points: Vec<f32>) -> Vec<math.Vec3> {
+    let some: Vec<math.Vec3> = []
+    let lo = math.Vec3.splat(1.0e30); let hi = math.Vec3.splat(-1.0e30)
+    for i in 0..points.len() / 3 {
+        let p = point_at(points, i.to_u32())
+        if !p.is_finite() { return [] }
+        lo = lows(lo, p); hi = highs(hi, p)
+    }
+    let close = size(minus(hi, lo)) * 0.004
+    for i in 0..points.len() / 3 {
+        let p = point_at(points, i.to_u32())
+        if some.len() <= CORNERS && !some.any({ q => size(minus(q, p)) < close }) { some.push(p) }
+    }
+    if some.len() <= CORNERS { return some }
+    // Too many: those that stand out most, in directions spread evenly over a ball.
+    some.clear()
+    let mid = middle(lo, hi)
+    let half = highs(minus(hi, mid), math.Vec3.splat(close))
+    for i in 0..CORNERS * 3 {
+        if some.len() == CORNERS { break }
+        let y = 1.0 - 2.0 * (i.to_f32() + 0.5) / (CORNERS * 3).to_f32()
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 2.3999632)
+        let r = std.f32.sqrt(1.0 - y * y)
+        let way = math.Vec3 { x: r * c / half.x, y: y / half.y, z: r * s / half.z }
+        let best = mid
+        let far: f32 = -1.0e30
+        for k in 0..points.len() / 3 {
+            let p = point_at(points, k.to_u32())
+            let x = dot(way, p)
+            if x > far { far = x; best = p }
+        }
+        if !some.any({ q => size(minus(q, best)) < close * 4.0 }) { some.push(best) }
+    }
+    some
+}
+
+/// The corners of a side in order around it, seen from outside against the clock. Those in the middle of an edge are left out.
+priv fn ring_of(all: Vec<math.Vec3>, on: u64, way: math.Vec3, mut out: Vec<u32>) {
+    let u = across(way)
+    let v = cross(way, u)
+    let left: Vec<(f32, f32, u32)> = []
+    for i in 0..all.len() { if on >> i & 1 == 1 { left.push((dot(u, all[i]), dot(v, all[i]), i.to_u32())) } }
+    left.sort_by { a, b => if a.0 != b.0 { if a.0 < b.0 { Ordering.Less } else { Ordering.Greater } } else if a.1 != b.1 { if a.1 < b.1 { Ordering.Less } else { Ordering.Greater } } else { a.2.cmp(b.2) } }
+    if left.len() < 3 { return }
+    let wide = left[left.len() - 1].0 - left[0].0
+    let start = out.len()
+    // Along the lower edge, and back along the upper one.
+    for turn in 0..2 {
+        let from = out.len()
+        for n in 0..left.len() {
+            let c = left[if turn == 0 { n } else { left.len() - 1 - n }]
+            while out.len() >= from + 2 {
+                let a = all[out[out.len() - 2].to_u64()]; let b = all[out[out.len() - 1].to_u64()]
+                let (ax, ay, bx, by) = (dot(u, a), dot(v, a), dot(u, b), dot(v, b))
+                if (bx - ax) * (c.1 - ay) - (by - ay) * (c.0 - ax) > wide * wide * 1.0e-5 { break }
+                out.truncate(out.len() - 1)
+            }
+            out.push(c.2)
+        }
+        out.truncate(out.len() - 1)
+    }
+    while out.len() > start + RING { out.truncate(out.len() - 1) }
+}
+
+/// Its volume, where its middle of weight is, and how hard it is to turn.
+priv fn weigh(mut h: Hull, all: Vec<math.Vec3>) {
+    let o = all[0]
+    let (v, m) = (0.0f32, math.Vec3.ZERO)
+    let q = math.Vec3.ZERO
+    for f in h.flats { for k in 1..f.n - 1 {
+        let a = minus(all[h.rings[f.first.to_u64()].to_u64()], o)
+        let b = minus(all[h.rings[(f.first + k).to_u64()].to_u64()], o)
+        let c = minus(all[h.rings[(f.first + k + 1).to_u64()].to_u64()], o)
+        let x = dot(a, cross(b, c)) / 6.0
+        let s = plus(plus(a, b), c)
+        v += x
+        m = along(m, s, x * 0.25)
+        q = plus(q, times(plus(plus(plus(a.mul(a), b.mul(b)), c.mul(c)), s.mul(s)), x * 0.05))
+    } }
+    h.volume = v
+    if !(v > 0.0) { return }
+    m = times(m, 1.0 / v)
+    q = minus(times(q, 1.0 / v), m.mul(m))
+    h.spin = math.Vec3 { x: q.y + q.z, y: q.x + q.z, z: q.x + q.y }
+    h.middle = plus(o, m)
+}
+
+/// Smaller around its middle. It weighs what it did.
+fn Hull.shrink(mut h: Hull, k: f32) {
+    for c in mut h.corners { c = times(c, k) }
+    for e in mut h.edges { e.at = times(e.at, k); e.to = times(e.to, k) }
+    for e in mut h.arcs { e.at = timeses(e.at, all_same(k)); e.to = timeses(e.to, all_same(k)) }
+    for l in mut h.lanes { l = l * all_four(k) }
+    for f in mut h.flats { f.level *= k }
+    h.big *= k
+    h.thin *= k
+}
+
+/// Its triangles, for everything that knows nothing of lumps.
+fn Hull.skin(h: Hull) -> Net {
+    let net = Net {}
+    for f in h.flats { for k in 1..f.n - 1 {
+        let a = h.corners[h.rings[f.first.to_u64()].to_u64()]
+        let b = h.corners[h.rings[(f.first + k).to_u64()].to_u64()]
+        let c = h.corners[h.rings[(f.first + k + 1).to_u64()].to_u64()]
+        net.tree.leaves.push(Leaf { span: Span { lo: lows(lows(a, b), c), hi: highs(highs(a, b), c) }, id: net.tris.len().to_u32() })
+        net.tris.push(Tri { a, b, c, n: f.way, shell: 1 })
+    } }
+    tree_build(mut net.tree, 4)
+    for i in 0..h.corners.len() { for k in h.starts[i]..h.starts[i + 1] { if h.next[k.to_u64()].to_u64() > i { net.edges.push((h.corners[i], h.corners[h.next[k.to_u64()].to_u64()])) } } }
+    net
+}
+
+/// The box around it at a place.
+fn Hull.span_at(h: Hull, at: math.Vec3, ax: Axes) -> Span {
+    let l = h.lanes.view_of()
+    let lo: [simd<f32, 4>; 3] = [all_four(1.0e30); 3]
+    let hi: [simd<f32, 4>; 3] = [all_four(-1.0e30); 3]
+    let by: [simd<f32, 4>; 9] = [
+        all_four(ax.x.x), all_four(ax.y.x), all_four(ax.z.x), all_four(ax.x.y), all_four(ax.y.y), all_four(ax.z.y), all_four(ax.x.z), all_four(ax.y.z), all_four(ax.z.z)
+    ]
+    let i: u64 = 0
+    while i + 2 < l.len() {
+        for k in 0..3u64 {
+            let v = l[i] * by[k * 3] + l[i + 1] * by[k * 3 + 1] + l[i + 2] * by[k * 3 + 2]
+            lo[k] = lesser(lo[k], v); hi[k] = greater(hi[k], v)
+        }
+        i += 3
+    }
+    Span { lo: plus(at, math.Vec3 { x: lo[0].reduce_min(), y: lo[1].reduce_min(), z: lo[2].reduce_min() }), hi: plus(at, math.Vec3 { x: hi[0].reduce_max(), y: hi[1].reduce_max(), z: hi[2].reduce_max() }) }
+}
+
+/// How far it reaches along `d`, which is seen from the lump itself.
+@inline
+fn Hull.reach(h: Hull, d: math.Vec3) -> f32 {
+    let x = all_four(d.x); let y = all_four(d.y); let z = all_four(d.z)
+    let l = h.lanes.view_of()
+    let best = all_four(-1.0e30)
+    let i: u64 = 0
+    while i + 2 < l.len() {
+        best = greater(best, std.simd.f32x4.fma(l[i], x, std.simd.f32x4.fma(l[i + 1], y, l[i + 2] * z)))
+        i += 3
+    }
+    best.reduce_max()
+}
+
+/// The corner that is farthest along `d`, seen from the lump itself.
+fn Hull.tip(h: Hull, d: math.Vec3) -> u64 {
+    let best: u64 = 0
+    let far: f32 = -1.0e30
+    for i in 0..h.corners.len() { let x = dot(d, h.corners[i]); if x > far { far = x; best = i } }
+    best
+}
+
+/// How far something reaches along `d` in the world, from the middle of the world.
+@inline
+priv fn farthest(s: Solid, h: Hull, d: math.Vec3) -> f32 {
+    if s.form == .Surface { return dot(d, s.at) + h.reach(into(s.ax, d)) }
+    if s.form == .Triangle { return high(high(dot(d, s.at), dot(d, s.ax.x)), dot(d, s.ax.y)) }
+    dot(d, s.at) + reach(s, d)
+}
+
+/// The side of a lump that looks most along `d`, of those at the corner that is farthest that way. Another one may look there even more and
+/// yet not reach as far, and what stands on that corner would sink in.
+priv fn flat_of(s: Solid, h: Hull, d: math.Vec3) -> Side {
+    if s.form != .Surface { return side_of(s, d) }
+    let q = into(s.ax, d)
+    let best: u64 = 0
+    let far: f32 = -2.0
+    let tip = h.tip(q)
+    for i in 0..h.flats.len() { let x = dot(q, h.flats[i].way); if x > far && h.flats[i].on >> tip & 1 == 1 { far = x; best = i } }
+    let f = h.flats[best]
+    let out = Side { at: [math.Vec3.ZERO; 20], way: out_of(s.ax, f.way) }
+    for k in 0..f.n { out.at[k.to_u64()] = plus(s.at, out_of(s.ax, h.corners[h.rings[(f.first + k).to_u64()].to_u64()])) }
+    out.n = f.n.to_u64()
+    out
+}
+
+/// The ways of the edges at the place of a solid that is farthest along `d`.
+priv fn edges_near(s: Solid, h: Hull, d: math.Vec3, mut out: [math.Vec3; 8]) -> u64 {
+    match s.form {
+        .Surface => {
+            let i = h.tip(into(s.ax, d))
+            let n: u64 = 0
+            for k in h.starts[i]..h.starts[i + 1] {
+                if n < 8 { out[n] = out_of(s.ax, minus(h.corners[h.next[k.to_u64()].to_u64()], h.corners[i])); n += 1 }
+            }
+            n
+        }
+        .Triangle => { out[0] = minus(s.ax.x, s.at); out[1] = minus(s.ax.y, s.ax.x); out[2] = minus(s.at, s.ax.y); 3 }
+        .Cylinder => { out[0] = s.ax.y; out[1] = cross(s.ax.y, unit(along(d, s.ax.y, -dot(d, s.ax.y)), s.ax.x)); 2 }
+        _ => { out[0] = s.ax.x; out[1] = s.ax.y; out[2] = s.ax.z; 3 }
+    }
+}
+
+/// The edge of a solid that is farthest along `d`, or twice the same corner.
+priv fn rim_at(s: Solid, h: Hull, d: math.Vec3) -> (math.Vec3, math.Vec3) {
+    if s.form != .Surface { return edge_of(s, d) }
+    let q = into(s.ax, d)
+    let i = h.tip(q)
+    let level = dot(q, h.corners[i])
+    let best = i
+    let far: f32 = -0.01
+    for k in h.starts[i]..h.starts[i + 1] {
+        let j = h.next[k.to_u64()].to_u64()
+        let x = dot(q, h.corners[j]) - level
+        if x > far { far = x; best = j }
+    }
+    (plus(s.at, out_of(s.ax, h.corners[i])), plus(s.at, out_of(s.ax, h.corners[best])))
+}
+
+/// `meet` when at least one of the two is a lump: then its `form` is `.Surface`, and `ha` or `hb` is its hull. Of another form the hull does not
+/// matter. Neither may be round, for those there is `meet_net`.
+///
+/// The flat sides of both are tried, then all their edges, see `try_edges`. For a cylinder only the edges that lie nearest to each other:
+/// what that misses makes them touch a little too early.
+priv fn meet_lumps(a: Solid, ha: Hull, b: Solid, hb: Hull, margin: f32, mut spots: Vec<Spot>) -> Option<Patch> {
+    let first = spots.len().to_u32()
+    let thin_one = b.form == .Triangle
+    let to = minus(a.at, b.at)
+    let out = if !thin_one { math.Vec3.ZERO } else if dot(b.ax.z, to) >= 0.0 { b.ax.z } else { b.ax.z.neg() }
+    // The flat sides of the second one push out, those of the first one into it.
+    let fb = Apart {}
+    if thin_one { fb = Apart { far: -farthest(a, ha, out.neg()) - dot(out, b.at), way: out } }
+    else {
+        for i in 0..flats_of(b, hb) {
+            let (way, level) = flat_at(b, hb, i)
+            let far = -farthest(a, ha, way.neg()) - level
+            if far > fb.far { fb = Apart { far, way } }
+            if far > margin { return .None }
+        }
+    }
+    if fb.far > margin { return .None }
+    let fa = Apart {}
+    for i in 0..flats_of(a, ha) {
+        let (way, level) = flat_at(a, ha, i)
+        way = way.neg()
+        let far = -level - farthest(b, hb, way)
+        if far > margin { return .None }
+        if thin_one && !pushes(dot(way, out), far) { continue }
+        if far > fa.far { fa = Apart { far, way } }
+    }
+    let flat_b = fb.far + if thin_one { 0.001 } else { -0.001 } >= fa.far
+    let flat = if flat_b { fb } else { fa }
+    let e = Apart {}
+    let way = flat.way
+    let exact = a.form != .Cylinder && b.form != .Cylinder
+    let edges = Across {}
+    if exact {
+        edges = across_edges(a, ha, b, hb, out, flat, margin)
+        if edges.far > margin { return .None }
+        if edges.far > -1.0e20 { e = Apart { far: edges.far, way: out_of(a.ax, edges.way).neg() } }
+    } else { for _ in 0..2 {
+        let ea: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+        let eb: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+        let na = edges_near(a, ha, way.neg(), mut ea)
+        let nb = edges_near(b, hb, way, mut eb)
+        let old = e.far
+        for i in 0..na { for j in 0..nb {
+            let d = cross(ea[i], eb[j])
+            let l = dot(d, d)
+            if l < 1.0e-4 * dot(ea[i], ea[i]) * dot(eb[j], eb[j]) { continue }
+            d = times(d, 1.0 / std.f32.sqrt(l))
+            // Out of the second one: near the way that is best so far, not through the whole thing.
+            let k = dot(d, way)
+            if k < 0.0 { d = d.neg(); k = -k }
+            if k < 0.3 { continue }
+            let far = -farthest(a, ha, d.neg()) - farthest(b, hb, d)
+            if thin_one && !pushes(dot(d, out), far) { continue }
+            if far > e.far { e = Apart { far, way: d } }
+        } }
+        if e.far > margin { return .None }
+        if e.far <= high(flat.far, old) + 1.0e-5 { break }
+        way = e.way
+    } }
+    if e.far <= flat.far + 0.0015 + 0.02 * flat.far.abs() {
+        let n = if flat_b { lay(flat_of(b, hb, flat.way), flat_of(a, ha, flat.way.neg()), margin, mut spots) }
+        else { lay(flat_of(a, ha, flat.way.neg()), flat_of(b, hb, flat.way), margin, mut spots) }
+        if n > 0 { return .Some(Patch { way: flat.way, first, n, faced: flat_b || (thin_one && dot(out, flat.way) > 0.995) }) }
+        // Nothing of it is over the side: then an edge is nearer, or else only the farthest corner counts.
+        if e.far < flat.far - 0.005 {
+            let p = if flat_b { rim_at(a, ha, flat.way.neg()).0 } else { rim_at(b, hb, flat.way).0 }
+            spots.push(Spot { at: along(p, flat.way, flat.far * if flat_b { -0.5 } else { 0.5 }), far: flat.far })
+            return .Some(Patch { way: flat.way, first, n: 1, faced: thin_one && dot(out, flat.way) > 0.995 })
+        }
+    }
+    if exact && edges.far > -1.0e20 {
+        let (x, z) = near_lines(edges.p.at, plus(edges.p.at, edges.p.to), edges.q.at, plus(edges.q.at, edges.q.to))
+        spots.push(Spot { at: plus(a.at, out_of(a.ax, middle(x, z))), far: e.far })
+    } else {
+        let (p, q) = rim_at(a, ha, e.way.neg())
+        let (r, s) = rim_at(b, hb, e.way)
+        let (x, z) = near_lines(p, q, r, s)
+        spots.push(Spot { at: middle(x, z), far: e.far })
+    }
+    .Some(Patch { way: e.way, first, n: 1, faced: thin_one && dot(out, e.way) > 0.995 })
+}
+
+@inline
+priv fn flats_of(s: Solid, h: Hull) -> u64 { if s.form == .Surface { h.flats.len() } else if s.form == .Box { 6 } else { 2 } }
+
+/// The flat side `i` of a lump, a box or a cylinder: which way it looks, and how far it is from the middle of the world.
+@inline
+priv fn flat_at(s: Solid, h: Hull, i: u64) -> (math.Vec3, f32) {
+    if s.form == .Surface {
+        let f = h.flats[i]
+        let way = out_of(s.ax, f.way)
+        return (way, f.level + dot(way, s.at))
+    }
+    let (w, l) = if s.form == .Cylinder { (s.ax.y, s.half.y) } else if i < 2 { (s.ax.x, s.half.x) } else if i < 4 { (s.ax.y, s.half.y) } else { (s.ax.z, s.half.z) }
+    if i % 2 == 1 { w = w.neg() }
+    (w, dot(w, s.at) + l)
+}

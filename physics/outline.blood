@@ -1,0 +1,104 @@
+/// What really bumps, as lines to look at while something is wrong.
+namespace physics
+
+/// Corners of a drawn circle.
+priv const TURNS_OF: u64 = 16
+
+/// All forms around `near`, up to `reach` metres away, with the joints and the bumps of the last step. `out` is emptied first. When there are
+/// more than `most` lines, those farthest away are left out.
+pub fn World.outline(w: World, near: math.Vec3, reach: f32, most: u64, mut out: Vec<Edge>) {
+    out.clear()
+    if !near.is_finite() || !(reach > 0.0) { return }
+    let area = wider(Span { lo: near, hi: near }, reach)
+    let ids: Vec<u32> = []
+    around(w, area, mut ids)
+    let order: Vec<u64> = Vec.with_capacity(ids.len())
+    for i in ids {
+        let s = w.all[i.to_u64()].span
+        let d = minus(highs(s.lo, lows(near, s.hi)), near)
+        let l = dot(d, d)
+        // Numbers that are not below 0 are in the same order as their bits.
+        if l <= reach * reach { order.push((l.to_bits().to_u64() << 32) | i.to_u64()) }
+    }
+    order.sort()
+    // Joints and bumps first: there are few of them, and they are what one looks for.
+    for l in w.links { if l.alive { draw_link(w, l, area, mut out) } }
+    for b in w.told { if b.when != .Ends && inside(area, b.at) { out.push(Edge { a: b.at, b: along(b.at, b.way, 0.25), tag: b.a, kind: .Bump }) } }
+    let circle: [(f32, f32); 17] = [(1.0, 0.0); 17]
+    for k in 1..TURNS_OF { let (s, c) = std.f32.sin_cos(k.to_f32() * (6.2831853 / TURNS_OF.to_f32())); circle[k] = (c, s) }
+    for o in order {
+        if out.len() >= most { break }
+        draw_thing(w, w.all[o & 0xffff_ffff], circle, mut out)
+    }
+    out.truncate(most)
+}
+
+priv fn inside(s: Span, p: math.Vec3) -> bool { meets(s, Span { lo: p, hi: p }) }
+
+priv fn draw_link(w: World, l: Link, area: Span, mut out: Vec<Edge>) {
+    let a: view Thing = w.all[l.a.to_u64()]
+    let p = plus(a.place, out_of(a.ax, l.on_a))
+    let q = if l.b == NOBODY { l.on_b } else { plus(w.all[l.b.to_u64()].place, out_of(w.all[l.b.to_u64()].ax, l.on_b)) }
+    if !inside(area, p) && !inside(area, q) { return }
+    if l.kind == .Rope || l.kind == .Spring { out.push(Edge { a: p, b: q, tag: l.tag, kind: .Joint }); return }
+    // The others hold at one point, so the lines go there from the middle of each of the two.
+    out.push(Edge { a: a.place, b: p, tag: l.tag, kind: .Joint })
+    if l.b != NOBODY { out.push(Edge { a: q, b: w.all[l.b.to_u64()].place, tag: l.tag, kind: .Joint }) }
+}
+
+priv fn draw_thing(w: World, t: Thing, circle: [(f32, f32); 17], mut out: Vec<Edge>) {
+    let kind: EdgeKind = if t.walker { .Walker } else if t.ghost { .Ghost } else { match t.kind { .Still => .Still, .Carried => .Carried, .Falling => if t.asleep { .Asleep } else { .Awake } } }
+    let x = t.ax.x; let y = t.ax.y; let z = t.ax.z
+    match t.form {
+        .Ball => { for (u, v) in [(x, y), (y, z), (z, x)] { ring(t.place, u.scale(t.round), v.scale(t.round), circle, TURNS_OF, t.tag, kind, mut out) } }
+        .Capsule | .Cylinder => {
+            let wide = if t.form == .Capsule { t.round } else { t.half.x }
+            let h = y.scale(t.half.y); let u = x.scale(wide); let v = z.scale(wide)
+            let top = plus(t.place, h); let foot = minus(t.place, h)
+            ring(top, u, v, circle, TURNS_OF, t.tag, kind, mut out)
+            ring(foot, u, v, circle, TURNS_OF, t.tag, kind, mut out)
+            for s in [u, v, u.neg(), v.neg()] { out.push(Edge { a: plus(top, s), b: plus(foot, s), tag: t.tag, kind }) }
+            if t.form == .Capsule {
+                let up = y.scale(wide)
+                for s in [u, v] {
+                    ring(top, s, up, circle, TURNS_OF / 2, t.tag, kind, mut out)
+                    ring(foot, s, up.neg(), circle, TURNS_OF / 2, t.tag, kind, mut out)
+                }
+            }
+        }
+        .Surface => {
+            let net: view Net = w.nets[t.net.to_u64()]
+            if net.edges.len() == 0 { if net.tree.nodes.len() > 0 { crate_of(t, net.tree.nodes[0].span, kind, mut out) }; return }
+            for e in net.edges { out.push(Edge { a: plus(t.place, out_of(t.ax, e.0)), b: plus(t.place, out_of(t.ax, e.1)), tag: t.tag, kind }) }
+        }
+        _ => crate_of(t, Span { lo: t.half.neg(), hi: t.half }, kind, mut out)
+    }
+    if t.cart == 0 { return }
+    let c: view Cart = w.carts[t.cart.to_u64() - 1]
+    let up = out_of(t.ax, c.up); let ahead = out_of(t.ax, c.ahead); let right = out_of(t.ax, c.right)
+    for r in c.wheels {
+        let (s, k) = std.f32.sin_cos(if r.steers { c.steered * r.lead } else { 0.0 })
+        let at = plus(t.place, out_of(t.ax, along(r.on, c.up, r.up)))
+        ring(at, times(along(times(ahead, k), right, s), r.radius), times(up, r.radius), circle, TURNS_OF, t.tag, kind, mut out)
+    }
+}
+
+/// A circle from `u` on, or its first `to` parts of sixteen.
+priv fn ring(at: math.Vec3, u: math.Vec3, v: math.Vec3, circle: [(f32, f32); 17], to: u64, tag: u32, kind: EdgeKind, mut out: Vec<Edge>) {
+    let last = plus(at, u)
+    for k in 1..to + 1 {
+        let p = along(along(at, u, circle[k].0), v, circle[k].1)
+        out.push(Edge { a: last, b: p, tag, kind })
+        last = p
+    }
+}
+
+/// The twelve edges of a box, seen from the thing.
+priv fn crate_of(t: Thing, s: Span, kind: EdgeKind, mut out: Vec<Edge>) {
+    let at: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    for i in 0..8u64 {
+        let p = math.Vec3 { x: if i & 1 != 0 { s.hi.x } else { s.lo.x }, y: if i & 2 != 0 { s.hi.y } else { s.lo.y }, z: if i & 4 != 0 { s.hi.z } else { s.lo.z } }
+        at[i] = plus(t.place, out_of(t.ax, p))
+    }
+    for i in 0..8u64 { for k in [1u64, 2, 4] { if i & k == 0 { out.push(Edge { a: at[i], b: at[i | k], tag: t.tag, kind }) } } }
+}

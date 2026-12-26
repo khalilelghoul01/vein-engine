@@ -1,0 +1,165 @@
+/// Plants on their way to the graphics card.
+///
+/// One tree is up to 10 MB, with pictures of its bark and its leaves, and 16 pictures of itself for when it is far away. All of that at once would hold
+/// up the game for a tenth of a second. So it goes in slices, a little in every picture, and the plant shows once all of it is there.
+namespace render
+
+priv struct Coming {
+    /// Its number in `Renderer.models`.
+    n: u64
+    like: ModelId
+    dress: asset.Model
+    plant: asset.Packed
+    most: u32
+    /// The pictures that are there already, and its materials: its own, or those of `like`.
+    copied: Vec<(u32, bool, u32)> = []
+    materials: Vec<u32> = []
+    made: Option<Crowd> = .None
+    /// Which of its lists goes next and from which word on, and then which of its pictures.
+    list: u64 = 0
+    at: u64 = 0
+    view: u32 = 0
+}
+
+/// How many pictures of it `render_many_card` makes, and what one of them counts for among the bytes that are sent.
+const CARD_VIEWS: u32 = 16
+const CARD_COUNTS: u64 = 1 << 18
+
+/// A plant that only swarms use. All that shows of it comes from `p`, with leaves and twigs, and `m` has only its materials and pictures: first that of
+/// the wood, then that of the leaves. `like` is a plant of the same kind that was put before: this one shares its pictures then, so drop them together.
+/// Nothing is sent yet: `send` does that, and until `has` says so, nobody sees it. `most` as in `crowd`.
+pub fn Renderer.put_plant(mut r: Renderer, move m: asset.Model, move p: asset.Packed, like: ModelId, most: u32) -> ModelId fails { Error } {
+    let forms = p.form.errors.len()
+    if forms == 0 || forms > FORMS || p.form.parts.len() < 2 * forms || m.materials.len() == 0 { fail Error { reason: "a plant needs forms and a material" } }
+    r.models.push(.Some(Held { mesh: 0, count: 0, pieces: [], whole: true, glows: false, fine: .None, forms: [], materials: [], pictures: [], middle: math.Vec3.ZERO, half: math.Vec3.ZERO }))
+    let n = r.models.len()
+    r.coming.push(Coming { n, like, dress: move m, plant: move p, most })
+    ModelId { n: n.to_u32() }
+}
+
+/// Whether all of a model is there.
+pub fn Renderer.has(r: Renderer, id: ModelId) -> bool { id.n != 0 && !r.coming.any({ q => q.n == id.n.to_u64() }) }
+
+/// Sends about so many bytes of the plants that are on their way, those first that came first, or with 0 all that is left of them. A window calls it
+/// once for every picture. `true` while something is left.
+pub fn Renderer.send(mut r: Renderer, bytes: u64) -> bool needs { Native } fails { Error } {
+    let all = std.mem.take(mut r.coming)
+    let sent: u64 = 0
+    while all.len() > 0 && (bytes == 0 || sent < bytes) {
+        let (more, done) = try { r.send_some(mut all[0], if bytes == 0 { 1 << 24 } else { bytes - sent })? } catch { e => {
+            let q = try { all.remove(0)? } catch { std.NotFound => { fail e } }
+            r.forget_coming(q)
+            r.coming = move all
+            fail e
+        } }
+        sent += more
+        if done { let _ = try { all.remove(0)? } catch { std.NotFound => break } }
+    }
+    r.coming = move all
+    r.coming.len() > 0
+}
+
+fn Renderer.forget_coming(mut r: Renderer, q: Coming) needs { Native } {
+    if q.made is .Some(c) { Native.many_free(r.gpu, c.id) }
+    let old = r.models.replace(q.n - 1, .None) ?? .None
+    if old is .Some(h) { r.release(h) }
+}
+
+/// The next piece of one: how many bytes that were, and whether it was the last.
+fn Renderer.send_some(mut r: Renderer, mut q: Coming, room: u64) -> (u64, bool) needs { Native } fails { Error } {
+    if q.materials.len() == 0 { return (r.send_dress(mut q)?, false) }
+    if q.made is .None { return (r.begin_plant(mut q)?, false) }
+    let .Some(c) = q.made else { return (0, true) }
+    if q.list < 7 {
+        let p: view asset.Packed = q.plant
+        let list: view Vec<u32> = match q.list { 0 => p.places, 1 => p.looks, 2 => p.indices, 3 => p.leaves, 4 => p.points, 5 => p.pattern, _ => p.cells }
+        // The cells are few, and go in one piece.
+        let to = if q.list == 6 { list.len() } else { std.num.min(list.len(), q.at + std.num.max(room / 4, 4096)) }
+        if to > q.at && Native.many_send(r.gpu, c.id, q.list.to_u32(), q.at.to_u32(), list[q.at..to]) == 0 { fail problem() }
+        let sent = (to - q.at) * 4
+        if to == list.len() { q.list += 1; q.at = 0 } else { q.at = to }
+        return (sent, false)
+    }
+    if c.card != 0 && q.view < CARD_VIEWS {
+        // What makes them is itself still being made. A window does not wait for that.
+        if room < 1 << 24 && !r.ready() { return (room, false) }
+        let f: view asset.Forms = q.plant.form
+        let per = f.parts.len() / (2 * f.errors.len())
+        // The second form is fine enough for it.
+        let at = std.num.min(1, f.errors.len() - 1) * per * 2
+        let wood = [f.parts[at], f.parts[at + 1], if per > 1 { f.parts[at + 2] } else { 0 }, if per > 1 { f.parts[at + 3] } else { 0 }]
+        let (ball, half) = (q.plant.ball, q.plant.half)
+        if Native.many_card(r.gpu, c.id, [ball.x, ball.y, ball.z, half[0], half[1]], wood, [q.materials[0], if q.materials.len() > 1 { q.materials[1] } else { 0 }], q.plant.leaves_n, q.plant.twigs_n, q.view) == 0 { fail problem() }
+        q.view += 1
+        return (CARD_COUNTS, false)
+    }
+    let .Some(h) = r.models.replace(q.n - 1, .None) ?? .None else { return (0, true) }
+    r.take_crowd(q.n, move h, std.mem.replace(mut q.made, .None), Error { reason: "" })?
+    (0, true)
+}
+
+/// One picture of its bark or its leaves, or when all are there, its materials.
+fn Renderer.send_dress(mut r: Renderer, mut q: Coming) -> u64 needs { Native } fails { Error } {
+    if q.like.n > 0 && q.like.n.to_u64() <= r.models.len() {
+        if r.models[q.like.n.to_u64() - 1] is .Some(x) { if x.materials.len() >= q.dress.materials.len() { q.materials = x.materials.clone(); return 0 } }
+    }
+    let .Some(h) = r.models.replace(q.n - 1, .None) ?? .None else { fail Error { reason: "a plant that was dropped" } }
+    let sent: u64 = 0
+    let wrong: Option<Error> = .None
+    try {
+        for x in q.dress.materials {
+            for (map, colors) in [(x.color_map, true), (x.normal_map, false)] {
+                if sent > 0 { continue }
+                let before = q.copied.len()
+                let _ = r.picture(mut h, mut q.copied, q.dress, map, colors)?
+                if q.copied.len() > before { if map is .Some(k) { sent = q.dress.pictures[k.to_u64()].rgba.len() } }
+            }
+        }
+        if sent == 0 {
+            for x in q.dress.materials {
+                let maps: [u32; 4] = [r.picture(mut h, mut q.copied, q.dress, x.color_map, true)?, r.picture(mut h, mut q.copied, q.dress, x.normal_map, false)?, 0, 0]
+                h.materials.push(r.material(x, maps)?)
+            }
+            q.materials = h.materials.clone()
+        }
+    } catch { e => { wrong = .Some(e) } }
+    r.models[q.n - 1] = .Some(move h)
+    if wrong is .Some(e) { fail e.clone() }
+    sent
+}
+
+/// What rays meet in its place, which the camera never sees, and room for its lists.
+fn Renderer.begin_plant(mut r: Renderer, mut q: Coming) -> u64 needs { Native } fails { Error } {
+    let p: view asset.Packed = q.plant
+    let f: view asset.Forms = p.form
+    let solid: view asset.Solid = p.solid
+    let mesh = Native.mesh(r.gpu, solid.vertices, solid.indices)
+    if mesh == 0 { fail problem() }
+    let .Some(h) = r.models.replace(q.n - 1, .None) ?? .None else { fail Error { reason: "a plant that was dropped" } }
+    h.mesh = mesh
+    r.models[q.n - 1] = .Some(move h)
+    let parts: Vec<u32> = []
+    for i in 0..std.num.min(solid.parts.len(), q.materials.len()) { parts.append_copy([solid.parts[i].first, solid.parts[i].count, q.materials[i], if solid.outline > 0 && i == 1 { 2 } else { 0 }, 0]) }
+    let met = if solid.outline > 0 { solid.outline.to_u64() } else { solid.indices.len() }
+    if Native.solid(r.gpu, mesh, solid.vertices, solid.indices[0..met], parts) == 0 { fail problem() }
+    let words: [u32; 6] = [p.places.len().to_u32(), p.looks.len().to_u32(), p.indices.len().to_u32(), p.leaves.len().to_u32(), p.points.len().to_u32(), p.pattern.len().to_u32()]
+    let made = Native.many_begin(r.gpu, words, if p.shapes.len() == 8 { p.shapes.clone() } else { Vec.filled<u32>(8, 0) }, q.most)
+    if made == 0 { fail problem() }
+    let c = Crowd { id: made, errors: f.errors.clone(), pieces: [], ball: p.ball, down: -p.low.y, area: f.area,
+        plain: [f.color[0] * f.open, f.color[1] * f.open, f.color[2] * f.open], round: false, grass: false, sways: f.sways, bark: f.bark, solid: solid.indices.len() > 0,
+        outline: [solid.outline, solid.indices.len().to_u32() - solid.outline], thick: solid.thick }
+    let per = f.parts.len() / (2 * f.errors.len())
+    for i in 0..std.num.min(per, q.materials.len()) {
+        let runs: Vec<u32> = []
+        for k in 0..f.errors.len() { let at = (k * per + i) * 2; runs.append_copy([f.parts[at], f.parts[at + 1]]) }
+        c.pieces.push(CrowdPiece { material: q.materials[i], kind: if q.dress.materials[i].two_sided { TWO_SIDED } else { 0 }, runs: move runs })
+    }
+    if p.leaves_n > 0 && q.materials.len() > 1 { c.leaf = q.materials[1] }
+    if p.twigs_n > 0 { c.twig = q.materials[0] }
+    if f.errors.len() < CARD_FORM.to_u64() && p.leaves_n + p.twigs_n > 0 {
+        c.half_size = p.half
+        c.card = p.indices.len().to_u32() - 6
+    }
+    q.made = .Some(move c)
+    solid.vertices.len() * 4
+}

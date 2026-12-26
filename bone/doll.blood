@@ -1,0 +1,333 @@
+/// The built-in person: a doll such as painters use, 1.75 metres high, with all its joints. It looks along negative z and holds its arms a little away.
+namespace bone
+
+pub struct Doll {
+    /// As in `asset.Model`, twelve numbers a corner. The first number of the picture says what is seen there: under a half the body, over it a joint.
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub figure: Figure = Figure {}
+    /// For each part its joint, as `Figure.body_of` wants it.
+    pub parts: Vec<u32> = []
+    /// The first of the indices of its hair, 0 without any.
+    pub hair: u32 = 0
+    /// Of a person with clothes: the first index and how many, for each of `bone.PIECES`.
+    pub pieces: Vec<(u32, u32)> = []
+}
+
+/// A piece of flesh between two balls. `flat` presses it together along z, `thin` along x.
+@derive(Copy)
+struct Lump { a: math.Vec3, b: math.Vec3, from: f32, to: f32, joint: u32, flat: f32 = 1.0, thin: f32 = 1.0, soft: f32 = 0.03 }
+
+/// Takes something away: all that lies on that side of a plane, or what is inside a lump. Not farther than `reach` from it.
+@derive(Copy)
+struct Cut { at: math.Vec3, way: math.Vec3 = math.Vec3.ZERO, reach: f32 = 1.0e6, round: f32 = 0.004, hole: Option<Lump> = .None }
+
+/// Folds across a sleeve or a leg between two places.
+@derive(Copy)
+struct Fold { a: math.Vec3, b: math.Vec3, many: f32, deep: f32, wide: f32, seed: f32 = 0.0 }
+
+/// What gets one skin.
+struct Form { lumps: Vec<Lump> = [], cuts: Vec<Cut> = [], folds: Vec<Fold> = [], cell: f32 = CELL }
+
+const CELL: f32 = 0.012
+priv const BLOCK: u64 = 4
+/// How far one lump goes over into the next at most, and a little more.
+priv const ROUNDS: f32 = 0.09
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+
+/// Name, joint above, place. The parts stand in the order of `NAMES`.
+fn joints_of() -> Vec<(u64, u32, math.Vec3)> {
+    let list: Vec<(u64, u32, math.Vec3)> = [(HIPS, NONE, v3(0.0, 0.95, 0.0)), (WAIST, 0, v3(0.0, 1.07, 0.005)), (CHEST, 1, v3(0.0, 1.21, 0.01)), (NECK, 2, v3(0.0, 1.465, 0.018)), (HEAD, 3, v3(0.0, 1.56, 0.005))].to_vec()
+    for side in [0u64, 4] {
+        let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let n = list.len().to_u32()
+        for (p, above, at) in [
+            (COLLAR, 2u32, v3(0.03 * s, 1.415, 0.0)), (COLLAR + 1, n, v3(0.178 * s, 1.405, 0.012)), (COLLAR + 2, n + 1, v3(0.352 * s, 1.185, 0.022)), (COLLAR + 3, n + 2, v3(0.495 * s, 0.985, -0.012))
+            (LEG, 0, v3(0.092 * s, 0.915, 0.0)), (LEG + 1, n + 4, v3(0.098 * s, 0.50, -0.010)), (LEG + 2, n + 5, v3(0.102 * s, 0.085, 0.022)), (LEG + 3, n + 6, v3(0.112 * s, 0.025, -0.112))
+        ] { list.push((p + side, above, at)) }
+    }
+    move list
+}
+
+fn lumps_of(at: Vec<math.Vec3>, of: Vec<u32>) -> Vec<Lump> {
+    let out: Vec<Lump> = []
+    // The trunk.
+    out.push(Lump { a: v3(-0.062, 0.945, 0.004), b: v3(0.062, 0.945, 0.004), from: 0.106, to: 0.106, joint: of[HIPS], flat: 0.90, soft: 0.05 })
+    out.push(Lump { a: v3(0.0, 1.03, 0.004), b: v3(0.0, 1.17, 0.0), from: 0.124, to: 0.124, joint: of[WAIST], flat: 0.74, soft: 0.06 })
+    out.push(Lump { a: v3(-0.052, 1.265, 0.004), b: v3(0.052, 1.265, 0.004), from: 0.108, to: 0.108, joint: of[CHEST], flat: 0.86, soft: 0.06 })
+    out.push(Lump { a: v3(-0.082, 1.355, 0.010), b: v3(0.082, 1.355, 0.010), from: 0.088, to: 0.088, joint: of[CHEST], flat: 0.92, soft: 0.05 })
+    out.push(Lump { a: v3(0.0, 1.43, 0.022), b: v3(0.0, 1.55, 0.004), from: 0.056, to: 0.049, joint: of[NECK], soft: 0.035 })
+    // The head: skull, face and chin.
+    out.push(Lump { a: v3(0.0, 1.668, 0.012), b: v3(0.0, 1.662, -0.014), from: 0.086, to: 0.082, joint: of[HEAD], thin: 0.88, soft: 0.04 })
+    out.push(Lump { a: v3(0.0, 1.625, -0.030), b: v3(0.0, 1.580, -0.048), from: 0.062, to: 0.038, joint: of[HEAD], thin: 0.90, soft: 0.05 })
+    for side in [0u64, 4] {
+        let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let (arm, elbow, hand) = (at[of[COLLAR + 1 + side].to_u64()], at[of[COLLAR + 2 + side].to_u64()], at[of[COLLAR + 3 + side].to_u64()])
+        let (ja, je, jh) = (of[COLLAR + 1 + side], of[COLLAR + 2 + side], of[COLLAR + 3 + side])
+        out.push(Lump { a: v3(0.055 * s, 1.418, 0.014), b: arm.add(v3(-0.02 * s, 0.006, 0.0)), from: 0.052, to: 0.050, joint: of[COLLAR + side], soft: 0.05 })
+        out.push(Lump { a: arm, b: arm.lerp(elbow, 0.42), from: 0.058, to: 0.047, joint: ja, soft: 0.035 })
+        out.push(Lump { a: arm.lerp(elbow, 0.42), b: elbow, from: 0.047, to: 0.036, joint: ja, soft: 0.025 })
+        out.push(Lump { a: elbow, b: elbow.lerp(hand, 0.30), from: 0.037, to: 0.041, joint: je, soft: 0.02 })
+        out.push(Lump { a: elbow.lerp(hand, 0.30), b: hand, from: 0.041, to: 0.025, joint: je, soft: 0.025 })
+        // The palm looks at the thigh, the thumb ahead.
+        let down = hand.sub(elbow).normalize_or_zero()
+        let front = v3(0.0, 0.0, -1.0).sub(down.scale(-down.z)).normalize_or_zero()
+        let knuckles = hand.add(down.scale(0.078))
+        for k in 0..4u64 {
+            let aside = front.scale(0.027 - 0.018 * k.to_f32())
+            let long: f32 = if k == 0 { 0.070 } else if k == 1 { 0.080 } else if k == 2 { 0.074 } else { 0.058 }
+            out.push(Lump { a: hand.add(down.scale(0.022)).add(aside.scale(0.62)), b: knuckles.add(aside), from: 0.018, to: 0.0145, joint: jh, soft: 0.012 })
+            out.push(Lump { a: knuckles.add(aside), b: knuckles.add(aside.scale(0.94)).add(down.scale(long)).add(v3(-0.012 * s, 0.0, 0.0)), from: 0.0140, to: 0.0095, joint: jh, soft: 0.004 })
+        }
+        let root = hand.add(down.scale(0.026)).add(front.scale(0.020))
+        let bend = root.add(down.scale(0.030)).add(front.scale(0.032))
+        out.push(Lump { a: root, b: bend, from: 0.018, to: 0.0135, joint: jh, soft: 0.012 })
+        out.push(Lump { a: bend, b: bend.add(down.scale(0.036)).add(front.scale(0.010)), from: 0.0130, to: 0.0100, joint: jh, soft: 0.006 })
+        let (leg, knee, foot, toes) = (at[of[LEG + side].to_u64()], at[of[LEG + 1 + side].to_u64()], at[of[LEG + 2 + side].to_u64()], at[of[LEG + 3 + side].to_u64()])
+        let (jl, jk, jf, jt) = (of[LEG + side], of[LEG + 1 + side], of[LEG + 2 + side], of[LEG + 3 + side])
+        out.push(Lump { a: v3(0.066 * s, 0.905, 0.040), b: v3(0.072 * s, 0.875, 0.040), from: 0.084, to: 0.078, joint: of[HIPS], soft: 0.05 })
+        out.push(Lump { a: leg.add(v3(0.004 * s, -0.02, -0.004)), b: leg.lerp(knee, 0.55), from: 0.088, to: 0.071, joint: jl, soft: 0.05 })
+        out.push(Lump { a: leg.lerp(knee, 0.55), b: knee.add(v3(0.0, 0.01, 0.0)), from: 0.071, to: 0.053, joint: jl, soft: 0.03 })
+        out.push(Lump { a: knee.add(v3(0.0, 0.0, -0.004)), b: knee.lerp(foot, 0.28).add(v3(0.0, 0.0, 0.012)), from: 0.051, to: 0.056, joint: jk, soft: 0.02 })
+        out.push(Lump { a: knee.lerp(foot, 0.28).add(v3(0.0, 0.0, 0.012)), b: foot.add(v3(0.0, 0.02, 0.0)), from: 0.056, to: 0.035, joint: jk, soft: 0.03 })
+        out.push(Lump { a: foot.add(v3(0.0, -0.010, 0.0)), b: v3(foot.x, 0.033, foot.z + 0.030), from: 0.036, to: 0.032, joint: jf, soft: 0.02 })
+        out.push(Lump { a: v3(foot.x, 0.052, foot.z - 0.010), b: v3(toes.x - 0.006 * s, 0.032, toes.z + 0.012), from: 0.038, to: 0.031, joint: jf, soft: 0.02 })
+        out.push(Lump { a: v3(foot.x + 0.008 * s, 0.032, foot.z - 0.010), b: v3(toes.x + 0.018 * s, 0.027, toes.z + 0.010), from: 0.030, to: 0.026, joint: jf, soft: 0.02 })
+        out.push(Lump { a: v3(toes.x - 0.014 * s, 0.025, toes.z), b: v3(toes.x - 0.012 * s, 0.021, toes.z - 0.058), from: 0.025, to: 0.020, joint: jt, soft: 0.015 })
+        out.push(Lump { a: v3(toes.x + 0.018 * s, 0.022, toes.z + 0.004), b: v3(toes.x + 0.016 * s, 0.018, toes.z - 0.036), from: 0.022, to: 0.017, joint: jt, soft: 0.015 })
+    }
+    move out
+}
+
+/// How far `p` is from a lump, below 0 inside.
+fn Lump.far(l: Lump, p: math.Vec3) -> f32 {
+    let k = v3(1.0 / l.thin, 1.0, 1.0 / l.flat)
+    let m = l.a.add(l.b).scale(0.5)
+    let q = p.sub(m).mul(k).add(m)
+    // Two balls and what spans between them.
+    let ba = l.b.sub(l.a)
+    let long = ba.dot(ba)
+    let pa = q.sub(l.a)
+    let d = if long < 1.0e-9 { pa.length() - l.from } else {
+        let rr = l.from - l.to
+        let a2 = long - rr * rr
+        let il = 1.0 / long
+        let y = pa.dot(ba)
+        let z = y - long
+        let x = pa.scale(long).sub(ba.scale(y))
+        let x2 = x.dot(x)
+        let y2 = y * y * long
+        let z2 = z * z * long
+        let s: f32 = if rr >= 0.0 { 1.0 } else { -1.0 }
+        let c = s * rr * rr * x2
+        let sz: f32 = if z >= 0.0 { 1.0 } else { -1.0 }
+        let sy: f32 = if y >= 0.0 { 1.0 } else { -1.0 }
+        if sz * a2 * z2 > c { std.f32.sqrt(x2 + z2) * il - l.to }
+        else if sy * a2 * y2 < c { std.f32.sqrt(x2 + y2) * il - l.from }
+        else { (std.f32.sqrt(x2 * a2 * il) + y * rr) * il - l.from }
+    }
+    d * std.num.min(l.flat, l.thin)
+}
+
+fn Cut.far(c: Cut, p: math.Vec3) -> f32 {
+    if c.hole is .Some(l) { return -l.far(p) }
+    let q = p.sub(c.at)
+    if q.dot(q) > c.reach * c.reach { -1.0e6 } else { q.dot(c.way) }
+}
+
+/// How far the cloth is pushed out there.
+fn Fold.much(f: Fold, p: math.Vec3) -> f32 {
+    let (way, q) = (f.b.sub(f.a), p.sub(f.a))
+    let t = q.dot(way) / way.dot(way)
+    if t <= 0.0 || t >= 1.0 { return 0.0 }
+    let side = q.sub(way.scale(t))
+    if side.dot(side) > f.wide * f.wide { return 0.0 }
+    let round = std.f32.atan2(side.x, side.z)
+    let wave = std.f32.sin(t * f.many * ROUND + 2.4 * std.f32.sin(round + f.seed) + 1.3 * std.f32.sin(round * 2.0 + f.seed * 2.3))
+    f.deep * wave * std.f32.sin(t * std.f32.PI) * (0.50 + 0.50 * std.f32.sin(round * 2.0 + f.seed * 1.7 + t * 5.0))
+}
+
+/// How far `p` is from the skin.
+fn far(form: Form, p: math.Vec3) -> f32 {
+    let d = near_lumps(form.lumps, p)
+    for f in form.folds { d -= f.much(p) }
+    for c in form.cuts {
+        let e = c.far(p)
+        let h = std.num.max(c.round - (d - e).abs(), 0.0) / c.round
+        d = std.num.max(d, e) + h * h * c.round * 0.25
+    }
+    d
+}
+
+priv fn near_lumps(all: Vec<Lump>, p: math.Vec3) -> f32 {
+    let d: f32 = 1.0e9
+    for l in all {
+        let e = l.far(p)
+        let h = std.num.max(l.soft - (d - e).abs(), 0.0) / l.soft
+        d = std.num.min(d, e) - h * h * l.soft * 0.25
+    }
+    d
+}
+
+priv fn slope(all: Form, p: math.Vec3) -> math.Vec3 {
+    let e: f32 = 0.0015
+    let (a, b, c, d) = (far(all, p.add(v3(e, -e, -e))), far(all, p.add(v3(-e, -e, e))), far(all, p.add(v3(-e, e, -e))), far(all, p.add(v3(e, e, e))))
+    v3(a - b - c + d, -a - b + c + d, -a + b - c + d).scale(0.25 / e)
+}
+
+/// Makes it. Takes a fraction of a second.
+pub fn doll() -> Doll {
+    let list = joints_of()
+    let out = Doll { parts: Vec.filled<u32>(PARTS, NONE) }
+    let at: Vec<math.Vec3> = Vec.from_fn(list.len(), { k => list[k].2 })
+    for k in 0..list.len() {
+        let (part, above, place) = list[k]
+        out.parts[part] = k.to_u32()
+        out.figure.joints.push(Joint { name: part_name(part), above, rest: Local { place: if above == NONE { place } else { place.sub(at[above.to_u64()]) } } })
+        out.figure.holds.push(Hold { joint: k.to_u32(), back: math.Mat4.from_translation(place.neg()) })
+    }
+    let all = lumps_of(at, out.parts)
+    skin(mut out, Form { lumps: all.clone() }, v3(-0.66, -0.024, -0.264), v3(0.66, 1.80, 0.18))
+    let near = Vec.from_fn(at.len(), { k => near_to(out.figure, k.to_u32()) })
+    for c in 0..out.vertices.len() / STRIDE {
+        let p = v3(out.vertices[c * STRIDE], out.vertices[c * STRIDE + 1], out.vertices[c * STRIDE + 2])
+        let (on, by) = held(all, near, at.len(), p)
+        out.figure.on.push(on)
+        out.figure.by.push(by)
+        out.vertices[c * STRIDE + 6] = std.num.clamp(0.5 + shown(at, out.parts, p) * 6.0, 0.02, 0.98)
+    }
+    out
+}
+
+/// The joints that a corner at joint `j` may hang on: itself, the one above and those below it.
+fn near_to(f: Figure, j: u32) -> Vec<bool> { Vec.from_fn(f.joints.len(), { k => k.to_u32() == j || f.joints[k].above == j || f.joints[j.to_u64()].above == k.to_u32() }) }
+
+fn held(all: Vec<Lump>, near: Vec<Vec<bool>>, joints: u64, p: math.Vec3) -> (u32, u32) { held_in(all, near, Vec.filled<bool>(joints, true), 0.016, p) }
+
+/// The same with only those joints that `may` hold it. `soft` is how far one goes over into the next, in metres.
+fn held_in(all: Vec<Lump>, near: Vec<Vec<bool>>, may: Vec<bool>, soft: f32, p: math.Vec3) -> (u32, u32) {
+    let joints = may.len()
+    let away = Vec.filled<f32>(joints, 1.0e9)
+    let best: u64 = 0
+    for l in all {
+        let j = l.joint.to_u64()
+        if !may[j] { continue }
+        away[j] = std.num.min(away[j], l.far(p))
+        if away[j] < away[best] { best = j }
+    }
+    let ids: [u32; 4] = [0, 0, 0, 0]
+    let much: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    for j in 0..joints {
+        if !near[best][j] || !may[j] { continue }
+        let w = std.f32.exp((away[best] - away[j]) / soft)
+        if w < 0.01 { continue }
+        let least: u64 = 0
+        for k in 1..4u64 { if much[k] < much[least] { least = k } }
+        if w > much[least] { much[least] = w; ids[least] = j.to_u32() }
+    }
+    packed(ids, much)
+}
+
+/// How far inside a joint, which has its own colour, a place on the skin is, in metres. Below 0 it is body.
+priv fn shown(at: Vec<math.Vec3>, parts: Vec<u32>, p: math.Vec3) -> f32 {
+    let most: f32 = -1.0
+    for side in [0u64, 4] {
+        let bands: [(u64, u64, f32); 4] = [(COLLAR + 2, COLLAR + 3, 0.030), (COLLAR + 3, COLLAR + 2, 0.012), (LEG + 1, LEG + 2, 0.042), (LEG + 2, LEG + 1, 0.022)]
+        for (part, next, half) in bands {
+            let j = at[parts[part + side].to_u64()]
+            let along = at[parts[next + side].to_u64()].sub(j).normalize_or_zero()
+            let d = p.sub(j)
+            if d.length() > 0.12 { continue }
+            most = std.num.max(most, half - d.dot(along).abs())
+        }
+        // Shoulder and hip as rings around the limb.
+        let a = at[parts[COLLAR + 1 + side].to_u64()]
+        most = std.num.max(most, 0.010 - (p.sub(a).length() - 0.066).abs())
+    }
+    if p.y > 1.4 && p.y < 1.62 { most = std.num.max(most, 0.018 - (p.y - 1.508 - (p.z - 0.01) * 0.45).abs()) }
+    if (p.x).abs() < 0.2 && p.y < 1.3 { most = std.num.max(most, 0.016 - (p.y - 1.085 - p.x * p.x * 0.9).abs()) }
+    most
+}
+
+/// The lumps that have a say within `reach` of `c`. The others are so far behind the nearest one that they do not even make its skin rounder there.
+priv fn around(form: Form, c: math.Vec3, reach: f32) -> Form {
+    let all: view Vec<Lump> = form.lumps
+    let away = all.map { l => l.far(c) }
+    let least: f32 = 1.0e9
+    for d in away { least = std.num.min(least, d) }
+    let out = Form { cell: form.cell }
+    for k in 0..all.len() { if away[k] < least + reach * 2.0 + ROUNDS { out.lumps.push(all[k]) } }
+    for k in form.cuts { if k.far(c) > -(reach * 2.0 + ROUNDS) - least.abs() { out.cuts.push(k) } }
+    out.folds = form.folds.clone()
+    out
+}
+
+/// The skin of all lumps together: one corner in every cell that it goes through, moved onto it.
+fn skin(mut out: Doll, all: Form, low: math.Vec3, high: math.Vec3) {
+    let cell = all.cell
+    let n: [u64; 3] = [cells(high.x - low.x, cell), cells(high.y - low.y, cell), cells(high.z - low.z, cell)]
+    let (nx, ny, nz) = (n[0] + 1, n[1] + 1, n[2] + 1)
+    let field = Vec.filled<f32>(nx * ny * nz, 1.0)
+    let half = cell * BLOCK.to_f32() * 0.5
+    // One cell more than the block, because the corner of a cell looks at its neighbours too.
+    let reach = (half + cell) * 1.7321
+    let (mx, my, mz) = (nx / BLOCK + 1, ny / BLOCK + 1, nz / BLOCK + 1)
+    let near: Vec<Form> = Vec.with_capacity(mx * my * mz)
+    for bz in 0..mz { for by in 0..my { for bx in 0..mx {
+        let c = low.add(v3(bx.to_f32(), by.to_f32(), bz.to_f32()).scale(cell * BLOCK.to_f32())).add(v3(half, half, half))
+        let d = far(all, c)
+        // Too far away to have any skin in it. Lumps that are pressed together say less than the real way, never more.
+        if d.abs() > half * 1.7321 * 1.3 + 0.02 {
+            if d < 0.0 { each(bx, by, bz, nx, ny, nz, |i: u64, _x: u64, _y: u64, _z: u64| { field[i] = -1.0 }) }
+            near.push(Form {})
+            continue
+        }
+        let some = around(all, c, reach)
+        each(bx, by, bz, nx, ny, nz, |i: u64, x: u64, y: u64, z: u64| { field[i] = far(some, low.add(v3(x.to_f32(), y.to_f32(), z.to_f32()).scale(cell))) })
+        near.push(move some)
+    } } }
+    let one = Vec.filled<u32>(nx * ny * nz, NONE)
+    let step: [u64; 3] = [1, nx, nx * ny]
+    for z in 0..nz - 1 { for y in 0..ny - 1 { for x in 0..nx - 1 {
+        let i = x + y * nx + z * nx * ny
+        let inside: u64 = 0
+        for k in 0..8u64 { if field[i + (k & 1) + ((k >> 1) & 1) * nx + (k >> 2) * nx * ny] < 0.0 { inside += 1 } }
+        if inside == 0 || inside == 8 { continue }
+        let kept = x / BLOCK + (y / BLOCK + z / BLOCK * my) * mx
+        let some: view Form = if near[kept].lumps.len() > 0 { near[kept] } else { all }
+        let p = low.add(v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).scale(cell))
+        let g = math.Vec3.Y
+        for _ in 0..4 {
+            g = slope(some, p)
+            let s = std.num.max(g.dot(g), 0.05)
+            p = p.sub(g.scale(std.num.clamp(far(some, p) / s, -cell, cell)))
+        }
+        // What is as thin as a cell would fold over: a corner stays near its own cell.
+        let m = low.add(v3(x.to_f32() + 0.5, y.to_f32() + 0.5, z.to_f32() + 0.5).scale(cell))
+        p = p.max(m.sub(math.Vec3.ONE.scale(cell * 0.75))).min(m.add(math.Vec3.ONE.scale(cell * 0.75)))
+        let q = slope(some, p).normalize_or_zero()
+        let t = (if q.y.abs() > 0.95 { math.Vec3.X } else { math.Vec3.Y.cross(q) }).normalize_or_zero()
+        t = t.sub(q.scale(t.dot(q))).normalize_or_zero()
+        one[i] = (out.vertices.len() / STRIDE).to_u32()
+        out.vertices.append_copy([p.x, p.y, p.z, q.x, q.y, q.z, 0.0, 0.5, t.x, t.y, t.z, 1.0])
+    } } }
+    // Between two neighbours, one inside and one outside, the four cells around that edge make a square.
+    for z in 1..nz - 1 { for y in 1..ny - 1 { for x in 1..nx - 1 {
+        let i = x + y * nx + z * nx * ny
+        for axis in 0..3u64 {
+            let (a, b) = (field[i] < 0.0, field[i + step[axis]] < 0.0)
+            if a == b { continue }
+            let (u, v) = (step[(axis + 1) % 3], step[(axis + 2) % 3])
+            let q: [u32; 4] = [one[i - u - v], one[i - v], one[i], one[i - u]]
+            if q[0] == NONE || q[1] == NONE || q[2] == NONE || q[3] == NONE { continue }
+            if a { out.indices.append_copy([q[0], q[1], q[2], q[0], q[2], q[3]]) } else { out.indices.append_copy([q[0], q[2], q[1], q[0], q[3], q[2]]) }
+        }
+    } } }
+}
+
+priv fn cells(long: f32, cell: f32) -> u64 { (long / cell).ceil().to_u64() }
+
+priv fn each(bx: u64, by: u64, bz: u64, nx: u64, ny: u64, nz: u64, f: |u64, u64, u64, u64|) {
+    for z in bz * BLOCK..std.num.min((bz + 1) * BLOCK, nz) { for y in by * BLOCK..std.num.min((by + 1) * BLOCK, ny) { for x in bx * BLOCK..std.num.min((bx + 1) * BLOCK, nx) { f(x + y * nx + z * nx * ny, x, y, z) } } }
+}

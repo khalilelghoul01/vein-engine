@@ -1,0 +1,273 @@
+namespace physics
+
+/// A cloth of `n` by `n` corners from `at`, `x` to the right and `y` down.
+priv fn cloth(n: u32, at: math.Vec3, x: math.Vec3, y: math.Vec3) -> Soft {
+    let points: Vec<f32> = []; let corners: Vec<u32> = []
+    let k = 1.0 / (n - 1).to_f32()
+    for j in 0..n { for i in 0..n { let p = along(along(at, x, i.to_f32() * k), y, j.to_f32() * k); for f in [p.x, p.y, p.z] { points.push(f) } } }
+    for j in 0..n - 1 { for i in 0..n - 1 { let a = j * n + i; for c in [a, a + n, a + 1, a + 1, a + n, a + n + 1] { corners.push(c) } } }
+    Soft { points, corners }
+}
+/// The eight corners of a box and its twelve triangles, looking outwards.
+priv fn plain_box(half: f32) -> (Vec<f32>, Vec<u32>) {
+    let points: Vec<f32> = []
+    for i in 0..8u32 { for f in [if i & 1 == 0 { -half } else { half }, if i & 2 == 0 { -half } else { half }, if i & 4 == 0 { -half } else { half }] { points.push(f) } }
+    (points, [0, 2, 1, 1, 2, 3, 4, 5, 6, 5, 7, 6, 0, 1, 4, 1, 5, 4, 2, 6, 3, 3, 6, 7, 0, 4, 2, 2, 4, 6, 1, 3, 5, 3, 7, 5])
+}
+priv fn corner(s: SoftShape, i: u64) -> math.Vec3 { math.Vec3 { x: s.points[i * 3], y: s.points[i * 3 + 1], z: s.points[i * 3 + 2] } }
+priv fn middle_corner(s: SoftShape) -> math.Vec3 { let p = math.Vec3.ZERO; let k = s.points.len() / 3; for i in 0..k { p = along(p, corner(s, i), 1.0 / k.to_f32()) }; p }
+/// The longest edge, against how long all of them were.
+priv fn longest(s: SoftShape, rest: f32) -> f32 {
+    let most: f32 = 0.0
+    for t in 0..s.corners.len() / 3 { for e in [(0u64, 1u64), (0, 2)] { most = high(most, size(minus(corner(s, s.corners[t * 3 + e.0].to_u64()), corner(s, s.corners[t * 3 + e.1].to_u64())))) } }
+    most / rest
+}
+priv fn at_home() -> World { let w = World.new(math.Vec3.new(0.0, -9.81, 0.0)); let _ = w.add(Body { shape: .Box { half: math.Vec3.new(50.0, 0.5, 50.0) }, place: math.Vec3.new(0.0, -0.5, 0.0) }); w }
+
+test "a curtain hangs, sleeps, gives way to who walks through it, and comes back" {
+    let w = at_home()
+    let id = w.add_soft(cloth(24, math.Vec3.new(-1.0, 2.4, 0.0), math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(0.0, -2.3, 0.0)))
+    let s = SoftShape {}
+    for _ in 0..240 { w.step(1.0 / 60.0) }
+    assert w.soft_asleep(id)
+    assert w.soft_shape(id, 1.0, mut s)
+    assert !w.soft_shape(id, 1.0, mut s)
+    assert (corner(s, 0).y - 2.4).abs() < 0.0001 && (corner(s, 23 * 24).y - 0.1).abs() < 0.05
+    let k = Walker { feet: math.Vec3.new(0.0, 0.0, 1.5) }
+    let most: f32 = 0.0
+    for _ in 0..180 {
+        w.walk(mut k, math.Vec3.new(0.0, 0.0, -1.5), 0.0, 1.0 / 60.0)
+        w.step(1.0 / 60.0)
+        let _ = w.soft_shape(id, 1.0, mut s)
+        for i in 0..s.points.len() / 3 {
+            // Nothing of it is in the walker, nor under the floor.
+            let p = corner(s, i)
+            let d = math.Vec3 { x: p.x - k.feet.x, y: p.y - within(p.y, k.feet.y + 0.3, k.feet.y + 1.45), z: p.z - k.feet.z }
+            assert size(d) > 0.27 && p.y > -0.001
+            most = high(most, -p.z)
+        }
+        assert longest(s, 0.133) < 1.5
+    }
+    // It was taken along, and hangs again when nobody is there any more.
+    assert most > 0.5 && k.feet.z < -2.5
+    for _ in 0..900 { w.step(1.0 / 60.0) }
+    let _ = w.soft_shape(id, 1.0, mut s)
+    assert w.soft_asleep(id) && middle_corner(s).z.abs() < 0.08
+    assert longest(s, 0.133) < 1.05
+}
+
+test "balls do not get through a cloth, not even at 15 m/s, and crates lie in it" {
+    for speed in [5.0f32, 10.0, 15.0] {
+        let w = at_home()
+        let id = w.add_soft(cloth(32, math.Vec3.new(-1.0, 2.5, 0.0), math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(0.0, -2.4, 0.0)))
+        let b = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.05 }, place: math.Vec3.new(0.1, 1.5, 1.0), mass: 0.1 })
+        w.set_velocity(b, math.Vec3.new(0.0, 1.0, -speed), math.Vec3.ZERO)
+        for _ in 0..40 { w.step(1.0 / 60.0) }
+        // It comes back slowly, and the cloth next to it is on the far side.
+        let s = SoftShape {}
+        let _ = w.soft_shape(id, 1.0, mut s)
+        let p = w.place(b).0
+        assert w.velocity(b).0.z > -0.5
+        for i in 0..s.points.len() / 3 { let q = corner(s, i); if (q.x - p.x).abs() < 0.05 && (q.y - p.y).abs() < 0.05 { assert q.z < p.z } }
+    }
+    let w = at_home()
+    let bed = cloth(24, math.Vec3.new(-1.0, 1.0, -1.0), math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 2.0))
+    let id = w.add_soft(bed)
+    let box = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(0.2) }, place: math.Vec3.new(0.1, 1.6, 0.0), mass: 20.0 })
+    for _ in 0..600 { w.step(1.0 / 60.0) }
+    let y = w.place(box).0.y
+    assert y > 0.7 && y < 1.21 && size(w.velocity(box).0) < 0.3
+    w.remove_soft(id)
+    assert !w.soft_shape(id, 1.0, mut SoftShape {})
+    for _ in 0..120 { w.step(1.0 / 60.0) }
+    assert (w.place(box).0.y - 0.2).abs() < 0.01
+}
+
+test "a jelly keeps its volume and gets its form back" {
+    let (points, corners) = plain_box(0.4)
+    finer(mut points, 3, mut corners, 0.15)
+    // Every edge has two triangles, one on each side of it: there are no holes.
+    let hems: Vec<u64> = []
+    for t in 0..corners.len() / 3 { for e in [(0u64, 1u64), (1, 2), (2, 0)] { hems.push((corners[t * 3 + e.0].to_u64() << 32) | corners[t * 3 + e.1].to_u64()) } }
+    for h in hems { assert hems.contains((h << 32) | (h >> 32)) }
+    for i in 0..points.len() / 3 { points[i * 3 + 1] += 1.5 }
+    let w = at_home()
+    let id = w.add_soft(Soft { kind: .Jelly, points, corners, held: .None, mass: 4.0 })
+    let s = SoftShape {}
+    let flat: f32 = 10.0
+    for _ in 0..600 {
+        w.step(1.0 / 60.0)
+        let l: view Limp = w.limps[0]
+        let v: f32 = 0.0
+        for t in l.tris { v += dot(three(l.at[t.a.to_u64()] - l.at[0]), cross(three(l.at[t.b.to_u64()] - l.at[0]), three(l.at[t.c.to_u64()] - l.at[0]))) }
+        assert (v / l.jelly.full - 1.0).abs() < 0.12
+        flat = low(flat, l.span.hi.y - l.span.lo.y)
+    }
+    let _ = w.soft_shape(id, 1.0, mut s)
+    let end = w.limps[0].span
+    assert flat < 0.75 && end.hi.y - end.lo.y > 0.72 && end.lo.y > -0.001
+    assert w.soft_asleep(id)
+}
+
+test "cloth tears where it is pulled, and what is drawn stays whole" {
+    let w = at_home()
+    let s = cloth(24, math.Vec3.new(-1.0, 2.5, 0.0), math.Vec3.new(2.0, 0.0, 0.0), math.Vec3.new(0.0, -2.0, 0.0))
+    s.tears = 1.4
+    let id = w.add_soft(s)
+    let b = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.15 }, place: math.Vec3.new(0.0, 1.4, 1.0), mass: 10.0 })
+    w.set_velocity(b, math.Vec3.new(0.0, 1.0, -12.0), math.Vec3.ZERO)
+    let shape = SoftShape {}
+    for _ in 0..90 { w.step(1.0 / 60.0); let _ = w.soft_shape(id, 0.5, mut shape) }
+    assert shape.tears > 3 && w.place(b).0.z < -3.0
+    assert shape.corners.len() == 23 * 23 * 6
+    assert shape.points.len() == (24 * 24 + shape.from.len()) * 3 && shape.normals.len() == shape.points.len()
+    for c in shape.corners { assert c.to_u64() * 3 < shape.points.len() }
+    for f in shape.from { assert f < 24 * 24 }
+    let l: view Limp = w.limps[0]
+    for t in 0..l.tris.len() { for e in [(l.tris[t].a, 0u64), (l.tris[t].b, 1), (l.tris[t].c, 2)] { assert l.knot_of[l.corners[t * 3 + e.1].to_u64()] == e.0 } }
+    for t in l.threads { assert t.a != t.b && t.a.to_u64() < l.at.len() && t.b.to_u64() < l.at.len() }
+}
+
+test "a flag goes along with its pole, and falls when that is gone" {
+    let w = at_home()
+    let pole = w.add(Body { kind: .Carried, shape: .Box { half: math.Vec3.new(0.05, 1.5, 0.05) }, place: math.Vec3.new(0.0, 1.5, 0.0) })
+    let f = cloth(16, math.Vec3.new(0.0, 2.9, 0.0), math.Vec3.new(1.0, 0.0, 0.0), math.Vec3.new(0.0, -0.7, 0.0))
+    f.held = .Left
+    f.to = pole
+    let id = w.add_soft(f)
+    let s = SoftShape {}
+    for i in 0..120 { w.carry(pole, math.Vec3.new(0.0, 1.5, 0.05 * (i + 1).to_f32()), math.Quat.IDENTITY); w.step(1.0 / 60.0); let _ = w.soft_shape(id, 1.0, mut s); assert longest(s, 0.082) < 1.6 }
+    assert (corner(s, 0).z - 6.0).abs() < 0.001 && middle_corner(s).z < 5.95
+    // A jump takes all of it along at once.
+    w.put(pole, math.Vec3.new(30.0, 1.5, 0.0), math.Quat.IDENTITY)
+    w.step(1.0 / 60.0)
+    let _ = w.soft_shape(id, 1.0, mut s)
+    assert (corner(s, 0).x - 30.0).abs() < 0.001 && longest(s, 0.082) < 1.6
+    w.remove(pole)
+    for _ in 0..300 { w.step(1.0 / 60.0) }
+    let _ = w.soft_shape(id, 1.0, mut s)
+    for i in 0..s.points.len() / 3 { assert corner(s, i).y < 0.2 && corner(s, i).y > -0.001 }
+}
+
+/// Everything that bends in one world, with things that bump into it.
+priv fn soft_scene() -> World {
+    let w = at_home()
+    w.blow(math.Vec3.new(3.0, 0.0, 4.0))
+    for k in 0..4u64 {
+        let x = k.to_f32() * 3.0
+        let c = cloth(20, math.Vec3.new(x, 2.4, 0.0), math.Vec3.new(1.6, 0.0, 0.0), math.Vec3.new(0.0, -2.0, 0.0))
+        if k == 2 { c.held = .Left; c.wind = 1.0 }
+        if k == 3 { c.tears = 1.3 }
+        let _ = w.add_soft(c)
+        for b in 0..3u64 {
+            let id = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.12 }, place: math.Vec3.new(x + 0.4 * b.to_f32(), 1.0 + 0.3 * b.to_f32(), 1.0 + 0.2 * b.to_f32()), mass: if k == 3 { 6.0 } else { 0.5 } })
+            w.set_velocity(id, math.Vec3.new(0.0, 2.0, if k == 3 { -15.0 } else { -9.0 }), math.Vec3.ZERO)
+        }
+    }
+    w
+}
+priv fn soft_mark_of(w: World) -> u64 {
+    let m: u64 = 14695981039346656037
+    for l in w.limps { for p in l.at { for i in 0..3u64 { m = (m ^ p.lane(i).to_bits().to_u64()).wrapping_mul(1099511628211u64) } } }
+    for t in w.all { for f in [t.place.x, t.place.y, t.place.z] { m = (m ^ f.to_bits().to_u64()).wrapping_mul(1099511628211u64) } }
+    m
+}
+
+test "soft things come out the same on one core and on many" {
+    let a = soft_scene(); let b = soft_scene()
+    provide { std.tasks.PoolTasks } { for _ in 0..200 { a.step(1.0 / 60.0); b.step_on_cores(1.0 / 60.0) } }
+    assert soft_mark_of(a) == soft_mark_of(b)
+    assert a.limps[3].torn > 0
+}
+
+test "soft things go along when the world is moved, and wake when something near is taken away" {
+    let w = at_home()
+    let table = w.add(Body { shape: .Box { half: math.Vec3.new(0.3, 0.4, 0.3) }, place: math.Vec3.new(0.0, 0.4, 0.0) })
+    let c = cloth(20, math.Vec3.new(-0.6, 1.0, -0.6), math.Vec3.new(1.2, 0.0, 0.0), math.Vec3.new(0.0, 0.0, 1.2))
+    c.held = .None
+    let id = w.add_soft(c)
+    for _ in 0..600 { w.step(1.0 / 60.0) }
+    assert w.soft_asleep(id)
+    let s = SoftShape {}
+    let _ = w.soft_shape(id, 1.0, mut s)
+    let before = middle_corner(s)
+    assert before.y > 0.4
+    w.shift(math.Vec3.new(-1000.0, 0.0, 250.0))
+    for _ in 0..30 { w.step(1.0 / 60.0) }
+    assert w.soft_shape(id, 1.0, mut s) && w.soft_asleep(id)
+    assert size(minus(middle_corner(s), plus(before, math.Vec3.new(-1000.0, 0.0, 250.0)))) < 0.01
+    w.remove(table)
+    for _ in 0..240 { w.step(1.0 / 60.0) }
+    let _ = w.soft_shape(id, 1.0, mut s)
+    assert middle_corner(s).y < 0.15
+}
+
+test "what nobody sees stops, wind or not, until something comes, and goes on another day where it was" {
+    let w = at_home()
+    w.blow(math.Vec3.new(3.0, 0.0, 4.0))
+    let c = cloth(16, math.Vec3.new(0.0, 2.4, 0.0), math.Vec3.new(1.6, 0.0, 0.0), math.Vec3.new(0.0, -2.0, 0.0))
+    c.wind = 1.0
+    let again = c.clone()
+    let id = w.add_soft(c)
+    for _ in 0..60 { w.step(DT) }
+    w.pause_soft(id, true)
+    let here = w.soft_knots(id)
+    for _ in 0..60 { w.step(DT) }
+    assert w.soft_knots(id) == here
+    let other = at_home()
+    let there = other.add_soft(again)
+    assert other.soft_knots(there) != here && other.put_soft(there, here.clone()) && other.soft_knots(there) == here
+    assert !other.put_soft(there, [1.0, 2.0, 3.0])
+    let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.2 }, place: math.Vec3.new(0.8, 1.2, 2.0), mass: 2.0 })
+    w.set_velocity(ball, math.Vec3.new(0.0, 1.0, -8.0), math.Vec3.ZERO)
+    for _ in 0..30 { w.step(DT) }
+    assert w.soft_knots(id) != here
+}
+
+test "a curtain that somebody drags farther than it reaches slips off, and does not fly around the room" {
+    let w = World.new(math.Vec3.new(0.0, -9.81, 0.0))
+    w.blow(math.Vec3.new(3.6, 0.0, 2.7))
+    let points: Vec<f32> = [-1.29, 2.61, 0.0, 0.19, 2.61, 0.0, 0.19, 0.05, 0.0, -1.29, 0.05, 0.0]; let corners: Vec<u32> = [0, 3, 2, 0, 2, 1]
+    finer(mut points, 3, mut corners, 0.08)
+    let id = w.add_soft(Soft { points, corners, stiff: 0.3, wind: 0.1, mass: 1.5 })
+    // A column that is not round, so it is a surface.
+    let on: Vec<f32> = [0.0, 0.475, 0.0, 0.0, -0.475, 0.0]; let tris: Vec<u32> = []
+    for i in 0..32u32 {
+        let (s, c) = std.f32.sin_cos(i.to_f32() * 6.2831853 / 32.0)
+        on.append_copy([0.21 * c, 0.475, 0.15 * s, 0.21 * c, -0.475, 0.15 * s])
+        let j = (i + 1) % 32
+        tris.append_copy([0, 2 + j * 2, 2 + i * 2, 1, 3 + i * 2, 3 + j * 2, 2 + i * 2, 2 + j * 2, 3 + i * 2, 3 + i * 2, 2 + j * 2, 3 + j * 2])
+    }
+    let trunk = w.add(Body { kind: .Carried, shape: .Surface { points: on, corners: tris } })
+    let leg = w.add(Body { kind: .Carried, shape: .Cylinder { radius: 0.085, half: 0.27 } })
+    let a = SoftShape {}; let b = SoftShape {}
+    let most: f32 = 0.0
+    for step in 0..230 {
+        let z = -1.0 + 1.3 / 60.0 * step.to_f32()
+        w.carry(trunk, math.Vec3.new(0.18, 0.95, z), math.Quat.IDENTITY)
+        w.carry(leg, math.Vec3.new(0.07, 0.27, z), math.Quat.IDENTITY)
+        w.step(1.0 / 60.0)
+        let _ = w.soft_shape(id, 0.0, mut a); let _ = w.soft_shape(id, 1.0, mut b)
+        for i in 0..a.points.len() { most = high(most, (a.points[i] - b.points[i]).abs() * 60.0) }
+    }
+    assert most < 12.0
+}
+
+test "a light breeze leaves a curtain hanging, and a strong wind holds a flag out" {
+    let w = at_home()
+    w.blow(math.Vec3.new(3.6, 0.0, 2.7))
+    let curtain = w.add_soft(Soft { mass: 1.0, wind: 0.3, ..cloth(24, math.Vec3.new(0.0, 3.0, -1.3), math.Vec3.new(0.0, 0.0, 2.6), math.Vec3.new(0.0, -2.6, 0.0)) })
+    let flag = w.add_soft(Soft { mass: 1.0, wind: 0.8, held: .Left, ..cloth(16, math.Vec3.new(9.0, 6.0, 0.0), math.Vec3.new(1.5, 0.0, 0.0), math.Vec3.new(0.0, -1.0, 0.0)) })
+    let (a, b) = (SoftShape {}, SoftShape {})
+    let (most, held): (f32, f32) = (0.0, 0.0)
+    for n in 0..900 {
+        w.step(1.0 / 60.0)
+        if n < 300 { continue }
+        let _ = w.soft_shape(curtain, 1.0, mut a); let _ = w.soft_shape(flag, 1.0, mut b)
+        most = high(most, high(corner(a, 23 * 24 + 12).x.abs(), corner(a, 23 * 24).x.abs()))
+        // The far side of the flag, against the pole.
+        let far = minus(corner(b, 8 * 16 + 15), math.Vec3.new(9.0, 5.5, 0.0))
+        held += std.f32.sqrt(far.x * far.x + far.z * far.z) / 600.0
+    }
+    assert most < 0.5 && held > 1.0
+}

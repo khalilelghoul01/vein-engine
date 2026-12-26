@@ -1,0 +1,149 @@
+/// Plants that grow beside the picture, on cores of their own, so that no picture waits for them.
+///
+/// Nothing is kept on disk: reading a packed plant took as long as growing it.
+namespace grow
+
+/// Everything of one kind that was asked for together. Its pictures come first, as its plants need them.
+struct Bunch { kind: core.PlantKind, skins: Option<Skins> = .None, wanted: Vec<core.Plant>, packed: Vec<asset.Packed> = [] }
+
+fn Bunch.grow(move b: Bunch) -> Bunch {
+    let Bunch { kind, skins: had, wanted, packed } = move b
+    let k = match move had { .Some(k) => k, .None => skins(kind) }
+    for p in wanted { packed.push(asset.packed(plant_forms(p, k))) }
+    Bunch { kind, skins: .Some(move k), wanted, packed }
+}
+
+/// A plant that is ready for the renderer, word for word as the graphics card takes it.
+pub struct Grown { pub plant: core.Plant, pub packed: asset.Packed }
+
+/// Ask with `want`, and look once per picture what `ready` gives. Neither waits. Whoever is done with it says `close`, which waits for the
+/// plants that are growing at that moment, a few tenths of a second at most.
+pub linear struct Nursery {
+    /// How many cores it may use at once.
+    most: u64
+    /// Not begun yet, one bunch for each kind.
+    waiting: Vec<Bunch> = []
+    busy: Vec<std.sys.Thread<Bunch>> = []
+    growing: Vec<core.PlantKind> = []
+    /// The pictures of the kinds that grew before.
+    skins: Map<str, Skins>
+    /// People and animals: those that nobody has begun yet, and those that are being made.
+    bodies: Vec<str> = []
+    making: Vec<std.sys.Thread<Option<asset.Body>>> = []
+    /// When something grew last.
+    last: u64 = 0
+}
+
+/// `most` cores at once. While somebody plays, leave some for the picture.
+pub fn Nursery.new(most: u64) -> Nursery { Nursery { most: std.num.max(most, 1), skins: Map.new() } }
+
+/// Asks for a plant. Ask once for each: it does not look whether the same one grows already.
+pub fn Nursery.want(mut n: Nursery, move p: core.Plant) {
+    for i in 0..n.waiting.len() { if n.waiting[i].kind == p.kind { n.waiting[i].wanted.push(move p); return } }
+    n.waiting.push(Bunch { kind: p.kind, wanted: [p] })
+}
+
+/// How many kinds are growing or wait for it. At 0 `ready` and `made` have given everything.
+pub fn Nursery.open(n: Nursery) -> u64 { n.waiting.len() + n.busy.len() + n.bodies.len() + n.making.len() }
+
+/// Asks for one of the built-in people and animals. As with `want`, once for each.
+pub fn Nursery.want_body(mut n: Nursery, name: str) { n.bodies.push(name.clone()) }
+
+/// So many bodies at once, beside the plants.
+const BODIES: u64 = 2
+
+/// Bodies that are finished, and lets the next ones begin. Look once per picture, it does not wait.
+pub fn Nursery.made(mut n: Nursery) -> Vec<asset.Body> needs { std.sys.Threads } {
+    let out: Vec<asset.Body> = []
+    let i: u64 = 0
+    while i < n.making.len() {
+        if !n.making[i].is_finished() { i += 1; continue }
+        let t = try { n.making.swap_remove(i)? } catch { std.NotFound => break }
+        match std.sys.Thread.join(move t) { .Some(b) => out.push(move b), .None => () }
+    }
+    while n.bodies.len() > 0 && n.making.len() < BODIES {
+        let name = try { n.bodies.remove(0)? } catch { std.NotFound => break }
+        match std.sys.Thread.spawn(name, std.sys.Thread.Options { name: .Some("bodies") }, { move name => asset.body(name) }) {
+            .Ok(t) => n.making.push(move t)
+            .Err(e) => { match asset.body(e.arg) { .Some(b) => out.push(move b), .None => () } }
+        }
+    }
+    out
+}
+
+/// The pictures of a kind, from the moment on when `ready` gave its first plant.
+pub fn Nursery.skins_of(n: Nursery, kind: core.PlantKind) -> Option<view Skins> { n.skins.get_view(word_of(kind)) }
+
+/// So many of a kind grow one after the other before the first of them can be taken.
+const TOGETHER: u64 = 4
+/// When nothing was asked for in so many nanoseconds, the pictures go: they are some megabytes for each kind, and made again in a tenth of a second.
+const PATIENCE: u64 = 20_000_000_000
+
+/// How long one picture may be held up, in nanoseconds. What is left waits for the next picture.
+const BUDGET: u64 = 1_000_000
+
+/// Plants that have grown since the last time, and lets the next kinds begin. It stops after about 1 ms, however many are waiting.
+pub fn Nursery.ready(mut n: Nursery) -> Vec<Grown> needs { std.sys.Threads } {
+    let now = std.perf.now_ns()
+    if n.open() > 0 { n.last = now } else if n.skins.len() > 0 && now > n.last + PATIENCE { n.skins.clear() }
+    let end = now + BUDGET
+    let out: Vec<Grown> = []
+    let i: u64 = 0
+    while i < n.busy.len() && std.perf.now_ns() < end { if n.busy[i].is_finished() { n.take(i, mut out) } else { i += 1 } }
+    i = 0
+    while i < n.waiting.len() && n.busy.len() < n.most && std.perf.now_ns() < end {
+        // One bunch of a kind at a time: the second one needs the pictures that the first one makes.
+        if n.growing.contains(n.waiting[i].kind) { i += 1; continue }
+        let b = Bunch { kind: n.waiting[i].kind, wanted: [] }
+        let all = std.mem.take(mut n.waiting[i].wanted)
+        for k in 0..std.num.min(all.len(), TOGETHER) { b.wanted.push(all[k].clone()) }
+        if all.len() > TOGETHER { for k in TOGETHER..all.len() { n.waiting[i].wanted.push(all[k].clone()) } } else { let _ = try { n.waiting.remove(i)? } catch { std.NotFound => break } }
+        n.begin(move b, mut out)
+    }
+    out
+}
+
+/// The thread at `i` is done, so this does not wait.
+fn Nursery.take(mut n: Nursery, i: u64, mut out: Vec<Grown>) {
+    let t = try { n.busy.swap_remove(i)? } catch { std.NotFound => return }
+    n.keep(std.sys.Thread.join(move t), mut out)
+}
+
+fn Nursery.keep(mut n: Nursery, move b: Bunch, mut out: Vec<Grown>) {
+    // Moved, never copied: pictures are some megabytes.
+    let Bunch { kind, skins, wanted, packed } = move b
+    for i in 0..n.growing.len() { if n.growing[i] == kind { let _ = try { n.growing.remove(i)? } catch { std.NotFound => kind }; break } }
+    match move skins { .Some(k) => { n.skins.insert(word_of(kind), move k) }, .None => () }
+    let at: u64 = 0
+    for f in move packed { out.push(Grown { plant: wanted[at].clone(), packed: move f }); at += 1 }
+}
+
+fn Nursery.begin(mut n: Nursery, move b: Bunch, mut out: Vec<Grown>) needs { std.sys.Threads } {
+    b.skins = n.skins.remove(word_of(b.kind))
+    n.growing.push(b.kind)
+    match std.sys.Thread.spawn(move b, std.sys.Thread.Options { name: .Some("plants") }, { move b => (move b).grow() }) {
+        .Ok(t) => n.busy.push(move t)
+        // No thread to be had: then this picture waits after all, rather than the plant never coming.
+        .Err(e) => { n.keep((move e.arg).grow(), mut out) }
+    }
+}
+
+/// Waits for what is growing and throws it away.
+pub fn Nursery.close(move n: Nursery) {
+    let Nursery { busy, making, .. } = move n
+    for t in move making { let _ = std.sys.Thread.join(move t) }
+    for t in move busy { let _ = std.sys.Thread.join(move t) }
+}
+
+/// Everything at once on all cores, for whoever may wait: the pictures of every kind in `list`, and the plants in its order.
+pub fn grow_all(list: [core.Plant]) -> (Vec<(core.PlantKind, Skins)>, Vec<asset.Forms>) needs { std.tasks.Tasks } {
+    let kinds: Vec<core.PlantKind> = []
+    for p in list { if !kinds.contains(p.kind) { kinds.push(p.kind) } }
+    let covers = std.tasks.par_map_dynamic(kinds, 1, { kind => (kind, skins(kind)) })
+    let forms = std.tasks.par_map_dynamic(list, 1, { p =>
+        let at: u64 = 0
+        for i in 0..covers.len() { if covers[i].0 == p.kind { at = i } }
+        plant_forms(p, covers[at].1)
+    })
+    (covers, forms)
+}

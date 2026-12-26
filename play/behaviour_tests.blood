@@ -1,0 +1,188 @@
+namespace play
+
+priv fn start(things: Vec<(str, str)>) -> Game needs { std.sys.Host } { let s = scene(things); Game.start(s, models_of(s)) }
+priv fn where_is(g: Game, id: str) -> math.Vec3 { stage.origin(g.now[g.copy.find(id) ?? 0]) }
+priv fn of(g: Game, id: str) -> u32 { (g.copy.find(id) ?? 0).to_u32() }
+priv fn box_at(x: f32, y: f32, z: f32, more: str) -> str { "{\"Transform\":{\"position\":[${x},${y},${z}]},\"Mesh\":{\"model\":\"cube\"}${more}}" }
+
+const GATE: str = r#","Mover":{"by":[0,3,0],"seconds":0.5,"starts":"signal","signal":"gate"}"#
+
+test "a switch needs its key, sends once per touch, and the next signal brings the door back" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME)
+        ("key", box_at(0.0, 0.5, 2.5, ",\"Pickup\":{\"key\":\"red\"}")), ("plate", box_at(0.0, -0.45, -4.0, ",\"Switch\":{\"sends\":\"gate\",\"needs\":\"red\",\"once\":false}")), ("gate", box_at(5.0, 0.5, 0.0, GATE)), ("flag", box_at(9.0, 0.5, 9.0, ",\"Goal\":{}"))]) }
+    go(mut g, 1.2, Input { forward: 1.0 })
+    assert count(g, "locked") == 1 && count(g, "signal") == 0 && where_is(g, "gate").y == 0.5
+    go(mut g, 2.0, Input { forward: -1.0 })
+    assert g.keys.len() == 1
+    go(mut g, 1.8, Input { forward: 1.0 })
+    // It stands on the plate for a while, which is one signal.
+    assert count(g, "signal") == 1
+    go(mut g, 1.0, Input {})
+    assert (where_is(g, "gate").y - 3.5).abs() < 0.001
+    go(mut g, 2.0, Input {})
+    assert (where_is(g, "gate").y - 3.5).abs() < 0.001 && count(g, "signal") == 1
+    go(mut g, 1.0, Input { forward: 1.0 })
+    go(mut g, 2.0, Input { forward: -1.0 })
+    assert count(g, "signal") == 2 && (where_is(g, "gate").y - 0.5).abs() < 0.001
+}
+
+test "a crate holds a plate down also when it sleeps, and a door swings on its hinge" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR)
+        ("plate", r#"{"Transform":{"position":[0,0.05,0],"scale":[2,0.1,2]},"Mesh":{},"Switch":{"when":"weight","sends":"door","once":false}}"#), ("crate", box_at(0.0, 2.0, 0.0, ",\"Body\":{}"))
+        ("hinge", r#"{"Transform":{"position":[8,0,0],"rotation":[0,90,0]},"Swing":{"by":[0,90,0],"starts":"signal","signal":"door"}}"#), ("hinge/leaf", box_at(1.0, 1.0, 0.0, ""))]) }
+    assert where_is(g, "leaf").distance(math.Vec3.new(8.0, 1.0, -1.0)) < 0.001
+    go(mut g, 12.0, Input {})
+    assert g.world.asleep(g.fallers[0].body)
+    assert count(g, "signal") == 1 && where_is(g, "leaf").distance(math.Vec3.new(7.0, 1.0, 0.0)) < 0.001
+}
+
+test "harm takes health with a rest between, health takes a life, and the game goes on at the checkpoint" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Player":{"lives":2},"Health":{"points":2,"rest":0.5}}"#)
+        ("camp", box_at(0.0, 0.5, -3.0, ",\"Checkpoint\":{}")), ("saw", r#"{"Transform":{"position":[0,1,-8],"scale":[4,2,1]},"Mesh":{},"Harm":{"every":0.6,"push":0}}"#), ("heart", box_at(0.0, 0.5, 40.0, ",\"Pickup\":{}"))]) }
+    assert g.lives == 2.0 && g.health == 2.0
+    go(mut g, 1.9, Input { forward: 1.0 })
+    assert count(g, "checkpoint") == 1 && count(g, "hurt") == 1 && g.health == 1.0
+    go(mut g, 0.5, Input {})
+    assert count(g, "hurt") == 1
+    go(mut g, 0.2, Input {})
+    assert count(g, "died") == 1 && g.lives == 1.0 && g.health == 2.0 && g.state == .Playing
+    let (feet, _) = g.player()
+    assert feet.z < -1.9 && feet.z > -4.2 && feet.y.abs() < 0.1
+    go(mut g, 1.1, Input { forward: 1.0 })
+    go(mut g, 1.5, Input {})
+    assert g.state == .Lost && g.lives == 0.0
+}
+
+test "harm pushes away, and what breaks gives its points" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Player":{},"Health":{}}"#), ("spikes", box_at(0.0, 0.5, -3.0, ",\"Harm\":{\"push\":6}")), ("flag", box_at(9.0, 0.5, 9.0, ",\"Goal\":{}"))
+        ("jar", box_at(20.0, 0.5, 0.0, ",\"Health\":{\"points\":1,\"worth\":5}")), ("rock", box_at(20.0, 6.0, 0.0, ",\"Body\":{},\"Harm\":{}"))]) }
+    go(mut g, 0.6, Input { forward: 1.0 })
+    let (near, _) = g.player()
+    go(mut g, 0.4, Input {})
+    let (far, _) = g.player()
+    assert count(g, "hurt") >= 1 && far.z > near.z + 0.8
+    go(mut g, 1.0, Input {})
+    assert count(g, "broke") == 1 && g.points == 5.0 && g.most == 5.0
+}
+
+test "a body floats, is slowed, flies off, and goes through the groups it ignores" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("deck", box_at(6.0, 2.0, 0.0, ",\"Body\":{\"kind\":\"still\",\"group\":\"decks\"}")), ("ghostly", box_at(6.0, 5.0, 0.0, ",\"Body\":{\"group\":\"crates\",\"ignores\":\"walls decks\"}"))
+        ("other", box_at(6.4, 7.0, 0.0, ",\"Body\":{}")), ("balloon", box_at(0.0, 3.0, 0.0, ",\"Body\":{\"gravity\":0}")), ("feather", box_at(-6.0, 12.0, 0.0, ",\"Body\":{\"drag\":4}")), ("stone", box_at(-9.0, 12.0, 0.0, ",\"Body\":{}"))
+        ("ball", box_at(0.0, 1.0, 9.0, ",\"Body\":{\"velocity\":[4,0,0],\"gravity\":0}"))]) }
+    go(mut g, 1.0, Input {})
+    assert where_is(g, "balloon").y == 3.0 && where_is(g, "ball").x > 3.0 && where_is(g, "feather").y > where_is(g, "stone").y + 1.0
+    go(mut g, 2.0, Input {})
+    assert where_is(g, "ghostly").y < 0.6 && where_is(g, "other").y > 2.4
+}
+
+test "the camera looks over the head when something is behind, and nothing small pushes it" {
+    let me = r#"{"Player":{"view":"behind"}}"#
+    // A wall right behind the back.
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", me.clone()), ("wall", r#"{"Transform":{"position":[0,1.2,0.6],"scale":[8,2.4,0.4]},"Mesh":{}}"#)]) }
+    go(mut g, 2.0, Input {})
+    assert g.look.boom > 1.8 && g.look.rise > 20.0 && g.hidden.len() == 0
+    // A post and a crate that fell there do nothing.
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", me), ("post", r#"{"Transform":{"position":[0,1.5,0.7],"scale":[0.25,3,0.25]},"Mesh":{}}"#), ("crate", box_at(0.0, 1.0, 1.6, ",\"Body\":{}")), ("crate2", box_at(0.0, 2.1, 1.6, ",\"Body\":{}"))]) }
+    go(mut g, 2.0, Input {})
+    assert g.look.boom > BEHIND - 0.05 && g.look.rise < 0.5
+    // In a box there is no room anywhere, and the player is not in its own way.
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Player":{"view":"behind"},"Mesh":{}}"#), ("back", r#"{"Transform":{"position":[0,1.5,0.6],"scale":[8,3,0.4]},"Mesh":{}}"#), ("roof", r#"{"Transform":{"position":[0,2.1,0],"scale":[8,0.4,8]},"Mesh":{}}"#)]) }
+    go(mut g, 2.0, Input {})
+    assert g.look.boom < TOO_NEAR && g.hidden.len() == 1
+}
+
+test "a program from outside hears what happened, and its wishes come true in the next step" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME), ("gate", box_at(5.0, 0.5, 0.0, GATE)), ("box", box_at(-5.0, 0.5, 0.0, "")), ("box/lamp", box_at(0.0, 1.0, 0.0, ""))
+        ("crate", r#"{"Transform":{"position":[0,2,-8],"rotation":[0,30,0],"scale":[1,2,1]},"Mesh":{},"Body":{}}"#), ("coin", box_at(20.0, 0.5, 0.0, ",\"Pickup\":{}"))]) }
+    let (box, lamp, crate, coin, me) = (of(g, "box"), of(g, "lamp"), of(g, "crate"), of(g, "coin"), of(g, "me"))
+    g.step(Input {})
+    assert g.told().anew
+    g.ask([.Put { of: box, place: math.Vec3.new(-9.0, 0.5, 0.0), turn: math.Quat.IDENTITY }, .Put { of: crate, place: math.Vec3.new(0.0, 1.0, -12.0), turn: math.Quat.IDENTITY }
+        .Send { signal: "gate" }, .Put { of: me, place: math.Vec3.new(0.0, 0.0, 6.0), turn: math.Quat.IDENTITY }, .Remove { of: coin }, .Score { points: 2.0 }])
+    g.step(Input {})
+    let t = g.told()
+    assert !t.anew && t.step == 2 && t.went == [coin] && !g.there(coin) && g.points == 2.0
+    assert t.moved.any({ m => m.0 == box }) && t.moved.any({ m => m.0 == lamp }) && stage.origin(g.place(lamp)).distance(math.Vec3.new(-9.0, 1.5, 0.0)) < 0.001
+    assert stage.origin(g.place(crate)).distance(math.Vec3.new(0.0, 1.0, -12.0)) < 0.02
+    let (feet, _) = g.player()
+    assert feet.distance(math.Vec3.new(0.0, 0.0, 6.0)) < 0.1
+    // What was put somewhere is solid there, and no longer where it was.
+    let down = math.Vec3.new(0.0, -1.0, 0.0)
+    assert g.ray(math.Vec3.new(-9.0, 5.0, 0.0), down, 10.0, []).map({ move h => h.of }) == Option.Some(lamp)
+    assert g.ray(math.Vec3.new(-5.0, 5.0, 0.0), down, 10.0, []).map({ move h => h.of }) == Option.Some(of(g, "floor"))
+    assert g.near(math.Vec3.new(-9.0, 0.6, 0.0), 1.2) == [box, lamp]
+    go(mut g, 1.0, Input {})
+    assert (stage.origin(g.place(of(g, "gate"))).y - 3.5).abs() < 0.001
+    // The console, the values and the lines of code.
+    g.ask([.Log { level: .Warning, text: "Too dark", file: "code/a.blood", line: 7, of: lamp }, .Watch { name: "speed", value: "1", of: lamp }, .Watch { name: "speed", value: "2", of: lamp }
+        .Draw { shape: .Arrow, a: math.Vec3.ZERO, b: math.Vec3.ONE, radius: 0.0, text: "", color: core.Vec3 {}, seconds: 0.1 }, .Give { of: box, component: "Light", values: "{\"intensity\":3}" }])
+    g.step(Input {})
+    let said = g.fresh.find_index({ n => n.what == "said" }).map({ move i => g.fresh[i].clone() }) ?? News { what: "" }
+    assert said.level == .Warning && said.text == "Too dark" && said.line == 7 && said.of == lamp && g.watched.len() == 1 && g.watched[0].value == "2"
+    assert g.lines(Look {}).len() == 3 && (g.scene().things[box.to_u64()].parts.light.clone() ?? core.Light {}).intensity == 3.0
+    go(mut g, 0.2, Input {})
+    assert g.lines(Look {}).len() == 0 && g.lines(Look { ways: true }).len() == 3
+    assert g.cast(math.Vec3.new(-9.0, 5.0, 0.0), down, 10.0).map({ h => h.of }) == [lamp, box, of(g, "floor")]
+    g.ask([.Win { why: "Enough" }])
+    g.step(Input {})
+    assert g.state == .Won && g.reason == "Enough"
+}
+
+test "what code puts somewhere in one step ends where it was put, also under something that was put too" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("cart", box_at(4.0, 1.0, 0.0, "")), ("cart/lamp", box_at(0.0, 2.0, 0.0, "")), ("lamp/bulb", box_at(0.0, 1.0, 0.0, "")), ("crate", box_at(-4.0, 1.0, 0.0, ",\"Body\":{}"))]) }
+    let still = math.Quat.IDENTITY
+    g.ask([.Put { of: of(g, "cart"), place: math.Vec3.new(10.0, 1.0, 0.0), turn: still }, .Put { of: of(g, "lamp"), place: math.Vec3.new(0.0, 5.0, 0.0), turn: still }, .Put { of: of(g, "crate"), place: math.Vec3.new(-8.0, 6.0, 0.0), turn: still }])
+    g.step(Input {})
+    assert where_is(g, "cart").x == 10.0 && where_is(g, "lamp").distance(math.Vec3.new(0.0, 5.0, 0.0)) < 0.001 && where_is(g, "bulb").distance(math.Vec3.new(0.0, 6.0, 0.0)) < 0.001
+    assert where_is(g, "crate").distance(math.Vec3.new(-8.0, 6.0, 0.0)) < 0.02
+    // The bodies came along: a ray from above meets the lamp's bulb where it is now, and nothing where the cart was.
+    assert g.cast(math.Vec3.new(0.0, 9.0, 0.0), math.Vec3.NEG_Y, 20.0).map({ h => h.of }) == [of(g, "bulb"), of(g, "lamp"), of(g, "floor")]
+    assert g.cast(math.Vec3.new(4.0, 9.0, 0.0), math.Vec3.NEG_Y, 20.0).map({ h => h.of }) == [of(g, "floor")]
+    // Taken away, its place is free again for the next one.
+    g.ask([.Remove { of: of(g, "lamp") }])
+    g.step(Input {})
+    assert g.gone[of(g, "bulb").to_u64()] && g.empty.len() == 2 && g.cast(math.Vec3.new(0.0, 9.0, 0.0), math.Vec3.NEG_Y, 20.0).map({ h => h.of }) == [of(g, "floor")]
+}
+
+const EYE: str = r#"{"Transform":{"position":[-5,0.5,-3],"rotation":[0,-90,0]},"Ray":{"reach":12,"sends":"seen","leaves":"clear","harm":2MORE}}"#
+
+test "a ray notices the player, hurts by the second, is stopped by a wall and sent on by a mirror" {
+    // Across the way of the player, who walks to negative z.
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Player":{},"Health":{"points":10,"rest":0.5}}"#), ("eye", EYE.replace("MORE", ""))]) }
+    go(mut g, 0.2, Input {})
+    assert g.beams().len() == 1 && g.lines(Look { rays: true }).len() == 1 && count(g, "noticed") == 0
+    while g.walker.feet.z > -2.95 { go(mut g, 0.02, Input { forward: 1.0 }) }
+    go(mut g, 2.0, Input {})
+    // Two points a second, a bite of one each half second, and the first at once.
+    assert count(g, "noticed") == 1 && count(g, "signal") == 1 && g.health <= 6.0 && g.health >= 5.0
+    // The rest of its reach is there to be seen, but as what was not reached.
+    assert g.lines(Look { rays: true }).len() == 2
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert count(g, "signal") == 2 && g.news.any({ n => n.word == "clear" })
+    // A wall in between, and a mirror that throws it at the player.
+    let wall = box_at(-3.0, 0.5, -3.0, "")
+    let w = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,-3]},"Player":{}}"#), ("eye", EYE.replace("MORE", "")), ("wall", wall)]) }
+    go(mut w, 1.0, Input {})
+    assert count(w, "noticed") == 0 && w.beams()[0].way[1].distance(math.Vec3.new(-3.5, 0.5, -3.0)) < 0.01
+    let glass = r#"{"Transform":{"position":[-2,0.5,-3],"rotation":[0,45,0],"scale":[1,1,0.1]},"Mesh":{"model":"cube","metallic":1,"roughness":0.05}}"#
+    for (mirrors, sees) in [("0", 0u64), ("1", 1)] {
+        let m = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[-2,0,-7]},"Player":{}}"#), ("eye", EYE.replace("MORE", ",\"mirrors\":${mirrors}")), ("glass", glass.clone())]) }
+        go(mut m, 0.5, Input {})
+        assert count(m, "noticed") == sees
+    }
+}
+
+test "a ray is off until its signal, notices only its group, and a guard's eye does not see the guard" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,9]},"Player":{}}"#)
+        ("eye", EYE.replace("MORE", ",\"sees\":\"crates\",\"signal\":\"power\"")), ("crate", box_at(0.0, 0.5, -3.0, ",\"Body\":{\"group\":\"crates\"}"))
+        ("guard", box_at(0.0, 0.5, -9.0, ",\"Chaser\":{\"sees\":0}")), ("guard/look", r#"{"Ray":{"sees":"all","reach":3}}"#)]) }
+    go(mut g, 0.5, Input {})
+    assert count(g, "noticed") == 0 && g.beams().len() == 1
+    g.send("power")
+    go(mut g, 0.1, Input {})
+    assert count(g, "noticed") == 1 && g.beams().len() == 2
+    g.send("power")
+    go(mut g, 0.1, Input {})
+    // Off is as good as free: what the signal opened is closed again.
+    assert g.beams().len() == 1 && g.news.any({ n => n.word == "clear" })
+}

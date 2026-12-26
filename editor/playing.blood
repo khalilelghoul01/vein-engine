@@ -1,0 +1,257 @@
+/// The scene runs in the view. The game works on its own copy, so stopping brings everything back.
+///
+/// The mouse is caught while it turns the view. Escape sets it free, and the game goes on, so that values can be changed while it
+/// runs. A second Escape, or the first where the mouse was never caught, stops.
+namespace editor
+
+pub struct Playing {
+    pub game: play.Game
+    /// What stands on the screen.
+    pub face: face.Face
+    /// The mouse goes back to the game when the menu closes.
+    again: bool = false
+    /// The mouse button in the view, and that it was let go of, which counts after somebody saw it down.
+    press: bool = false
+    lift: bool = false
+    /// How far the wheel turned since the last picture, in notches.
+    wheel: f32 = 0.0
+    /// A click into the scene, for the next step, and whether the pointer is on something that waits for one.
+    click: Option<play.Pointed> = .None
+    pub hand: bool = false
+    /// The use key was meant for words that were still coming.
+    used: bool = false
+    /// The mouse button is still down from a click that was for something else than shooting: into the view, on a button, on a thing.
+    spent: bool = true
+    pub paused: bool = false
+    /// The mouse belongs to the game.
+    pub caught: bool = false
+    /// Do one step although paused.
+    once: bool = false
+    last: u64 = 0
+    /// `Game.cuts` in the newest picture. Another number now, and nothing of that picture is mixed into the next one.
+    pub seen: u64 = std.u64.MAX
+    /// Time that is not yet a whole step, in steps.
+    left: f32 = 0.0
+    /// The buttons of a gamepad for the menu and for back were down in the last picture.
+    menued: bool = false
+    backed: bool = false
+    /// The letters that stand on the screen as buttons of a gamepad, and whether that was in a car.
+    named: Vec<u32> = []
+    /// For each of the buttons that stand for letters, the one it was pressed for.
+    meant: Vec<u32> = [0, 0, 0, 0]
+    driven: bool = false
+    /// The jump key is still down from a menu, where it said yes.
+    said: bool = false
+    /// Which game of this window it is, from 1.
+    round: u64
+    /// The scene it was started in, when the game went on to another one. Stopping opens it again.
+    home: str = ""
+    /// What happened in the steps that nobody has listened to yet.
+    told: Vec<play.Told> = []
+}
+
+/// Degrees the view turns per point the mouse moves.
+const TURNS: f32 = 0.12
+/// More steps than this in one picture are left out: the game slows down instead of jumping.
+const MOST_STEPS: f32 = 5.0
+
+pub fn Editor.start_playing(mut e: Editor) {
+    if e.scene.len() == 0 { e.say("Add something to play with first", false); return }
+    e.leave_box()
+    e.menu = .None
+    e.palette = Palette {}
+    // Its figures get their bones now.
+    if e.forms.need_bodies(e.scenery) { e.new_look = true }
+    let game = play.Game.start(e.scenery, e.forms)
+    game.check(e.copy, e.mind.files.len() > 0)
+    e.mind.again = true
+    let f = face.Face.new(game.scene())
+    f.leave = "Stop"
+    f.letters = e.letters.clone()
+    if !game.visitor { f.hint(e.key_hints(game), 6.0) }
+    e.rounds += 1
+    let home = if e.run is .Some(r) { r.home.clone() } else { "" }
+    e.run = .Some(Playing { game: move game, face: move f, last: e.now, caught: e.turns_with_mouse(), round: e.rounds, home })
+    e.stale = true
+}
+
+pub fn Editor.stop_playing(mut e: Editor) {
+    let home = if e.run is .Some(r) { r.home.clone() } else { "" }
+    e.leave_game()
+    if home.len() > 0 { e.show_scene(home) }
+    e.stale = true
+}
+
+/// The list and the inspector are about this scene from now on, and the view stays where it is.
+fn Editor.show_scene(mut e: Editor, name: str) {
+    if name == e.scene { return }
+    e.scene = name.clone()
+    e.picked = []
+    e.reread()
+}
+
+/// Goes over to the scene that the game wants to be in, once the picture is covered. It opens in the window as well, so that everything around
+/// the view is about what is played.
+fn Editor.go_over(mut e: Editor, mut b: code.Runner) needs { std.sys.Host } {
+    let .Some(r) = move e.run.take() else { return }
+    if r.game.next is .None || !r.game.leaves(mut r.face) { e.run = .Some(r); return }
+    // What the code answers to the last step still belongs to the old scene.
+    if !b.holds() { let _ = b.answer(mut r.game, code.PATIENCE_NS) }
+    let again = if r.game.next is .Some(n) { n.again } else { false }
+    match try r.game.enter(e.copy, b.wants(), mut e.forms) {
+        .Err(x) => { for p in x.problems { e.tell(.Error, "${p.at}: ${p.reason}. ${p.fix}", "") } }
+        .Ok(_) => {
+            r.game.check(e.copy, e.mind.files.len() > 0)
+            e.mind.again = true
+            // For the list and for the ears a new game, but no saved one is opened in its place.
+            if again { e.rounds += 1; r.round = e.rounds; e.kept_round = r.round }
+        }
+    }
+    r.face.start(r.game.scene())
+    r.left = 0.0
+    r.again = turned_by_mouse(r.game.scene()) && !e.pad.away
+    r.caught = false
+    let name = r.game.scene().doc.clone()
+    if r.home.len() == 0 && name != e.scene { r.home = e.scene.clone() }
+    e.run = .Some(r)
+    e.show_scene(name)
+    e.stale = true
+}
+
+fn Editor.turns_with_mouse(e: Editor) -> bool { turned_by_mouse(e.scenery) }
+
+/// Whether the mouse turns the view, as in the first person and from behind.
+fn turned_by_mouse(s: stage.Scene) -> bool {
+    for t in s.things { if t.parts.player is .Some(p) { return p.view is .First || p.view is .Behind } }
+    true
+}
+
+/// Escape while playing.
+fn Editor.play_escape(mut e: Editor) {
+    if move e.run.take() is .Some(r) {
+        // A menu of the game closes first, or opens, if Escape does that in this game.
+        let deeds: Vec<face.Deed> = []
+        if r.face.back(r.game.scene(), mut deeds) { e.run = .Some(r); e.heed(move deeds); return }
+        if !r.caught || r.game.state != play.State.Playing { e.stop_playing(); return }
+        r.caught = false
+        e.run = .Some(r)
+        e.stale = true
+    }
+}
+
+/// Runs the game up to now.
+fn Editor.play_on(mut e: Editor, mut b: code.Runner) needs { std.sys.Host, pad.Native } {
+    let h = e.hands_now()
+    e.pad = h
+    let .Some(r) = move e.run.take() else { pad.mode(e.grab is .Fly, false); return }
+    // Somebody went to another app: the pointer is theirs again.
+    if h.away && e.script_pad is .None { r.caught = false }
+    let asks = r.face.asks_password()
+    if e.script_pad is .Some { r.face.type_in(std.mem.take(mut e.script_text)) } else { pad.typing(asks && !h.away); if asks { r.face.type_in(pad.typed()) } }
+    let over = r.game.state != play.State.Playing
+    let menu = r.face.menu(r.game.scene())
+    if (over || menu) && r.caught { r.caught = false; r.again = menu && !over }
+    if !menu && r.again { r.again = false; r.caught = !h.away }
+    pad.mode(e.typing is .None && !e.palette.open, r.caught)
+    let dt = (e.now - r.last).to_f32() / 1.0e9
+    r.last = e.now
+    let deeds: Vec<face.Deed> = []
+    r.menu_button(h, menu, mut deeds)
+    if r.paused { r.left = if r.once { 1.0 } else { 0.0 }; r.once = false } else { r.left = std.f32.min(r.left + dt * e.debug.speed * play.RATE.to_f32(), MOST_STEPS) }
+    let count = r.left.floor()
+    r.left -= count
+    let typing = e.typing is .Some(_) || e.palette.open
+    let first = true
+    let use = h.up && !typing
+    if menu { r.said = h.jump } else if !h.jump { r.said = false }
+    let wanted = r.game.wanted_letters()
+    e.name_buttons(mut r, wanted)
+    let letters = h.letters | r.letters_for(wanted, h.buttons)
+    let (looks, drives) = (turned_by_mouse(r.game.scene()), r.game.drives())
+    if !h.shoot { r.spent = false } else if !r.caught { r.spent = true }
+    // While the pointer is on a screen in the scene, the use key and the mouse are for that.
+    let board = !menu && !over && r.face.at_board()
+    if !use { r.used = false } else if !r.used && (board || r.face.hurry()) { r.used = true }
+    for _i in 0..count.to_u64() {
+        if r.face.holds(r.game.scene()) || r.game.next is .Some { break }
+        let input = play.Input {
+            right: if typing { 0.0 } else { std.num.clamp(pad.axis(h.right, h.left) + h.go_x, -1.0, 1.0) }
+            // In a car the triggers are the gas, so that steering with the stick does not drive.
+            forward: if typing { 0.0 } else { std.num.clamp(pad.axis(h.forward, h.back) + (if drives { h.gas } else { h.go_y }), -1.0, 1.0) }
+            turn: (if r.caught && first { e.turned_x * TURNS } else { 0.0 }) + (if looks { h.see_x * PAD_TURNS / play.RATE.to_f32() } else { 0.0 })
+            tilt: (if r.caught && first { 0.0 - e.turned_y * TURNS } else { 0.0 }) + (if looks { h.see_y * PAD_TILTS / play.RATE.to_f32() } else { 0.0 })
+            jump: h.jump && !typing && !r.said, run: h.run, use: use && !r.used, shoot: ((h.shoot && !r.spent) || h.pull) && !typing
+            keys: if typing { 0 } else if r.used { letters & ~play.USE } else { letters }
+            click: move r.click.take()
+        }
+        // The code has not answered yet: the game goes on with the next picture.
+        if !one_step(mut b, mut r, input, SHORT_NS) { break }
+        r.game.tell_face(mut r.face)
+        if first { e.turned_x = 0.0; e.turned_y = 0.0 }
+        first = false
+    }
+    // What the mouse did in a picture without a step counts in the next.
+    if r.caught { e.turned_x += h.x; e.turned_y += h.y } else { e.turned_x = 0.0; e.turned_y = 0.0 }
+    if count > 0.0 || !r.paused { e.stale = true }
+    if !r.paused {
+        for d in r.face.pass(r.game.scene(), std.num.min(dt, 0.1), if typing { face.Hands {} } else {
+            face.Hands { up: h.forward || h.go_y > 0.6, down: h.back || h.go_y < -0.6, left: h.left || h.go_x < -0.6, right: h.right || h.go_x > 0.6, ok: h.ok, space: h.jump, mouse: !r.caught, x: e.px * e.scale, y: e.py * e.scale, press: r.press, take: board && use, wheel: r.wheel, letters: h.letters }
+        }) { deeds.push(d.clone()) }
+    }
+    if r.lift { r.press = false; r.lift = false }
+    r.wheel = 0.0
+    r.hand = false
+    if !r.caught && !r.paused {
+        r.hand = r.face.at_button(e.px * e.scale, e.py * e.scale) || r.face.on_board_button()
+        if !r.hand && !menu && !over { let line = r.line_at(e); r.hand = r.game.can_click(line.from, line.way) }
+    }
+    e.run = .Some(r)
+    e.heed(move deeds)
+}
+
+/// From the camera through the pointer, or through the middle while the mouse turns the view.
+fn Playing.line_at(r: Playing, e: Editor) -> play.Pointed {
+    let v = r.game.view(1.0, e.view_w * e.scale, e.view_h * e.scale)
+    let line = if r.caught { v.ray(v.w * 0.5, v.h * 0.5) } else { v.ray(e.px * e.scale, e.py * e.scale) }
+    play.Pointed { from: line.origin, way: line.dir }
+}
+
+/// The mouse button went down in the picture of the game: it is for a button of the interface, for something in the scene, or it gives the mouse to the game.
+fn Editor.press_in_game(mut e: Editor, move r: Playing, button: u32) {
+    if r.face.menu(r.game.scene()) || (!r.caught && r.face.at_button(e.px * e.scale, e.py * e.scale)) || (if r.caught { r.face.at_board() } else { r.face.on_board_button() }) { r.press = button == 0; r.lift = false; r.spent = true }
+    else if !r.paused && r.game.state == play.State.Playing {
+        let turns = e.turns_with_mouse()
+        if button == 0 {
+            let line = r.line_at(e)
+            if r.caught || !turns { r.click = .Some(line) }
+            r.spent = (turns && !r.caught) || r.game.can_click(line.from, line.way)
+        }
+        if turns { r.caught = true }
+    }
+    e.run = .Some(r)
+}
+
+/// Does what was pressed on the screen of the game.
+fn Editor.heed(mut e: Editor, move deeds: Vec<face.Deed>) {
+    let .Some(r) = move e.run.take() else { return }
+    let rest = r.game.heed(move deeds)
+    e.run = .Some(r)
+    e.stale = true
+    for d in rest { match d { .Quit => e.stop_playing(), .Unlock { word } => e.word = .Some(word.clone()), _ => () } }
+}
+
+/// What the renderer shows while playing.
+fn Editor.play_frame(e: Editor, r: Playing) -> stage.Shown {
+    let between = if r.paused { 1.0 } else { r.left }
+    let v = r.game.view(between, e.view_w * e.scale, e.view_h * e.scale)
+    v.unit = e.scale
+    v.cut = r.game.cuts() != r.seen
+    let marks = stage.Marks { selected: if r.caught { [] } else { e.picked.clone() }, hover: r.game.meant(), called: .Some(r.game.swarms_called()), noises: r.game.noises() }
+    let shown = stage.build_at(r.game.scene(), e.forms, v, r.game.places(between), r.game.gone(), marks)
+    shown.frame.stirs = r.game.stirs()
+    r.game.drape(e.forms, between, mut shown.frame)
+    for b in r.game.beams() { shown.beam(b.way, b.thick, b.color) }
+    shown.frame.wakes = r.game.wakes()
+    r.game.dust(e.forms, between, mut shown.frame)
+    shown
+}

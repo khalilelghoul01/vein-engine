@@ -1,0 +1,72 @@
+/// Further views: each one drawn onto a picture of its own, which any model can wear and the interface can show.
+namespace render
+
+/// How such a picture is drawn.
+@derive(Copy)
+pub struct Onto {
+    /// One look that keeps what earlier pictures found, as `live` does. Without it, the same picture for the same frame, as `draw`.
+    pub live: bool = true
+    /// Left and right change places, as in a mirror.
+    pub mirrored: bool = false
+    /// It is also shown flat on the screen or written to a file, finished as a photograph is, see `flat` and `flat_picture`. Costs a copy.
+    pub flat: bool = false
+}
+
+/// What came of it.
+@derive(Copy)
+pub struct Painted {
+    /// For `Item.picture`, with `shines`. It stays the same for a word until `drop_onto`.
+    pub picture: u32 = 0
+    /// Drawing the same frame again would change nothing.
+    pub settled: bool = true
+    /// How many were begun so far. The same as the last time when that one is still being drawn: then this one was left out.
+    pub begun: u32 = 0
+    /// What light it sheds as a whole, for `Item.sheds`. Of the last one that is done.
+    pub sheds: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Draws `f` onto the picture called `word`, `w` by `h` pixels. Call it before the picture that shows it, never in between. A frame that shows the
+/// picture itself sees it as it was before.
+pub fn Renderer.onto(mut r: Renderer, word: str, f: Frame, w: u32, h: u32, how: Onto) -> Painted needs { Native } fails { Error } {
+    if w == 0 || h == 0 || w > 4096 || h > 4096 { fail Error { reason: "a camera's picture must be 1 to 4096 pixels wide and high" } }
+    let view = r.onto_words.get_cloned(word) ?? 0
+    if view == 0 {
+        view = Native.onto_new(r.gpu)
+        if view == 0 { fail problem() }
+        r.onto_words.insert(word.clone(), view)
+    }
+    r.plan.hold = false
+    r.lay(f, w, h, true)?
+    let p = r.plan
+    let out: Vec<u64> = [0, 0, 0, 0, 0, 0]
+    if Native.onto(r.gpu, view, w, h, if how.live { 1 } else { 0 } | if how.mirrored { 2 } else { 0 } | if how.flat { 4 } else { 0 }, p.globals, p.instances, p.tags, p.order, p.draws, p.ranges,
+        p.lamps, p.shadows, p.views, p.masks, p.lines, p.which, p.lights, mut out) == 0 { fail problem() }
+    Painted { picture: out[0].to_u32(), settled: out[1] != 0, begun: out[2].to_u32(), sheds: [std.f32.from_bits(out[3].to_u32()), std.f32.from_bits(out[4].to_u32()), std.f32.from_bits(out[5].to_u32())] }
+}
+
+/// The newest finished picture of a view that was drawn with `flat`: an `id<MTLTexture>`, blue green red alpha, and its number, which counts up from 1. It keeps
+/// its picture until two more were finished. None as long as there is none.
+pub fn Renderer.flat(r: Renderer, word: str) -> Option<(u64, u32)> needs { Native } {
+    let out: Vec<u64> = [0, 0]
+    if Native.onto_flat(r.gpu, r.onto_words.get_cloned(word) ?? 0, mut out) == 0 { return .None }
+    .Some((out[0], out[1].to_u32()))
+}
+
+/// Copies that one into `out` as `draw` lays it out, waits for the last one that was begun, and returns its width and height.
+pub fn Renderer.flat_picture(r: Renderer, word: str, mut out: Vec<u8>) -> (u32, u32) needs { Native } fails { Error } {
+    let size: Vec<u32> = [0, 0]
+    let view = r.onto_words.get_cloned(word) ?? 0
+    out = []
+    if Native.onto_read(r.gpu, view, mut size, mut out) == 0 { fail problem() }
+    out = Vec.filled<u8>(size[0].to_u64() * size[1].to_u64() * 4, 0)
+    if Native.onto_read(r.gpu, view, mut size, mut out) == 0 { fail problem() }
+    (size[0], size[1])
+}
+
+/// Gives a view back with its picture. Nothing may wear it any more.
+pub fn Renderer.drop_onto(mut r: Renderer, word: str) needs { Native } {
+    let view = r.onto_words.remove(word) ?? 0
+    if view == 0 { return }
+    let picture = Native.onto_free(r.gpu, view)
+    r.undress { d, _ => d.picture == picture }
+}

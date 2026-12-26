@@ -1,0 +1,339 @@
+/// How high the water is at a place and a moment, worked out without the graphics card, for what floats and swims. It adds up the very waves that are seen, so a
+/// game goes the same way every time and never has to wait for a picture. The same sums are in water_waves.metal and water_pool.metal: change both or none.
+/// Left out are only the waves shorter than an eighth of the common ones, and in a pool those shorter than a sixteenth of it: nothing floats on them.
+namespace render
+
+/// The sums are kept on so many points along each side of a tile, twice as many as the shortest wave needs, and read between them along a smooth curve.
+const GRID: u64 = 128
+/// Rows are longer than the grid, so that four points next to each other can be read at once anywhere: its first ones stand again at its end.
+const WIDE: u64 = 136
+const TALL: u64 = 131
+/// Waves next to each other in a row: from 32 one way to 31 the other way.
+const ABREAST: u64 = 64
+
+priv fn eight(xs: [f32], at: u64) -> simd<f32, 8> { std.simd.f32x8.load_slice(xs, at) }
+priv fn all8(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+/// a * b + c
+priv fn fuse8(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+
+/// Cosine and sine of so many whole turns.
+priv fn turned8(turns: simd<f32, 8>) -> (simd<f32, 8>, simd<f32, 8>) {
+    // Adding a large number and taking it away again leaves the nearest whole one.
+    let large = all8(12582912.0)
+    let x = (turns - ((turns + large) - large)) * all8(3.14159265)
+    let y = x * x
+    let s = x * fuse8(y, fuse8(y, fuse8(y, fuse8(y, fuse8(y, all8(-2.5052108e-8), all8(2.7557319e-6)), all8(-1.9841270e-4)), all8(8.3333333e-3)), all8(-0.16666667)), all8(1.0))
+    let c = fuse8(y, fuse8(y, fuse8(y, fuse8(y, fuse8(y, fuse8(y, all8(2.0876757e-9), all8(-2.7557319e-7)), all8(2.4801587e-5)), all8(-1.3888889e-3)), all8(4.1666667e-2)), all8(-0.5)), all8(1.0))
+    (all8(1.0) - all8(2.0) * s * s, all8(2.0) * s * c)
+}
+
+/// Where a number of 7 bits stands when they are read backwards.
+priv fn backwards(n: u64) -> u64 {
+    let out: u64 = 0
+    for k in 0u64..7 { if (n >> k) & 1 == 1 { out |= 64 >> k } }
+    out
+}
+
+/// Fourier transforms of 128 numbers, as many next to each other as fit into `eights` vectors. The rows stand in backwards order and come out in the right one.
+priv fn transform(mut re: [f32], mut im: [f32], row: u64, eights: u64, turns: [f32]) {
+    for i in 0u64..64 {
+        let (a, b) = (i * 2 * row, (i * 2 + 1) * row)
+        for k in 0..eights {
+            let (p, q) = (a + k * 8, b + k * 8)
+            let (xr, xi, yr, yi) = (eight(re, p), eight(im, p), eight(re, q), eight(im, q))
+            std.simd.f32x8.store_slice(xr + yr, mut re, p)
+            std.simd.f32x8.store_slice(xi + yi, mut im, p)
+            std.simd.f32x8.store_slice(xr - yr, mut re, q)
+            std.simd.f32x8.store_slice(xi - yi, mut im, q)
+        }
+    }
+    let one: u64 = 2
+    while one < GRID {
+        for j in 0..one {
+            let t = (one + j) * 6
+            let (c1, s1, c2, s2, c3, s3) = (all8(turns[t]), all8(turns[t + 1]), all8(turns[t + 2]), all8(turns[t + 3]), all8(turns[t + 4]), all8(turns[t + 5]))
+            let i = j
+            while i < GRID {
+                for k in 0..eights {
+                    let p0 = i * row + k * 8
+                    let (p1, p2, p3) = (p0 + one * row, p0 + 2 * one * row, p0 + 3 * one * row)
+                    let (x1, y1, x2, y2, x3, y3) = (eight(re, p1), eight(im, p1), eight(re, p2), eight(im, p2), eight(re, p3), eight(im, p3))
+                    // Turned by two, one and three steps.
+                    let (ar, ai) = (x1 * c2 - y1 * s2, x1 * s2 + y1 * c2)
+                    let (br, bi) = (x2 * c1 - y2 * s1, x2 * s1 + y2 * c1)
+                    let (dr, di) = (x3 * c3 - y3 * s3, x3 * s3 + y3 * c3)
+                    let (x0, y0) = (eight(re, p0), eight(im, p0))
+                    let (er, ei, fr, fi) = (x0 + ar, y0 + ai, x0 - ar, y0 - ai)
+                    let (gr, gi, hr, hi) = (br + dr, bi + di, br - dr, bi - di)
+                    std.simd.f32x8.store_slice(er + gr, mut re, p0)
+                    std.simd.f32x8.store_slice(ei + gi, mut im, p0)
+                    std.simd.f32x8.store_slice(fr - hi, mut re, p1)
+                    std.simd.f32x8.store_slice(fi + hr, mut im, p1)
+                    std.simd.f32x8.store_slice(er - gr, mut re, p2)
+                    std.simd.f32x8.store_slice(ei - gi, mut im, p2)
+                    std.simd.f32x8.store_slice(fr + hi, mut re, p3)
+                    std.simd.f32x8.store_slice(fi - hr, mut im, p3)
+                }
+                i += one * 4
+            }
+        }
+        one *= 4
+    }
+}
+
+/// The waves of a sea, or the breeze on a pool, at one moment.
+pub struct Swell {
+    like: Waves
+    height: f32
+    /// Each wave at the beginning and the one that runs the other way, how often it turns until all begin again, and where it points: two layers of 64 by 64.
+    ax: Vec<f32>
+    ay: Vec<f32>
+    bx: Vec<f32>
+    by: Vec<f32>
+    often: Vec<f32>
+    along_x: Vec<f32>
+    along_z: Vec<f32>
+    turns: Vec<f32>
+    /// Three sums, of two numbers each: how far a place of the large layer is moved along x and z, the same of the second one, and how high both are.
+    re: [Vec<f32>; 3]
+    im: [Vec<f32>; 3]
+    /// The moment they are for. Below 0: none yet.
+    at: f64
+}
+
+@overflow(wrap)
+priv fn sea_mixed(n: u32) -> u32 {
+    let x = (n ^ (n >> 16)) * 0x7feb352d
+    x = (x ^ (x >> 15)) * 0x846ca68b
+    x ^ (x >> 16)
+}
+@overflow(wrap)
+priv fn sea_chance(own: u32, n: u32) -> f32 { (sea_mixed(own + n * 0x9e3779b9) >> 8).to_f32() / 16777216.0 }
+
+/// The energy of the waves that swing this fast, as in water_waves.metal.
+priv fn sea_energy(w: f32, peak: f32, strength: f32) -> f32 {
+    let q = (peak / w) * (peak / w)
+    let d = (w - peak) / ((if w > peak { 0.09 } else { 0.07 }) * peak)
+    strength * EARTH * EARTH / (w * w * w * w * w) * std.f32.exp(-1.25 * q * q) * std.f32.pow(3.3, std.f32.exp(-0.5 * d * d))
+}
+priv fn spread(c: f32, s: f32) -> f32 {
+    let s2 = s * s
+    let norm = if s < 5.0 { -0.000564 * s2 * s2 + 0.00776 * s2 * s - 0.044 * s2 + 0.192 * s + 0.163 } else { -4.80e-08 * s2 * s2 + 1.07e-05 * s2 * s - 9.53e-04 * s2 + 5.90e-02 * s + 0.393 }
+    norm * std.f32.pow((0.5 + 0.5 * c).max(1.0e-6), s)
+}
+/// How fast a wave swings, in turns until all waves begin again.
+priv fn often(k: f32, deep: f32) -> f32 {
+    let w = std.f32.sqrt((EARTH * k + 7.4e-5 * k * k * k) * std.f32.tanh((k * deep).min(20.0)))
+    std.f32.round(w * LOOP.to_f32() / std.f32.TAU)
+}
+
+priv fn Waves.way(w: Waves, layer: u64, x: i32, z: i32) -> (f32, f32) {
+    let (a, b) = (std.f32.TAU * x.to_f32() / w.size[layer], std.f32.TAU * z.to_f32() / w.size[layer])
+    let (c, s) = (std.f32.cos(w.turn[layer]), std.f32.sin(w.turn[layer]))
+    (c * a - s * b, s * a + c * b)
+}
+/// One wave at the beginning, as `begins` in water_waves.metal.
+priv fn Waves.begins(w: Waves, layer: u64, x: i32, z: i32, smooth: f32) -> (f32, f32) {
+    let (a, b) = w.way(layer, x, z)
+    let k = std.f32.sqrt(a * a + b * b)
+    if k < w.low[layer] || k >= w.high[layer] || k <= 0.0 { return (0.0, 0.0) }
+    let (wind_x, wind_z) = (std.f32.cos(w.wind), std.f32.sin(w.wind))
+    let swing = std.f32.sqrt(EARTH * k)
+    let r = swing / w.peak
+    let c = (a * wind_x + b * wind_z) / k
+    let all = sea_energy(swing, w.peak, w.strength) * spread(c, if r < 1.0 { 6.97 * std.f32.pow(r, 4.06) } else { (9.77 * std.f32.pow(r, -2.5)).max(0.35) })
+    let (far_x, far_z) = (0.76 * wind_x - 0.65 * wind_z, 0.65 * wind_x + 0.76 * wind_z)
+    all += 0.012 * sea_energy(swing, w.peak * 0.58, w.strength) * spread((a * far_x + b * far_z) / k, 30.0)
+    let cell = std.f32.TAU / w.size[layer]
+    all *= 0.5 * std.f32.sqrt(EARTH / k) / k * cell * cell * std.f32.exp(-k * k * smooth)
+    let own = sea_mixed((x + 128).to_u32() + (z + 128).to_u32() * 256 + layer.to_u32() * 65536 ^ sea_mixed(w.seed % 16000000))
+    let phase = sea_chance(own, 1) * std.f32.TAU
+    let high = std.f32.sqrt(-std.f32.ln(1.0 - sea_chance(own, 0)) * all * 0.5)
+    (high * std.f32.cos(phase), high * std.f32.sin(phase))
+}
+
+/// Calm water has no small ripples. As in water.c.
+priv fn smooth_of(height: f32) -> f32 {
+    let calm = 1.0 - (height / 0.25).min(1.0)
+    1.6e-5 + 3.8e-4 * calm * calm
+}
+
+pub fn Swell.of(w: Water) -> Swell {
+    let like = w.like()
+    let count = 2 * ABREAST * ABREAST
+    let s = Swell {
+        like, height: w.waves.max(0.01), at: -1.0
+        ax: Vec.filled(count, 0.0), ay: Vec.filled(count, 0.0), bx: Vec.filled(count, 0.0), by: Vec.filled(count, 0.0)
+        often: Vec.filled(count, 0.0), along_x: Vec.filled(count, 0.0), along_z: Vec.filled(count, 0.0), turns: Vec.filled(GRID * 6, 0.0)
+        re: [Vec.filled(TALL * WIDE, 0.0), Vec.filled(TALL * WIDE, 0.0), Vec.filled(TALL * WIDE, 0.0)]
+        im: [Vec.filled(TALL * WIDE, 0.0), Vec.filled(TALL * WIDE, 0.0), Vec.filled(TALL * WIDE, 0.0)]
+    }
+    let smooth = smooth_of(w.waves)
+    for layer in 0u64..2 {
+        for j in 0u64..63 {
+            for i in 0u64..63 {
+                let (x, z) = (i.to_i32() - 31, j.to_i32() - 31)
+                let (a, b) = like.way(layer, x, z)
+                let k = std.f32.sqrt(a * a + b * b)
+                if k <= 0.0 || k >= like.high[layer] { continue }
+                // Reading between the points makes short waves a little lower: so they begin a little higher.
+                let more = 9.0 / ((2.0 + std.f32.cos(std.f32.TAU * x.to_f32() / 128.0)) * (2.0 + std.f32.cos(std.f32.TAU * z.to_f32() / 128.0)))
+                let n = (layer * ABREAST + j) * ABREAST + i
+                let (ax, ay) = like.begins(layer, x, z, smooth)
+                let (bx, by) = like.begins(layer, 0 - x, 0 - z, smooth)
+                s.ax[n] = ax * more
+                s.ay[n] = ay * more
+                s.bx[n] = bx * more
+                s.by[n] = 0.0 - by * more
+                s.often[n] = often(k, like.deep)
+                s.along_x[n] = a / k * like.pointed
+                s.along_z[n] = b / k * like.pointed
+            }
+        }
+    }
+    let one: u64 = 2
+    while one < GRID {
+        for j in 0..one {
+            let a = std.f32.TAU * j.to_f32() / (4 * one).to_f32()
+            for q in 0u64..3 {
+                s.turns[(one + j) * 6 + q * 2] = std.f32.cos(a * (q + 1).to_f32())
+                s.turns[(one + j) * 6 + q * 2 + 1] = std.f32.sin(a * (q + 1).to_f32())
+            }
+        }
+        one *= 4
+    }
+    s
+}
+
+/// The waves of this moment. Nothing happens when they are there already.
+pub fn Swell.set(mut s: Swell, seconds: f64) {
+    if s.at == seconds { return }
+    s.at = seconds
+    let part = all8(again(seconds) / LOOP.to_f32())
+    let half_re: [Vec<f32>; 3] = [Vec.filled(GRID * ABREAST, 0.0), Vec.filled(GRID * ABREAST, 0.0), Vec.filled(GRID * ABREAST, 0.0)]
+    let half_im: [Vec<f32>; 3] = [Vec.filled(GRID * ABREAST, 0.0), Vec.filled(GRID * ABREAST, 0.0), Vec.filled(GRID * ABREAST, 0.0)]
+    for layer in 0u64..2 {
+        for j in 0u64..63 {
+            let to = backwards((j + 97) % GRID) * ABREAST
+            for k in 0u64..8 {
+                let n = (layer * ABREAST + j) * ABREAST + k * 8
+                let (c, d) = turned8(eight(s.often, n) * part)
+                let (ax, ay, bx, by) = (eight(s.ax, n), eight(s.ay, n), eight(s.bx, n), eight(s.by, n))
+                // The one turns one way, its brother the other way.
+                let hr = (ax + bx) * c + (ay - by) * d
+                let hi = (ay + by) * c + (bx - ax) * d
+                let (x, z) = (eight(s.along_x, n), eight(s.along_z, n))
+                let at = to + k * 8
+                // How far along x and z, a quarter of a turn behind the height: i * h * way, both in one.
+                std.simd.f32x8.store_slice(all8(0.0) - hi * x - hr * z, mut half_re[layer], at)
+                std.simd.f32x8.store_slice(hr * x - hi * z, mut half_im[layer], at)
+                // The heights of both layers in one.
+                if layer == 0 {
+                    std.simd.f32x8.store_slice(hr, mut half_re[2], at)
+                    std.simd.f32x8.store_slice(hi, mut half_im[2], at)
+                } else {
+                    std.simd.f32x8.store_slice(eight(half_re[2], at) - hi, mut half_re[2], at)
+                    std.simd.f32x8.store_slice(eight(half_im[2], at) + hr, mut half_im[2], at)
+                }
+            }
+        }
+    }
+    for f in 0u64..3 {
+        transform(mut half_re[f], mut half_im[f], ABREAST, 8, s.turns)
+        for x in 0u64..GRID {
+            let row = backwards(x) * WIDE
+            let from = (x + 31) % GRID
+            if from >= 63 {
+                for k in 0u64..16 {
+                    std.simd.f32x8.store_slice(all8(0.0), mut s.re[f], row + k * 8)
+                    std.simd.f32x8.store_slice(all8(0.0), mut s.im[f], row + k * 8)
+                }
+                continue
+            }
+            for z in 0u64..GRID {
+                s.re[f][row + z] = half_re[f][z * ABREAST + from]
+                s.im[f][row + z] = half_im[f][z * ABREAST + from]
+            }
+        }
+        transform(mut s.re[f], mut s.im[f], WIDE, 16, s.turns)
+        for x in 0u64..TALL {
+            for z in 0u64..WIDE {
+                if x < GRID && z < GRID { continue }
+                s.re[f][x * WIDE + z] = s.re[f][(x % GRID) * WIDE + z % GRID]
+                s.im[f][x * WIDE + z] = s.im[f][(x % GRID) * WIDE + z % GRID]
+            }
+        }
+    }
+}
+
+/// Whether these are the waves of this water. If not, they have to be begun anew.
+pub fn Swell.fits(s: Swell, w: Water) -> bool { s.like == w.like() && s.height == w.waves.max(0.01) }
+/// How much of the height of these waves another pool has: all pools share one breeze.
+pub fn Swell.share(s: Swell, w: Water) -> f32 { w.waves / s.height }
+
+/// How fast the water at the surface goes along where it stands so high above still water: with the wind on crests, against it in troughs.
+pub fn Swell.drift(s: Swell, high: f32) -> math.Vec3 {
+    let fast = high * s.like.peak
+    math.Vec3.new(std.f32.cos(s.like.wind) * fast, 0.0, std.f32.sin(s.like.wind) * fast)
+}
+
+/// Four points of a smooth curve (a cubic B-spline): how much each counts, `t` of the way from the second to the third.
+priv fn counts(t: f32) -> [f32; 4] {
+    let u = 1.0 - t
+    [u * u * u / 6.0, (4.0 - 6.0 * t * t + 3.0 * t * t * t) / 6.0, (4.0 - 6.0 * u * u + 3.0 * u * u * u) / 6.0, t * t * t / 6.0]
+}
+priv fn four(xs: [f32], at: u64) -> simd<f32, 4> { std.simd.f32x4.load_slice(xs, at) }
+
+/// How far a place is moved by one layer: along x and z, and up.
+priv fn Swell.moves(s: Swell, layer: u64, x: f32, z: f32) -> (f32, f32, f32) {
+    let (c, d) = (std.f32.cos(s.like.turn[layer]), std.f32.sin(s.like.turn[layer]))
+    // A quarter of a point less, because a card reads a picture from the middle of its points.
+    let u = (c * x + d * z) / s.like.size[layer] * 128.0 - 0.25
+    let v = (c * z - d * x) / s.like.size[layer] * 128.0 - 0.25
+    let (fu, fv) = (u.floor(), v.floor())
+    let i = std.f32.rem_euclid(fu - 1.0, 128.0).to_u64() % GRID
+    let j = std.f32.rem_euclid(fv - 1.0, 128.0).to_u64() % GRID
+    let (a, b) = (counts(u - fu), std.simd.f32x4.from_array(counts(v - fv)))
+    let (mx, mz, up) = (std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0), std.simd.f32x4.splat(0.0))
+    for k in 0u64..4 {
+        let n = (i + k) * WIDE + j
+        let w = std.simd.f32x4.splat(a[k])
+        mx = std.simd.f32x4.fma(four(s.re[layer], n), w, mx)
+        mz = std.simd.f32x4.fma(four(s.im[layer], n), w, mz)
+        up = std.simd.f32x4.fma(if layer == 0 { four(s.re[2], n) } else { four(s.im[2], n) }, w, up)
+    }
+    (std.simd.f32x4.reduce_add(mx * b), std.simd.f32x4.reduce_add(mz * b), std.simd.f32x4.reduce_add(up * b))
+}
+
+/// Gusts, the same as `wave` in sky.metal and `water_gust` in water.metal.
+priv fn part_of(x: f32) -> f32 { x - x.floor() }
+priv fn strewn(a: f32, b: f32) -> f32 {
+    let (x, y, z) = (part_of(a * 0.1031), part_of(b * 0.1030), part_of(7.0f32 * 0.0973))
+    let more = x * (y + 33.33) + y * (z + 33.33) + z * (x + 33.33)
+    part_of((x + more + y + more) * (z + more))
+}
+priv fn gust(x: f32, z: f32, size: f32) -> f32 {
+    let (a, b) = (x / (size * 0.83) + 3.7, z / (size * 0.83) + 3.7)
+    let (i, j) = (a.floor(), b.floor())
+    let (f, g) = (a - i, b - j)
+    f = f * f * f * (f * (f * 6.0 - 15.0) + 10.0)
+    g = g * g * g * (g * (g * 6.0 - 15.0) + 10.0)
+    let (low, high) = (std.f32.lerp(strewn(i, j), strewn(i + 1.0, j), f), std.f32.lerp(strewn(i, j + 1.0), strewn(i + 1.0, j + 1.0), f))
+    0.72 + 0.56 * std.f32.lerp(low, high, g)
+}
+
+/// How high the waves are above a place, against water that lies still, for the moment that was `set`.
+pub fn Swell.above(s: Swell, x: f32, z: f32) -> f32 {
+    let (g0, g1) = (gust(x, z, s.like.size[0]), gust(x, z, s.like.size[1]))
+    // Waves also carry the surface to and fro. What is above this place now came from a place next to it.
+    let (px, pz) = (x, z)
+    let up: f32 = 0.0
+    for _ in 0u32..4 {
+        let (ax, az, a) = s.moves(0, px, pz)
+        let (bx, bz, b) = s.moves(1, px, pz)
+        px = x - ax * g0 - bx * g1
+        pz = z - az * g0 - bz * g1
+        up = a * g0 + b * g1
+    }
+    up
+}

@@ -1,0 +1,219 @@
+/// The bottom panel: files, what happened, and what is wrong.
+namespace editor
+
+fn dock(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let base = v.style(ui.Style { bg: .Some(k.back) })
+    v.stack("dock", ui.Box { w: .Fill, h: .Fixed(e.dock_h) }) { mut v =>
+        v.col("pane", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+            v.row("tabs", ui.Box { h: .Fixed(TABS_H), align: .Center, gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 8.0, bottom: 0.0 } }) { mut v =>
+                tab(e, mut v, .Files, "Files", 0)
+                tab(e, mut v, .Scenes, "Scenes", 0)
+                tab(e, mut v, .Time, "Time line", 0)
+                tab(e, mut v, .Console, "Console", e.console.unseen)
+                tab(e, mut v, .Activity, "Activity", 0)
+                if e.wrongs().len() > 0 || e.dock is .Problems { tab(e, mut v, .Problems, "Problems", e.wrongs().len()) }
+                v.space()
+                if e.dock is .Files && !e.sizes.folded {
+                    if e.view_w > 640.0 && e.stock_shown(true).len() > 8 { v.row("find", ui.Box { w: .Fixed(150.0), h: .Hug }) { mut v => seek_box(k, mut v, "f", "Find a file", e.files_filter, 26.0, k.panel, |move text| Msg.SeekFiles { text }) }; gap(mut v, "g", 4.0) }
+                    small_button(k, mut v, "import", "square.and.arrow.down", if e.view_w > 470.0 { "Import" } else { "" }, "Bring in a .glb or .gltf model", .Import)
+                }
+                if e.dock is .Scenes && !e.sizes.folded { small_button(k, mut v, "new", "plus", if e.view_w > 470.0 { "New scene" } else { "" }, "Start another scene", .PaletteOpenOn { command: "scene.create" }) }
+                if e.dock is .Console && !e.sizes.folded { console_tools(e, mut v) }
+                if e.dock is .Time && !e.sizes.folded { time_tools(e, mut v) }
+                tap(k, mut v, "fold", if e.sizes.folded { "chevron.up" } else { "chevron.down" }, if e.sizes.folded { "Open this panel" } else { "Fold this panel away" }, false, .Fold)
+            }
+            if e.sizes.folded { return }
+            match e.dock {
+                .Files => files(e, mut v)
+                .Scenes => scenes(e, mut v)
+                .Time => time_line(e, mut v)
+                .Console => console(e, mut v)
+                .Activity => activity(e, mut v)
+                .Problems => problems(e, mut v)
+            }
+        }
+        v.col("edge", ui.Box { w: .Fill, h: .Fill }) { mut v => grip(e, mut v, .Dock) }
+    }
+}
+
+fn small_button(k: Ink, mut v: ui.View<Msg>, key: str, symbol: str, label: str, tip: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(k.raised), hover_bg: .Some(ui.Color.over_srgb(k.raised, k.text, 0.08)), pad: ui.Insets.xy(9.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(msg)
+        mark(mut v, "i", symbol, 11.0, k.soft)
+        if label.len() > 0 { let t = words(mut v, 12.0, ui.FACE_MEDIUM, k.text); v.text("t", label, t) }
+    }
+    v.describe(0, tip)
+}
+
+fn tab(e: Editor, mut v: ui.View<Msg>, d: Dock, name: str, count: u64) {
+    let k = e.ink()
+    let on = e.dock == d && !e.sizes.folded
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(k.raised), pad: ui.Insets.xy(10.0, 0.0) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, style: st }) { mut v =>
+        v.on_click(.UseDock { dock: d })
+        let t = words(mut v, 12.0, ui.FACE_MEDIUM, if on { k.text } else { k.soft })
+        v.text("t", name, t)
+        if count > 0 {
+            let c = words(mut v, 12.0, ui.FACE_SEMIBOLD, k.bad)
+            v.text("c", "${count}", c)
+        }
+    }
+}
+
+/// How tiles fill the panel: how many side by side, and how large, so that whole rows show and none is cut off. No row is lower than `low`.
+struct Tiles { across: u64, w: f32, h: f32 }
+
+fn Editor.tiles(e: Editor, larger: f32, low: f32) -> Tiles {
+    let room = e.view_w - 28.0 + TILE_GAP
+    let tall = e.dock_h - TABS_H - 2.0
+    let rows = std.f32.max(1.0, (tall / low).floor())
+    let h = std.f32.max((tall / rows).floor() - TILE_GAP, low - 48.0)
+    // As wide as a picture of that height likes, so that nothing around it is left empty.
+    let across = std.f32.max(1.0, (room / (std.f32.max(if low < 100.0 { 88.0 } else { 96.0 }, (h - 32.0) * 1.2 * larger + 12.0) + TILE_GAP)).floor())
+    Tiles { across: across.to_u64(), w: std.f32.min((room / across - TILE_GAP).floor(), h * 1.75), h }
+}
+
+const TILE_GAP: f32 = 8.0
+
+/// What Files shows: models, prefabs and code, after the search.
+fn Editor.stock_shown(e: Editor, all: bool) -> Vec<Good> {
+    let seek = std.text.lower(e.files_filter.trim())
+    let out = e.goods.filter { g => !g.shape && !doc.is_scene(g.what) && (all || seek.len() == 0 || std.text.contains(std.text.lower(model_name(g.what)), seek)) }
+    let files: Vec<Good> = []
+    for f in e.mind.files { if all || seek.len() == 0 || std.text.contains(std.text.lower("${f.path} ${std.text.join(f.components, " ")}"), seek) { files.push(Good { what: f.path.clone() }) } }
+    // The ready things of a new project stay the last ones.
+    if out.len() > 0 && std.text.starts_with(out[out.len() - 1].what, MAKE) { files.append_move(move out); return files }
+    out.append_move(move files)
+    out
+}
+
+/// Everything that can be put in a scene. A click selects one, a double click, its plus or dragging it into the view adds it.
+fn files(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let list = e.stock_shown(false)
+    if list.len() == 0 { teach(k, mut v, "Nothing is called ${e.files_filter.trim()}", "Clear the search to see all files"); return }
+    // Without files of its own, a project gets the ready things to begin with, smaller, and the way to bring files in as the last one.
+    let own = !std.text.starts_with(list[list.len() - 1].what, MAKE)
+    let t = e.tiles(1.0, if own { 124.0 } else { 82.0 })
+    let count = list.len() + (if own { 0u64 } else { 1 })
+    v.scroll("files", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 2.0, right: 14.0, bottom: 2.0 } }) { mut v =>
+        let line: u64 = 0
+        while line * t.across < count {
+            v.row_ix(line, ui.Box { h: .Fixed(t.h + TILE_GAP), gap: TILE_GAP }) { mut v =>
+                for i in line * t.across..std.num.min((line + 1) * t.across, count) {
+                    if i == list.len() { tile(k, mut v, "import", "Import", "square.and.arrow.down", 0, false, t, .Import); v.describe(0, "Bring in a .glb or .gltf model"); continue }
+                    let what = list[i].what.clone()
+                    file_tile(e, mut v, list[i], t)
+                    v.on_input(|move i| match i.kind {
+                        .Down { button, clicks } => if button is .Left { .Send(Msg.TileDown { what: what.clone(), x: i.x + i.rect.x, y: i.y + i.rect.y, clicks }) } else { .Pass }
+                        .Move => .Send(Msg.TileMove { x: i.x + i.rect.x, y: i.y + i.rect.y })
+                        .Up { .. } => .Send(Msg.TileUp { x: i.x + i.rect.x, y: i.y + i.rect.y })
+                        .Cancel => .Send(Msg.TileUp { x: -1.0, y: -1.0 })
+                        _ => .Pass
+                    })
+                    if is_code(what) { v.describe(0, "${what}. A double click opens it in your own editor"); continue }
+                    if is_surface(what) { v.describe(0, "${what}. Drop it on a thing, or double click to put it on what is selected"); continue }
+                    v.describe(0, "${if own { model_name(what) } else { good_name(what) }}. Drag it into the view, or double click")
+                }
+            }
+            line += 1
+        }
+    }
+}
+
+/// A tile with a plus in its corner while the pointer is over it.
+fn file_tile(e: Editor, mut v: ui.View<Msg>, g: Good, t: Tiles) {
+    let k = e.ink()
+    let over = v.hover_within(files_id(g.what, e, t)) && e.tile.len() == 0 && !is_code(g.what)
+    let symbol = if is_code(g.what) { if e.faults_of(g.what) > 0 { "exclamationmark.triangle.fill" } else { "curlybraces" } } else if doc.is_prefab(g.what) { PREFAB } else if g.what == LAMP { "lightbulb" } else { "" }
+    v.stack(g.what, ui.Box { w: .Fixed(t.w), h: .Fixed(t.h) }) { mut v =>
+        tile(k, mut v, "t", good_name(g.what), symbol, if g.what == LAMP { 0 } else { g.slot }, e.tile_on == g.what, t, .Nothing)
+        if over {
+            v.row("corner", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets.all(6.0) }) { mut v =>
+                let st = v.style(ui.Style { corners: .Circle, bg: .Some(k.text.with_alpha(0.16)), hover_bg: .Some(k.mine) })
+                v.row("plus", ui.Box { w: .Fixed(22.0), h: .Fixed(22.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                    v.on_click(.TileAdd { what: g.what.clone() })
+                    mark(mut v, "i", "plus", 11.0, k.text)
+                }
+                v.describe(0, if is_surface(g.what) { "Put it on what is selected" } else { "Add it to the scene" })
+            }
+        }
+    }
+}
+
+fn files_id(what: str, e: Editor, t: Tiles) -> ui.Id {
+    let i = e.stock_shown(false).find_index({ g => g.what == what }) ?? 0
+    ui.key("root").child("page").child("middle").child("centre").child("dock").child("pane").child("files").index(i / t.across).child(what)
+}
+
+fn scenes(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let list = e.copy.scenes()
+    if list.len() == 0 { teach(k, mut v, "No scenes yet", "A scene begins by itself when you add the first object"); return }
+    let t = e.tiles(1.25, 124.0)
+    v.scroll("scenes", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 14.0, top: 2.0, right: 14.0, bottom: 2.0 } }) { mut v =>
+        let line: u64 = 0
+        while line * t.across < list.len() {
+            v.row_ix(line, ui.Box { h: .Fixed(t.h + TILE_GAP), gap: TILE_GAP }) { mut v =>
+                for i in line * t.across..std.num.min((line + 1) * t.across, list.len()) {
+                    let s = list[i].clone()
+                    tile(k, mut v, s, plain(s), "", e.slot_of(s), s == e.scene, t, .OpenScene { scene: s.clone() })
+                    v.describe(0, if s == e.scene { "This scene is open" } else { "Open ${plain(s)}" })
+                }
+            }
+            line += 1
+        }
+    }
+}
+
+/// An empty panel says what belongs in it.
+fn teach(k: Ink, mut v: ui.View<Msg>, first: str, second: str) {
+    v.col("teach", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 3.0, pad: ui.Insets { left: 14.0, top: 0.0, right: 14.0, bottom: 18.0 } }) { mut v =>
+        let a = words(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+        let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+        v.text("a", first, a)
+        v.text("b", second, b)
+    }
+}
+
+/// `symbol` marks what kind it is, in the corner.
+fn tile(k: Ink, mut v: ui.View<Msg>, key: str, name: str, symbol: str, slot: u32, on: bool, t: Tiles, move msg: Msg) {
+    let back = if on { k.mine_back } else { k.panel }
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(back), hover_bg: .Some(if on { k.mine_back } else { k.raised }), clip_children: true })
+    v.col(key, ui.Box { w: .Fixed(t.w), h: .Fixed(t.h), align: .Center, justify: .Center, gap: 4.0, style: st }) { mut v =>
+        if !(msg is .Nothing) { v.on_click(msg) }
+        let h = t.h - 32.0
+        let w = std.f32.min(t.w - 12.0, h * PIC_W.to_f32() / PIC_H.to_f32())
+        // Without a picture, a sign stands in its place.
+        if slot == 0 && symbol.len() > 0 { v.col("sign", ui.Box { w: .Fill, h: .Fixed(w * PIC_H.to_f32() / PIC_W.to_f32()), align: .Center, justify: .Center }) { mut v => mark(mut v, "m", symbol, 20.0, k.soft) } }
+        else { picture(mut v, slot, w, w * PIC_H.to_f32() / PIC_W.to_f32()) }
+        v.row("n", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            if symbol.len() > 0 && slot > 0 { mark(mut v, "s", symbol, 10.0, k.faint) }
+            let font = ui.Font.aligned(12.0, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }, .Center)
+            let c = v.style(ui.Style { font, color: .Some(if on { k.text } else { k.soft }) })
+            let room = t.w - 18.0 - (if symbol.len() > 0 && slot > 0 { 20.0 } else { 0.0 })
+            v.text_box("t", name, .Fixed(std.f32.min(room, v.measure_text(name, font).ceil() + 2.0)), .Fixed(17.0), c)
+        }
+    }
+}
+
+fn problems(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let all = e.wrongs()
+    v.scroll("problems", ui.Box { w: .Fill, h: .Fill, gap: 4.0, pad: ui.Insets { left: 18.0, top: 2.0, right: 18.0, bottom: 12.0 } }) { mut v =>
+        if all.len() == 0 {
+            let t = words(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+            v.text("none", "Everything is fine. Files that cannot be read and values that do not fit are listed here", t)
+        }
+        for i in 0..all.len() {
+            v.col_ix(i, ui.Box { h: .Hug, gap: 1.0, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+                let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.bad)
+                let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+                v.text("a", if all[i].at.len() > 0 { "${all[i].at}: ${all[i].reason}" } else { all[i].reason }, a)
+                if all[i].fix.len() > 0 { v.text("b", all[i].fix, b) }
+            }
+        }
+    }
+}

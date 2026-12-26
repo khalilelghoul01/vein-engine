@@ -1,0 +1,444 @@
+/// What every message does. Changes to the project are only asked for here; the loop sends them.
+namespace editor
+
+pub fn on(mut e: Editor, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> {
+    // Whatever somebody does next, what they typed counts first.
+    let typing_on = msg is .Type { .. } || msg is .Slide { .. } || msg is .Put { .. } || msg is .Tint { .. } || msg is .Cancel || msg is .Nothing
+    if !typing_on { e.leave_box() }
+    if e.list_due { e.relist() }
+    match move msg {
+        .Pick { id, more } => { e.pick(id, more); e.menu = .None }
+        .ListDown { x, y, clicks, right, mods } => { cmds.focus(ui.Id.none()); e.list_down(x, y, clicks, right, mods, mut cmds) }
+        .ListMove { x: _, y } => e.list_move(y)
+        .ListUp => e.list_up()
+        .ListCancel => e.drop_drag()
+        .Switch { row, locks, only } => e.switch_row(row, locks, only)
+        .SwitchPicked { locks, only } => e.switch_picked(locks, only)
+        .AllOn { locks } => { e.menu = .None; e.turn_all_on(locks) }
+        .OrderBy { order } => { e.menu = .None; e.sizes.order = order; e.orders = std.Map.new(); e.list_due = true; e.reveal = true }
+        .FoldEqual => { e.menu = .None; e.sizes.fold = !e.sizes.fold; e.list_due = true }
+        .OpenAll { open } => { e.menu = .None; e.open_all(open) }
+        .PickAll => { e.menu = .None; e.pick_everything() }
+        .PickAlike => e.pick_alike()
+        .Group => e.group_picked()
+        .Ungroup => e.ungroup_picked()
+        .PrefabDo { command } => { e.menu = .None; if command == "prefab.create" { e.make_prefab() } else {
+            let what = e.called(e.picked)
+            e.each(command, "", "")
+            e.say(if command == "prefab.apply" { "Every copy is like ${what} now" } else { "${what} is on its own now" }, false)
+        } }
+        .Toggle { id, all } => { let open = if e.row_of_key(id) is .Some(i) { !e.rows[i].open } else { true }; e.open_line(id, open, all) }
+        .Filter { text } => { e.filter = text; e.list_due = true; e.rows_to = .Some(0.0) }
+        .Chip { name } => { if e.chips.contains(name) { e.chips = e.chips.filter { c => c != name } } else { e.chips.push(name) }; e.list_due = true; e.rows_to = .Some(0.0) }
+        .ClearSearch => { e.filter = ""; e.chips = []; e.seeking = false; e.list_due = true; e.reveal = true; cmds.focus(ui.Id.none()) }
+        .SeekObject => { e.bare = false; cmds.focus(find_id()) }
+        .SeekStep { by } => e.step_row(by, false)
+        .Rename { id } => {
+            e.menu = .None
+            let one = if id.len() > 0 { id } else { e.last_picked() }
+            if one.len() > 0 { e.pick(one, false); e.renaming = one.clone(); cmds.focus(row_id(one).child("box")) }
+        }
+        .Type { at, text } => e.typing = .Some(Typing { at, text, touched: true })
+        .Leave => cmds.focus(ui.Id.none())
+        .Play => if e.run is .Some(_) { e.stop_playing() } else { e.time_rests(); e.unveil(); e.start_playing() }
+        .PlayAgain => e.start_playing()
+        .Pause => if move e.run.take() is .Some(r) { r.paused = !r.paused; if r.paused { r.caught = false }; e.run = .Some(r) }
+        .Mute => e.sizes.quiet = !e.sizes.quiet
+        .StepOnce => if move e.run.take() is .Some(r) { r.paused = true; r.caught = false; r.once = true; e.run = .Some(r) }
+        .Cancel => {
+            // What is being dragged goes back, and stays selected.
+            if e.dragging_row || e.sweep is .Some(_) { e.drop_drag() }
+            else if e.tile.len() > 0 { e.tile = "" }
+            else if e.palette.open { e.palette = Palette {}; cmds.focus(ui.Id.none()) }
+            else if !(e.menu is .None) { e.menu = .None; cmds.focus(ui.Id.none()) }
+            else if e.typing is .Some(_) || e.renaming.len() > 0 { e.typing = .None; e.renaming = ""; cmds.focus(ui.Id.none()) }
+            else if e.run is .Some(_) { e.play_escape() }
+            else if e.looks_through() { e.time.through = false; e.time.plays = false; e.stale = true }
+            else if e.tells_time() && e.time.chosen is .Some { e.time.chosen = .None; e.reread_sections() }
+            else { e.picked = []; e.tile_on = ""; e.reread_sections(); e.stale = true }
+        }
+        .Set { at, value } => { e.menu = .None; e.set(at, value) }
+        .Slide { at, by, done } => e.slide(at, by, done)
+        .Tint { at, part, x, y } => {
+            e.tint_part = part.clone()
+            let c = e.tint
+            e.tint = if part == "hue" { math.Vec3.new(x, c.y, c.z) } else { math.Vec3.new(c.x, x, 1.0 - y) }
+            let parts = std.text.split(at, "|")
+            let rgb = unhsv(e.tint)
+            for i in 0..3u64 { e.preview(parts[0], parts[1], i, rgb[i]) }
+        }
+        .TintDone { at } => if e.tint_part.len() > 0 {
+            e.tint_part = ""
+            e.set(at, vector(unhsv(e.tint)))
+        }
+        .ToggleSection { kind } => { if !e.shut_sections.remove(kind) { e.shut_sections.insert(kind) }; e.reread_sections() }
+        .Reset { kind, field } => if e.goes_to_material(kind, field) { e.set_material(field, "null", true) } else if std.text.starts_with(field, SETTING) { e.set("${kind}|${field}", "null") } else { e.each("component.reset", "\"type\":${core.quoted(kind)},\"fields\":[${core.quoted(field)}]", "") }
+        .AddComponent { kind } => { e.menu = .None; e.each("component.add", "\"type\":${core.quoted(kind)}", "Add ${spaced(kind)}") }
+        .RemoveComponent { kind } => e.each("component.remove", "\"type\":${core.quoted(kind)}", "Remove ${spaced(kind)}")
+        .Create { what } => { e.menu = .None; e.create(what, .None) }
+        .Place { prefab } => e.place(prefab, .None)
+        .TileDown { what, x, y, clicks } => {
+            e.tile_on = what.clone()
+            // Code is opened, and does not go into the view.
+            if is_code(what) { if clicks == 2 { e.on_mind(.Open { path: what }) }; return move cmds }
+            // The first click only selects it, so that looking through Files changes nothing.
+            if clicks == 2 { e.tile = ""; e.take_tile(what, .None) } else { e.tile = what; e.tile_x = x; e.tile_y = y; e.tile_moved = false }
+        }
+        .TileAdd { what } => { e.tile = ""; e.tile_on = what.clone(); e.take_tile(what, .None) }
+        .TileMove { x, y } => if e.tile.len() > 0 {
+            if (x - e.tile_x).abs() + (y - e.tile_y).abs() > STILL { e.tile_moved = true }
+            if e.tile_moved { e.tile_x = x; e.tile_y = y }
+        }
+        .TileUp { x, y } => if e.tile.len() > 0 {
+            let what = e.tile.clone()
+            e.tile = ""
+            if e.tile_moved && is_surface(what) { e.wear_at(what, x, y) } else if e.tile_moved { if e.landing(what, x, y) is .Some(p) { e.take_tile(what, .Some(p)) } }
+        }
+        .OpenScene { scene } => { e.menu = .None; e.scene = scene; e.picked = []; e.framed = false; e.reread() }
+        .UseTool { tool } => { e.tool = tool; e.stale = true }
+        .UseDock { dock } => { e.dock = dock; e.sizes.folded = false }
+        .Console { act } => e.on_console(move act, mut cmds)
+        .Time { act } => e.on_time(move act)
+        .Debug { act } => e.on_debug(move act)
+        .Mind { act } => e.on_mind(move act)
+        .DragEdge { edge, x, y } => e.drag_edge(edge, x, y)
+        .DropEdge => e.edge = .None
+        .RestoreEdge { edge } => { e.edge = .None; e.restore_edge(edge) }
+        .Bare => if !(e.run is .Some(r) && r.caught) { e.bare = !e.bare }
+        .Fold => e.sizes.folded = !e.sizes.folded
+        .Seek { text } => { e.seek = text; e.seek_at = 0 }
+        .SeekMove { by } => {
+            let n = e.choices().len().to_i64()
+            if n > 0 { e.seek_at = std.num.clamp(e.seek_at.to_i64() + by.to_i64(), 0, n - 1).to_u64() }
+        }
+        .SeekTake => { let all = e.choices(); if e.seek_at < all.len() { cmds.send(all[e.seek_at].msg.clone()) } }
+        .SeekFiles { text } => e.files_filter = text
+        .Put { at, value, done } => e.put_number(at, value, done)
+        .Step { by, more } => { cmds.focus(ui.Id.none()); e.step_row(by, more) }
+        .Unfold { open } => e.unfold(open)
+        .CompassDown { x, y } => { e.glide = .None; e.compass = .Some((x, y)); e.compass_moved = false }
+        .CompassMove { x, y } => if e.compass is .Some(c) {
+            if (x - c.0).abs() + (y - c.1).abs() > STILL || e.compass_moved { e.compass_moved = true; e.eye.orbit(x - c.0, y - c.1); e.compass = .Some((x, y)); e.stale = true }
+        }
+        .CompassUp { x, y } => { if e.compass is .Some(_) && !e.compass_moved { if e.axis_at(x, y) is .Some(how) { e.look(how) } }; e.compass = .None }
+        .Axes => { e.local_axes = !e.local_axes; e.stale = true }
+        .Snap => e.snap = !e.snap
+        .Grid => { e.grid = !e.grid; e.stale = true }
+        .Open { menu } => {
+            e.py_menu = e.pointer_y + 14.0
+            e.menu_x = e.pointer_x
+            if menu is .Color { at } { if e.field_at(at) is .Some(f) { e.tint = hsv(f.numbers) } }
+            e.menu = if e.menu == menu { .None } else { menu }
+            e.seek = ""
+            e.seek_at = 0
+            if e.menu is .Add || e.menu is .Components || e.menu is .Model { .. } { cmds.focus(ui.key("root").child("cover").child("list").child("seek")) }
+        }
+        .Delete => { e.menu = .None; if e.tells_time() && e.time.chosen is .Some && e.typing is .None { e.on_time(.Erase); return move cmds }; if e.typing is .None && e.renaming.len() == 0 { e.each("entity.delete", "", ""); } }
+        .Duplicate => { e.menu = .None; e.pick_made = true; e.each("entity.duplicate", "", ""); e.pick_made = false }
+        .Copy => if e.picked.len() > 0 { e.clip = e.whole_picked().map { id => e.full(id) } }
+        .Paste => e.paste()
+        .Import => e.asks.push(.Import { files: [] })
+        .Undo => e.go_back(false)
+        .Redo => e.go_back(true)
+        .MakeMaterial => { e.menu = .None; e.make_material() }
+        .TakeBack { revisions } => e.asks.push(.TakeBack { revisions })
+        .Look { how } => { e.menu = .None; e.look(how) }
+        .Down { button, x, y, clicks, mods } => { e.menu = .None; e.boxed = mods.shift; e.down(button, x, y, clicks, mods) }
+        .Drag { x, y, mods } => e.pull(x, y, mods)
+        .Up { x, y } => e.up(x, y)
+        .Wheel { x, y, dx, dy, precise, mods } => e.wheel(x, y, dx, dy, precise, mods)
+        .Palette { open } => {
+            e.palette = Palette { open }
+            e.menu = .None
+            if open { cmds.focus(ui.key("root").child("dim").child("box").child("find")) }
+        }
+        .PaletteOpenOn { command } => { e.menu = .None; e.palette = Palette { open: true, form: e.form_for(command) }; cmds.focus(e.first_form_field()) }
+        .PaletteType { text } => { e.palette.text = text; e.palette.at = 0 }
+        .PaletteMove { by } => {
+            let n = e.deeds().len()
+            if by > 0 && e.palette.at + 1 < n { e.palette.at += 1 }
+            if by < 0 && e.palette.at > 0 { e.palette.at -= 1 }
+        }
+        .PaletteTake { at } => {
+            let deeds = e.deeds()
+            if at < deeds.len() {
+                let next = deeds[at].msg.clone()
+                if !(next is .PaletteOpenOn { .. }) { e.palette = Palette {} }
+                cmds.send(next)
+            }
+        }
+        .FormType { at, text } => if e.palette.form is .Some(f) { if at < f.fields.len() { let g = Form { command: f.command.clone(), about: f.about.clone(), fields: f.fields.clone() }; g.fields[at].text = text; e.palette.form = .Some(g) } }
+        .FormSend => e.send_form()
+        .Nothing => ()
+    }
+    move cmds
+}
+
+/// The first one that is a question. What is meant is known from the selection.
+fn Editor.first_form_field(e: Editor) -> ui.Id {
+    let at = if e.palette.form is .Some(f) { f.fields.find_index({ x => x.text.len() == 0 || f.command == "scene.create" || !(x.name == "entity" || x.name == "scene") }) ?? 0 } else { 0 }
+    ui.key("root").child("dim").child("box").child("form").index(at).child("f")
+}
+
+pub fn Editor.say(mut e: Editor, text: str, bad: bool) {
+    e.toast = text.clone()
+    e.toast_bad = bad
+    e.toast_until = e.now + (if bad { 6_000_000_000 } else { 2_200_000_000 })
+    if bad { e.tell(.Error, text, "") }
+}
+
+/// How commands name an entity of the open scene.
+pub fn Editor.full(e: Editor, id: str) -> str { "${e.scene}#${id}" }
+
+pub fn Editor.last_picked(e: Editor) -> str { if e.picked.len() == 0 { "" } else { e.picked[e.picked.len() - 1].clone() } }
+
+pub fn Editor.apply(mut e: Editor, commands: str, label: str) {
+    // While the time line is open, a value that changes over time gets a key instead.
+    let left = if e.time.live && e.tells_time() && !e.pick_made && !e.form_sent { e.into_keys(commands) } else { commands.clone() }
+    if left.len() == 0 { return }
+    e.asks.push(.Apply { commands: left, label: label.clone(), picks: e.pick_made, form: e.form_sent })
+    e.pick_made = false
+    e.form_sent = false
+}
+
+/// The same command for everything selected. Something under another selected object is left out when it goes along anyway.
+fn Editor.each(mut e: Editor, name: str, rest: str, label: str) {
+    let whole = std.text.starts_with(name, "entity.")
+    let list: Vec<str> = []
+    for id in if whole { e.whole_picked() } else { e.picked.clone() } {
+        list.push("{\"do\":\"${name}\",\"entity\":${core.quoted(e.full(id))}${if rest.len() > 0 { ",${rest}" } else { "" }}}")
+    }
+    if list.len() > 0 { e.apply("[${std.text.join(list, ",")}]", label) }
+}
+
+pub fn Editor.above_is_picked(e: Editor, id: str) -> bool {
+    let at = id.clone()
+    for _step in 0..64 {
+        let .Some(up) = e.copy.tree.parent(e.scene, at) else { return false }
+        if e.picked.contains(up) { return true }
+        at = up
+    }
+    false
+}
+
+pub fn Editor.pick(mut e: Editor, id: str, more: bool) {
+    e.tile_on = ""
+    if !more { e.picked = [id.clone()] }
+    else if e.picked.contains(id) { e.picked = e.picked.filter { p => p != id } }
+    else { e.picked.push(id.clone()) }
+    // Open the tree down to it.
+    let at = id.clone()
+    let opened = false
+    for _step in 0..64 {
+        let .Some(up) = e.copy.tree.parent(e.scene, at) else { break }
+        if e.open.insert(up.clone()) { opened = true }
+        at = up
+    }
+    if opened { e.own_changed = true; e.list_due = true }
+    e.cursor = id.clone()
+    e.anchor = id.clone()
+    e.reveal = true
+    e.reread_sections()
+    e.stale = true
+}
+
+fn Editor.field_at(e: Editor, at: str) -> Option<Field> {
+    let parts = std.text.split(at, "|")
+    if parts.len() < 2 { return .None }
+    for s in e.sections { if s.kind == parts[0] { for f in s.fields { if f.name == parts[1] { return .Some(f.clone()) } } } }
+    .None
+}
+
+/// Sets `Light|intensity` to a JSON value, on everything selected that has the component.
+pub fn Editor.set(mut e: Editor, at: str, value: str) {
+    let parts = std.text.split(at, "|")
+    if parts[0] == KEY || parts[0] == SHOT { e.set_mark(parts[1], value, true); return }
+    if e.goes_to_material(parts[0], parts[1]) { e.set_material(parts[1], value, true); return }
+    let list: Vec<str> = []
+    for id in e.picked {
+        if !e.copy.tree.has(e.scene, id, parts[0]) { continue }
+        list.push("{\"do\":\"component.set\",\"entity\":${core.quoted(e.full(id))},\"type\":${core.quoted(parts[0])},\"set\":{${member(parts[1], value)}}}")
+    }
+    if list.len() > 0 { e.apply("[${std.text.join(list, ",")}]", ""); e.hope(parts[0], parts[1], value) }
+}
+
+/// Sends what was typed, if anything.
+pub fn Editor.leave_box(mut e: Editor) {
+    let typed = std.mem.replace<Option<Typing>>(mut e.typing, .None)
+    let renamed = e.renaming.len() > 0
+    e.renaming = ""
+    let .Some(t) = move typed else { if renamed { e.stale = true }; return }
+    if !t.touched { return }
+    let parts = std.text.split(t.at, "|")
+    if parts[0] == "name" {
+        let name = t.text.trim()
+        if name.len() > 0 && name != e.copy.tree.name(e.scene, parts[1]) {
+            e.apply("[{\"do\":\"entity.rename\",\"entity\":${core.quoted(e.full(parts[1]))},\"name\":${core.quoted(name)}}]", "")
+            e.hoped.push((parts[1].clone(), name.clone()))
+            if e.place_of(parts[1]) is .Some(i) { e.items[i].name = name.clone() }
+        }
+        return
+    }
+    let .Some(f) = e.field_at(t.at) else { return }
+    match f.control {
+        .Number => if calculate(t.text) is .Some(n) { if number(n) != number(f.numbers[0]) { e.set(t.at, number(n)) } } else { e.say("${f.label} needs a number", true) }
+        .Vector => if calculate(t.text) is .Some(n) {
+            let i = std.num.parse_u64(parts[2]) ?? 0
+            if number(n) != number(f.numbers[i]) {
+                let all = f.numbers.clone()
+                all[i] = n
+                e.set("${parts[0]}|${parts[1]}", vector(all))
+            }
+        } else { e.say("${f.label} needs a number", true) }
+        .Color => if unhex(t.text) is .Some(c) { if hex(c) != hex(f.numbers) { e.set(t.at, vector(c)) } } else { e.say("Write a colour like #FF9A3D", true) }
+        .Line => ()
+        .Json => { let ok = try std.json.Value.parse(t.text); match ok { .Ok(_) => e.set(t.at, t.text), .Err(_) => e.say("This is not valid JSON", true) } }
+        _ => if core.quoted(t.text) != f.value { e.set(t.at, core.quoted(t.text)) }
+    }
+}
+
+pub fn vector(n: Vec<f64>) -> str { "[${std.text.join(n.map { x => number(x) }, ",")}]" }
+
+fn unhex(text: str) -> Option<Vec<f64>> {
+    let t = std.text.lower(text.trim())
+    if std.text.starts_with(t, "#") { t = t[1..t.len()].clone() }
+    if t.len() != 6 { return .None }
+    let out: Vec<f64> = []
+    for i in 0..3u64 {
+        let v: u64 = 0
+        for j in 0..2u64 {
+            let b = t.byte(i * 2 + j)
+            let d = if b >= '0' && b <= '9' { b - '0' } else if b >= 'a' && b <= 'f' { b - 'a' + 10 } else { return .None }
+            v = v * 16 + d.to_u64()
+        }
+        out.push(v.to_f64() / 255.0)
+    }
+    .Some(out)
+}
+
+/// A number, or a small sum such as `2*1.5+1`, read from left to right.
+pub fn calculate(text: str) -> Option<f64> {
+    let t = std.text.replace(std.text.replace(text, " ", ""), ",", ".")
+    if t.len() == 0 { return .None }
+    let total: f64 = 0.0
+    let op: u8 = '+'
+    let from: u64 = 0
+    for i in 0..t.len() + 1 {
+        let b: u8 = if i < t.len() { t.byte(i) } else { '=' }
+        let sign = (b == '-' || b == '+') && (i == from || t.byte(i - 1) == 'e')
+        if sign || !(b == '+' || b == '-' || b == '*' || b == '/' || b == '=') { continue }
+        let n = try { std.num.parse_f64(t[from..i])? } catch { _ => return .None }
+        match op { '+' => total += n, '-' => total -= n, '*' => total *= n, _ => total /= n }
+        op = b
+        from = i + 1
+    }
+    if total >= -3.4e38 && total <= 3.4e38 { .Some(total) } else { .None }
+}
+
+/// Dragging sideways over a number changes it, in steps that fit its size. The project gets one change, at the end.
+fn Editor.slide(mut e: Editor, at: str, by: f32, done: bool) {
+    let .Some(f) = e.field_at(at) else { return }
+    let parts = std.text.split(at, "|")
+    let i = if parts.len() > 2 { std.num.parse_u64(parts[2]) ?? 0 } else { 0 }
+    let step = step_of(f, f.numbers[i])
+    let n = f.numbers[i] + by.to_f64().round() * step
+    if f.high > f.low { n = std.f64.clamp(n, f.low, f.high) }
+    e.typing = .Some(Typing { at: at.clone(), text: number(n), touched: true })
+    e.sliding = !done
+    if done { e.leave_box() } else { e.preview(parts[0], parts[1], i, n) }
+}
+
+/// How much one point of dragging changes a number: half a degree, a hundredth of a limited one, and about a hundredth of its own size.
+fn step_of(f: Field, now: f64) -> f64 {
+    if std.text.starts_with(f.unit, "°") { return 0.5 }
+    if f.high > f.low { return (f.high - f.low) / 100.0 }
+    let n = now.abs()
+    if n < 5.0 { 0.01 } else if n < 20.0 { 0.05 } else if n < 100.0 { 0.2 } else if n < 1000.0 { 2.0 } else { 20.0 }
+}
+
+/// A slider moved. The project gets one change, when it is let go.
+fn Editor.put_number(mut e: Editor, at: str, value: f64, done: bool) {
+    let .Some(f) = e.field_at(at) else { return }
+    let parts = std.text.split(at, "|")
+    e.typing = .Some(Typing { at: at.clone(), text: number(value), touched: true })
+    e.sliding = !done
+    e.held_bar = if done { "" } else { at.clone() }
+    if done { e.leave_box() } else if number(value) != number(f.numbers[0]) || e.previewed { e.preview(parts[0], parts[1], 0, value) }
+}
+
+/// Copies of what was copied, next to the originals.
+fn Editor.paste(mut e: Editor) {
+    let list = e.clip.map { id => "{\"do\":\"entity.duplicate\",\"entity\":${core.quoted(id)}}" }
+    if list.len() == 0 { return }
+    e.pick_made = true
+    e.apply("[${std.text.join(list, ",")}]", "")
+}
+
+/// What a first scene starts with, so that something put into it can be seen. The commands end in a comma.
+fn Editor.first_scene(mut e: Editor) -> str {
+    if e.scene.len() > 0 { return "" }
+    e.scene = "scenes/main"
+    "{\"do\":\"scene.create\",\"scene\":\"scenes/main\"},${std.text.replace(START, "\n", "")}"
+}
+
+/// Light, sky and a camera for a new scene.
+const START: str = """
+    {"do":"entity.create","scene":"scenes/main","name":"Sun","components":{"Transform":{"position":[0,6,0],"rotation":[-50,35,0]},"Light":{"kind":"sun","shadows":true,"color":[1,0.95,0.86],"intensity":2.4}}},
+    {"do":"entity.create","scene":"scenes/main","name":"Sky","components":{"Sky":{}}},
+    {"do":"entity.create","scene":"scenes/main","name":"Camera","components":{"Transform":{"position":[0,1.6,5],"rotation":[-6,0,0]},"Camera":{}}},
+    """
+
+/// Something from the Add menu, where it was dropped, or where the view looks.
+fn Editor.create(mut e: Editor, what: str, dropped: Option<math.Vec3>) {
+    if (what == "player" || what == "first") && e.scene.len() > 0 {
+        // Only one is played.
+        for id in e.copy.tree.ids(e.scene) { if e.copy.tree.has(e.scene, id, "Player") { e.pick(id, false); e.say("This scene has a player already", false); return } }
+    }
+    let first = e.first_scene()
+    let r = recipe(what)
+    let at = dropped ?? (if is_wide(what) { e.spot() } else { e.free_spot() })
+    e.pick_made = true
+    // Nobody wants to end up in the middle of a crown.
+    e.show_made = ["hills", "forest", "meadow"].to_vec().any { w => w == what }
+    let list: Vec<str> = []
+    let name = e.free_name(r.name)
+    r.put(name, mm(at.x), mm(at.y), mm(at.z)).write(e.scene, "", mut list)
+    e.apply("[${first}${std.text.join(list, ",")}]", "Added ${name}")
+}
+
+/// Something from Files: a model, a prefab, or one of the ready things.
+fn Editor.take_tile(mut e: Editor, what: str, at: Option<math.Vec3>) { if is_surface(what) { e.wear(what) } else if std.text.starts_with(what, MAKE) { e.create(what[MAKE.len()..what.len()].clone(), at) } else { e.place(what, at) } }
+
+/// A prefab or a model file, where it was dropped, or where the view looks.
+fn Editor.place(mut e: Editor, what: str, dropped: Option<math.Vec3>) {
+    let first = e.first_scene()
+    let at = dropped ?? e.free_spot()
+    let place = "\"Transform\":{\"position\":${vector([mm(at.x), mm(at.y), mm(at.z)])}}"
+    let from = if doc.is_prefab(what) { "\"prefab\":${core.quoted(what)},\"components\":{${place}}" } else { "\"components\":{${place},\"Mesh\":{\"model\":${core.quoted(what)}}}" }
+    e.pick_made = true
+    e.apply("[${first}{\"do\":\"entity.create\",\"scene\":${core.quoted(e.scene)},\"name\":${core.quoted(e.free_name(stem(model_name(what))))},${from}}]", "")
+}
+
+/// Whole millimetres.
+fn mm(n: f32) -> f64 { (n.to_f64() * 1000.0).round() / 1000.0 }
+
+fn stem(file: str) -> str { for i in 0..file.len() { if file.byte(i) == '.' { return plain(file[0..i]) } }; file.clone() }
+
+/// `Cube`, or `Cube 2` when there is one already.
+fn Editor.free_name(e: Editor, name: str) -> str {
+    let names: std.Set<str> = std.Set.new()
+    for id in e.copy.tree.ids(e.scene) { names.insert(e.copy.tree.name(e.scene, id)) }
+    if !names.contains(name) { return name.clone() }
+    for n in 2u64..100000 { if !names.contains("${name} ${n}") { return "${name} ${n}" } }
+    name.clone()
+}
+
+test "a dragged number moves in steps of its size" {
+    let f = Field { name: "x", label: "X", control: .Number, value: "1", numbers: [1.0], note: "", own: false }
+    assert step_of(f, 1.0) == 0.01 && step_of(f, -300.0) == 2.0 && step_of(Field { unit: "°", ..f }, 1.0) == 0.5
+}
+
+test "small sums in number boxes" {
+    assert calculate("2") == Option.Some(2.0) && calculate("-1.5") == Option.Some(-1.5) && calculate("2*1.5+1") == Option.Some(4.0) && calculate("3 - -1") == Option.Some(4.0)
+    assert calculate("abc") is .None && calculate("1/0") is .None && calculate("") is .None && calculate("2+") is .None
+}

@@ -1,0 +1,51 @@
+/// Small helpers over `std.json.Value`.
+namespace core
+
+/// The one spelling of a JSON text that the engine stores and compares.
+pub fn canonical(text: str) -> str fails { Refused } {
+    std.json.Value.encode(parse(text, "")?)
+}
+
+pub fn parse(text: str, at: str) -> std.json.Value fails { Refused } {
+    try { std.json.Value.parse(text)? } catch {
+        std.json.Bad { at: offset, expected, .. } => {
+            let (line, column) = line_of(text, offset)
+            fail Refused.one(at, "not valid JSON at line ${line}, column ${column}: expected ${expected}", "")
+        }
+    }
+}
+
+fn line_of(text: str, offset: u64) -> (u64, u64) {
+    let line: u64 = 1
+    let column: u64 = 1
+    for i in 0..std.num.min(offset, text.len()) {
+        if text.byte(i) == '\n' { line += 1; column = 1 } else { column += 1 }
+    }
+    (line, column)
+}
+
+/// The members of an object, last one winning when a name is there twice. `None` for anything else.
+pub fn members(v: std.json.Value) -> Option<Vec<(str, std.json.Value)>> {
+    match v {
+        .Object { keys, values } => {
+            let out: Vec<(str, std.json.Value)> = []
+            for i in 0..keys.len() {
+                let again = out.find_index { m => m.0 == keys[i] }
+                match again {
+                    .Some(at) => { out[at].1 = values[i].clone() }
+                    .None => out.push((keys[i].clone(), values[i].clone()))
+                }
+            }
+            .Some(move out)
+        }
+        _ => .None
+    }
+}
+
+pub fn quoted(s: str) -> str { std.json.encode(s) }
+
+/// The text inside a JSON string, or `None` when `json` is something else.
+pub fn unquoted(json: str) -> Option<str> {
+    let v = try { std.json.Value.parse(json)? } catch { _ => return .None }
+    v.as_str()
+}

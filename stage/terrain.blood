@@ -1,0 +1,326 @@
+/// Ground with hills. A Terrain shows and is a model like any other, made from its numbers: so one walks, clicks and builds on exactly what one
+/// sees. The name of that model holds the numbers, and the same numbers give the same hills on every computer.
+namespace stage
+
+const TERRAIN: str = "terrain "
+/// So many numbers are in its name before those of its rivers, see water_beds.blood.
+const TERRAIN_NUMBERS: u64 = 13
+/// Squares along one side at most, and how wide one should be, in metres.
+const TERRAIN_MOST: f32 = 320.0
+const TERRAIN_SQUARE: f32 = 0.75
+
+pub fn is_terrain(model: str) -> bool { std.text.starts_with(model, TERRAIN) }
+
+fn terrain_name(t: core.Terrain) -> str {
+    "${TERRAIN}${t.size} ${t.height} ${t.hills} ${t.rough} ${t.level} ${t.seed} ${t.grass.x} ${t.grass.y} ${t.grass.z} ${t.rock.x} ${t.rock.y} ${t.rock.z} ${if t.ground is .Sand { 1u32 } else { 0u32 }}"
+}
+
+fn terrain_named(name: str) -> Option<core.Terrain> {
+    if !is_terrain(name) { return .None }
+    let n: Vec<f32> = []
+    for w in std.text.split(name, " ") { match try std.num.parse_f32(w) { .Ok(x) => { n.push(x) }, .Err(_) => () } }
+    if n.len() < TERRAIN_NUMBERS { return .None }
+    .Some(core.Terrain { ground: if n[12] > 0.5 { .Sand } else { .Grass }, size: n[0], height: n[1], hills: n[2], rough: n[3], level: n[4], seed: n[5], grass: core.Vec3 { x: n[6], y: n[7], z: n[8] }, rock: core.Vec3 { x: n[9], y: n[10], z: n[11] } })
+}
+
+/// A thing with a Terrain has the mesh of it, and loses that again with the Terrain.
+fn Parts.grounded(mut p: Parts) {
+    if p.terrain is .Some(t) {
+        // The rivers behind its own numbers stay, until `Scene.dig_beds` says otherwise.
+        let name = terrain_name(t)
+        let same = if p.mesh is .Some(m) { m.model == name || m.model.starts_with("${name} ") } else { false }
+        if !same { p.mesh = .Some(core.Mesh { model: name, roughness: 0.95 }) }
+    } else {
+        let left = if p.mesh is .Some(m) { is_terrain(m.model) } else { false }
+        if left { p.mesh = .None }
+    }
+}
+
+/// Heights in rows along z, `across` in each, `square` metres apart, around the middle.
+struct Hills { across: u64, square: f32, high: Vec<f32> }
+
+/// From -1 to 1 at a corner of the grid of chance.
+fn at_corner(x: i32, z: i32, seed: u32) -> f32 {
+    (mixed((x + 0x40000000).to_u32().wrapping_mul(0x8da6b343) ^ (z + 0x40000000).to_u32().wrapping_mul(0xd8163841) ^ seed) >> 8).to_f32() / 8388607.5 - 1.0
+}
+
+/// A smooth random landscape, and how it rises along x and z.
+fn waves(x: f32, z: f32, seed: u32) -> (f32, f32, f32) {
+    let (fx, fz) = (std.f32.floor(x), std.f32.floor(z))
+    let (ix, iz) = (fx.to_i32(), fz.to_i32())
+    let (u, v) = (x - fx, z - fz)
+    let (a, b, c, d) = (at_corner(ix, iz, seed), at_corner(ix + 1, iz, seed), at_corner(ix, iz + 1, seed), at_corner(ix + 1, iz + 1, seed))
+    let (su, sv) = (u * u * u * (u * (u * 6.0 - 15.0) + 10.0), v * v * v * (v * (v * 6.0 - 15.0) + 10.0))
+    let (du, dv) = (30.0 * u * u * (u * (u - 2.0) + 1.0), 30.0 * v * v * (v * (v - 2.0) + 1.0))
+    let k = a - b - c + d
+    (a + (b - a) * su + (c - a) * sv + k * su * sv, du * (b - a + k * sv), dv * (c - a + k * su))
+}
+
+fn hills_of(t: core.Terrain) -> Hills {
+    let size = std.num.clamp(t.size, 1.0, 100000.0)
+    let squares = std.num.clamp(size / TERRAIN_SQUARE, 32.0, TERRAIN_MOST).to_u64()
+    let across = squares + 1
+    let square = size / squares.to_f32()
+    let wide = std.num.clamp(t.hills, square * 4.0, 1.0e6)
+    let rough = std.num.clamp(t.rough, 0.0, 1.0)
+    let seed = mixed(t.seed.to_bits() ^ 0x51ab3d27)
+    let high: Vec<f32> = Vec.with_capacity(across * across)
+    for j in 0..across {
+        for i in 0..across {
+            let x = (i.to_f32() - squares.to_f32() * 0.5) * square / wide
+            let z = (j.to_f32() - squares.to_f32() * 0.5) * square / wide
+            let sum: f32 = 0.0
+            let (much, fine): (f32, f32) = (1.0, 1.0)
+            let (rx, rz): (f32, f32) = (0.0, 0.0)
+            for o in 0u32..7 {
+                // Smaller than two squares it would only be noise.
+                if wide / fine < square * 2.0 { break }
+                let (h, dx, dz) = waves(x * fine + o.to_f32() * 17.31, z * fine - o.to_f32() * 9.7, seed.wrapping_add(o.wrapping_mul(0x9e3779b9)))
+                rx += dx * much
+                rz += dz * much
+                // Where it is steep already the small waves are weak, as in real hills. Broken rock has ridges instead of round tops.
+                let round = h
+                let sharp = 1.0 - 2.0 * h.abs()
+                sum += (round + (sharp - round) * rough * (if o == 0 { 0.35 } else { 0.7 })) * much / (1.0 + (rx * rx + rz * rz) * 0.35)
+                much *= 0.36 + 0.2 * rough
+                fine *= 2.0
+            }
+            high.push(sum)
+        }
+    }
+    // From the lowest to the highest place it is as high as somebody asked for.
+    let (low, top): (f32, f32) = (1.0e30, -1.0e30)
+    for h in high { low = low.min(h); top = top.max(h) }
+    let tall = std.num.clamp(t.height, 0.0, 100000.0)
+    let scale = if top > low { tall / (top - low) } else { 0.0 }
+    for i in 0..high.len() { high[i] = (high[i] - low) * scale }
+    let out = Hills { across, square, high }
+    if tall > 0.0 { out.rain(seed, 0.5 + 0.5 * (1.0 - rough)); out.soften(0.55 - 0.35 * rough) }
+    out.settle_level(std.num.clamp(t.level, 0.0, size), wide)
+    out
+}
+
+/// Water runs down, takes earth along where it is fast and leaves it where it is slow: valleys that join, and soft ground below the slopes.
+fn Hills.rain(mut h: Hills, seed: u32, much: f32) {
+    let n = h.across
+    let most = (n - 2).to_f32()
+    let s = seed ^ 0x2f6b9c11
+    // Heights are looked at in squares, so that small and large lands are washed alike.
+    let per = 1.0 / h.square
+    for i in 0..h.high.len() { h.high[i] = h.high[i] * per }
+    for _ in 0u64..n * n * 6 / 10 {
+        s = mixed(s.wrapping_add(0x9e3779b9))
+        let x = (s & 0xffff).to_f32() / 65536.0 * most
+        let z = (s >> 16).to_f32() / 65536.0 * most
+        let (wx, wz, speed, water, earth): (f32, f32, f32, f32, f32) = (0.0, 0.0, 1.0, 1.0, 0.0)
+        for _ in 0u32..36 {
+            let (ix, iz) = (x.to_u64(), z.to_u64())
+            let (u, v) = (x - ix.to_f32(), z - iz.to_f32())
+            let k = iz * n + ix
+            let (a, b, c, d) = (h.high[k], h.high[k + 1], h.high[k + n], h.high[k + n + 1])
+            let (gx, gz) = ((b - a) * (1.0 - v) + (d - c) * v, (c - a) * (1.0 - u) + (d - b) * u)
+            let here = (a * (1.0 - u) + b * u) * (1.0 - v) + (c * (1.0 - u) + d * u) * v
+            wx = wx * 0.2 - gx * 0.8
+            wz = wz * 0.2 - gz * 0.8
+            let l = (wx * wx + wz * wz).sqrt()
+            if l < 1.0e-5 { break }
+            wx /= l
+            wz /= l
+            let (nx, nz) = (x + wx, z + wz)
+            if !(nx >= 0.0 && nz >= 0.0 && nx < most && nz < most) { break }
+            let (jx, jz) = (nx.to_u64(), nz.to_u64())
+            let (p, q) = (nx - jx.to_f32(), nz - jz.to_f32())
+            let m = jz * n + jx
+            let next = (h.high[m] * (1.0 - p) + h.high[m + 1] * p) * (1.0 - q) + (h.high[m + n] * (1.0 - p) + h.high[m + n + 1] * p) * q
+            let fall = next - here
+            let carries = (-fall).max(0.02) * speed * water * 3.0
+            let change = if fall > 0.0 { earth.min(fall) } else if earth > carries { (earth - carries) * 0.25 } else { -((carries - earth) * 0.22 * much).min(-fall) }
+            earth -= change
+            h.high[k] = h.high[k] + change * (1.0 - u) * (1.0 - v)
+            h.high[k + 1] = h.high[k + 1] + change * u * (1.0 - v)
+            h.high[k + n] = h.high[k + n] + change * (1.0 - u) * v
+            h.high[k + n + 1] = h.high[k + n + 1] + change * u * v
+            speed = (speed * speed - fall * 0.6).max(0.01).sqrt().min(4.0)
+            water *= 0.97
+            x = nx
+            z = nz
+        }
+    }
+    for i in 0..h.high.len() { h.high[i] = h.high[i] * h.square }
+}
+
+/// Single drops leave scratches as wide as one square. Wind and grass even them out.
+fn Hills.soften(mut h: Hills, much: f32) {
+    let n = h.across
+    let was = h.high.clone()
+    for j in 1..n - 1 { for i in 1..n - 1 {
+        let k = j * n + i
+        let around = (was[k - 1] + was[k + 1] + was[k - n] + was[k + n]) * 0.166666 + (was[k - n - 1] + was[k - n + 1] + was[k + n - 1] + was[k + n + 1]) * 0.083333
+        h.high[k] = was[k] + (around - was[k]) * much
+    } }
+}
+
+/// The middle becomes height 0, so that what somebody puts there stands on the ground, and as level as asked for.
+fn Hills.settle_level(mut h: Hills, level: f32, wide: f32) {
+    let n = h.across
+    let half = (n - 1).to_f32() * 0.5
+    let (sum, count): (f32, f32) = (0.0, 0.0)
+    let near = level.max(h.square * 1.5)
+    for j in 0..n { for i in 0..n {
+        let (x, z) = ((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square)
+        if x * x + z * z <= near * near { sum += h.high[j * n + i]; count += 1.0 }
+    } }
+    let zero = sum / count.max(1.0)
+    // Hills begin slowly behind it.
+    let soft = (wide * 0.8).max(h.square * 6.0)
+    for j in 0..n { for i in 0..n {
+        let (x, z) = ((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square)
+        let y = h.high[j * n + i] - zero
+        if level > 0.0 {
+            let t = std.num.clamp(((x * x + z * z).sqrt() - level) / soft, 0.0, 1.0)
+            y *= t * t * (3.0 - 2.0 * t)
+        }
+        h.high[j * n + i] = y
+    } }
+}
+
+/// The ground repeats its picture every so many metres.
+const GROUND_PICTURE: f32 = 2.5
+
+fn terrain_model(t: core.Terrain, rivers: Vec<Dug>) -> asset.Model {
+    let h = hills_of(t)
+    h.dig(rivers)
+    let n = h.across
+    let half = (n - 1).to_f32() * 0.5
+    let m = asset.Model { vertices: Vec.with_capacity(n * n * asset.STRIDE), indices: Vec.with_capacity((n - 1) * (n - 1) * 6) }
+    for j in 0..n { for i in 0..n {
+        let (x, z) = ((i.to_f32() - half) * h.square, (j.to_f32() - half) * h.square)
+        let (l, r) = (h.high[j * n + if i > 0 { i - 1 } else { i }], h.high[j * n + if i + 1 < n { i + 1 } else { i }])
+        let (b, f) = (h.high[(if j > 0 { j - 1 } else { j }) * n + i], h.high[(if j + 1 < n { j + 1 } else { j }) * n + i])
+        let (dx, dz) = ((r - l) / (h.square * (if i > 0 && i + 1 < n { 2.0 } else { 1.0 })), (f - b) / (h.square * (if j > 0 && j + 1 < n { 2.0 } else { 1.0 })))
+        let up = math.Vec3.new(-dx, 1.0, -dz).normalize_or_zero()
+        let along = math.Vec3.new(1.0, dx, 0.0).normalize_or_zero()
+        m.vertices.append_copy([x, h.high[j * n + i], z, up.x, up.y, up.z, x / GROUND_PICTURE, z / GROUND_PICTURE, along.x, along.y, along.z, -1.0])
+    } }
+    // Where it is steep all around there is rock. One steep square alone is none.
+    let steep: Vec<f32> = Vec.filled<f32>(n * n, 0.0)
+    for j in 2..n - 2 { for i in 2..n - 2 {
+        let k = j * n + i
+        let (dx, dz) = (h.high[k + 2] - h.high[k - 2], h.high[k + 2 * n] - h.high[k - 2 * n])
+        steep[k] = (dx * dx + dz * dz).sqrt() * 0.25 / h.square
+    } }
+    let rocks: Vec<u32> = []
+    let thin: Vec<Vec<u32>> = []
+    for _ in 0..HOLE_STEPS { thin.push([]) }
+    for j in 0..n - 1 { for i in 0..n - 1 {
+        let k = j * n + i
+        let (a, b, c, d) = (h.high[k], h.high[k + 1], h.high[k + n], h.high[k + n + 1])
+        let (p, q, r, s) = (k.to_u32(), (k + 1).to_u32(), (k + n).to_u32(), (k + n + 1).to_u32())
+        let slope = (steep[k] + steep[k + 1] + steep[k + n] + steep[k + n + 1]) * 0.25
+        // The fold goes where the ground bends less.
+        let six: [u32; 6] = if (a - d).abs() <= (b - c).abs() { [p, r, s, p, s, q] } else { [p, r, q, q, r, s] }
+        let (x, z) = ((i.to_f32() + 0.5 - half) * h.square, (j.to_f32() + 0.5 - half) * h.square)
+        // Beside a river there is gravel, and its edge is cut as it should be.
+        if t.ground is .Sand || rivers.any({ d => d.winds(x, z) is .Some(_) }) {
+            if slope > 0.9 { for x in six { rocks.push(x) } } else { for x in six { m.indices.push(x) } }
+            continue
+        }
+        let steep = steep_at(slope, x, z)
+        if steep < HOLES_FROM { for x in six { m.indices.push(x) }; continue }
+        for x in six { rocks.push(x) }
+        if hole_step(steep) is .Some(k) { for x in six { thin[k].push(x) } }
+    } }
+    let green = m.indices.len().to_u32()
+    m.parts.push(asset.Part { first: 0, count: green, material: 0 })
+    if rocks.len() > 0 {
+        m.parts.push(asset.Part { first: green, count: rocks.len().to_u32(), material: 1 })
+        m.indices.append_copy(rocks)
+    }
+    // Turf when its colour is green, and earth with fallen leaves when it is not. Either way it is as dark and as warm as asked for.
+    let sandy = t.ground is .Sand
+    let ground = if sandy { grow.sand() } else if is_turf(t) { let (color, relief) = asset.turf(); grow.Cover { color, relief } } else { grow.floor(false) }
+    let stone = grow.skins(.Rock).bark
+    let wants = if sandy && t.grass == (core.Terrain {}).grass { core.Vec3 { x: 0.62, y: 0.53, z: 0.4 } } else { t.grass }
+    m.materials.push(asset.Material { name: "ground", color: toned(wants, ground.color), roughness: 0.95, color_map: .Some(0), normal_map: .Some(1) })
+    m.materials.push(asset.Material { name: "rock", color: toned(t.rock, stone.color), roughness: 0.9, color_map: .Some(2), normal_map: .Some(3) })
+    m.pictures.push(ground.color)
+    m.pictures.push(ground.relief)
+    m.pictures.push(stone.color)
+    m.pictures.push(stone.relief)
+    lay_thin_turf(mut m, thin)
+    asset.measure(mut m)
+    m
+}
+
+/// Whether grass covers its level ground.
+fn is_turf(t: core.Terrain) -> bool { !(t.ground is .Sand) && t.grass.y > t.grass.x * 1.12 }
+
+/// What the colours of a picture have to be multiplied with to be `c` on the whole.
+fn toned(c: core.Vec3, p: asset.Picture) -> [f32; 4] {
+    let sum: [f32; 3] = [0.0, 0.0, 0.0]
+    let n: u64 = 0
+    let at: u64 = 0
+    while at + 3 < p.rgba.len() {
+        for k in 0u64..3 { let x = p.rgba[at + k].to_f32() / 255.0; sum[k] = sum[k] + x * x * (0.3 + 0.7 * x) }
+        n += 1
+        at += 4 * 37
+    }
+    let want = linear(c)
+    let each = n.to_f32().max(1.0)
+    [want[0] / (sum[0] / each).max(0.001), want[1] / (sum[1] / each).max(0.001), want[2] / (sum[2] / each).max(0.001), 1.0]
+}
+
+/// A Terrain as something to see and to touch: not one triangle of it is left out for either. The gravel of its rivers only shows.
+fn made_land(name: str) -> Option<asset.Body> {
+    let t = terrain_named(name)?
+    let rivers = dug_in(name)
+    let model = terrain_model(t, rivers)
+    // Without the turf that hangs over rock with holes in it.
+    let corners: Vec<u32> = Vec.with_capacity(model.indices.len())
+    for p in model.parts { if model.materials[p.material.to_u64()].cutoff == 0.0 { corners.append_copy(model.indices.slice(p.first.to_u64(), (p.first + p.count).to_u64())) } }
+    let last: u32 = 0
+    for i in corners { last = std.num.max(last, i) }
+    let points: Vec<f32> = Vec.with_capacity((last.to_u64() + 1) * 3)
+    for i in 0..last.to_u64() + 1 { let at = i * asset.STRIDE; points.append_copy([model.vertices[at], model.vertices[at + 1], model.vertices[at + 2]]) }
+    lay_gravel(mut model, rivers, t.rock)
+    .Some(asset.Body { name: name.clone(), model: move model, points, corners, thin: [] })
+}
+
+/// How high the ground of a Terrain is at a place in the world, and which way is up on it: for waves on a shore, for ways through a land and for what
+/// is set down on it. Exactly the surface that one sees and walks on. `None` beside every Terrain. With several, the highest. Costs no search.
+pub fn ground_at(s: Scene, m: Models, places: Vec<math.Mat4>, x: f32, z: f32) -> Option<(f32, math.Vec3)> {
+    let best: Option<(f32, math.Vec3)> = .None
+    for i in 0..s.things.len() {
+        if s.things[i].parts.terrain is .None { continue }
+        let .Some(mesh) = s.things[i].parts.mesh else { continue }
+        let .Some((points, _)) = m.form(mesh.model) else { continue }
+        if on_terrain(points, places[i], x, z) is .Some((y, up)) {
+            if best is .Some((h, _)) { if h >= y { continue } }
+            best = .Some((y, up))
+        }
+    }
+    best
+}
+
+/// For a Terrain that stands upright, as hills do: turned around y, moved and stretched as one likes, but not tilted.
+fn on_terrain(points: Vec<f32>, place: math.Mat4, x: f32, z: f32) -> Option<(f32, math.Vec3)> {
+    let n = (points.len() / 3).to_f32().sqrt().round().to_u64()
+    if n < 2 || n * n * 3 != points.len() { return .None }
+    let back = place.try_inverse()?
+    let q = back.transform_point3(math.Vec3.new(x, 0.0, z))
+    let half = points[(n - 1) * 3]
+    let square = half * 2.0 / (n - 1).to_f32()
+    let (u, v) = ((q.x + half) / square, (q.z + half) / square)
+    if !(u >= 0.0 && v >= 0.0 && u <= (n - 1).to_f32() && v <= (n - 1).to_f32()) { return .None }
+    let (i, j) = (std.num.min(u.to_u64(), n - 2), std.num.min(v.to_u64(), n - 2))
+    let (p, r) = (u - i.to_f32(), v - j.to_f32())
+    let k = j * n + i
+    let (a, b, c, d) = (points[k * 3 + 1], points[(k + 1) * 3 + 1], points[(k + n) * 3 + 1], points[(k + n + 1) * 3 + 1])
+    // The same fold as in `terrain_model`.
+    let (y, dx, dz) = if (a - d).abs() <= (b - c).abs() {
+        if r > p { (a + (c - a) * r + (d - c) * p, d - c, c - a) } else { (a + (b - a) * p + (d - b) * r, b - a, d - b) }
+    } else if p + r <= 1.0 { (a + (b - a) * p + (c - a) * r, b - a, c - a) } else { (d + (c - d) * (1.0 - p) + (b - d) * (1.0 - r), d - c, d - b) }
+    let at = place.transform_point3(math.Vec3.new(q.x, y, q.z))
+    let up = back.transpose().transform_vector3(math.Vec3.new(-dx / square, 1.0, -dz / square)).normalize_or_zero()
+    .Some((at.y, up))
+}

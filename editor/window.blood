@@ -1,0 +1,270 @@
+/// The whole window: where the panels are.
+namespace editor
+
+pub const TOP_H: f32 = 48.0
+/// The Mac draws its three window buttons over the top left corner.
+const BUTTONS_W: f32 = 92.0
+const SLOT: u32 = 1
+const WIDE_SLOT: u32 = 64
+/// The interface of the game.
+const FRONT_SLOT: u32 = 63
+/// How much more the picture behind the sharp one shows, each way.
+const WIDER: f32 = 2.0
+
+pub fn draw(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let root = v.style(ui.Style { bg: .Some(k.back) })
+    v.stack("root", ui.Box { w: .Fill, h: .Fill, style: root }) { mut v =>
+        v.col("page", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            top(e, mut v)
+            v.row("middle", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if e.left_w > 0.0 { hierarchy(e, mut v) }
+                v.col("centre", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    viewport(e, mut v)
+                    if e.dock_h > 0.0 { dock(e, mut v) }
+                }
+                if e.right_w > 0.0 { inspector(e, mut v) }
+            }
+        }
+        menus(e, mut v)
+        palette(e, mut v)
+        carried(e, mut v)
+        carried_rows(e, mut v)
+        toast(e, mut v)
+        suggestions(e, mut v)
+        tip(e, mut v)
+    }
+    shortcuts(e, mut v)
+}
+
+/// Both sides take the same room, so that what is between them stands in the middle of the window.
+fn top(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let bar = v.style(ui.Style { bg: .Some(k.panel) })
+    v.row("top", ui.Box { h: .Fixed(TOP_H), align: .Center, style: bar }) { mut v =>
+        v.row("where", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 2.0, pad: ui.Insets { left: BUTTONS_W, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+            // A project with one scene often gives it its own name. Once is enough then.
+            if std.text.lower(e.project) != std.text.lower(plain(e.scene)) {
+                let name = words(mut v, 13.0, ui.FACE_REGULAR, k.faint)
+                v.text("project", e.project, name)
+                gap(mut v, "g0", 2.0)
+            }
+            let pill = v.style(ui.Style { radius: 7.0, hover_bg: .Some(k.raised), bg: .Some(ui.Color.clear()), pad: ui.Insets.xy(8.0, 0.0) })
+            v.row("scene", ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, gap: 6.0, style: pill }) { mut v =>
+                v.on_click(.Open { menu: .Scenes })
+                let strong = words(mut v, 13.0, ui.FACE_SEMIBOLD, k.text)
+                v.text("n", if e.scene.len() > 0 { plain(e.scene) } else { "No scene" }, strong)
+                mark(mut v, "c", "chevron.down", 8.0, k.faint)
+            }
+            v.describe(0, "The open scene. Press to change")
+        }
+        transport(e, mut v)
+        v.row("more", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 2.0, pad: ui.Insets { left: 12.0, top: 0.0, right: 12.0, bottom: 0.0 } }) { mut v =>
+            if e.run is .Some(r) {
+                let t = words(mut v, 12.5, ui.FACE_MEDIUM, k.mine)
+                v.text("state", if r.game.state != play.State.Playing { "Ended" } else if r.paused { "Paused" } else { "Playing" }, t)
+                gap(mut v, "g", 4.0)
+                let n = words(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+                v.text("time", clock(r.game.seconds()), n)
+            }
+            v.space()
+            tap(k, mut v, "undo", "arrow.uturn.backward", "Undo (Cmd Z)", false, .Undo)
+            tap(k, mut v, "redo", "arrow.uturn.forward", "Redo (Shift Cmd Z)", false, .Redo)
+            tap(k, mut v, "bare", if e.bare { "rectangle.split.3x1" } else { "arrow.up.left.and.arrow.down.right.rectangle" }, if e.bare { "Bring the panels back (Shift Space)" } else { "Only the view (Shift Space)" }, e.bare, .Bare)
+            tap(k, mut v, "debug", "ladybug", "Find faults: numbers, names, slow motion", e.menu is .Debug, .Open { menu: .Debug })
+            gap(mut v, "g1", 6.0)
+            let wide = e.win_w > 1120.0
+            let find = v.style(ui.Style { radius: 8.0, bg: .Some(k.well), hover_bg: .Some(k.raised), pad: ui.Insets.xy(10.0, 0.0) })
+            v.row("find", ui.Box { w: if wide { .Fixed(200.0) } else { .Hug }, h: .Fixed(28.0), align: .Center, gap: 8.0, style: find }) { mut v =>
+                v.on_click(.Palette { open: true })
+                mark(mut v, "i", "magnifyingglass", 11.0, k.faint)
+                let hint = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+                if wide { v.text("t", "Do anything", hint); v.space() }
+                v.text("k", "Cmd K", hint)
+            }
+            v.describe(0, "Every command, object and file by name (Cmd K)")
+        }
+    }
+}
+
+/// Play, pause, one step: the same place always, so that a hand finds them without looking.
+fn transport(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let runs = e.run is .Some(_)
+    let paused = if e.run is .Some(r) { r.paused } else { false }
+    let pod = v.style(ui.Style { radius: 10.0, bg: .Some(k.well), pad: ui.Insets.all(3.0) })
+    v.row("transport", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pod }) { mut v =>
+        let main = v.style(ui.Style { radius: 7.0, bg: .Some(if runs { k.mine } else { k.raised }), hover_bg: .Some(if runs { rgb(0xFFAC5E) } else { ui.Color.over_srgb(k.raised, k.text, 0.1) }) })
+        v.row("play", ui.Box { w: .Fixed(46.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: main }) { mut v =>
+            v.on_click(.Play)
+            mark(mut v, "i", if runs { "stop.fill" } else { "play.fill" }, 13.0, if runs { k.on_mine } else { k.text })
+        }
+        v.describe(0, if runs { "Stop, and put everything back (Cmd P)" } else { e.lettered("Play the scene, walk with W A S D (Cmd P)") })
+        if runs {
+            tap(k, mut v, "pause", "pause.fill", if paused { "Go on (Shift Cmd P)" } else { "Pause (Shift Cmd P)" }, paused, .Pause)
+            tap(k, mut v, "step", "forward.frame.fill", "One step, a sixtieth of a second (Opt Cmd P)", false, .StepOnce)
+            tap(k, mut v, "sound", if e.sizes.quiet { "speaker.slash.fill" } else { "speaker.wave.2.fill" }, if e.sizes.quiet { "Let the game be heard" } else { "Make the game silent" }, false, .Mute)
+        } else { idle(k, mut v, "pause", "pause.fill"); idle(k, mut v, "step", "forward.frame.fill") }
+    }
+}
+
+fn viewport(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    // While an edge of the window is dragged, nothing is drawn anew and these boxes are only placed again. So they stretch, and
+    // the sharp picture keeps its size in the middle of a wide, soft one of the same view.
+    let cut = v.style(ui.Style { clip_children: true })
+    v.stack("view", ui.Box { w: .Fill, h: .Fill, style: cut }) { mut v =>
+        if ui.ExternalSlot.new(WIDE_SLOT) is .Some(slot) { centred(mut v, "wide", ui.Size { w: e.view_w * WIDER, h: e.view_h * WIDER }, slot) }
+        if ui.ExternalSlot.new(SLOT) is .Some(slot) { centred(mut v, "scene", ui.Size { w: e.view_w, h: e.view_h }, slot) }
+        if e.fronted { if ui.ExternalSlot.new(FRONT_SLOT) is .Some(slot) { centred(mut v, "front", ui.Size { w: e.view_w, h: e.view_h }, slot) } }
+        v.on_input(|move i| match i.kind {
+            .Down { button, clicks } => .Send(Msg.Down { button: match button { .Left => 0, .Right => 1, .Middle => 2 }, x: i.x, y: i.y, clicks, mods: i.mods })
+            .Move => .Send(Msg.Drag { x: i.x, y: i.y, mods: i.mods })
+            .Up { .. } => .Send(Msg.Up { x: i.x, y: i.y })
+            .Cancel => .Send(Msg.Up { x: i.x, y: i.y })
+            .Wheel { dx, dy, precise } => .Send(Msg.Wheel { x: i.x, y: i.y, dx, dy, precise, mods: i.mods })
+            _ => .Pass
+        })
+        if e.texture == 0 { getting_ready(k, mut v); return }
+        if e.run is .Some(r) { hud(e, r, mut v); debugging(e, mut v); return }
+        film_over(e, mut v)
+        if e.grab is .Box && e.moved { band(e, mut v) }
+        debugging(e, mut v)
+        if e.note.len() > 0 { note(e, mut v) }
+        tools(e, mut v)
+        if e.items.len() == 0 { empty(e, mut v) } else if !e.looks_through() { hints(k, mut v, e.now_hints()) }
+    }
+}
+
+/// Until the first picture is there.
+fn getting_ready(k: Ink, mut v: ui.View<Msg>) {
+    let slow = v.style(ui.Style { fade_enter: true })
+    v.col("ready", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0, style: slow }) { mut v =>
+        let a = words(mut v, 15.0, ui.FACE_SEMIBOLD, k.text)
+        v.text("a", "Getting the graphics ready", a)
+        let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+        v.text("b", "Only once after an update, a few seconds", b)
+    }
+}
+
+fn centred(mut v: ui.View<Msg>, key: str, size: ui.Size, slot: ui.ExternalSlot) {
+    v.col(key, ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.image("picture", size, ui.ImageId.external(slot)) }
+}
+
+/// The box drawn around things to select them.
+fn band(e: Editor, mut v: ui.View<Msg>) {
+    let left = std.f32.max(0.0, std.f32.min(e.from_x, e.px))
+    let high = std.f32.max(0.0, std.f32.min(e.from_y, e.py))
+    v.col("band", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left, top: high, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 3.0, bg: .Some(e.ink().mine.with_alpha(0.16)) })
+        v.col("b", ui.Box { w: .Fixed((e.px - e.from_x).abs()), h: .Fixed((e.py - e.from_y).abs()), style: st }) { mut v => () }
+    }
+}
+
+/// How far something was moved, next to the pointer.
+fn note(e: Editor, mut v: ui.View<Msg>) {
+    v.col("note", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.clamp(e.px + 18.0, 0.0, e.view_w - 120.0), top: std.f32.clamp(e.py + 14.0, 0.0, e.view_h - 30.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 7.0, bg: .Some(e.ink().panel.with_alpha(0.94)), pad: ui.Insets.xy(9.0, 5.0) })
+        v.row("n", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v =>
+            let t = words(mut v, 12.0, ui.FACE_MEDIUM, ink().text)
+            v.text("t", e.note, t)
+        }
+    }
+}
+
+
+/// Floats over the scene, so that the pointer does not travel far.
+fn tools(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    v.row("tools", ui.Box { w: .Fill, h: .Hug, pad: ui.Insets.all(12.0) }) { mut v =>
+        let pod = v.style(ui.Style { radius: 10.0, bg: .Some(k.panel.with_alpha(0.92)), pad: ui.Insets.all(4.0) })
+        v.row("left", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pod }) { mut v =>
+            tap(k, mut v, "select", "cursorarrow", "Select (Q)", e.tool is .Select, .UseTool { tool: .Select })
+            tap(k, mut v, "move", "arrow.up.and.down.and.arrow.left.and.right", "Move (W)", e.tool is .Move, .UseTool { tool: .Move })
+            tap(k, mut v, "turn", "rotate.3d", "Turn (E)", e.tool is .Turn, .UseTool { tool: .Turn })
+            tap(k, mut v, "scale", "arrow.up.left.and.arrow.down.right", "Scale (R)", e.tool is .Scale, .UseTool { tool: .Scale })
+            gap(mut v, "g", 6.0)
+            tap(k, mut v, "axes", if e.local_axes { "cube.transparent" } else { "globe" }, if e.local_axes { "Along the object's own axes. Press for the world's" } else { "Along the world's axes. Press for the object's own" }, e.local_axes, .Axes)
+            tap(k, mut v, "snap", "dot.squareshape.split.2x2", "Move in steps. Hold Cmd for the opposite", e.snap, .Snap)
+        }
+        v.space()
+        v.col("right", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .End }) { mut v =>
+            v.row("pod", ui.Box { w: .Hug, h: .Hug, gap: 2.0, align: .Center, style: pod }) { mut v =>
+                tap(k, mut v, "grid", "grid", "Floor grid", e.grid, .Grid)
+                tap(k, mut v, "flat", "perspective", if e.eye.flat { "Without perspective. Press to bring it back" } else { "With perspective. Press for a flat view" }, e.eye.flat, .Look { how: "flat" })
+                tap(k, mut v, "all", "viewfinder", if e.picked.len() > 0 { "Show the selection (F)" } else { "Show everything (F)" }, false, .Look { how: "picked" })
+            }
+            if e.view_h > 220.0 { compass(e, mut v) }
+        }
+    }
+}
+
+fn empty(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    v.col("empty", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: 6.0 }) { mut v =>
+        let big = words(mut v, 15.0, ui.FACE_SEMIBOLD, k.text)
+        let small = words(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+        v.text("a", if e.scene.len() == 0 { "This project has no scene yet" } else { "This scene is empty" }, big)
+        v.text("b", "Add a floor and a player, then press Play", small)
+        gap(mut v, "g", 10.0)
+        v.row("go", ui.Box { w: .Hug, h: .Hug, gap: 8.0 }) { mut v =>
+            press(k, mut v, "add", "Add something", "Shift A", true, .Open { menu: .Add })
+            press(k, mut v, "import", "Import a model", "", false, .Import)
+        }
+    }
+}
+
+fn toast(e: Editor, mut v: ui.View<Msg>) {
+    if e.toast.len() == 0 { return }
+    let k = e.ink()
+    let holder = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("toast", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: e.dock_h + 18.0 }, style: holder }) { mut v =>
+        let st = v.style(ui.Style { radius: 10.0, bg: .Some(k.raised), pad: ui.Insets.xy(14.0, 9.0), shadow_blur: 24.0, shadow_dy: 6.0, shadow_alpha: 0.35, fade_enter: true, fade_exit: true })
+        v.row("t", ui.Box { w: .Hug, max_w: 620.0, gap: 8.0, align: .Center, style: st }) { mut v =>
+            if e.toast_bad { mark(mut v, "i", "exclamationmark.circle.fill", 13.0, k.bad) }
+            let t = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+            v.text("m", e.toast, t)
+        }
+    }
+}
+
+fn shortcuts(e: Editor, mut v: ui.View<Msg>) {
+    let cmd = ui.Mods { cmd: true }
+    v.key(ui.KeyIn.Char { ch: 107 }, cmd, .Palette { open: !e.palette.open })
+    v.key(ui.KeyIn.Char { ch: 122 }, cmd, .Undo)
+    v.key(ui.KeyIn.Char { ch: 122 }, ui.Mods { cmd: true, shift: true }, .Redo)
+    v.key(ui.KeyIn.Char { ch: 112 }, cmd, .Play)
+    v.key(ui.KeyIn.Char { ch: 112 }, ui.Mods { cmd: true, shift: true }, .Pause)
+    v.key(ui.KeyIn.Char { ch: 112 }, ui.Mods { cmd: true, opt: true }, .StepOnce)
+    v.key(ui.KeyIn.Char { ch: 106 }, cmd, .Console { act: .Open })
+    v.key(ui.KeyIn.Space, ui.Mods { shift: true }, .Bare)
+    v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+    if e.palette.open { return }
+    v.key(ui.KeyIn.Char { ch: 100 }, cmd, .Duplicate)
+    v.key(ui.KeyIn.Char { ch: 99 }, cmd, .Copy)
+    v.key(ui.KeyIn.Char { ch: 118 }, cmd, .Paste)
+    v.key(ui.KeyIn.Backspace, ui.Mods {}, .Delete)
+    v.key(ui.KeyIn.Delete, ui.Mods {}, .Delete)
+    if e.grab is .Fly || e.run is .Some(_) { return }
+    if e.tells_time() && e.time.of.len() > 0 { v.key(ui.KeyIn.Space, ui.Mods {}, .Time { act: .Play }) }
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Step { by: -1, more: false })
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Step { by: 1, more: false })
+    v.key(ui.KeyIn.Up, ui.Mods { shift: true }, .Step { by: -1, more: true })
+    v.key(ui.KeyIn.Down, ui.Mods { shift: true }, .Step { by: 1, more: true })
+    v.key(ui.KeyIn.Left, ui.Mods {}, .Unfold { open: false })
+    v.key(ui.KeyIn.Right, ui.Mods {}, .Unfold { open: true })
+    if e.picked.len() > 0 { v.key(ui.KeyIn.Enter, ui.Mods {}, .Rename { id: "" }) }
+    v.key(ui.KeyIn.Char { ch: 97 }, ui.Mods { shift: true }, .Open { menu: .Add })
+    v.key(ui.KeyIn.Char { ch: 104 }, ui.Mods {}, .SwitchPicked { locks: false, only: false })
+    v.key(ui.KeyIn.Char { ch: 104 }, ui.Mods { shift: true }, .SwitchPicked { locks: false, only: true })
+    v.key(ui.KeyIn.Char { ch: 108 }, cmd, .SwitchPicked { locks: true, only: false })
+    v.key(ui.KeyIn.Char { ch: 97 }, cmd, .PickAll)
+    v.key(ui.KeyIn.Char { ch: 102 }, cmd, .SeekObject)
+    v.key(ui.KeyIn.Char { ch: 103 }, cmd, .Group)
+    v.key(ui.KeyIn.Char { ch: 103 }, ui.Mods { cmd: true, shift: true }, .Ungroup)
+    v.key(ui.KeyIn.Char { ch: 113 }, ui.Mods {}, .UseTool { tool: .Select })
+    v.key(ui.KeyIn.Char { ch: 119 }, ui.Mods {}, .UseTool { tool: .Move })
+    v.key(ui.KeyIn.Char { ch: 101 }, ui.Mods {}, .UseTool { tool: .Turn })
+    v.key(ui.KeyIn.Char { ch: 114 }, ui.Mods {}, .UseTool { tool: .Scale })
+    v.key(ui.KeyIn.Char { ch: 102 }, ui.Mods {}, .Look { how: "picked" })
+}

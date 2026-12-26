@@ -1,0 +1,904 @@
+/// Things that bend: how they are made from a mesh, what holds them, and what is drawn of them. How they move is in `bend.blood`.
+///
+/// A soft thing is a crowd of knots with threads between them. Corners of the mesh that lie on each other are one knot, so that a cushion
+/// whose sides have corners of their own does not fall apart.
+namespace physics
+
+/// A thread between two knots, which wants to keep its length. `long` is that length times itself, `pull` how much of what is missing is
+/// made good in one go.
+@derive(Copy)
+priv struct Thread { a: u32, b: u32, long: f32, pull: f32 }
+
+/// A knot that is held: where, seen from what holds it.
+@derive(Copy)
+priv struct Pin { knot: u32, on: math.Vec3 }
+
+/// A knot is never farther from the nearest one that is held than the cloth between them is long.
+@derive(Copy)
+priv struct Leash { knot: u32, to: u32, long: f32 }
+
+/// A triangle: its knots, and which way of looking each of its corners shares.
+@derive(Copy)
+priv struct Patch3 { a: u32, b: u32, c: u32, sa: u32, sb: u32, sc: u32 }
+
+/// Something that a soft thing may touch in this step.
+@derive(Copy)
+priv struct Mate {
+    thing: u32
+    /// Where it is at the end of the step.
+    solid: Solid
+    linear: math.Vec3
+    turning: math.Vec3
+    grip: f32
+    light: f32
+    heft: Heft
+    /// Knots could go right through it in one cut.
+    slim: bool = false
+    /// It fits between the knots: the triangles stop it instead.
+    pebble: bool = false
+    /// What the knots gave it so far, in kilograms times metres per second.
+    push: math.Vec3 = math.Vec3.ZERO
+    twist: math.Vec3 = math.Vec3.ZERO
+    /// The knots near it, in `Limp.near`.
+    first: u32 = 0
+    end: u32 = 0
+}
+
+/// A knot in front of a triangle of a surface.
+@derive(Copy)
+priv struct Front { knot: u32, thing: u32, tri: u32, way: math.Vec3, level: f32, linear: math.Vec3, grip: f32 }
+
+/// What a soft thing adds to the speed of a body, and how much of its way it did not come because of it.
+@derive(Copy)
+priv struct Nudge { thing: u32, linear: math.Vec3, turning: math.Vec3, back: math.Vec3 }
+
+/// Everything about one soft thing. Of a knot x, y and z are its place, and the fourth number is 1 when it is free and 0 when it is held.
+priv struct Limp {
+    alive: bool = true
+    age: u32 = 0
+    kind: SoftKind = .Cloth
+    asleep: bool = false
+    paused: bool = false
+    /// It did not move in the latest step.
+    stopped: bool = false
+    calm: f32 = 0.0
+    /// How often it changed, and how long the last cut was.
+    moved: u32 = 1
+    cut: f32 = 0.0
+    /// Where the knots are, where they were a cut ago, and at the end of the step before.
+    at: Vec<simd<f32, 4>> = []
+    was: Vec<simd<f32, 4>> = []
+    last: Vec<simd<f32, 4>> = []
+    /// Where they are drawn, now and a step ago.
+    seen: Vec<simd<f32, 4>> = []
+    before: Vec<simd<f32, 4>> = []
+    /// What weight and wind add to each in a cut.
+    drift: Vec<simd<f32, 4>> = []
+    /// Threads along the mesh, and across its edges against folding.
+    threads: Vec<Thread> = []
+    folds: Vec<Thread> = []
+    pins: Vec<Pin> = []
+    leashes: Vec<Leash> = []
+    /// Held all around and too strong to tear, like a trampoline: nothing gets past it.
+    tight: bool = false
+    /// What holds it, its number, and where that was a step ago.
+    holder: BodyId = BodyId {}
+    holds: u32 = NOBODY
+    held_at: math.Vec3 = math.Vec3.ZERO
+    held_ax: Axes = Axes {}
+    /// The holder is not in its way: it was in there from the beginning.
+    inside: bool = false
+    /// Kilograms of one knot, how far they are from each other, and how far they stay from things.
+    heavy: f32 = 0.0
+    /// What a square metre of it weighs, and the wind it feels.
+    sheet: f32 = 0.0
+    blown: f32 = 0.0
+    space: f32 = 0.0
+    thick: f32 = 0.0
+    wind: f32 = 0.0
+    tears: f32 = 0.0
+    torn: u32 = 0
+    /// The box around it, and how fast its quickest knot is.
+    span: Span = Span { lo: math.Vec3.ZERO, hi: math.Vec3.ZERO }
+    quick: f32 = 0.0
+    /// How fast its knots are together, as a mean of the squares.
+    usual: f32 = 0.0
+    /// Where the gusts are, each from 0 to 1.
+    gusts: [f32; 3] = [0.0; 3]
+    /// For drawing: the triangles by corner, the knot of each corner, and the corner each additional one came from.
+    corners: Vec<u32> = []
+    knot_of: Vec<u32> = []
+    from: Vec<u32> = []
+    tris: Vec<Patch3> = []
+    /// Which way of looking each corner and each knot has, those ways times the area around them, and how big that area is at rest.
+    shade_of: Vec<u32> = []
+    knot_shade: Vec<u32> = []
+    shades: Vec<simd<f32, 4>> = []
+    area: Vec<f32> = []
+    jelly: Jelly = Jelly {}
+    rope: Rope = Rope {}
+    /// Lists that are used anew in every step.
+    mates: Vec<Mate> = []
+    near: Vec<u32> = []
+    /// The side of something that each knot is next to: the way out of it, and how high it is along that way. And which thing that is,
+    /// counted from 1.
+    planes: Vec<simd<f32, 4>> = []
+    plane_of: Vec<u32> = []
+    fronts: Vec<Front> = []
+    ids: Vec<u32> = []
+    tri_ids: Vec<u32> = []
+    nudges: Vec<Nudge> = []
+}
+
+/// How a jelly finds back to its form.
+priv struct Jelly {
+    /// Each knot from the middle, at rest.
+    rest: Vec<simd<f32, 4>> = []
+    /// How far it is turned, its middle and how it was turned a cut ago.
+    turn: math.Quat = math.Quat.IDENTITY
+    mid: simd<f32, 4> = std.simd.f32x4.splat(0.0)
+    ax: Axes = Axes {}
+    /// Where each knot would be now if nothing had bent it.
+    form: Vec<simd<f32, 4>> = []
+    /// Six times its volume at rest, 0 when it has holes. And which way makes it bigger.
+    full: f32 = 0.0
+    out: Vec<simd<f32, 4>> = []
+    /// How much of the way back it goes in a cut.
+    back: f32 = 0.0
+}
+
+/// A rope is a row of knots, and its mesh goes along with them.
+priv struct Rope {
+    /// How each piece is turned from where it was at rest, and its way at rest.
+    ax: Vec<Axes> = []
+    ways: Vec<math.Vec3> = []
+    /// Whether each knot is still tied to the next one.
+    tied: Vec<bool> = []
+    /// Each corner and the way it looks, seen from its knot at rest.
+    on: Vec<math.Vec3> = []
+    out: Vec<math.Vec3> = []
+}
+
+/// The two ends of a rope, or everything else that is measured along one line, count as one place within this part of the length.
+priv const SAME: f32 = 0.015
+
+priv fn find_limp(w: World, id: SoftId) -> Option<u64> {
+    let n = (id.n & 0x3f_ffff).to_u64()
+    if n == 0 || n > w.limps.len() || !w.limps[n - 1].alive || (w.limps[n - 1].age & 1023) != id.n >> 22 { return .None }
+    .Some(n - 1)
+}
+
+/// Adds something that bends. A cloth bends where its mesh has corners, so a flag needs a fine one: see `finer`. The answer is 0 when there is
+/// nothing to bend.
+pub fn World.add_soft(mut w: World, move s: Soft) -> SoftId {
+    let many = s.points.len() / 3
+    if many < 2 || many > 60000 { return SoftId {} }
+    for x in s.points { if !std.f32.is_finite(x) { return SoftId {} } }
+    let corners: Vec<u32> = []
+    for i in 0..s.corners.len() / 3 {
+        let ok = true
+        for k in 0..3u64 { if s.corners[i * 3 + k].to_u64() >= many { ok = false } }
+        for k in 0..3u64 { corners.push(if ok { s.corners[i * 3 + k] } else { 0 }) }
+    }
+    if corners.len() == 0 && s.kind != .Rope { return SoftId {} }
+    let l = Limp { kind: s.kind, corners: move corners, wind: within(s.wind, 0.0, 1.0), tears: if s.tears > 0.0 { high(s.tears, 1.05) } else { 0.0 } }
+    let spots: Vec<math.Vec3> = Vec.with_capacity(many)
+    for i in 0..many { spots.push(math.Vec3 { x: s.points[i * 3], y: s.points[i * 3 + 1], z: s.points[i * 3 + 2] }) }
+    let stiff = within(s.stiff, 0.0, 1.0)
+    let up = unit(w.gravity.neg(), math.Vec3.Y)
+    let knots = if s.kind == .Rope { string_up(mut l, spots) } else { tie_up(mut l, spots) }
+    if knots.len() < 2 { return SoftId {} }
+    let held = held_by(l, knots, s.held, up)
+    spin_threads(mut l, knots, held, stiff)
+    if l.threads.len() == 0 { return SoftId {} }
+    l.heavy = some(s.mass) / knots.len().to_f32()
+    l.thick = within(0.15 * l.space, 0.004, 0.02)
+    if s.kind == .Rope { l.thick = high(l.thick, thick_of(l)) }
+    let to = find(w, s.to)
+    if to is .Some(b) { l.holder = s.to; l.holds = b.to_u32(); l.held_at = w.all[b].place; l.held_ax = w.all[b].ax }
+    for i in 0..knots.len() {
+        let p = knots[i]
+        let v = four(p) + std.simd.f32x4.from_array([0.0, 0.0, 0.0, if held[i] { 0.0 } else { 1.0 }])
+        l.at.push(v)
+        l.was.push(v)
+        l.last.push(v)
+        l.seen.push(v)
+        l.before.push(v)
+        l.drift.push(all_four(0.0))
+        l.planes.push(all_four(0.0))
+        l.plane_of.push(0)
+        if held[i] { l.pins.push(Pin { knot: i.to_u32(), on: if to is .Some(b) { into(w.all[b].ax, minus(p, w.all[b].place)) } else { p } }) }
+        if to is .Some(b) { if !held[i] && w.all[b].form != .Surface && skin(solid_of(w.all[b]), p).far < 0.0 { l.inside = true } }
+    }
+    l.tight = l.kind == .Cloth && l.tears == 0.0 && l.pins.len() * 8 >= rim_of(l).len() * 3
+    if s.kind == .Jelly { set_jelly(mut l, stiff) }
+    if s.kind == .Rope { lay_rope(mut l) } else {
+        shade(mut l)
+        for k in 0..knots.len() { l.area.push(high(size(three(l.shades[l.knot_shade[k].to_u64()])), 1.0e-9)) }
+        let all: f32 = 0.0
+        for a in l.area { all += a }
+        l.sheet = some(s.mass) * 6.0 / all
+        // Nothing is as flat as a mesh. A flag that is would stand on its edge.
+        if l.kind == .Cloth { for k in 0..knots.len() { l.was[k] = l.was[k] + l.shades[l.knot_shade[k].to_u64()] * all_four(((k * 7919) % 13).to_f32() * 0.00001 * l.at[k].lane(3) / l.area[k]) } }
+    }
+    l.span = span_over(l)
+    l.gusts[1] = (w.limps.len() % 7).to_f32() * 0.143
+    let n = w.limps.len()
+    if w.empty_limps.len() > 0 {
+        n = w.empty_limps[w.empty_limps.len() - 1].to_u64()
+        w.empty_limps.truncate(w.empty_limps.len() - 1)
+        l.age = w.limps[n].age + 1
+        w.limps[n] = move l
+    } else { w.limps.push(move l) }
+    SoftId { n: (n.to_u32() + 1) | ((w.limps[n].age & 1023) << 22) }
+}
+
+pub fn World.remove_soft(mut w: World, id: SoftId) {
+    let .Some(n) = find_limp(w, id) else { return }
+    let span = w.limps[n].span
+    w.limps[n] = Limp { alive: false, age: w.limps[n].age }
+    w.empty_limps.push(n.to_u32())
+    // What lay on it falls.
+    wake_around(mut w, span)
+}
+
+/// The wind everywhere, in metres per second. It comes in gusts by itself.
+pub fn World.blow(mut w: World, wind: math.Vec3) {
+    if !wind.is_finite() || wind == w.wind { return }
+    w.wind = wind
+    for l in mut w.limps { rouse(mut l) }
+}
+
+priv fn rouse(mut l: Limp) { l.asleep = false; l.calm = 0.0 }
+
+/// Wakes the soft things near a place.
+priv fn rouse_around(mut w: World, s: Span) { for l in mut w.limps { if l.asleep && meets(l.span, s) { rouse(mut l) } } }
+
+priv fn shift_limp(mut l: Limp, by: math.Vec3) {
+    if !l.alive { return }
+    let far = four(by)
+    for k in 0..l.at.len() { l.at[k] = l.at[k] + far; l.was[k] = l.was[k] + far; l.last[k] = l.last[k] + far; l.seen[k] = l.seen[k] + far; l.before[k] = l.before[k] + far }
+    if l.holds == NOBODY { for p in mut l.pins { p.on = plus(p.on, by) } }
+    l.held_at = plus(l.held_at, by)
+    l.jelly.mid = l.jelly.mid + far
+    l.span = Span { lo: plus(l.span.lo, by), hi: plus(l.span.hi, by) }
+    l.moved += 1
+}
+
+/// What a blast does to it: each knot flies off by itself, but not farther than its threads let it.
+priv fn blast_limp(mut l: Limp, at: math.Vec3, radius: f32, speed: f32) {
+    if !l.alive || l.cut <= 0.0 || near_box(l.span, at).far >= radius { return }
+    rouse(mut l)
+    for k in 0..l.at.len() {
+        let d = minus(three(l.at[k]), at)
+        let far = size(d)
+        if far >= radius || l.at[k].lane(3) == 0.0 { continue }
+        l.was[k] = l.was[k] - four(unit(d, math.Vec3.Y).scale(speed * (1.0 - far / radius) * l.cut))
+    }
+}
+
+/// Puts the shape as it is now into `out`: places in the world and which way the surface looks, three numbers per corner, in the order in
+/// which the corners were given. `late` goes from 0, the step before, to 1, the last one, for pictures in between. Give the same `out` every
+/// time: then nothing has to be made anew. The answer is false when `out` was right already, as when the thing sleeps.
+pub fn World.soft_shape(w: World, id: SoftId, late: f32, mut out: SoftShape) -> bool {
+    let .Some(n) = find_limp(w, id) else { return false }
+    let l: view Limp = w.limps[n]
+    if out.id == id && out.moved == l.moved && (l.asleep || l.stopped || out.late == late) { return false }
+    let many = l.knot_of.len()
+    if out.id != id || out.tears != l.torn || out.points.len() != many * 3 {
+        if out.points.len() != many * 3 {
+            out.points = Vec.filled(many * 3, 0.0f32)
+            out.normals = Vec.filled(many * 3, 0.0f32)
+        }
+        out.corners = l.corners.clone()
+        out.from = l.from.clone()
+        out.tears = l.torn
+    }
+    out.id = id
+    out.moved = l.moved
+    out.late = late
+    if l.kind == .Rope { draw_rope(l, late, mut out.points.view_of_mut(), mut out.normals.view_of_mut()) }
+    else { draw_cloth(l, late, mut out.points.view_of_mut(), mut out.normals.view_of_mut()) }
+    true
+}
+
+priv fn draw_cloth(l: Limp, late: f32, mut points: [f32], mut normals: [f32]) {
+    let t = all_four(late)
+    for c in 0..l.knot_of.len() {
+        let k = l.knot_of[c].to_u64()
+        let p = l.before[k] + (l.seen[k] - l.before[k]) * t
+        let v = l.shades[l.shade_of[c].to_u64()]
+        let s = square(v)
+        let r = if s > 1.0e-24 { 1.0 / std.f32.sqrt(s) } else { 0.0 }
+        points[c * 3] = p.lane(0)
+        points[c * 3 + 1] = p.lane(1)
+        points[c * 3 + 2] = p.lane(2)
+        normals[c * 3] = v.lane(0) * r
+        normals[c * 3 + 1] = if r > 0.0 { v.lane(1) * r } else { 1.0 }
+        normals[c * 3 + 2] = v.lane(2) * r
+    }
+}
+
+priv fn draw_rope(l: Limp, late: f32, mut points: [f32], mut normals: [f32]) {
+    for c in 0..l.knot_of.len() {
+        let k = l.knot_of[c].to_u64()
+        let p = plus(three(l.before[k] + (l.seen[k] - l.before[k]) * all_four(late)), out_of(l.rope.ax[k], l.rope.on[c]))
+        let v = out_of(l.rope.ax[k], l.rope.out[c])
+        points[c * 3] = p.x
+        points[c * 3 + 1] = p.y
+        points[c * 3 + 2] = p.z
+        normals[c * 3] = v.x
+        normals[c * 3 + 1] = v.y
+        normals[c * 3 + 2] = v.z
+    }
+}
+
+/// For what nobody sees: no wind moves it. What is held somewhere stops as it is and costs nothing until something comes near that could move
+/// it, the rest falls and comes to lie.
+pub fn World.pause_soft(mut w: World, id: SoftId, paused: bool) { if find_limp(w, id) is .Some(n) { w.limps[n].paused = paused } }
+
+/// Whether it lies still and costs nothing.
+pub fn World.soft_asleep(w: World, id: SoftId) -> bool { if find_limp(w, id) is .Some(n) { w.limps[n].asleep } else { false } }
+
+/// The middle of the box around it, and how far it reaches from there.
+pub fn World.soft_ball(w: World, id: SoftId) -> (math.Vec3, f32) {
+    let .Some(n) = find_limp(w, id) else { return (math.Vec3.ZERO, 0.0) }
+    let s = w.limps[n].span
+    (s.lo.add(s.hi).scale(0.5), s.hi.sub(s.lo).length() * 0.5)
+}
+
+/// Takes it to another place at once, as something that was at `from` and is at `to`: also where it is held, when no body holds it.
+pub fn World.move_soft(mut w: World, id: SoftId, from: math.Mat4, to: math.Mat4) {
+    let .Some(n) = find_limp(w, id) else { return }
+    let way = to.mul(from.try_inverse() ?? math.Mat4.IDENTITY)
+    let l = std.mem.replace(mut w.limps[n], Limp { alive: false })
+    for i in 0..l.at.len() {
+        let v = four(way.transform_point3(three(l.at[i]))) + std.simd.f32x4.from_array([0.0, 0.0, 0.0, l.at[i].lane(3)])
+        l.at[i] = v; l.was[i] = v; l.last[i] = v; l.seen[i] = v; l.before[i] = v
+    }
+    if l.holder.n == 0 { for i in 0..l.pins.len() { l.pins[i].on = way.transform_point3(l.pins[i].on) } }
+    l.span = span_over(l)
+    if l.kind == .Rope { wind_rope(mut l) } else { shade(mut l) }
+    l.moved += 1
+    rouse(mut l)
+    w.limps[n] = move l
+}
+
+/// Where all its knots are, three numbers each, for keeping it: `put_soft` takes them. Nothing for one that tore, which has more of them.
+pub fn World.soft_knots(w: World, id: SoftId) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(n) = find_limp(w, id) else { return out }
+    if w.limps[n].torn > 0 { return out }
+    for p in w.limps[n].at { out.append_copy([p.lane(0), p.lane(1), p.lane(2)]) }
+    out
+}
+
+/// Puts the knots there, at rest. False when they are not as many as it has, or no places near it: then it stays as it is.
+pub fn World.put_soft(mut w: World, id: SoftId, move knots: Vec<f32>) -> bool {
+    let .Some(n) = find_limp(w, id) else { return false }
+    let many = w.limps[n].at.len()
+    if knots.len() != many * 3 || w.limps[n].torn > 0 { return false }
+    for x in knots { if !(x.abs() < 1.0e6) { return false } }
+    let l = std.mem.replace(mut w.limps[n], Limp { alive: false })
+    // What is held is where its holder is now, whatever the numbers say.
+    if find(w, l.holder) is .Some(b) { l.held_at = w.all[b].place; l.held_ax = w.all[b].ax }
+    for p in l.pins {
+        let k = p.knot.to_u64() * 3
+        let at = if l.holds == NOBODY { p.on } else { plus(l.held_at, out_of(l.held_ax, p.on)) }
+        knots[k] = at.x; knots[k + 1] = at.y; knots[k + 2] = at.z
+    }
+    for i in 0..many {
+        let p = math.Vec3 { x: knots[i * 3], y: knots[i * 3 + 1], z: knots[i * 3 + 2] }
+        let v = four(p) + std.simd.f32x4.from_array([0.0, 0.0, 0.0, l.at[i].lane(3)])
+        l.at[i] = v; l.was[i] = v; l.last[i] = v; l.seen[i] = v; l.before[i] = v
+    }
+    l.span = span_over(l)
+    if l.kind == .Rope { wind_rope(mut l) } else { shade(mut l) }
+    l.moved += 1
+    rouse(mut l)
+    w.limps[n] = move l
+    true
+}
+
+@inline(always)
+priv fn three(v: simd<f32, 4>) -> math.Vec3 { math.Vec3 { x: v.lane(0), y: v.lane(1), z: v.lane(2) } }
+/// The length of the first three numbers, times itself.
+@inline(always)
+priv fn square(v: simd<f32, 4>) -> f32 { let q = v * v; q.lane(0) + q.lane(1) + q.lane(2) }
+
+/// Makes one knot of all corners at the same place, and finds out which corners share a way of looking: those of a round thing do, those at
+/// the edge of a box do not.
+priv fn tie_up(mut l: Limp, spots: Vec<math.Vec3>) -> Vec<math.Vec3> {
+    let s = Span { lo: spots[0], hi: spots[0] }
+    for p in spots { s = both(s, Span { lo: p, hi: p }) }
+    let grain = 100000.0 / high(size(minus(s.hi, s.lo)), 1.0e-6)
+    let keys: Vec<(u64, u32)> = Vec.with_capacity(spots.len())
+    for i in 0..spots.len() {
+        let q = minus(spots[i], s.lo).scale(grain)
+        keys.push((((q.x + 0.5).to_u64() << 40) | ((q.y + 0.5).to_u64() << 20) | (q.z + 0.5).to_u64(), i.to_u32()))
+    }
+    keys.sort_by { x, y => x.0.cmp(y.0) }
+    // The first corner at each place speaks for the others.
+    let first: Vec<u32> = Vec.filled(spots.len(), 0u32)
+    let from: u64 = 0
+    while from < keys.len() {
+        let end = from
+        let best = keys[from].1
+        while end < keys.len() && keys[end].0 == keys[from].0 { if keys[end].1 < best { best = keys[end].1 }; end += 1 }
+        for k in from..end { first[keys[k].1.to_u64()] = best }
+        from = end
+    }
+    // In the order of the mesh, so that neighbours are near each other in memory.
+    let knots: Vec<math.Vec3> = []
+    for i in 0..spots.len() {
+        if first[i].to_u64() == i { l.knot_of.push(knots.len().to_u32()); knots.push(spots[i]) } else { l.knot_of.push(l.knot_of[first[i].to_u64()]) }
+    }
+    let looks: Vec<math.Vec3> = Vec.filled(spots.len(), math.Vec3.ZERO)
+    for t in 0..l.corners.len() / 3 {
+        let a = l.corners[t * 3].to_u64(); let b = l.corners[t * 3 + 1].to_u64(); let c = l.corners[t * 3 + 2].to_u64()
+        let n = cross(minus(spots[b], spots[a]), minus(spots[c], spots[a]))
+        for k in [a, b, c] { looks[k] = plus(looks[k], n) }
+    }
+    // The ways of looking of a knot are in a chain, from `knot_shade` on.
+    let chain: Vec<u32> = []
+    let ways: Vec<math.Vec3> = []
+    l.knot_shade = Vec.filled(knots.len(), NOBODY)
+    for i in 0..spots.len() {
+        let k = l.knot_of[i].to_u64()
+        let n = unit(looks[i], math.Vec3.ZERO)
+        let at = l.knot_shade[k]
+        while at != NOBODY && dot(ways[at.to_u64()], n) < 0.7 { at = chain[at.to_u64()] }
+        if at == NOBODY {
+            at = ways.len().to_u32()
+            ways.push(n)
+            chain.push(l.knot_shade[k])
+            l.knot_shade[k] = at
+        }
+        l.shade_of.push(at)
+    }
+    l.shades = Vec.filled(ways.len(), all_four(0.0))
+    for t in 0..l.corners.len() / 3 {
+        let a = l.corners[t * 3].to_u64(); let b = l.corners[t * 3 + 1].to_u64(); let c = l.corners[t * 3 + 2].to_u64()
+        l.tris.push(Patch3 { a: l.knot_of[a], b: l.knot_of[b], c: l.knot_of[c], sa: l.shade_of[a], sb: l.shade_of[b], sc: l.shade_of[c] })
+    }
+    knots
+}
+
+/// Which knots are held.
+priv fn held_by(l: Limp, knots: Vec<math.Vec3>, held: Held, up: math.Vec3) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(knots.len(), false)
+    if held == .None { return out }
+    let looks = math.Vec3.ZERO
+    for t in l.tris { let a = knots[t.a.to_u64()]; looks = plus(looks, cross(minus(knots[t.b.to_u64()], a), minus(knots[t.c.to_u64()], a))) }
+    // To the right for somebody who looks at its front.
+    let right = cross(up, unit(looks, math.Vec3.Z))
+    right = if size(right) > 0.2 { unit(right, math.Vec3.X) } else { unit(along(math.Vec3.X, up, -up.x), across(up)) }
+    let ahead = cross(up, right)
+    let (low_up, high_up) = reach_along(knots, up)
+    let (low_side, high_side) = reach_along(knots, right)
+    let (low_on, high_on) = reach_along(knots, ahead)
+    let tall = high_up - low_up; let wide = high_side - low_side; let deep = high_on - low_on
+    let most = high(high(tall, wide), deep)
+    let near = SAME * most
+    let lies = l.kind == .Cloth && tall < 0.1 * most
+    match held {
+        .Top => {
+            // One that lies flat has no upper side: it is held all around, like a trampoline.
+            if lies { for k in rim_of(l) { out[k.to_u64()] = true } }
+            else { for i in 0..knots.len() { if dot(knots[i], up) > high_up - near { out[i] = true } } }
+        }
+        .Corners => {
+            let ways: Vec<math.Vec3> = if lies { [plus(right, ahead), minus(right, ahead), minus(ahead, right), plus(right, ahead).neg()] } else { [right, right.neg()] }
+            for way in ways {
+                let best = NOBODY; let far: f32 = -1.0e30
+                for i in 0..knots.len() {
+                    if !lies && dot(knots[i], up) < high_up - near { continue }
+                    let d = dot(knots[i], way)
+                    if d > far { far = d; best = i.to_u32() }
+                }
+                if best != NOBODY { out[best.to_u64()] = true }
+            }
+        }
+        .Left => { for i in 0..knots.len() { if dot(knots[i], right) < low_side + near { out[i] = true } } }
+        .Ends => {
+            if l.kind == .Rope { out[0] = true; out[knots.len() - 1] = true; return out }
+            let way = if tall >= wide && tall >= deep { up } else if wide >= deep { right } else { ahead }
+            let (a, b) = reach_along(knots, way)
+            for i in 0..knots.len() { let d = dot(knots[i], way); if d < a + near || d > b - near { out[i] = true } }
+        }
+        .Middle => {
+            let mid = plus(plus(up.scale((low_up + high_up) * 0.5), right.scale((low_side + high_side) * 0.5)), ahead.scale((low_on + high_on) * 0.5))
+            let best: u64 = 0
+            for i in 0..knots.len() { if size(minus(knots[i], mid)) < size(minus(knots[best], mid)) { best = i } }
+            out[best] = true
+        }
+        .None => {}
+    }
+    out
+}
+
+priv fn reach_along(knots: Vec<math.Vec3>, way: math.Vec3) -> (f32, f32) {
+    let lo: f32 = 1.0e30; let hi: f32 = -1.0e30
+    for p in knots { let d = dot(p, way); lo = low(lo, d); hi = high(hi, d) }
+    (lo, hi)
+}
+
+/// An edge of the mesh: its two knots in one number, the knot across from it, and which triangle it is of.
+@derive(Copy)
+priv struct Hem { key: u64, other: u32, tri: u32 }
+
+priv fn hems_of(tris: Vec<Patch3>) -> Vec<Hem> {
+    let out: Vec<Hem> = Vec.with_capacity(tris.len() * 3)
+    for i in 0..tris.len() {
+        let t = tris[i]
+        if t.a == t.b || t.b == t.c || t.c == t.a { continue }
+        for e in [(t.a, t.b, t.c), (t.b, t.c, t.a), (t.c, t.a, t.b)] {
+            out.push(Hem { key: if e.0 < e.1 { (e.0.to_u64() << 32) | e.1.to_u64() } else { (e.1.to_u64() << 32) | e.0.to_u64() }, other: e.2, tri: i.to_u32() })
+        }
+    }
+    out.sort_by { x, y => x.key.cmp(y.key).then(x.tri.cmp(y.tri)) }
+    out
+}
+
+/// The knots at the edge of a cloth.
+priv fn rim_of(l: Limp) -> Vec<u32> {
+    let hems = hems_of(l.tris)
+    let out: Vec<u32> = []
+    for i in 0..hems.len() {
+        if (i > 0 && hems[i - 1].key == hems[i].key) || (i + 1 < hems.len() && hems[i + 1].key == hems[i].key) { continue }
+        out.push((hems[i].key >> 32).to_u32())
+        out.push((hems[i].key & 0xffff_ffff).to_u32())
+    }
+    out
+}
+
+/// Puts the threads between the knots.
+priv fn spin_threads(mut l: Limp, knots: Vec<math.Vec3>, held: Vec<bool>, stiff: f32) {
+    // Against folding: from leather, which hardly folds, to silk.
+    let fold = 0.004 + 0.4 * stiff * stiff
+    if l.kind == .Rope {
+        for i in 1..knots.len() { let d = minus(knots[i], knots[i - 1]); l.threads.push(Thread { a: (i - 1).to_u32(), b: i.to_u32(), long: dot(d, d), pull: 1.0 }) }
+        for i in 2..knots.len() { let d = minus(knots[i], knots[i - 2]); l.folds.push(Thread { a: (i - 2).to_u32(), b: i.to_u32(), long: dot(d, d), pull: fold }) }
+    } else {
+        let hems = hems_of(l.tris)
+        let from: u64 = 0
+        while from < hems.len() {
+            let end = from + 1
+            while end < hems.len() && hems[end].key == hems[from].key { end += 1 }
+            let a = (hems[from].key >> 32).to_u32(); let b = (hems[from].key & 0xffff_ffff).to_u32()
+            let pa = knots[a.to_u64()]; let pb = knots[b.to_u64()]
+            let long = dot(minus(pb, pa), minus(pb, pa))
+            // Woven cloth gives way across its threads: that is the long side of each triangle, when it is clearly the longest.
+            let slants = l.kind == .Cloth
+            for k in from..end {
+                let c = knots[hems[k].other.to_u64()]
+                if long < 1.44 * high(dot(minus(c, pa), minus(c, pa)), dot(minus(c, pb), minus(c, pb))) { slants = false }
+            }
+            l.threads.push(Thread { a, b, long, pull: if l.kind == .Jelly { 0.1 + 0.3 * stiff } else if slants { 0.15 + 0.7 * stiff } else { 1.0 } })
+            if l.kind == .Cloth && end - from == 2 {
+                let c = hems[from].other; let d = hems[from + 1].other
+                let v = minus(knots[d.to_u64()], knots[c.to_u64()])
+                if c != d { l.folds.push(Thread { a: c, b: d, long: dot(v, v), pull: fold }) }
+            }
+            from = end
+        }
+    }
+    let none = 1.0e-12
+    l.threads.retain { t => t.long > none && !(held[t.a.to_u64()] && held[t.b.to_u64()]) }
+    l.folds.retain { t => t.long > none && !(held[t.a.to_u64()] && held[t.b.to_u64()]) }
+    if l.threads.len() == 0 { return }
+    let sum: f32 = 0.0
+    for t in l.threads { sum += std.f32.sqrt(t.long) }
+    l.space = sum / l.threads.len().to_f32()
+    let far = tether(mut l, held)
+    // The threads next to what is held first, so that one time through brings the weight all the way up, and threads of the same knot not
+    // right after each other, since the processor would have to wait for the first one.
+    lay_out(mut l.threads, far, l.space, knots.len())
+    lay_out(mut l.folds, far, l.space, knots.len())
+}
+
+/// Finds out how far it is along the cloth from each knot to the nearest one that is held, and which one that is.
+priv fn tether(mut l: Limp, held: Vec<bool>) -> Vec<f32> {
+    let many = held.len()
+    let far: Vec<f32> = Vec.filled(many, 1.0e30)
+    let to: Vec<u32> = Vec.filled(many, NOBODY)
+    for i in 0..many { if held[i] { far[i] = 0.0; to[i] = i.to_u32() } }
+    let longs: Vec<f32> = []
+    for t in l.threads { longs.push(std.f32.sqrt(t.long)) }
+    for turn in 0..many {
+        let better = false
+        for n in 0..l.threads.len() {
+            // Once from the front, once from the back: most meshes are in rows, and this way it goes through all of them at once.
+            let i = if turn % 2 == 0 { n } else { l.threads.len() - 1 - n }
+            let a = l.threads[i].a.to_u64(); let b = l.threads[i].b.to_u64(); let d = longs[i]
+            if far[a] + d < far[b] * 0.99999 { far[b] = far[a] + d; to[b] = to[a]; better = true }
+            if far[b] + d < far[a] * 0.99999 { far[a] = far[b] + d; to[a] = to[b]; better = true }
+        }
+        if !better { break }
+    }
+    l.leashes.clear()
+    for i in 0..many { if !held[i] && to[i] != NOBODY { l.leashes.push(Leash { knot: i.to_u32(), to: to[i], long: far[i] }) } }
+    far
+}
+
+priv fn lay_out(mut threads: Vec<Thread>, far: Vec<f32>, space: f32, many: u64) {
+    let used: Vec<u64> = Vec.filled(many, 0u64)
+    let order: Vec<(u64, u32)> = Vec.with_capacity(threads.len())
+    let rows: Vec<(u64, u32)> = Vec.with_capacity(threads.len())
+    for i in 0..threads.len() {
+        let d = low(far[threads[i].a.to_u64()], far[threads[i].b.to_u64()])
+        rows.push((if d < 1.0e29 { (d / space / 1.5).to_u64() } else { 0 }, i.to_u32()))
+    }
+    for r in rows {
+        let t = threads[r.1.to_u64()]
+        let a = t.a.to_u64(); let b = t.b.to_u64()
+        let free = (~(used[a] | used[b])).trailing_zeros()
+        if free > 63 { free = 63 }
+        used[a] |= 1 << free
+        used[b] |= 1 << free
+        order.push((((r.0 << 6) | free) << 32 | r.1.to_u64(), r.1))
+    }
+    order.sort_by { x, y => x.0.cmp(y.0) }
+    let old = threads.clone()
+    for i in 0..order.len() { threads[i] = old[order[i].1.to_u64()] }
+}
+
+/// Which way a rope goes, from one of its ends to the other.
+priv fn way_of_rope(spots: Vec<math.Vec3>, corners: Vec<u32>) -> math.Vec3 {
+    let mid = math.Vec3.ZERO
+    for p in spots { mid = along(mid, p, 1.0 / spots.len().to_f32()) }
+    let a = mid; let b = mid
+    for p in spots { if size(minus(p, mid)) > size(minus(a, mid)) * 1.0001 { a = p } }
+    for p in spots { if size(minus(p, a)) > size(minus(b, a)) * 1.0001 { b = p } }
+    let way = unit(minus(b, a), math.Vec3.X)
+    // From corner to corner across a thick rope is not quite along it. The mesh knows better: most of its edges go along or around.
+    let better = math.Vec3.ZERO
+    for t in 0..corners.len() / 3 { for e in [(0u64, 1u64), (1, 2), (2, 0)] {
+        let d = minus(spots[corners[t * 3 + e.1].to_u64()], spots[corners[t * 3 + e.0].to_u64()])
+        let u = unit(d, math.Vec3.ZERO)
+        if dot(u, way).abs() > 0.97 { better = along(better, u, if dot(u, way) < 0.0 { -1.0 } else { 1.0 }) }
+    } }
+    way = unit(better, way)
+    if dot(way, math.Vec3 { x: 1.0, y: -0.1, z: 0.01 }) < 0.0 { way = way.neg() }
+    way
+}
+
+/// Finds the row of knots in the mesh of a rope: its rings, one after the other. Without triangles the points are the row.
+priv fn string_up(mut l: Limp, spots: Vec<math.Vec3>) -> Vec<math.Vec3> {
+    let knots: Vec<math.Vec3> = []
+    l.shade_of = []
+    if l.corners.len() == 0 {
+        for i in 0..spots.len() { l.knot_of.push(i.to_u32()); l.rope.on.push(math.Vec3.ZERO); l.rope.out.push(math.Vec3.Y); knots.push(spots[i]) }
+        return knots
+    }
+    let way = way_of_rope(spots, l.corners)
+    let (lo, hi) = reach_along(spots, way)
+    let order: Vec<(u64, u32)> = []
+    for i in 0..spots.len() { order.push((((dot(spots[i], way) - lo) / high(hi - lo, 1.0e-6) * 1.0e6 + 0.5).to_u64(), i.to_u32())) }
+    order.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    l.knot_of = Vec.filled(spots.len(), 0u32)
+    let from: u64 = 0
+    while from < order.len() {
+        let end = from
+        let s = Span { lo: spots[order[from].1.to_u64()], hi: spots[order[from].1.to_u64()] }
+        while end < order.len() && order[end].0 - order[from].0 < 2000 {
+            let p = spots[order[end].1.to_u64()]
+            s = both(s, Span { lo: p, hi: p })
+            l.knot_of[order[end].1.to_u64()] = knots.len().to_u32()
+            end += 1
+        }
+        knots.push(middle(s.lo, s.hi))
+        from = end
+    }
+    let looks: Vec<math.Vec3> = Vec.filled(spots.len(), math.Vec3.ZERO)
+    for t in 0..l.corners.len() / 3 {
+        let i = l.corners[t * 3].to_u64(); let j = l.corners[t * 3 + 1].to_u64(); let k = l.corners[t * 3 + 2].to_u64()
+        let n = cross(minus(spots[j], spots[i]), minus(spots[k], spots[i]))
+        for q in [i, j, k] { looks[q] = plus(looks[q], n) }
+    }
+    for i in 0..spots.len() { l.rope.on.push(minus(spots[i], knots[l.knot_of[i].to_u64()])); l.rope.out.push(unit(looks[i], math.Vec3.Y)) }
+    knots
+}
+
+/// How thick the mesh of a rope is.
+priv fn thick_of(l: Limp) -> f32 {
+    let most: f32 = 0.0
+    for v in l.rope.on { most = high(most, size(v)) }
+    most
+}
+
+priv fn lay_rope(mut l: Limp) {
+    let n = l.at.len()
+    for i in 0..n {
+        let a = if i + 1 < n { i } else { i - 1 }
+        l.rope.ways.push(unit(minus(three(l.at[a + 1]), three(l.at[a])), math.Vec3.X))
+        l.rope.ax.push(Axes {})
+        l.rope.tied.push(i + 1 < n)
+        l.area.push(2.0 * l.thick * l.space)
+    }
+}
+
+/// Turns the pieces of a rope after its knots. Each one is turned from the one before, so that the rope does not twist by itself.
+priv fn wind_rope(mut l: Limp) {
+    let n = l.at.len()
+    let turned = Axes {}
+    for i in 0..n {
+        let to = l.rope.ways[i]
+        let was = unit(out_of(turned, to), to)
+        let a = three(l.at[if i > 0 && l.rope.tied[i - 1] { i - 1 } else { i }]); let b = three(l.at[if l.rope.tied[i] { i + 1 } else { i }])
+        let way = unit(minus(b, a), was)
+        let axis = cross(was, way)
+        let c = dot(was, way)
+        // The short turn from one way to the other.
+        if c > -0.99 {
+            let k = 1.0 / (1.0 + c)
+            turned = Axes { x: bent(turned.x, axis, c, k), y: bent(turned.y, axis, c, k), z: bent(turned.z, axis, c, k) }
+            // Turning again and again adds up small mistakes.
+            let x = unit(turned.x, math.Vec3.X)
+            let z = unit(cross(x, turned.y), math.Vec3.Z)
+            turned = Axes { x, y: cross(z, x), z }
+        }
+        l.rope.ax[i] = turned
+    }
+}
+@inline(always)
+priv fn bent(v: math.Vec3, axis: math.Vec3, c: f32, k: f32) -> math.Vec3 { along(along(times(v, c), axis, dot(axis, v) * k), cross(axis, v), 1.0) }
+
+priv fn set_jelly(mut l: Limp, stiff: f32) {
+    let sum = all_four(0.0)
+    for p in l.at { sum = sum + p }
+    let mid = sum * all_four(1.0 / l.at.len().to_f32()) * XYZ
+    for p in l.at { l.jelly.rest.push((p - mid) * XYZ) }
+    l.jelly.mid = mid
+    l.jelly.out = Vec.filled(l.at.len(), all_four(0.0))
+    l.jelly.form = l.jelly.out.clone()
+    let hems = hems_of(l.tris)
+    let closed = hems.len() % 2 == 0
+    for i in 0..hems.len() / 2 { if hems[i * 2].key != hems[i * 2 + 1].key { closed = false } }
+    if closed { l.jelly.full = swell(mut l) }
+    l.jelly.back = 0.002 + 0.25 * stiff * stiff
+}
+
+/// Makes a mesh fine enough to bend: every edge that is longer than `longest` gets a corner in its middle, again and again. `numbers` are
+/// `each` numbers per corner, the first three of them its place. All of them are halfway between those at the ends of the edge.
+pub fn finer(mut numbers: Vec<f32>, each: u64, mut corners: Vec<u32>, longest: f32) {
+    if each < 3 || !(longest > 0.0) { return }
+    for _ in 0..12 {
+        let far = longest * longest
+        let edges: Vec<u64> = []
+        for t in 0..corners.len() / 3 { for e in [(0u64, 1u64), (1, 2), (2, 0)] {
+            let a = corners[t * 3 + e.0]; let b = corners[t * 3 + e.1]
+            let d: f32 = 0.0
+            for k in 0..3u64 { let x = numbers[a.to_u64() * each + k] - numbers[b.to_u64() * each + k]; d += x * x }
+            if d > far * 1.0001 { edges.push(if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }) }
+        } }
+        if edges.len() == 0 { return }
+        edges.sort()
+        edges.dedup()
+        let first = (numbers.len() / each).to_u32()
+        if first.to_u64() + edges.len() > 60000 { return }
+        for e in edges { for k in 0..each { numbers.push((numbers[(e >> 32) * each + k] + numbers[(e & 0xffff_ffff) * each + k]) * 0.5) } }
+        let old = std.mem.replace(mut corners, [])
+        for t in 0..old.len() / 3 {
+            let a = old[t * 3]; let b = old[t * 3 + 1]; let c = old[t * 3 + 2]
+            let ab = middle_of(edges, first, a, b); let bc = middle_of(edges, first, b, c); let ca = middle_of(edges, first, c, a)
+            // What is left of the triangle after each corner is cut off, whichever of the edges have a middle.
+            let ring: Vec<u32> = []
+            for k in [a, ab, b, bc, c, ca] { if k != NOBODY { ring.push(k) } }
+            if ab != NOBODY && bc != NOBODY && ca != NOBODY { for k in [a, ab, ca, ab, b, bc, ca, bc, c, ab, bc, ca] { corners.push(k) }; continue }
+            // From a middle, so that no triangle is flat.
+            let turn: u64 = 0
+            for i in 0..ring.len() { if ring[i] >= first { turn = i; break } }
+            for i in 1..ring.len() - 1 { for k in [ring[turn], ring[(turn + i) % ring.len()], ring[(turn + i + 1) % ring.len()]] { corners.push(k) } }
+        }
+    }
+}
+
+/// The same for a sheet with four corners, which is what most cloth begins as: threads across and along, as in real cloth, so that a fold which
+/// hangs down has its knots under each other. False when it is no such sheet.
+pub fn woven(mut numbers: Vec<f32>, each: u64, mut corners: Vec<u32>, longest: f32) -> bool {
+    if each < 3 || !(longest > 0.0) || corners.len() != 6 { return false }
+    // The two that are in both triangles are the ends of the diagonal.
+    let (lone, other) = (3u64, 3u64)
+    for k in 0..3u64 {
+        if corners[3] != corners[k] && corners[4] != corners[k] && corners[5] != corners[k] { lone = k }
+        if corners[0] != corners[3 + k] && corners[1] != corners[3 + k] && corners[2] != corners[3 + k] { other = 3 + k }
+    }
+    if lone == 3 { return false }
+    let (a, b, c, d) = (corners[lone], corners[(lone + 1) % 3], corners[other], corners[(lone + 2) % 3])
+    let (pa, pb, pc, pd) = (point_in(numbers, each, a), point_in(numbers, each, b), point_in(numbers, each, c), point_in(numbers, each, d))
+    let (wide, high_up) = (size(minus(pb, pa)), size(minus(pd, pa)))
+    if a == c || size(minus(plus(pa, pc), plus(pb, pd))) > 0.01 * (wide + high_up) { return false }
+    let across = within(std.f32.ceil(wide / longest - 0.01), 1.0, 200.0).to_u64()
+    let down = within(std.f32.ceil(high_up / longest - 0.01), 1.0, 200.0).to_u64()
+    let at: Vec<u32> = Vec.with_capacity((across + 1) * (down + 1))
+    for j in 0..down + 1 { for i in 0..across + 1 {
+        let (s, t) = (i.to_f32() / across.to_f32(), j.to_f32() / down.to_f32())
+        if (i == 0 || i == across) && (j == 0 || j == down) { at.push(if j == 0 { if i == 0 { a } else { b } } else if i == 0 { d } else { c }); continue }
+        at.push((numbers.len() / each).to_u32())
+        for k in 0..each {
+            let top = numbers[a.to_u64() * each + k] * (1.0 - s) + numbers[b.to_u64() * each + k] * s
+            let end = numbers[d.to_u64() * each + k] * (1.0 - s) + numbers[c.to_u64() * each + k] * s
+            numbers.push(top * (1.0 - t) + end * t)
+        }
+    } }
+    corners.clear()
+    for j in 0..down { for i in 0..across {
+        let k = j * (across + 1) + i
+        let (p, q, r, s) = (at[k], at[k + 1], at[k + across + 2], at[k + across + 1])
+        // The short ways across go now this way and now that way, or it would hang askew.
+        corners.append_copy(if (i + j) % 2 == 0 { [p, q, r, p, r, s] } else { [p, q, s, q, r, s] })
+    } }
+    true
+}
+
+priv fn point_in(v: Vec<f32>, each: u64, n: u32) -> math.Vec3 { let at = n.to_u64() * each; math.Vec3 { x: v[at], y: v[at + 1], z: v[at + 2] } }
+
+/// The same for a rope, which bends only one way: `pieces` slices across it. `all` are the corners of the whole rope, `corners` those of one part.
+pub fn sliced(mut numbers: Vec<f32>, each: u64, mut corners: Vec<u32>, all: Vec<u32>, pieces: u64) {
+    if each < 3 || corners.len() < 3 || pieces < 2 { return }
+    let spots: Vec<math.Vec3> = []
+    for n in 0..numbers.len() / each { spots.push(math.Vec3 { x: numbers[n * each], y: numbers[n * each + 1], z: numbers[n * each + 2] }) }
+    let way = way_of_rope(spots, all)
+    let (lo, hi) = reach_along(spots, way)
+    // In which slice each corner is. On a cut when it is nearly there.
+    let deep: Vec<f32> = Vec.with_capacity(spots.len())
+    for p in spots {
+        let d = (dot(p, way) - lo) / high(hi - lo, 1.0e-6) * pieces.to_f32()
+        let whole = std.f32.floor(d + 0.5)
+        deep.push(if (d - whole).abs() < 0.01 { whole } else { d })
+    }
+    // Every edge gets a corner at every cut it crosses, the same one for both of its triangles.
+    let cuts: Vec<(u64, u64)> = []
+    for t in 0..corners.len() / 3 { for k in 0..3u64 {
+        let (a, b) = low_first(corners[t * 3 + k], corners[t * 3 + (k + 1) % 3])
+        let (from, to) = (low(deep[a], deep[b]), high(deep[a], deep[b]))
+        let n = std.f32.floor(from).to_u64() + 1
+        while n.to_f32() < to { cuts.push(((a << 32) | b, n)); n += 1 }
+    } }
+    cuts.sort_by { x, y => x.0.cmp(y.0).then(x.1.cmp(y.1)) }
+    cuts.dedup()
+    let first = spots.len()
+    if first + cuts.len() > 60000 { return }
+    for (key, n) in cuts {
+        let (a, b) = (key >> 32, key & 0xffff_ffff)
+        let part = (n.to_f32() - deep[a]) / (deep[b] - deep[a])
+        for k in 0..each { numbers.push(numbers[a * each + k] * (1.0 - part) + numbers[b * each + k] * part) }
+        deep.push(n.to_f32())
+    }
+    let old = std.mem.replace(mut corners, [])
+    for t in 0..old.len() / 3 {
+        // Once around the triangle, with everything that is on its edges now.
+        let ring: Vec<u32> = []
+        for k in 0..3u64 {
+            let (from, to) = (old[t * 3 + k], old[t * 3 + (k + 1) % 3])
+            ring.push(from)
+            let (a, b) = low_first(from, to)
+            let key = (a << 32) | b
+            let at: u64 = 0; let hi = cuts.len()
+            while at < hi { let m = (at + hi) / 2; if cuts[m].0 < key { at = m + 1 } else { hi = m } }
+            let end = at
+            while end < cuts.len() && cuts[end].0 == key { end += 1 }
+            for n in at..end { ring.push((first + if deep[from.to_u64()] < deep[to.to_u64()] { n } else { at + end - 1 - n }).to_u32()) }
+        }
+        let (least, most) = (deep[ring[0].to_u64()], deep[ring[0].to_u64()])
+        for r in ring { least = low(least, deep[r.to_u64()]); most = high(most, deep[r.to_u64()]) }
+        let n = std.f32.floor(least)
+        while n < most || n == least {
+            let slab: Vec<u32> = []
+            for r in ring { if deep[r.to_u64()] >= n && deep[r.to_u64()] <= n + 1.0 { slab.push(r) } }
+            for i in 2..slab.len() { corners.append_copy([slab[0], slab[i - 1], slab[i]]) }
+            n += 1.0
+        }
+    }
+}
+
+@inline
+priv fn low_first(a: u32, b: u32) -> (u64, u64) { if a < b { (a.to_u64(), b.to_u64()) } else { (b.to_u64(), a.to_u64()) } }
+
+priv fn middle_of(edges: Vec<u64>, first: u32, a: u32, b: u32) -> u32 {
+    let key = if a < b { (a.to_u64() << 32) | b.to_u64() } else { (b.to_u64() << 32) | a.to_u64() }
+    let lo: u64 = 0; let hi = edges.len()
+    while lo < hi { let m = (lo + hi) / 2; if edges[m] < key { lo = m + 1 } else { hi = m } }
+    if lo < edges.len() && edges[lo] == key { first + lo.to_u32() } else { NOBODY }
+}

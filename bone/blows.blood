@@ -1,0 +1,85 @@
+/// Blows: what a body does when it strikes, bites or is hit, laid over whatever its legs are doing.
+namespace bone
+
+/// When the blow lands, as a part of the whole movement.
+pub const LANDS: f32 = 0.42
+
+/// How far it is drawn back, and how far it is thrown ahead.
+priv fn of_blow(p: f32) -> (f32, f32) {
+    let back = smooth(p / 0.26) * (1.0 - smooth((p - 0.28) / 0.12))
+    let hit = smooth((p - 0.28) / (LANDS - 0.28)) * (1.0 - smooth((p - 0.54) / 0.46))
+    (back, hit)
+}
+
+/// One bite, `p` from 0 to 1: drawn back and low, then thrown ahead with a long neck, and a shake of the head. One with antlers goes down with its
+/// head and throws it up.
+pub fn Beast.biting(b: Beast, move s: Posture, p: f32) -> Posture {
+    if p <= 0.0 || p >= 1.0 { return s }
+    let (back, hit) = of_blow(p)
+    let toss = smooth((p - 0.46) / 0.14) * (1.0 - smooth((p - 0.62) / 0.38)) * (1.0 - b.low)
+    let shake = hit * smooth((p - LANDS) / 0.06) * std.f32.sin((p - LANDS) * ROUND * 5.0) * 0.38 * b.low
+    s.shift.y += 0.02 * hit - 0.13 * back
+    s.shift.z += 0.13 * back - blend(0.24, 0.40, b.low) * hit
+    s.hips = turned(0.10 * hit - 0.05 * back, 0.0, 0.0).mul(s.hips)
+    s.belly = turned(0.08 * hit - 0.10 * back, 0.0, 0.0).mul(s.belly)
+    s.chest = turned(blend(-0.14, 0.10, b.low) * hit - 0.16 * back, 0.0, 0.0).mul(s.chest)
+    // Wherever it looked before, it bites straight ahead.
+    s.neck = turned(0.34 * back + 1.00 * toss, 0.0, 0.0).mul(s.neck.nlerp(turned(blend(-1.05, -0.72, b.low), shake * 0.4, 0.0), hit))
+    s.nape = turned(0.40 * back + 1.25 * toss, 0.0, 0.0).mul(s.nape.nlerp(turned(blend(-1.30, -0.80, b.low), shake * 0.8, 0.0), hit))
+    s.head = turned(1.60 * toss - 0.18 * back, 0.0, 0.0).mul(s.head.nlerp(turned(blend(-1.45, -0.02, b.low), shake * 1.3, shake * 0.5), hit))
+    s.tail = turned(0.35 * (back + hit), 0.0, 0.0).mul(s.tail)
+    // The front paws leave the ground for a moment and come down farther ahead.
+    let hop = std.f32.sin(std.num.clamp((p - 0.24) / 0.26, 0.0, 1.0) * std.f32.PI)
+    for n in 0..2u64 { s.paws[n].step.z -= blend(0.24, 0.36, b.low) * hit; s.paws[n].step.y += 0.10 * hop; s.paws[n].tilt -= 0.5 * hop }
+    s
+}
+
+/// One blow with the right hand, or a thrust with what it holds, `p` from 0 to 1: drawn back beside the ribs, then straight ahead out of hip and shoulder.
+pub fn Stance.striking(move s: Stance, p: f32) -> Stance {
+    if p <= 0.0 || p >= 1.0 { return s }
+    let (back, hit) = of_blow(p)
+    let busy = std.num.max(back, hit)
+    s.shift.y -= 0.03 * back + 0.07 * hit
+    s.shift.z += 0.06 * back - 0.17 * hit
+    s.hips = turned(-0.04 * hit, 0.24 * hit - 0.20 * back, 0.0).mul(s.hips)
+    s.waist = turned(-0.09 * hit, 0.38 * hit - 0.34 * back, 0.0).mul(s.waist)
+    s.chest = turned(-0.14 * hit, 0.55 * hit - 0.52 * back, 0.0).mul(s.chest)
+    s.right.arm = s.right.arm.nlerp(arm_out(-0.85, 0.16, true), back).nlerp(arm_out(1.38, -0.05, true), hit)
+    s.right.elbow = s.right.elbow.nlerp(arm_out(1.25, 0.05, true), back).nlerp(arm_out(1.50, -0.05, true), hit)
+    s.right.hand = s.right.hand.nlerp(arm_out(1.45, 0.0, true), back).nlerp(arm_out(1.52, -0.05, true), hit)
+    // The other one guards the chest.
+    let guard = busy * 0.75
+    s.left.arm = s.left.arm.nlerp(arm_out(0.45, 0.12, false), guard)
+    s.left.elbow = s.left.elbow.nlerp(arm_out(1.95, -0.45, false), guard)
+    s.left.hand = s.left.hand.nlerp(arm_out(2.05, -0.55, false), guard)
+    // A step into it with the left foot.
+    s.left.step.z -= 0.26 * hit
+    s.left.step.y += 0.07 * std.f32.sin(std.num.clamp((p - 0.24) / 0.24, 0.0, 1.0) * std.f32.PI)
+    s.right.step.z += 0.10 * hit
+    s
+}
+
+/// Hit by something: `k` from 1, just now, to 0, over.
+pub fn Stance.struck(move s: Stance, k: f32) -> Stance {
+    s.shift.y -= 0.05 * k
+    s.shift.z += 0.08 * k
+    s.waist = turned(0.16 * k, 0.10 * k, 0.0).mul(s.waist)
+    s.chest = turned(0.30 * k, 0.22 * k, 0.05 * k).mul(s.chest)
+    s.neck = turned(0.12 * k, 0.18 * k, 0.0).mul(s.neck)
+    s.head = turned(-0.18 * k, 0.24 * k, 0.10 * k).mul(s.head)
+    s.left.arm = turned(0.35 * k, 0.0, -0.30 * k).mul(s.left.arm)
+    s.right.arm = turned(0.30 * k, 0.0, 0.34 * k).mul(s.right.arm)
+    s
+}
+
+/// The same for one on four legs: it ducks and turns its head away.
+pub fn Posture.struck(move s: Posture, k: f32) -> Posture {
+    s.shift.y -= 0.10 * k
+    s.shift.z += 0.07 * k
+    s.chest = turned(-0.10 * k, 0.16 * k, 0.0).mul(s.chest)
+    s.neck = turned(-0.12 * k, 0.40 * k, 0.0).mul(s.neck)
+    s.nape = turned(0.05 * k, 0.60 * k, 0.0).mul(s.nape)
+    s.head = turned(0.10 * k, 0.75 * k, 0.16 * k).mul(s.head)
+    s.tail = turned(0.45 * k, 0.0, 0.0).mul(s.tail)
+    s
+}

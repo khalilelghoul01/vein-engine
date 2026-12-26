@@ -1,0 +1,81 @@
+/// Shader files and materials in the window. docs/SHADERS.md is about the files, stage/looks.blood reads them.
+namespace editor
+
+/// Says at once what is wrong with a shader or a material that was just saved, and when it is right again.
+fn Editor.hear_surfaces(mut e: Editor) {
+    for g in mut e.goods { if is_surface(g.what) { g.old = true; g.due = 0 } }
+    e.all_problems()
+    let wrong = e.problems.filter { p => std.text.starts_with(p.at, "shaders/") || std.text.starts_with(p.at, "materials/") || std.text.starts_with(p.at, "effects/") }
+    if wrong == e.odd_surfaces { return }
+    // The console tells it too, as for every file.
+    let new = wrong.filter { p => !e.odd_surfaces.contains(p) }
+    if new.len() > 0 {
+        let p = new[new.len() - 1]
+        e.toast = "${p.at}: ${p.reason}${if p.fix.len() > 0 { ". ${p.fix}" } else { "" }}"
+        e.toast_bad = true
+        e.toast_until = e.now + 6_000_000_000
+    } else if wrong.len() == 0 { e.say("${std.text.split(e.odd_surfaces[0].at, ":")[0]} is in order again", false) }
+    e.odd_surfaces = wrong
+}
+
+/// What is wrong with files, once each: the host knows about scenes and prefabs, the window about models, shaders and materials.
+fn Editor.all_problems(mut e: Editor) {
+    let all = e.host_problems.clone()
+    for p in e.forms.problems() { if !all.contains(p) { all.push(p.clone()) } }
+    e.problems = all
+}
+
+/// Fields that stand for a setting of the shader are called `settings.speed`.
+const SETTING: str = "settings."
+
+/// A row for each setting of the shader that a thing wears.
+fn Editor.setting_rows(e: Editor, id: str, set: std.json.Value, mut out: Vec<Field>) {
+    e.rows_for(core.unquoted(e.value(id, "Mesh", "shader")) ?? "", set, mut out)
+}
+
+fn Editor.rows_for(e: Editor, name: str, set: std.json.Value, mut out: Vec<Field>) {
+    let .Some(s) = e.forms.shader(name) else { return }
+    for q in s.settings {
+        let value = q.now(set)
+        let control: Control = match q.sort { .Number => .Number, .Color => .Color, .Vector => .Vector, .Switch => .Switch }
+        out.push(Field { name: "${SETTING}${q.name}", label: plain(q.name), control, value: std.json.Value.encode(value), numbers: numbers(value), note: q.note, unit: unit_of(q.note), low: q.low, high: q.high, own: set.get_view(q.name) is .Some })
+    }
+}
+
+/// A field and its value, as a command wants them. Of settings, only the one that changes: the others stay as they are.
+fn member(field: str, value: str) -> str {
+    if std.text.starts_with(field, SETTING) { "\"settings\":{${core.quoted(field[SETTING.len()..field.len()])}:${value}}" }
+    // The settings are those of the old shader.
+    else if field == "shader" { "\"shader\":${value},\"settings\":{}" }
+    else { "${core.quoted(field)}:${value}" }
+}
+
+/// The settings of a mesh while one of them is being dragged.
+fn Editor.tried(e: Editor, m: core.Mesh, field: str, i: u64, n: f64) -> str {
+    let name = field[SETTING.len()..field.len()].clone()
+    let .Some(s) = e.forms.shader(m.shader) else { return m.settings.clone() }
+    let .Some(k) = s.settings.find_index({ q => q.name == name }) else { return m.settings.clone() }
+    let set = std.json.Value.parse(m.settings) ?? .Null
+    let all = numbers(s.settings[k].now(set))
+    if i < all.len() { all[i] = n }
+    let out: Vec<(str, std.json.Value)> = (core.members(set) ?? []).filter { x => x.0 != name }
+    out.push((name, std.json.Value.parse(if s.settings[k].sort is .Number { number(n) } else { vector(all) }) ?? .Null))
+    std.json.Value.encode(core.object(move out))
+}
+
+/// `Lava` for `shaders/lava.shader`.
+fn surface_name(file: str) -> str { if file.len() == 0 { "None" } else { stem(plain(file)) } }
+
+/// What can be chosen from one of the two folders. Nothing is the usual surface.
+fn Editor.surface_files(e: Editor, folder: str) -> Vec<str> { let out: Vec<str> = [""]; for f in e.surfaces { if std.text.starts_with(f, folder) { out.push(f.clone()) } }
+    // After those of the project, the ones that come with the engine.
+    if folder == "shaders/" { for f in shade.ready_names() { if !out.contains(f) { out.push(f.clone()) } } }
+    out
+}
+
+fn Editor.look_at_surfaces(mut e: Editor) needs { std.sys.Host } {
+    let all = stage.files_in(e.root, "shaders", ".shader")
+    all.append_move(stage.files_in(e.root, "materials", ".material.json"))
+    all.append_move(stage.files_in(e.root, "effects", ".effect.json"))
+    e.surfaces = all
+}

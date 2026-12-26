@@ -1,0 +1,199 @@
+/// `engine play`: runs a scene without a window, and says what happened.
+namespace terminal
+
+const HELP_PLAY: str = """
+    engine play [scene=NAME] [WHAT TO DO ...] [then WHAT TO DO ...] [picture=FILE.png] [watch=NAME,NAME]
+    engine play steps=FILE.json
+
+    Plays a scene from its beginning, without opening a window, and says what happened. The project is not changed, and the
+    same words always give the same game. `engine open` has a Play button for playing it yourself.
+
+      engine play                                   two seconds, and a picture in play.png
+      engine play go_to=Flag                        walks there by itself. within=20 gives it 20 seconds instead of 10
+      engine play forward=1 seconds=3 jump=true     holds keys. Also: right=1, run=true, shoot=true, turn=90, tilt=-20, look_at=Door
+      engine play go_to=Coin then go_to=Flag expect.state=won expect.points=1
+      engine play seconds=4 watch=Crate picture=crate.png
+      engine play go_to=Door picture=a.png then go_to=Coin picture=true     the second picture is a-2.png
+      engine play go_to=Plate then wait_for.still=Gate then go_to=Flag      waits until the gate has come to rest
+      engine play wait_for.name=Ferry wait_for.near=Pier within=30          waits until the ferry is at the pier
+
+    press="Go on" presses a button by its words, on the screen, or on a Panel in the scene that is in reach. click=Chest clicks on a thing, and key=e seconds=2 holds a letter: what asks for a key is listed at the end.
+    use=true presses a Switch, turns the page of a Sign, picks up or throws what is Holdable, and gets into a Vehicle and out again. In it
+    forward and right drive, jump=true brakes, and go_to drives there. wait_for also takes signal, touched, gone, moved,
+    and scene after a Passage: the names in the steps after it are those of the new scene.
+
+    With expect. it is a test: the exit code is 1 when something is not as expected. There is expect.state (playing, won, lost),
+    expect.scene, expect.points, expect.health, expect.lives, expect.near, and with names expect.gone, expect.there, expect.moved, expect.still
+    and expect.signals.
+    A file holds a list of steps, as [{"go_to": "Coin"}, {"seconds": 2, "forward": 1, "picture": true, "expect": {"points": 1}}],
+    or {"scene": "", "steps": [..], "watch": [..]}.
+
+    These components make a scene playable. engine help Player explains one of them:
+      who plays and who hunts    Player, Creature, Chaser, Follow, Health
+      what is there to do        Pickup, Goal, Checkpoint, Switch, Holdable, Sign
+      what is dangerous          Hazard, Harm, Ray, Shooter (also for the Player), Blast
+      what gives way             Breakable
+      what moves                 Body, Joint, Mover, Swing, Spin, Path, LookAt
+      what comes new             Spawner, Countdown, Daytime
+      other ways                 Ladder, Launcher, Portal, Zone, Vehicle
+      to another scene           Passage, or `next` of a Goal
+    A Switch sends a signal, a word of your choice, and what has the same word in `signal` waits for it.
+    """
+
+const PLAY_EXAMPLE: str = "engine play go_to=Coin then forward=1 seconds=2"
+const PLAY_WORDS: [str; 24] = ["press", "scene", "steps", "picture", "watch", "size", "look_at", "turn", "tilt", "go_to", "wait_for", "within", "seconds", "forward", "right", "jump", "run", "use", "click", "key", "shoot", "expect", "then", "help"]
+
+fn play_scene(line: Line, rest: Vec<str>) -> u8 needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { words.Misuse, Quiet } {
+    let (args, file) = played_words(rest)?
+    try {
+        let c = client.Connection.new(find(line)?, author(line), "human")
+        defer c.close()
+        let m = mirror.Mirror.new()
+        m.refresh(mut c)?
+        let (played, pictures) = match try code.run(m, c.root, args) { .Ok(x) => x, .Err(e) => fail play.real_reason(e, args.scene, c.ask("overview", "{}").result) }
+        let files: Vec<str> = []
+        for i in 0..pictures.len() {
+            let to = if i == 0 { file.clone() } else { "${file[0..file.len() - 4]}-${i + 1}.png" }
+            std.sys.Fs.write(to, pictures[i]) catch { std.sys.IoError { kind, .. } => fail core.Refused.one(to, "cannot be written: ${kind.message()}", "Choose another file with picture=FILE.png") }
+            files.push(move to)
+        }
+        if line.json { print("${std.json.encode(played)}\n")? } else {
+            let page = words.Page { color: wants_color(1) }
+            say_played(mut page, played, files)
+            print(page.text)?
+        }
+        if played.passed == Option.Some(false) { 1 } else { 0 }
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}
+
+/// The words after `engine play`, as the tool for agents takes them, and the file for the pictures.
+fn played_words(rest: Vec<str>) -> (play.PlayArgs, str) needs { std.sys.Host } fails { words.Misuse } {
+    let args = play.PlayArgs {}
+    let file = ""
+    let steps: Vec<std.json.Value> = []
+    let step = core.object([])
+    let empty = true
+    for word in rest {
+        if word == "then" { if !empty { steps.push(step.clone()) }; step = core.object([]); empty = true; continue }
+        for (key, value) in words.pairs([word.clone()], PLAY_EXAMPLE)? {
+            match key {
+                "scene" => { args.scene = value.clone() }
+                "size" => { args.size = value.clone() }
+                "watch" => { args.watch = std.text.split(value, ",").map { w => std.text.trim(w).clone() } }
+                "picture" => {
+                    if value.ends_with(".png") { file = value.clone() }
+                    else if value != "true" { fail words.Misuse { text: "`picture` is a file that ends in .png, as in picture=crate.png, or true." } }
+                    step = words.put(step, ["picture"], 0, std.json.Value.parse("true") ?? .Null)?
+                    empty = false
+                }
+                "steps" => { args = steps_file(value, args)? }
+                _ => {
+                    let first = std.text.split(key, ".")[0].clone()
+                    if !PLAY_WORDS.to_vec().contains(first) { fail words.Misuse { text: "`play` has nothing called `${key}`. ${core.suggest(key, PLAY_WORDS.to_vec())}" } }
+                    // Names stay text, whatever they look like, and a point is three numbers.
+                    let v = words.value_of(value)
+                    let list = key == "expect.gone" || key == "expect.there" || key == "expect.moved" || key == "expect.still" || key == "expect.signals"
+                    let given = if list { core.list(std.text.split(value, ",").map { w => core.text(std.text.trim(w)) }) }
+                        else if (key == "go_to" || key == "look_at" || key == "click" || key == "key" || key == "press" || key == "expect.near" || key == "expect.state" || key.starts_with("wait_for.")) && !v.is_array() { core.text(value) } else { v }
+                    step = words.put(step, std.text.split(key, "."), 0, given)?
+                    empty = false
+                }
+            }
+        }
+    }
+    if !empty { steps.push(step) }
+    if steps.len() > 0 {
+        let text = std.json.Value.encode(core.list(move steps))
+        let more = std.json.decode<Vec<play.Step>>(text) catch {
+            std.json.Bad { field, expected, .. } => fail words.Misuse { text: "`${field ?? "this"}` ${if expected == "a known field" { "is not something `play` knows" } else { "should be ${expected}" }}. ${"engine help play"} shows what it takes." }
+        }
+        for k in more { args.steps.push(k.clone()) }
+    }
+    if args.steps.len() == 1 && args.steps[0] == (play.Step { picture: true }) { args.steps[0].seconds = .Some(2.0) }
+    (args, if file.len() > 0 { file } else { "play.png" })
+}
+
+fn steps_file(path: str, old: play.PlayArgs) -> play.PlayArgs needs { std.sys.Host } fails { words.Misuse } {
+    let text = if path == "-" { read_input()? } else {
+        std.sys.Fs.read_text(path) catch {
+            std.sys.IoError { kind, .. } => fail words.Misuse { text: "Cannot read ${path}: ${kind.message()}." }
+            std.Malformed { .. } => fail words.Misuse { text: "${path} is not a text file." }
+        }
+    }
+    let whole = if std.text.trim(text).starts_with("[") { "{\"steps\":${text}}" } else { text }
+    let a = std.json.decode<play.PlayArgs>(whole) catch {
+        std.json.Bad { field, expected, at, .. } => fail words.Misuse { text: "${path}: ${if field is .Some(f) { "`${f}`" } else { "the text near character ${at}" }} ${if expected == "a known field" { "is not something `play` knows" } else { "should be ${expected}" }}." }
+    }
+    if old.scene.len() > 0 { a.scene = old.scene.clone() }
+    if old.watch.len() > 0 { a.watch = old.watch.clone() }
+    a
+}
+
+fn say_played(mut p: words.Page, o: play.Played, files: Vec<str>) {
+    let how = match o.state { "won" => p.paint("1;32", "Won"), "lost" => p.paint("1;31", "Lost"), _ => p.bold("Still playing") }
+    p.line("${how}${if o.reason.len() > 0 { ": ${o.reason}" } else { "" }}. ${o.scene}, ${play.number(o.seconds)} s${if o.of_points > 0.0 { ", ${play.number(o.points)} of ${play.number(o.of_points)} points" } else { "" }}")
+    let has: Vec<str> = []
+    if o.health is .Some(h) { has.push("health ${play.number(h)}") }
+    if o.lives is .Some(l) { has.push(if l == 1.0 { "1 life" } else { "${play.number(l)} lives" }) }
+    if o.keys.len() > 0 { has.push("the ${if o.keys.len() == 1 { "key" } else { "keys" }} ${std.text.join(o.keys, ", ")}") }
+    if has.len() > 0 { p.line("The player has ${std.text.join(has, ", ")}") }
+    if o.note.len() > 0 { p.line(p.dim("${o.note}.")) }
+    let ahead = if o.player.ahead is .Some(a) { ", ${a.name} is ${play.number(a.distance)} m ahead" } else { "" }
+    p.line("The player is at ${spot(o.player.at)}${if o.player.on_ground { "" } else { ", in the air" }}${ahead}")
+    if o.screen.len() > 0 { p.line(p.dim("On the screen: ${std.text.join(o.screen, ", ")}")) }
+    for a in o.asks { p.line("${a.name} asks: ${p.bold(a.key)} ${a.words}${if a.hold is .Some { ", held down" } else { "" }}${if a.lock.len() > 0 { ". ${a.lock}" } else { "" }}") }
+    if o.expectations.len() > 0 {
+        p.head("Expected")
+        for c in o.expectations { p.line("  ${if c.ok { p.paint("32", "yes") } else { p.paint("1;31", "no ") }}  ${c.expected}${if c.ok { "" } else { ", but ${c.but}" }}${if o.expectations.len() > 1 { p.dim("  step ${c.step}") } else { "" }}") }
+    }
+    if o.ways.len() > 0 {
+        p.head("On the way")
+        for w in o.ways { p.line("  ${if w.ok { p.paint("32", "yes") } else { p.paint("1;31", "no ") }}  ${w.what}${p.dim(", ${play.number(w.at)} s")}${if w.why.len() > 0 { ": ${w.why}" } else { "" }}") }
+    }
+    if o.news.len() > 1 {
+        p.head("What happened")
+        let rows: Vec<Vec<str>> = []
+        for n in o.news { if n.what != "started" { rows.push(["${play.number(n.at)} s", if n.what == "too_early" { "too early at" } else { n.what.clone() }, about(n), if n.points is .Some(x) { if n.what == "too_early" { "${play.number(x)} points missing" } else { play.number(x) } } else { "" }]) } }
+        p.table(rows, [0])
+        if o.more_news is .Some(n) { p.line(p.dim("  and ${n} more")) }
+    }
+    if o.heard.len() > 0 {
+        p.head("What is heard")
+        let rows: Vec<Vec<str>> = []
+        for h in o.heard {
+            let last = if h.until is .Some(u) { "until ${play.number(u)} s" } else { "" }
+            rows.push(["${play.number(h.at)} s", h.sound.clone(), h.name.clone(), h.side.clone(), if h.times is .Some(n) { "${n} times" } else { "" }, last])
+        }
+        p.table(rows, [0])
+        if o.more_heard is .Some(n) { p.line(p.dim("  and ${n} more")) }
+    }
+    if o.creatures.len() > 0 {
+        p.head("Creatures")
+        let rows: Vec<Vec<str>> = []
+        for c in o.creatures { rows.push([c.name.clone(), if c.rule.len() > 0 { c.rule.clone() } else { "nothing to do" }, "since ${play.number(c.since)} s", c.why.clone(), c.note.clone()]) }
+        p.table(rows, [])
+    }
+    for (title, list) in [("Watched", o.watched.clone()), ("Moved", o.moved.clone())] {
+        if list.len() == 0 { continue }
+        p.head(title)
+        let rows: Vec<Vec<str>> = []
+        for e in list { rows.push([e.name.clone(), "from ${spot(e.from)}", "to ${spot(e.to)}", if e.gone is .Some { "gone" } else if e.moving is .Some { "still moving" } else { "" }]) }
+        p.table(rows, [1])
+    }
+    if o.more_moved is .Some(n) { p.line(p.dim("  and ${n} more")) }
+    p.gap()
+    if files.len() > 0 { p.line("${if files.len() == 1 { "The picture is in" } else { "The pictures are in" }} ${p.bold(std.text.join(files, ", "))}") }
+    if o.no_picture.len() > 0 { p.line(p.paint("33", "${o.no_picture}.")) }
+    if o.problems.len() > 0 { p.line("Something is not right in this scene:"); p.problems(o.problems, []) }
+}
+
+/// Who it was, and the word or the text that goes with it.
+fn about(n: play.Happened) -> str {
+    let what = if n.text.len() > 0 { "${if n.level.len() > 0 { "${n.level}: " } else { "" }}${n.text}" } else { n.word.clone() }
+    if what.len() == 0 { n.name.clone() } else if n.name.len() == 0 { what } else { "${n.name}: ${what}" }
+}
+
+fn spot(v: Vec<f32>) -> str { std.text.join(v.map { x => play.number(x) }, ", ") }

@@ -1,0 +1,184 @@
+/// Activity: who changed what, when, and taking it back. Several changes of the same thing in a row are one line.
+namespace editor
+
+fn Editor.read_history(mut e: Editor, reply: wire.Reply) needs { std.sys.Host } {
+    e.wall = std.sys.Clock.wall().ns / 1_000_000
+    if !reply.ok { return }
+    let v = std.json.Value.parse(reply.result) ?? .Null
+    let .Some(list) = v.get_view("changes") else { return }
+    let authors: std.Map<u64, str> = std.Map.new()
+    let all: Vec<Event> = []
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let by = text_in(one, "by")
+        let revision = whole_in(one, "revision")
+        authors.insert(revision, by.clone())
+        // What was taken back says so itself.
+        if text_in(one, "what") == "undo" || text_in(one, "what") == "redo" { continue }
+        let places: Vec<str> = []
+        if one.get_view("changed") is .Some(l) { for n in 0..l.len() { if l.at_view(n) is .Some(s) { places.push(s.as_str() ?? "") } } }
+        // Only where every single value is named can two changes be told to be about the same.
+        if places.len() != whole_in(one, "values") { places = [] }
+        let undone_by = whole_in(one, "undone_by")
+        let who = authors.get_cloned(undone_by) ?? ""
+        all.push(Event {
+            revisions: [revision], mine: by == e.me, by, what: story(one), places
+            at: (try { std.time.parse_rfc3339(text_in(one, "at"))?.ns } catch { _ => 0 }) / 1_000_000
+            undone: undone_by > 0, undone_by: if who == e.me { "" } else { who }
+        })
+    }
+    e.events = folded(all)
+    e.say_values()
+}
+
+fn whole_in(v: std.json.Value, key: str) -> u64 { if v.get_view(key) is .Some(n) { n.as_u64() ?? 0 } else { 0 } }
+
+/// Neighbours by one person about exactly the same places become one. The first in the list is the newest.
+fn folded(all: Vec<Event>) -> Vec<Event> {
+    let out: Vec<Event> = []
+    for a in all {
+        if out.len() > 0 {
+            let last = out.len() - 1
+            if a.places.len() > 0 && out[last].places == a.places && out[last].by == a.by && out[last].undone == a.undone && out[last].undone_by == a.undone_by && !starts_or_ends(a) { out[last].revisions.push(a.revisions[0]); continue }
+        }
+        out.push(a.clone())
+    }
+    out
+}
+
+/// Making and deleting are told one by one.
+fn starts_or_ends(a: Event) -> bool { a.places.any({ p => std.text.starts_with(p, "new ") || std.text.starts_with(p, "gone ") }) }
+
+/// Asks for the values of changes that show, a few at a time, when there is nothing else to ask.
+fn Editor.tell_more(mut e: Editor) {
+    if e.is_asking() { return }
+    for a in e.events {
+        if a.places.len() != 1 || starts_or_ends(a) { continue }
+        for r in [a.revisions[0], a.revisions[a.revisions.len() - 1]] {
+            if e.told.contains(r) { continue }
+            e.queue.push(Question { method: "history", params: "{\"action\":\"show\",\"revision\":${r}}", then: .Values { revision: r } })
+        }
+        if e.queue.len() >= 4 { return }
+    }
+}
+
+fn Editor.say_values(mut e: Editor) {
+    for i in 0..e.events.len() {
+        let a = e.events[i]
+        if a.places.len() != 1 { continue }
+        let .Some(newest) = e.told.get_cloned(a.revisions[0]) else { continue }
+        let .Some(oldest) = e.told.get_cloned(a.revisions[a.revisions.len() - 1]) else { continue }
+        e.events[i].values = if oldest.0.len() > 0 && newest.1.len() > 0 { "${oldest.0} to ${newest.1}" } else { "" }
+    }
+}
+
+/// A value as a person reads it. Nothing where it would only be noise.
+fn value_in(v: std.json.Value, key: str) -> str {
+    let .Some(one) = v.get_view(key) else { return "default" }
+    if one.is_bool() { return if std.json.Value.encode(one) == "true" { "on" } else { "off" } }
+    if one.as_f64() is .Some(n) { return number(n) }
+    if one.is_array() { let n = numbers(one); return if n.len() == one.len() && n.len() < 5 { std.text.join(n.map { x => short(x) }, ", ") } else { "" } }
+    if one.as_str() is .Some(s) { if s.len() < 40 { return model_name(s) } }
+    ""
+}
+
+/// Two decimals are enough to tell what changed.
+fn short(n: f64) -> str { number((n * 100.0).round() / 100.0) }
+
+/// How long ago, in the fewest words.
+fn ago(ms: i64) -> str {
+    let s = ms / 1000
+    if s < 60 { "now" } else if s < 3600 { "${s / 60} min ago" } else if s < 86400 { "${s / 3600} h ago" } else if s < 172800 { "yesterday" } else { "${s / 86400} days ago" }
+}
+
+fn activity(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    if e.events.len() == 0 { teach(k, mut v, "Nothing happened yet", "Every change is listed here, yours and those of others, and can be taken back"); return }
+    v.scroll("activity", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 12.0 } }) { mut v =>
+        for i in 0..e.events.len() {
+            let a = e.events[i]
+            let many = a.revisions.len()
+            let st = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.panel) })
+            v.row_ix(a.revisions[many - 1], ui.Box { h: .Fixed(28.0), align: .Center, gap: 10.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                let far = if a.undone { 0.5f32 } else { 1.0 }
+                let who = words(mut v, 12.0, ui.FACE_MEDIUM, (if a.mine { k.soft } else { k.other }).with_alpha(far))
+                v.text_box("w", if a.mine { "You" } else { a.by }, .Fixed(84.0), .Fixed(17.0), who)
+                v.row("what", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 8.0, style: v.style(ui.Style { clip_children: true }) }) { mut v =>
+                    let font = size(12.0, ui.FACE_REGULAR)
+                    let what = words(mut v, 12.0, ui.FACE_REGULAR, k.text.with_alpha(far))
+                    let room = std.f32.max(60.0, e.view_w - (if many > 1 { 410.0 } else { 330.0 }))
+                    let w = std.f32.min(v.measure_text(a.what, font).ceil() + 2.0, room)
+                    v.text_box("t", a.what, .Fixed(w), .Fixed(17.0), what)
+                    if a.values.len() > 0 && room - w > 60.0 { let soft = words(mut v, 12.0, ui.FACE_REGULAR, k.soft.with_alpha(far)); v.text_box("v", a.values, .Fixed(std.f32.min(v.measure_text(a.values, font).ceil() + 2.0, room - w)), .Fixed(17.0), soft) }
+                    if many > 1 {
+                        let cap = v.style(ui.Style { corners: .Capsule, bg: .Some(k.raised), pad: ui.Insets.xy(7.0, 0.0) })
+                        v.row("n", ui.Box { w: .Hug, h: .Fixed(18.0), align: .Center, style: cap }) { mut v => let n = words(mut v, 11.0, ui.FACE_MEDIUM, k.soft); v.text("n", "${many} times", n) }
+                    }
+                }
+                let when = v.style(ui.Style { font: ui.Font.aligned(12.0, ui.FACE_REGULAR, .Right), color: .Some(k.faint) })
+                v.text_box("when", ago(std.num.max(0, e.wall - a.at)), .Fixed(78.0), .Fixed(17.0), when)
+                v.row("u", ui.Box { w: .Fixed(62.0), h: .Fill, align: .Center, justify: .End }) { mut v =>
+                    if a.undone { let t = words(mut v, 11.5, ui.FACE_REGULAR, k.faint); v.text("t", "Undone", t) }
+                    else if a.revisions[many - 1] > 1 {
+                        let b = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.raised), pad: ui.Insets.xy(8.0, 0.0) })
+                        v.row("b", ui.Box { w: .Hug, h: .Fixed(22.0), align: .Center, style: b }) { mut v =>
+                            v.on_click(.TakeBack { revisions: a.revisions.clone() })
+                            let t = words(mut v, 11.5, ui.FACE_MEDIUM, k.soft)
+                            v.text("t", if many > 1 { "Undo all" } else { "Undo" }, t)
+                        }
+                        v.describe(0, if many > 1 { "Take back these ${many} changes" } else { "Take back this change, and leave later ones" })
+                    }
+                }
+            }
+            if a.undone_by.len() > 0 { v.describe(0, "Taken back by ${a.undone_by}") }
+        }
+    }
+}
+
+/// One change in a few words: its label, or what it did.
+fn story(one: std.json.Value) -> str {
+    let label = text_in(one, "label")
+    if label.len() > 0 { return label }
+    let .Some(list) = one.get_view("changed") else { return text_in(one, "what") }
+    // `Cube: position, rotation`, each thing once.
+    let out: Vec<(str, str)> = []
+    for i in 0..list.len() {
+        let .Some(s) = list.at_view(i) else { continue }
+        let (who, what) = in_words(s.as_str() ?? "")
+        if out.len() > 0 && what.len() > 0 && out[out.len() - 1].0 == who { let last = out.len() - 1; out[last] = (who, "${out[last].1}, ${what}") } else { out.push((who, what)) }
+    }
+    if out.len() == 0 { return text_in(one, "what") }
+    let parts = (if out.len() > 3 { out[0..3].to_vec() } else { out.clone() }).map { p => if p.1.len() > 0 { "${p.0}: ${p.1}" } else { p.0.clone() } }
+    if out.len() > 3 { parts.push("and ${out.len() - 3} more") }
+    std.text.join(parts, ". ")
+}
+
+/// `Cube (xdcw7d8x62) Transform.position in scenes/living-room` as who and what: `Cube` and `position`.
+fn in_words(said: str) -> (str, str) {
+    let (word, s) = if std.text.starts_with(said, "new ") { ("Added", said[4..said.len()].clone()) } else if std.text.starts_with(said, "gone ") { ("Removed", said[5..said.len()].clone()) } else { ("", said.clone()) }
+    let open: u64 = 0
+    while open < s.len() && !(s.byte(open) == '(' && open + 11 < s.len() && s.byte(open + 11) == ')') { open += 1 }
+    if open == s.len() || open == 0 { return (if word.len() > 0 { "${word} ${plain(s)}" } else { plain(s) }, "") }
+    let who = s[0..open - 1].clone()
+    let rest = std.text.trim(s[open + 12..s.len()])
+    let what = std.text.split(rest, " ")[0].clone()
+    if what == "in" || what.len() == 0 { return (if word.len() > 0 { "${word} ${who}" } else { who }, "") }
+    let parts = std.text.split(what, ".")
+    let field = if parts.len() > 1 { std.text.lower(field_label(parts[0], parts[1])) } else { spaced(what) }
+    (who, if word.len() > 0 && parts.len() == 1 { "${field} ${std.text.lower(word)}" } else { field })
+}
+
+test "changes are told in plain words" {
+    assert in_words("Cube (xdcw7d8x62) Transform.position in scenes/living-room") == ("Cube", "position")
+    assert in_words("new Floor Lamp (xdcw7d8x62) in scenes/living-room") == ("Added Floor Lamp", "")
+    assert in_words("gone Cube (xdcw7d8x62) Body in scenes/a") == ("Cube", "Body removed") && in_words("new scenes/level-1") == ("Added Level 1", "")
+}
+
+fn one(by: str, place: str, r: u64) -> Event { Event { revisions: [r], by: by.clone(), mine: true, what: "", places: if place.len() > 0 { [place.clone()] } else { [] }, undone: false } }
+
+test "only neighbours about exactly the same are one line" {
+    let all = folded([one("a", "x", 9), one("a", "x", 8), one("b", "x", 7), one("a", "x", 6), one("a", "", 5), one("a", "", 4), one("a", "new Cube", 3), one("a", "new Cube", 2)])
+    assert all.map({ a => a.revisions.len() }) == [2, 1, 1, 1, 1, 1, 1] && all[0].revisions == [9, 8]
+}
+
+test "how long ago" { assert ago(5000) == "now" && ago(130000) == "2 min ago" && ago(7300000) == "2 h ago" && ago(100000000) == "yesterday" }

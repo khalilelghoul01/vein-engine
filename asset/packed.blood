@@ -1,0 +1,269 @@
+/// A plant word for word as the graphics card takes it. It is made where the plant grew, beside the picture, so that the picture has nothing left to
+/// do but to hand it over in slices.
+///
+/// How the words lie: `DetailLook`, `ManyLeaf` and `ManyCell` in the Metal files of `render`.
+namespace asset
+
+pub struct Packed {
+    /// All that is not in the lists below: its parts, its errors, its colour and how it moves. Its vertices, indices, leaves and twigs are gone.
+    pub form: Forms
+    /// Three numbers for each corner, and four words: which way it faces, along what its picture runs, and where in the picture it is.
+    pub places: Vec<u32> = []
+    pub looks: Vec<u32> = []
+    /// With two triangles more at the end, for its flat picture.
+    pub indices: Vec<u32> = []
+    /// All leaves and then all twigs, eight words each, sorted into cells.
+    pub leaves: Vec<u32> = []
+    pub leaves_n: u32 = 0
+    pub twigs_n: u32 = 0
+    /// 129 cells with eight words each: how many cells there are for leaves and for twigs, then 64 for leaves and 64 for twigs.
+    pub cells: Vec<u32> = []
+    /// Eight shapes with room for 32 points of five numbers, how many indices each of them has in the batch below, and their triangles 16 times
+    /// over, as leaves are drawn in batches of 16.
+    pub points: Vec<u32> = []
+    pub shapes: Vec<u32> = []
+    pub pattern: Vec<u32> = []
+    /// What rays meet in its place.
+    pub solid: Solid = Solid {}
+    /// The box around all of it, the ball around that box's middle, with its leaves, and half its width and its height as one sees it from the side.
+    pub low: math.Vec3 = math.Vec3.ZERO
+    pub high: math.Vec3 = math.Vec3.ZERO
+    pub ball: math.Vec4 = math.Vec4.ZERO
+    pub half: [f32; 2] = [0.0, 0.0]
+}
+
+/// So many leaves are drawn together, and so many points has the largest shape of one.
+const BATCH: u32 = 16
+const POINTS: u32 = 32
+/// Four of a leaf, three of a twig, and one to spare.
+const SHAPES: u64 = 8
+const CELLS: u64 = 64
+
+/// Without parts when the forms do not fit together.
+pub fn packed(move f: Forms) -> Packed {
+    let n = (f.vertices.len() / STRIDE).to_u32()
+    if n == 0 || f.errors.len() == 0 || f.parts.len() < 2 * f.errors.len() || f.vertices.len() % STRIDE != 0 || f.indices.any({ i => i >= n }) { return Packed { form: Forms {} } }
+    let o = Packed { form: Forms {}, solid: solid_of(f) }
+    o.measure(f)
+    o.places = Vec.with_capacity(n.to_u64() * 3)
+    o.looks = Vec.with_capacity(n.to_u64() * 4)
+    for k in 0..n.to_u64() {
+        let i = k * STRIDE
+        for q in 0u64..3 { o.places.push(f.vertices[i + q].to_bits()) }
+        let (x, y) = folded(f.vertices[i + 3], f.vertices[i + 4], f.vertices[i + 5])
+        o.looks.push(sixteen(x) | sixteen(y) << 16)
+        let (u, v) = folded(f.vertices[i + 8], f.vertices[i + 9], f.vertices[i + 10])
+        // The lowest bit says on which side the third direction lies.
+        o.looks.push(((u + 1.0) * 32767.0).round().to_u32() & 0xfffe | if f.vertices[i + 11] < 0.0 { 1u32 } else { 0u32 } | ((v + 1.0) * 32767.0).round().to_u32() << 16)
+        o.looks.push(f.vertices[i + 6].to_bits())
+        o.looks.push(f.vertices[i + 7].to_bits())
+    }
+    if f.leaves.len() + f.twigs.len() > 0 { o.crown(f) }
+    f.vertices = []
+    f.leaves = []
+    f.twigs = []
+    o.indices = std.mem.take(mut f.indices)
+    o.indices.append_copy([0, 1, 2, 2, 1, 3])
+    o.form = move f
+    o
+}
+
+/// From -1 to 1 in 16 bits, and in 8. From 0 to 1 in 8.
+fn sixteen(x: f32) -> u32 { ((std.f32.clamp(x, -1.0, 1.0) * 32767.0).round().to_i32() & 0xffff).to_u32() }
+fn eight(x: f32) -> u32 { ((std.f32.clamp(x, -1.0, 1.0) * 127.0).round().to_i32() & 0xff).to_u32() }
+fn byte(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 1.0) * 255.0).round().to_u32() }
+
+/// A direction as a point on an unfolded octahedron, both from -1 to 1.
+fn folded(x: f32, y: f32, z: f32) -> (f32, f32) {
+    let l = x.abs() + y.abs() + z.abs()
+    if !(l > 0.0) { return (0.0, 0.0) }
+    let (a, b) = (x / l, y / l)
+    if z >= 0.0 { return (a, b) }
+    ((1.0 - b.abs()) * (if a >= 0.0 { 1.0 } else { -1.0 }), (1.0 - a.abs()) * (if b >= 0.0 { 1.0 } else { -1.0 }))
+}
+
+/// A number above 0 of usual size, in 16 bits.
+fn halved(x: f32) -> u32 {
+    if !(x > 0.000062) { return 0 }
+    let bits = std.num.min(x, 65000.0).to_bits()
+    // Its exponent begins 112 lower. What is rounded up over the end goes on into the next exponent by itself.
+    (((bits >> 23) - 112) << 10) + (((bits & 0x7fffff) + 0x1000) >> 13)
+}
+
+fn Packed.measure(mut o: Packed, f: Forms) {
+    let low = math.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+    let high = low.neg()
+    for k in 0..f.vertices.len() / STRIDE {
+        let q = math.Vec3.new(f.vertices[k * STRIDE], f.vertices[k * STRIDE + 1], f.vertices[k * STRIDE + 2])
+        low = low.min(q)
+        high = high.max(q)
+    }
+    for x in f.leaves { low = low.min(x.place); high = high.max(x.place) }
+    let middle = low.add(high).scale(0.5)
+    let far: f32 = 0.0
+    let wide: f32 = 0.0
+    for k in 0..f.vertices.len() / STRIDE {
+        let q = math.Vec3.new(f.vertices[k * STRIDE], f.vertices[k * STRIDE + 1], f.vertices[k * STRIDE + 2]).sub(middle)
+        far = far.max(q.length())
+        wide = wide.max(q.x * q.x + q.z * q.z)
+    }
+    let long: f32 = 0.0
+    for x in f.leaves {
+        let q = x.place.sub(middle)
+        far = far.max(q.length() + x.long)
+        wide = wide.max(q.x * q.x + q.z * q.z)
+        long = long.max(x.long)
+    }
+    o.low = low
+    o.high = high
+    o.ball = middle.extend(far)
+    o.half = [wide.sqrt() + long, (high.y - low.y) * 0.5 + long]
+}
+
+// ---- leaves
+
+fn Packed.crown(mut o: Packed, f: Forms) {
+    o.leaves_n = f.leaves.len().to_u32()
+    o.twigs_n = f.twigs.len().to_u32()
+    for k in 0..SHAPES {
+        let list: view Vec<LeafShape> = if k < 4 { f.leaf_shapes } else { f.twig_shapes }
+        // The last is only another pattern: the smallest leaf by itself, which is the first of a spray.
+        let mine: Vec<u32> = if k == 7 && f.leaves.len() > 0 && o.shapes[3] == 12 * BATCH { [0, 1, 2] } else { [] }
+        if k != 7 && list.len() > 0 {
+            // The kite does for more than the last size. It is as wide, and leaves of up to 36 pixels are most of what one sees.
+            let kite = k == 2 && list.len() == 4 && list[3].corners.len() == 6 && list[2].corners.len() > 6
+            let s: view LeafShape = list[if kite { 3 } else { std.num.min(if k < 4 { k } else { k - 4 }, list.len() - 1) }]
+            let few = (k == 3 || k == 6) && s.points.len() == 20 && s.corners.len() == 6
+            let points = if !few { s.points.clone() } else if k == 3 { spray(one_corner_less(s.points)) } else { pointed(s.points) }
+            mine = if few { if k == 3 { [2, 0, 1, 3, 0, 1, 4, 0, 1, 5, 0, 1] } else { [0, 1, 2] } } else { s.corners.clone() }
+            // One that does not fit is left out, as the graphics card would read past its end.
+            if points.len() > POINTS.to_u64() * 5 || mine.len() % 3 != 0 || mine.len() > 96 || mine.any({ i => i >= POINTS }) { mine.clear() } else { for x in points { o.points.push(x.to_bits()) } }
+        }
+        o.shapes.push(mine.len().to_u32() * BATCH)
+        for i in 0u32..BATCH { for q in mine { o.pattern.push(i * POINTS + q) } }
+        while o.points.len() < (k + 1) * POINTS.to_u64() * 5 { o.points.push(0) }
+    }
+    o.leaves = Vec.filled<u32>((f.leaves.len() + f.twigs.len()) * 8, 0)
+    o.cells = Vec.filled<u32>((1 + 2 * CELLS) * 8, 0)
+    let thick: f32 = 0.0
+    for i in 0..POINTS.to_u64() {
+        let at = (4 * POINTS.to_u64() + i) * 5
+        let (x, z) = (std.f32.from_bits(o.points[at]), std.f32.from_bits(o.points[at + 2]))
+        thick = thick.max(2.0 * (x * x + z * z).sqrt())
+    }
+    o.cells[4] = o.sorted(f.leaves, 0, 1.0, 1)
+    o.cells[5] = o.sorted(f.twigs, f.leaves.len(), thick, 1 + CELLS)
+    // Whether its smallest leaves are sprays in shadows.
+    if o.shapes[7] > 0 { o.cells[6] = (1.0f32).to_bits() }
+}
+
+/// For shadows, where nobody sees the outline of a leaf: four of the coarsest leaves on the same twig, all from the two corners between which such a leaf is widest: `p` has these first, and then the tip.
+/// So four leaves need six corners in place of twelve, and corners are what the graphics card spends its time on here. Tip `k` is turned around that
+/// edge by a quarter of a circle for each, and leans to one side. As many_leaves.metal opens them: tips first in their triangles.
+fn spray(p: Vec<f32>) -> Vec<f32> {
+    let out = p.clone()
+    let (y, z) = ((p[1] + p[6]) * 0.5, (p[2] + p[7]) * 0.5)
+    let (up, front) = (p[11] - y, p[12] - z)
+    for (c, s, aside) in [(-1.0f32, 0.0f32, 0.45f32), (0.0, 1.0, -0.4), (0.0, -1.0, 0.2)] {
+        out.append_copy([p[10] + aside * up, y + up * c - front * s, z + up * s + front * c, p[13], p[14]])
+    }
+    out
+}
+
+/// The same as `one_corner_less` for a flat twig with two corners at its foot, first, and two at its end: it ends in a point and covers as much.
+fn pointed(p: Vec<f32>) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for i in 0u64..2 { for k in 0u64..5 { out.push(p[i * 5 + k] * (if k == 0 { 1.0 + p[10].abs() / p[0].abs().max(1.0e-6) } else { 1.0 })) } }
+    for k in 0u64..5 { out.push((p[10 + k] + p[15 + k]) * 0.5) }
+    out
+}
+
+/// Sorts leaves into cells and packs them. In a cell they stay in their order, as every beginning of the list is an even sample of the crown.
+/// `base`: how many lie before them. `wide`: how wide a shape is that is 1 long. `to`: their first cell. Answers how many cells there are.
+fn Packed.sorted(mut o: Packed, all: Vec<Leaf>, base: u64, wide: f32, to: u64) -> u32 {
+    if all.len() == 0 { return 0 }
+    let (of, made) = cells_of(all)
+    let low: Vec<math.Vec3> = Vec.filled(made, math.Vec3.new(1.0e30, 1.0e30, 1.0e30))
+    let high: Vec<math.Vec3> = Vec.filled(made, math.Vec3.new(-1.0e30, -1.0e30, -1.0e30))
+    let count: Vec<u64> = Vec.filled(made, 0)
+    let long: Vec<f64> = Vec.filled(made, 0.0)
+    for k in 0..all.len() {
+        let c = of[k].to_u64()
+        low[c] = low[c].min(all[k].place)
+        high[c] = high[c].max(all[k].place)
+        count[c] += 1
+        long[c] += all[k].long.to_f64()
+    }
+    let next: Vec<u64> = []
+    let middle: Vec<math.Vec3> = []
+    let sum = base
+    for c in 0..made {
+        let at = (to + c) * 8
+        let q = if count[c] > 0 { low[c].add(high[c]).scale(0.5) } else { math.Vec3.ZERO }
+        o.cells[at] = q.x.to_bits()
+        o.cells[at + 1] = q.y.to_bits()
+        o.cells[at + 2] = q.z.to_bits()
+        o.cells[at + 4] = sum.to_u32()
+        o.cells[at + 5] = count[c].to_u32()
+        o.cells[at + 6] = (if count[c] > 0 { (long[c] / count[c].to_f64()).to_f32() * wide } else { 0.0 }).to_bits()
+        middle.push(q)
+        next.push(sum)
+        sum += count[c]
+    }
+    let far: Vec<f32> = Vec.filled(made, 0.0)
+    for k in 0..all.len() {
+        let c = of[k].to_u64()
+        let x = all[k]
+        let at = next[c] * 8
+        next[c] += 1
+        let (u, v) = folded(x.out.x, x.out.y, x.out.z)
+        o.leaves[at] = x.place.x.to_bits()
+        o.leaves[at + 1] = x.place.y.to_bits()
+        o.leaves[at + 2] = x.place.z.to_bits()
+        o.leaves[at + 3] = sixteen(x.turn.x) | sixteen(x.turn.y) << 16
+        o.leaves[at + 4] = sixteen(x.turn.z) | sixteen(x.turn.w) << 16
+        o.leaves[at + 5] = halved(x.long) | byte(x.bough) << 16 | byte(x.loose) << 24
+        o.leaves[at + 6] = (std.f32.clamp(x.phase, 0.0, 1.0) * 65535.0).round().to_u32() | eight(u) << 16 | eight(v) << 24
+        o.leaves[at + 7] = byte(x.deep) | byte(x.hue) << 8
+        far[c] = far[c].max(x.place.distance(middle[c]) + x.long)
+    }
+    for c in 0..made { o.cells[(to + c) * 8 + 3] = far[c].to_bits() }
+    made.to_u32()
+}
+
+/// Halves the leaves again and again along their longest side, into at most 64 cells with about as many in each: which cell each is in, and how many
+/// cells there are.
+fn cells_of(all: Vec<Leaf>) -> (Vec<u8>, u64) {
+    let n = all.len()
+    let of: Vec<u8> = Vec.filled(n, 0)
+    let made: u64 = 1
+    while made < CELLS && n / made >= 96 {
+        let low: Vec<math.Vec3> = Vec.filled(made, math.Vec3.new(1.0e30, 1.0e30, 1.0e30))
+        let high: Vec<math.Vec3> = Vec.filled(made, math.Vec3.new(-1.0e30, -1.0e30, -1.0e30))
+        let count: Vec<u32> = Vec.filled(made, 0)
+        for k in 0..n { let c = of[k].to_u64(); low[c] = low[c].min(all[k].place); high[c] = high[c].max(all[k].place); count[c] += 1 }
+        let axis: Vec<u32> = []
+        let from: Vec<f32> = []
+        let scale: Vec<f32> = []
+        for c in 0..made {
+            let q = high[c].sub(low[c])
+            let a = if q.y > q.x { if q.z > q.y { 2u32 } else { 1u32 } } else if q.z > q.x { 2u32 } else { 0u32 }
+            axis.push(a)
+            from.push(measure_on(low[c], a))
+            scale.push(if measure_on(q, a) > 0.0 { 255.99 / measure_on(q, a) } else { 0.0 })
+        }
+        let bins: Vec<u32> = Vec.filled(made * 256, 0)
+        for k in 0..n { let c = of[k].to_u64(); bins[c * 256 + (((measure_on(all[k].place, axis[c]) - from[c]) * scale[c]).to_u32() & 255).to_u64()] += 1 }
+        let at: Vec<f32> = []
+        for c in 0..made {
+            let sum: u32 = 0
+            let b: u64 = 0
+            while b < 255 && (sum + bins[c * 256 + b]) * 2 <= count[c] { sum += bins[c * 256 + b]; b += 1 }
+            at.push(from[c] + std.num.max(b, 1).to_f32() / (if scale[c] > 0.0 { scale[c] } else { 1.0 }))
+        }
+        for k in 0..n { let c = of[k].to_u64(); if measure_on(all[k].place, axis[c]) >= at[c] { of[k] = (c + made).to_u8() } }
+        made *= 2
+    }
+    (of, made)
+}
+fn measure_on(q: math.Vec3, axis: u32) -> f32 { if axis == 0 { q.x } else if axis == 1 { q.y } else { q.z } }

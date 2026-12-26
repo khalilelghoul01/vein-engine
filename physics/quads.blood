@@ -1,0 +1,389 @@
+/// The touches, four at a time: one core does four additions as quickly as one. The four have no mover in common, so that none of them
+/// overwrites what another one did. The hot loops take slices, since every write into a list first asks whether somebody shares it.
+namespace physics
+
+/// Three numbers each for four touches.
+@derive(Copy)
+priv struct Fours { x: simd<f32, 8>, y: simd<f32, 8>, z: simd<f32, 8> }
+
+/// `a * b + c`, as one step.
+@inline(always)
+priv fn fuse(a: simd<f32, 8>, b: simd<f32, 8>, c: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.fma(a, b, c) }
+/// The one of the library is a call, for which everything in the registers has to be put aside.
+@inline(always)
+priv fn roots(v: simd<f32, 8>) -> simd<f32, 8> {
+    lanes([
+        std.f32.sqrt(v.lane(0)), std.f32.sqrt(v.lane(1)), std.f32.sqrt(v.lane(2)), std.f32.sqrt(v.lane(3))
+        std.f32.sqrt(v.lane(4)), std.f32.sqrt(v.lane(5)), std.f32.sqrt(v.lane(6)), std.f32.sqrt(v.lane(7))
+    ])
+}
+@inline(always)
+priv fn dots(a: Fours, b: Fours) -> simd<f32, 8> { fuse(a.z, b.z, fuse(a.y, b.y, a.x * b.x)) }
+@inline(always)
+priv fn pluses(a: Fours, b: Fours) -> Fours { Fours { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+priv fn minuses(a: Fours, b: Fours) -> Fours { Fours { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+/// `a + b * s`.
+@inline(always)
+priv fn alongs(a: Fours, b: Fours, s: simd<f32, 8>) -> Fours { Fours { x: fuse(b.x, s, a.x), y: fuse(b.y, s, a.y), z: fuse(b.z, s, a.z) } }
+@inline(always)
+priv fn timeses(a: Fours, s: simd<f32, 8>) -> Fours { Fours { x: a.x * s, y: a.y * s, z: a.z * s } }
+@inline(always)
+priv fn crosses(a: Fours, b: Fours) -> Fours { Fours { x: fuse(-a.z, b.y, a.y * b.z), y: fuse(-a.x, b.z, a.z * b.x), z: fuse(-a.y, b.x, a.x * b.y) } }
+@inline(always)
+priv fn fours(v: [math.Vec3; 8]) -> Fours {
+    Fours {
+        x: lanes([v[0].x, v[1].x, v[2].x, v[3].x, v[4].x, v[5].x, v[6].x, v[7].x]), y: lanes([v[0].y, v[1].y, v[2].y, v[3].y, v[4].y, v[5].y, v[6].y, v[7].y])
+        z: lanes([v[0].z, v[1].z, v[2].z, v[3].z, v[4].z, v[5].z, v[6].z, v[7].z])
+    }
+}
+@inline(always)
+priv fn lanes(v: [f32; 8]) -> simd<f32, 8> { std.simd.f32x8.from_array(v) }
+@inline(always)
+priv fn all_same(x: f32) -> simd<f32, 8> { std.simd.f32x8.splat(x) }
+@inline(always)
+priv fn choose(m: simd<bool, 8>, yes: simd<f32, 8>, no: simd<f32, 8>) -> simd<f32, 8> { std.simd.f32x8.select(m, yes, no) }
+@inline(always)
+priv fn most_of(a: simd<f32, 8>, b: simd<f32, 8>) -> simd<f32, 8> { choose(a > b, a, b) }
+@inline(always)
+priv fn any_of(m: simd<bool, 8>) -> bool { std.simd.boolx8.bitmask(m) != 0 }
+@inline(always)
+priv fn one_of(v: Fours, i: u64) -> math.Vec3 { math.Vec3 { x: v.x.lane(i), y: v.y.lane(i), z: v.z.lane(i) } }
+
+/// `Heft` of four movers. It is the same on both sides of its diagonal.
+@derive(Copy)
+priv struct Hefts { light: simd<f32, 8>, xx: simd<f32, 8>, xy: simd<f32, 8>, xz: simd<f32, 8>, yy: simd<f32, 8>, yz: simd<f32, 8>, zz: simd<f32, 8> }
+@inline(always)
+priv fn turned_bys(h: Hefts, v: Fours) -> Fours {
+    Fours { x: fuse(h.xz, v.z, fuse(h.xy, v.y, h.xx * v.x)), y: fuse(h.yz, v.z, fuse(h.yy, v.y, h.xy * v.x)), z: fuse(h.zz, v.z, fuse(h.yz, v.y, h.xz * v.x)) }
+}
+@inline(always)
+priv fn hefts_of(h: [Heft; 8]) -> Hefts {
+    Hefts {
+        light: lanes([h[0].light, h[1].light, h[2].light, h[3].light, h[4].light, h[5].light, h[6].light, h[7].light])
+        xx: lanes([h[0].x.x, h[1].x.x, h[2].x.x, h[3].x.x, h[4].x.x, h[5].x.x, h[6].x.x, h[7].x.x])
+        xy: lanes([h[0].x.y, h[1].x.y, h[2].x.y, h[3].x.y, h[4].x.y, h[5].x.y, h[6].x.y, h[7].x.y])
+        xz: lanes([h[0].x.z, h[1].x.z, h[2].x.z, h[3].x.z, h[4].x.z, h[5].x.z, h[6].x.z, h[7].x.z])
+        yy: lanes([h[0].y.y, h[1].y.y, h[2].y.y, h[3].y.y, h[4].y.y, h[5].y.y, h[6].y.y, h[7].y.y])
+        yz: lanes([h[0].y.z, h[1].y.z, h[2].y.z, h[3].y.z, h[4].y.z, h[5].y.z, h[6].y.z, h[7].y.z])
+        zz: lanes([h[0].z.z, h[1].z.z, h[2].z.z, h[3].z.z, h[4].z.z, h[5].z.z, h[6].z.z, h[7].z.z])
+    }
+}
+
+/// Four touches.
+@derive(Copy)
+priv struct Quad {
+    /// The movers, 0 for what nothing can push, and the numbers of the touches, `NOBODY` where there is none.
+    a: [u32; 8] = [0; 8]
+    b: [u32; 8] = [0; 8]
+    who: [u32; 8] = [NOBODY; 8]
+    /// Its spots: up to `n` for each touch, four next to each other.
+    first: u32 = 0
+    n: u32 = 0
+    /// One of them bounces, one of them rolls.
+    bounces: bool = false
+    rolls: bool = false
+    way: Fours = NONE
+    side: Fours = NONE
+    back: Fours = NONE
+    fa: Hefts = NO_HEFTS
+    fb: Hefts = NO_HEFTS
+    friction: simd<f32, 8> = ZEROS
+    bounce: simd<f32, 8> = ZEROS
+    /// 1 where both can be pushed, 0 where one of them stands still, which makes a firmer touch.
+    free: simd<f32, 8> = ZEROS
+    roll: simd<f32, 8> = ZEROS
+    roll_mass: simd<f32, 8> = ZEROS
+    /// How easily each of the two turns, roughly the same around every axis.
+    ia: simd<f32, 8> = ZEROS
+    ib: simd<f32, 8> = ZEROS
+    rolled: Fours = NONE
+}
+
+/// Four spots, one of each touch.
+@derive(Copy)
+priv struct Dots {
+    ra: Fours
+    rb: Fours
+    far: simd<f32, 8>
+    /// One over how easily both give way, along the push and along the skin.
+    up_mass: simd<f32, 8>
+    side_mass: simd<f32, 8>
+    back_mass: simd<f32, 8>
+    /// What it pushes so far.
+    up: simd<f32, 8>
+    side: simd<f32, 8>
+    back: simd<f32, 8>
+    speed: simd<f32, 8>
+    most: simd<f32, 8>
+    all: simd<f32, 8>
+}
+
+priv const ZEROS: simd<f32, 8> = std.simd.f32x8.splat(0.0)
+priv const NONE: Fours = Fours { x: ZEROS, y: ZEROS, z: ZEROS }
+priv const NO_HEFTS: Hefts = Hefts { light: ZEROS, xx: ZEROS, xy: ZEROS, xz: ZEROS, yy: ZEROS, yz: ZEROS, zz: ZEROS }
+
+/// How fast four movers go and turn, or how far they went and turned.
+@derive(Copy)
+priv struct Goes { on: Fours, turn: Fours }
+
+@inline(always)
+priv fn speeds_at(m: [Mover], i: [u32; 8]) -> Goes {
+    let a = m[i[0].to_u64()]; let b = m[i[1].to_u64()]; let c = m[i[2].to_u64()]; let d = m[i[3].to_u64()]
+    let e = m[i[4].to_u64()]; let f = m[i[5].to_u64()]; let g = m[i[6].to_u64()]; let h = m[i[7].to_u64()]
+    Goes { on: fours([a.linear, b.linear, c.linear, d.linear, e.linear, f.linear, g.linear, h.linear]), turn: fours([a.turning, b.turning, c.turning, d.turning, e.turning, f.turning, g.turning, h.turning]) }
+}
+@inline(always)
+priv fn ways_at(m: [Mover], i: [u32; 8]) -> Goes {
+    let a = m[i[0].to_u64()]; let b = m[i[1].to_u64()]; let c = m[i[2].to_u64()]; let d = m[i[3].to_u64()]
+    let e = m[i[4].to_u64()]; let f = m[i[5].to_u64()]; let g = m[i[6].to_u64()]; let h = m[i[7].to_u64()]
+    Goes { on: fours([a.gone, b.gone, c.gone, d.gone, e.gone, f.gone, g.gone, h.gone]), turn: fours([a.turned, b.turned, c.turned, d.turned, e.turned, f.turned, g.turned, h.turned]) }
+}
+@inline(always)
+priv fn set_speeds(mut m: [Mover], i: [u32; 8], g: Goes) {
+    for l in 0..8u64 {
+        let k = i[l].to_u64()
+        if m[k].light == 0.0 { continue }
+        m[k].linear = one_of(g.on, l)
+        m[k].turning = one_of(g.turn, l)
+    }
+}
+
+/// How the spot on the first goes, seen from the second.
+@inline(always)
+priv fn between(a: Goes, b: Goes, d: Dots) -> Fours { minuses(pluses(a.on, crosses(a.turn, d.ra)), pluses(b.on, crosses(b.turn, d.rb))) }
+
+/// Pushes the first at the spot, and the second the other way.
+@inline(always)
+priv fn gives(q: Quad, d: Dots, p: Fours, mut a: Goes, mut b: Goes) {
+    a.on = alongs(a.on, p, q.fa.light)
+    a.turn = pluses(a.turn, turned_bys(q.fa, crosses(d.ra, p)))
+    b.on = alongs(b.on, p, -q.fb.light)
+    b.turn = minuses(b.turn, turned_bys(q.fb, crosses(d.rb, p)))
+}
+
+@inline(always)
+priv fn gives_way(q: Quad, d: Dots, way: Fours) -> simd<f32, 8> {
+    let x = crosses(d.ra, way); let y = crosses(d.rb, way)
+    let k = q.fa.light + q.fb.light + dots(turned_bys(q.fa, x), x) + dots(turned_bys(q.fb, y), y)
+    choose(k > ZEROS, all_same(1.0) / k, ZEROS)
+}
+
+/// How many of the last quads may still get more touches.
+priv const WAITING: u64 = 64
+
+/// Deals the touches in `list` out to quads, those with about as many spots together. A touch only goes where all earlier ones of its two
+/// movers come before it, so that it comes out the same as one by one in the order of the list, which is what makes a tower stand still.
+/// `local` holds the numbers of the movers, two each, and `last` where each of them came last.
+priv fn deal(mut last: Vec<u32>, contacts: Vec<Contact>, list: Vec<u32>, local: Vec<u32>, movers: Vec<Mover>, mut quads: Vec<Quad>) {
+    quads.clear()
+    last.clear()
+    for _ in 0..movers.len() { last.push(0) }
+    // Which of the last quads have room for another touch with 1, 2 and 4 spots. The highest bit is the newest one.
+    let open: [u64; 3] = [0; 3]
+    for i in 0..list.len() {
+        let c = contacts[list[i].to_u64()]
+        let a = local[2 * i].to_u64(); let b = local[2 * i + 1].to_u64()
+        let kind: u64 = if c.n <= 1 { 0 } else if c.n == 2 { 1 } else { 2 }
+        // The first one it may go to, counted from 1.
+        let from = std.num.max(last[a], last[b]).to_u64()
+        let behind = quads.len() - from
+        let fits = if behind == 0 { 0 } else if behind >= WAITING { open[kind] } else { open[kind] & ~(0xffff_ffff_ffff_ffffu64 >> behind) }
+        let q = quads.len()
+        if fits != 0 { q = quads.len() + fits.trailing_zeros() - WAITING } else {
+            for k in 0..3u64 { open[k] = open[k] >> 1 }
+            open[kind] = open[kind] | (1u64 << (WAITING - 1))
+            quads.push(Quad {})
+        }
+        let l: u64 = 0
+        while quads[q].who[l] != NOBODY { l += 1 }
+        quads[q].who[l] = list[i]
+        quads[q].a[l] = a.to_u32()
+        quads[q].b[l] = b.to_u32()
+        if c.n > quads[q].n { quads[q].n = c.n }
+        if l == 7 { open[kind] = open[kind] & ~(1u64 << (q + WAITING - quads.len())) }
+        // What stands still may be in any of them.
+        if movers[a].light > 0.0 { last[a] = q.to_u32() + 1 }
+        if movers[b].light > 0.0 { last[b] = q.to_u32() + 1 }
+    }
+}
+
+/// Works out for each quad what stays the same for the whole step.
+priv fn load(contacts: Vec<Contact>, spots: Vec<Dot>, hefts: Vec<Heft>, mut quads: Vec<Quad>, mut out: Vec<Dots>, movers: Vec<Mover>) {
+    out.clear()
+    let third = all_same(1.0 / 3.0)
+    let ones = all_same(1.0)
+    let c: [Contact; 8] = [Contact {}; 8]
+    let s: [Dot; 8] = [Dot {}; 8]
+    let fa: [Heft; 8] = [Heft {}; 8]; let fb = fa
+    let way: [math.Vec3; 8] = [math.Vec3.Y; 8]; let side = way; let back = way; let rb = way
+    let rub: [f32; 8] = [0.0; 8]; let bounce = rub; let roll = rub; let has = rub; let far = rub; let up = rub
+    for q in mut quads {
+        for l in 0..8u64 {
+            c[l] = if q.who[l] != NOBODY { contacts[q.who[l].to_u64()] } else { Contact {} }
+            way[l] = c[l].way
+            side[l] = across(way[l])
+            back[l] = cross(way[l], side[l])
+            fa[l] = hefts[c[l].ma.to_u64()]
+            fb[l] = hefts[c[l].mb.to_u64()]
+            rub[l] = c[l].friction
+            bounce[l] = c[l].bounce
+            roll[l] = c[l].roll
+        }
+        q.way = fours(way)
+        q.side = fours(side)
+        q.back = fours(back)
+        q.fa = hefts_of(fa)
+        q.fb = hefts_of(fb)
+        q.friction = lanes(rub)
+        q.bounce = lanes(bounce)
+        q.roll = lanes(roll)
+        q.bounces = any_of(q.bounce > ZEROS)
+        q.rolls = any_of(q.roll > ZEROS)
+        q.free = choose((q.fa.light > ZEROS) & (q.fb.light > ZEROS), ones, ZEROS)
+        q.ia = (q.fa.xx + q.fa.yy + q.fa.zz) * third
+        q.ib = (q.fb.xx + q.fb.yy + q.fb.zz) * third
+        q.roll_mass = choose(q.ia + q.ib > ZEROS, ones / (q.ia + q.ib), ZEROS)
+        q.rolled = NONE
+        q.first = out.len().to_u32()
+        let a = speeds_at(movers, q.a); let b = speeds_at(movers, q.b)
+        for k in 0..q.n {
+            for l in 0..8u64 {
+                s[l] = if k < c[l].n { spots[(c[l].first + k).to_u64()] } else { Dot {} }
+                has[l] = if k < c[l].n { 1.0 } else { 0.0 }
+                way[l] = s[l].ra
+                rb[l] = s[l].rb
+                back[l] = s[l].side
+                far[l] = s[l].far
+                up[l] = s[l].up
+            }
+            let old = fours(back)
+            let d = Dots { ra: fours(way), rb: fours(rb), far: lanes(far), up_mass: ZEROS, side_mass: ZEROS, back_mass: ZEROS, up: lanes(up), side: dots(old, q.side), back: dots(old, q.back), speed: ZEROS, most: ZEROS, all: ZEROS }
+            // Where there is no spot nothing can be pushed.
+            d.up_mass = gives_way(q, d, q.way) * lanes(has)
+            d.side_mass = gives_way(q, d, q.side) * lanes(has)
+            d.back_mass = gives_way(q, d, q.back) * lanes(has)
+            d.speed = dots(q.way, between(a, b, d))
+            out.push(d)
+        }
+    }
+}
+
+/// Gives everything the pushes of the cut before, or of the last step.
+priv fn warm(quads: [Quad], spots: [Dots], mut movers: [Mover]) {
+    for q in quads {
+        let on = NONE; let ta = NONE; let tb = NONE
+        for k in q.first.to_u64()..(q.first + q.n).to_u64() {
+            let d = spots[k]
+            let p = alongs(alongs(timeses(q.way, d.up), q.side, d.side), q.back, d.back)
+            on = pluses(on, p)
+            ta = pluses(ta, crosses(d.ra, p))
+            tb = pluses(tb, crosses(d.rb, p))
+        }
+        let a = speeds_at(movers, q.a); let b = speeds_at(movers, q.b)
+        set_speeds(mut movers, q.a, Goes { on: alongs(a.on, on, q.fa.light), turn: pluses(a.turn, turned_bys(q.fa, ta)) })
+        set_speeds(mut movers, q.b, Goes { on: minuses(b.on, timeses(on, q.fb.light)), turn: minuses(b.turn, turned_bys(q.fb, tb)) })
+    }
+}
+
+/// One round over all touches. With `push` it also takes out overlaps.
+priv fn round(mut quads: [Quad], mut spots: [Dots], mut movers: [Mover], h: f32, push: bool) {
+    let over = all_same(1.0 / h)
+    let ones = all_same(1.0)
+    let free = spring(30.0, 10.0, h)
+    let firm = spring(60.0, 10.0, h)
+    let quickest = all_same(-3.0)
+    for q in mut quads {
+        let a = speeds_at(movers, q.a); let b = speeds_at(movers, q.b)
+        let wa = ways_at(movers, q.a); let wb = ways_at(movers, q.b)
+        let total = ZEROS
+        let is_free = q.free > ZEROS
+        let rate = choose(is_free, all_same(free.rate), all_same(firm.rate))
+        let hard = choose(is_free, all_same(free.hard), all_same(firm.hard))
+        let soft = choose(is_free, all_same(free.soft), all_same(firm.soft))
+        for k in q.first.to_u64()..(q.first + q.n).to_u64() {
+            let d = spots[k]
+            // Rubbing first: holding things up matters more, so it has the last word.
+            let limit = q.friction * d.up
+            let v = between(a, b, d)
+            let x = d.side - d.side_mass * dots(q.side, v)
+            let y = d.back - d.back_mass * dots(q.back, v)
+            let l = x * x + y * y
+            let less = choose(l > limit * limit, limit / roots(l), ones)
+            x = x * less
+            y = y * less
+            gives(q, d, alongs(timeses(q.side, x - d.side), q.back, y - d.back), mut a, mut b)
+            d.side = x
+            d.back = y
+
+            let far = d.far + dots(q.way, between(wa, wb, d))
+            let apart = far > ZEROS
+            let speed = dots(q.way, between(a, b, d))
+            let sum = if push {
+                let extra = choose(apart, far * over, most_of(rate * far, quickest))
+                d.up - d.up_mass * choose(apart, ones, hard) * (speed + extra) - choose(apart, ZEROS, soft) * d.up
+            } else { d.up - d.up_mass * (speed + choose(apart, far * over, ZEROS)) }
+            sum = most_of(sum, ZEROS)
+            gives(q, d, timeses(q.way, sum - d.up), mut a, mut b)
+            d.up = sum
+            d.most = most_of(d.most, sum)
+            if !push { d.all = d.all + sum }
+            total = total + sum
+            spots[k] = d
+        }
+        if q.rolls {
+            let next = minuses(q.rolled, timeses(minuses(a.turn, b.turn), q.roll_mass))
+            let limit = q.roll * total
+            let l = dots(next, next)
+            next = timeses(next, choose(l > limit * limit, limit / roots(l), ones))
+            let more = minuses(next, q.rolled)
+            q.rolled = next
+            a.turn = alongs(a.turn, more, q.ia)
+            b.turn = minuses(b.turn, timeses(more, q.ib))
+        }
+        set_speeds(mut movers, q.a, a)
+        set_speeds(mut movers, q.b, b)
+    }
+}
+
+/// Throws back what came in fast.
+priv fn rebound(quads: [Quad], mut spots: [Dots], mut movers: [Mover]) {
+    let fast = all_same(-0.8)
+    for q in quads {
+        if !q.bounces { continue }
+        let a = speeds_at(movers, q.a); let b = speeds_at(movers, q.b)
+        for k in q.first.to_u64()..(q.first + q.n).to_u64() {
+            let d = spots[k]
+            let hit = (d.speed <= fast) & (d.most > ZEROS) & (q.bounce > ZEROS)
+            if !any_of(hit) { continue }
+            let sum = choose(hit, most_of(d.up - d.up_mass * (dots(q.way, between(a, b, d)) + q.bounce * d.speed), ZEROS), d.up)
+            gives(q, d, timeses(q.way, sum - d.up), mut a, mut b)
+            d.all = d.all + sum - d.up
+            d.up = sum
+            d.most = most_of(d.most, sum)
+            spots[k] = d
+        }
+        set_speeds(mut movers, q.a, a)
+        set_speeds(mut movers, q.b, b)
+    }
+}
+
+/// Writes down what the spots pushed.
+priv fn tell(quads: [Quad], spots: [Dots], contacts: [Contact], mut out: [Dot]) {
+    for q in quads {
+        for l in 0..8u64 {
+            if q.who[l] == NOBODY { continue }
+            let c = contacts[q.who[l].to_u64()]
+            let side = one_of(q.side, l); let back = one_of(q.back, l)
+            for k in 0..c.n {
+                let d = spots[(q.first + k).to_u64()]
+                let o = (c.first + k).to_u64()
+                out[o].up = d.up.lane(l)
+                out[o].side = along(times(side, d.side.lane(l)), back, d.back.lane(l))
+                out[o].speed = d.speed.lane(l)
+                out[o].most = d.most.lane(l)
+                out[o].all = d.all.lane(l)
+            }
+        }
+    }
+}

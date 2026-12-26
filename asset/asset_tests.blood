@@ -1,0 +1,37 @@
+namespace asset
+
+priv fn point(m: Model, i: u32, from: u64) -> math.Vec3 {
+    let at = i.to_u64() * STRIDE + from
+    math.Vec3.new(m.vertices[at], m.vertices[at + 1], m.vertices[at + 2])
+}
+
+/// Every triangle's front is on the side of its normals, tangents fit, and the shape is closed around `volume`.
+priv fn check_faces(m: Model, volume: f32) {
+    let sum: f32 = 0.0
+    for t in 0..m.indices.len() / 3 {
+        let (a, b, c) = (m.indices[t * 3], m.indices[t * 3 + 1], m.indices[t * 3 + 2])
+        let (p, q, r) = (point(m, a, 0), point(m, b, 0), point(m, c, 0))
+        let face = q.sub(p).cross(r.sub(p))
+        assert face.length() > 1.0e-6
+        assert face.dot(point(m, a, 3).add(point(m, b, 3)).add(point(m, c, 3))) > 0.0
+        sum += p.dot(q.cross(r)) / 6.0
+    }
+    assert (sum - volume).abs() < 0.01
+    for i in 0..(m.vertices.len() / STRIDE).to_u32() {
+        assert (point(m, i, 3).length() - 1.0).abs() < 0.0001 && (point(m, i, 8).length() - 1.0).abs() < 0.0001
+        assert point(m, i, 3).dot(point(m, i, 8)).abs() < 0.0001
+    }
+}
+
+test "the built-in shapes are closed, face outward and measure one metre" {
+    let volumes: Vec<(str, f32)> = [("cube", 1.0), ("sphere", 0.5236), ("plane", 0.0), ("cylinder", 0.7854)]
+    for (name, volume) in volumes {
+        let .Some(m) = shape(name) else { assert false; return }
+        check_faces(m, volume)
+        let size = m.high.sub(m.low)
+        let height: f32 = if name == "plane" { 0.0 } else { 1.0 }
+        assert size.x == 1.0 && size.y == height && size.z == 1.0
+        assert m.low.add(m.high) == math.Vec3.ZERO
+    }
+    assert shape("teapot") is .None
+}

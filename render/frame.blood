@@ -1,0 +1,179 @@
+/// One picture, described: everything the renderer needs to know, and nothing about projects.
+namespace render
+
+/// A model the renderer holds. 0 is none.
+@derive(Copy, Eq, Show)
+pub struct ModelId { pub n: u32 = 0 }
+
+@derive(Copy)
+pub struct Item {
+    pub model: ModelId
+    pub world: math.Mat4
+    /// Multiplied with the model's own colour. Linear.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    pub glow: f32 = 0.0
+    /// What the id picture holds where this shows. 0 is nothing.
+    pub tag: u32 = 0
+    /// Draws the outline: 0 none, 1 selected, 2 touched by somebody else, 3 under the pointer.
+    pub mark: u32 = 0
+    /// Swarms stand on it, and those that fly stay above it. For what stays where it is: the ground is looked at again when such a thing moves.
+    pub ground: bool = false
+    /// Throws its shadow and shows in mirrors, but the camera itself does not see it, and the id picture does not hold it: the player's own body, for
+    /// a game that looks out of their eyes.
+    pub unseen: bool = false
+    /// The id of a picture that lies over the model instead of its own colours. 0 is none.
+    pub picture: u32 = 0
+    /// That picture is light and not paint, as on a screen: `color` tints it, `glow` says how bright it is, and 0 leaves it as it is.
+    pub shines: bool = false
+    /// The holes of that picture are holes: where it has less than half its alpha.
+    pub holes: bool = false
+    /// Below 1 one sees through it, as through thin glass: it still mirrors, and its shadow is as much lighter. A surface that somebody wrote decides that by itself.
+    pub opacity: f32 = 1.0
+    /// It bends: 1 more than its place in `Frame.bent`, which has its corners. They are in the world, so `world` is the unit matrix. 0 keeps its form.
+    pub bent: u32 = 0
+    /// A surface that somebody wrote, over the one that the model has, see custom.blood.
+    pub look: LookId = LookId {}
+    /// With `shines`: the light it gives as a whole, for reflections and for the light in the room, which do not see pictures.
+    pub sheds: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Sun, Point, Spot }
+
+@derive(Copy)
+pub struct Lamp {
+    pub kind: Kind
+    pub position: math.Vec3 = math.Vec3.ZERO
+    /// Where the light goes, length 1.
+    pub direction: math.Vec3 = math.Vec3 { x: 0.0, y: -1.0, z: 0.0 }
+    /// Linear, already multiplied with the intensity.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub range: f32 = 10.0
+    /// Full opening angle of a spot, in radians.
+    pub angle: f32 = 0.8
+    pub shadows: bool = false
+    /// How large the light itself is, which is what makes the edge of a shadow soft: for a sun the angle it fills in the sky, in radians, for the
+    /// others the radius in metres. 0 is the usual: the real sun, and a bulb.
+    pub size: f32 = 0.0
+    /// How much it shows in the air, where there is fog. 1 is as usual, 0 not at all.
+    pub air: f32 = 1.0
+    /// How bright it is at this moment, around 1, for a flame that flickers. Light that has bounced stays as `color` says: it would
+    /// have to be worked out again in every picture, and nobody sees it flicker.
+    pub now: f32 = 1.0
+}
+
+@derive(Copy)
+pub struct Surroundings {
+    pub top: [f32; 3] = [0.03, 0.15, 0.52]
+    pub horizon: [f32; 3] = [0.52, 0.67, 0.83]
+    pub ground: [f32; 3] = [0.08, 0.08, 0.07]
+    pub strength: f32 = 1.0
+    pub fog: f32 = 0.0
+    /// How many clouds there are, from 0 to 1. More than 0 costs the graphics card memory for a large picture or two. A window works them out in small pieces, and
+    /// may change their number, the sun and all colours with every picture.
+    pub clouds: f32 = 0.35
+    /// How far clouds or picture are turned to the left, in radians.
+    pub turn: f32 = 0.0
+    /// Shown instead of the three colours. These should then be the ones that came with it, as they still give the light.
+    pub picture: SkyId = SkyId {}
+    /// Without it the first sun among the lamps stands in the sky.
+    pub star: Option<Star> = .None
+}
+
+/// The sun or the moon as the sky and the clouds have it, where that is not what lights the ground: a sun that has gone down still makes the clouds glow.
+@derive(Copy)
+pub struct Star {
+    /// Towards it, length 1.
+    pub way: math.Vec3
+    /// Linear, already multiplied with the intensity.
+    pub color: [f32; 3]
+}
+
+/// A picture of a sky that the renderer holds.
+@derive(Copy, Eq, Show)
+pub struct SkyId { pub n: u32 = 0 }
+
+/// From `Renderer.put_sky`: the picture, and the light it gives from above, from around and from below, for `Surroundings`.
+@derive(Copy)
+pub struct SkyPicture {
+    pub id: SkyId
+    pub top: [f32; 3]
+    pub horizon: [f32; 3]
+    pub ground: [f32; 3]
+}
+
+/// One plant that stands exactly where it is told, as a thing of its own and not as a member of a swarm. It is given in every picture, like an
+/// `Item`. All with the same model, colour and wind cost little more than one.
+@derive(Copy)
+pub struct Alone {
+    /// From `Renderer.put_plant`.
+    pub model: ModelId
+    /// Where its foot is.
+    pub place: math.Vec3
+    /// Its turn around itself, in radians, and how large it is.
+    pub yaw: f32 = 0.0
+    pub size: f32 = 1.0
+    /// Multiplied with its own colours. Linear.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    /// From 0 to 1.
+    pub wind: f32 = 0.3
+    /// Seconds since it began.
+    pub time: f64 = 0.0
+    /// What the id picture holds where it shows, below 2^24.
+    pub tag: u32 = 0
+    /// Draws an outline, as `Item.mark`.
+    pub mark: u32 = 0
+}
+
+/// A straight line in the world, `width` pixels wide.
+@derive(Copy)
+pub struct Line { pub a: math.Vec3, pub b: math.Vec3, pub color: [f32; 4], pub width: f32 = 1.5, pub on_top: bool = false }
+
+/// A flat-coloured shape drawn over everything, for gizmos. It also has a tag in the id picture, which wins over the scene.
+@derive(Copy)
+pub struct Handle { pub model: ModelId, pub world: math.Mat4, pub color: [f32; 4], pub tag: u32 = 0 }
+
+pub struct Frame {
+    /// World to camera, and camera to clip space with depth from 0 to 1.
+    pub view_from: math.Mat4
+    pub projection: math.Mat4
+    pub eye: math.Vec3
+    pub around: Surroundings = Surroundings {}
+    pub lamps: Vec<Lamp> = []
+    pub items: Vec<Item> = []
+    /// What has another form in every picture, see `Item.bent`.
+    pub bent: Vec<Bent> = []
+    /// Swarms. Together with the different kinds of `plants` up to 256.
+    pub many: Vec<Many> = []
+    /// Plants that stand alone.
+    pub plants: Vec<Alone> = []
+    /// Crowds of figures with bones, see `Renderer.folk`. Up to 32 lists.
+    pub folks: Vec<Folk> = []
+    /// Whom flocks flee from besides the player, and noises. Up to 64.
+    pub scares: Vec<Scare> = []
+    /// Which of the woods of `Renderer.crowns` the birds fly around. 0 is none.
+    pub wood: u64 = 0
+    /// Up to 16, of which one may be a sea and four may be pools or rivers.
+    pub waters: Vec<Water> = []
+    /// What moved in pools in the last seconds, the oldest first.
+    pub stirs: Vec<Stir> = []
+    /// Liquids made of drops, up to 8 of them.
+    pub liquids: Vec<Liquid> = []
+    /// Fog, up to 16 of them. Where several are, they add up.
+    pub air: Vec<Air> = []
+    /// Fire, smoke, sparks and others that fly, up to 1024 layers of them.
+    pub dust: Vec<Dust> = []
+    /// Sprites, letters and tiles, see flat.blood.
+    pub flats: Vec<Flat> = []
+    /// Where something has just gone through the fog, up to 32, the most important ones first.
+    pub wakes: Vec<Wake> = []
+    pub lines: Vec<Line> = []
+    pub handles: Vec<Handle> = []
+    pub film: Film = Film {}
+    /// The editor's floor grid, one metre per cell, fading out with distance.
+    pub grid: bool = false
+    /// Seconds, for looks that move.
+    pub time: f64 = 0.0
+}

@@ -1,0 +1,70 @@
+/// The tool that runs a scene for an agent.
+namespace agent
+
+const PLAY: str = """
+    Run a scene and see what happens: things fall, doors open, and a player walks, jumps, collects and wins or loses. Use it to
+    check that what you built with `apply` can really be played. One call plays from the very beginning, 60 steps per second of
+    play, and the same call always gives the same game, so nothing has to be kept between calls. The project is not changed.
+
+    Give `steps`, done one after the other. {"go_to":"Coin 3"} walks there by itself, around things and dangers and over gaps, and
+    says what stopped it. {"seconds":2,"forward":1} holds a key, and "turn":90 before it turns to the right first. {"look_at":"Door"} turns
+    the view. {"seconds":3} just waits, and {"wait_for":{"signal":"gate"}} waits until something happens: `signal`, `touched`, `gone`,
+    `moved`, `still`, or {"name":"Ferry","near":"Pier"}. Add "jump":true, "run":true, "use":true to press a Switch, turn the page of a Sign, or pick up and throw something, "shoot":true to fire a Shooter as long as the step lasts, {"press":"Go on"} for a button by its words, on the screen or on a Panel
+    in the scene that is in reach, {"click":"Chest"} for what waits for a click,
+    {"key":"e","seconds":2} to press or hold the key of a Prompt, "picture":true for
+    a picture of what the player sees, and "expect" for what should be true by then. For example:
+    {"steps":[{"go_to":"Coin 1"},{"seconds":1,"forward":1,"jump":true},{"go_to":"Flag","within":20,"picture":true,
+    "expect":{"state":"won","points":3}}],"watch":["Crate"]}.
+    Without steps, two seconds pass and you get a picture. `go_to` waits by itself for a lift that has to come first.
+
+    The answer has the `state` and its `reason`, the `points`, `health`, `lives` and `keys`, where the `player` is and what is `ahead` of it, the `news` in
+    order, what the scene `asks` for with which key, what is `heard`, how every `go_to` and `wait_for` went in `ways`, every expectation with `ok`, where things ended that `moved`, and for the nearest `creatures` which
+    of their rules counts, since when, why, and where they are going.
+
+    A scene is made playable with these components, which `describe` explains. Who plays and hunts: Player, Creature (an enemy,
+    a guard, an animal or a friend that finds its way, sees, hears and remembers), Chaser (a simple one), Follow, Health. What to do: Pickup (also hearts and keys), Goal, Checkpoint, Switch, Holdable (to carry and throw), Sign (words to
+    read). Dangers: Hazard, Harm, Ray (a laser or an eye), Shooter (on the Player, or a tower or an enemy that shoots by itself), Blast (an explosion: a barrel, a mine, with Holdable and
+    `after` a grenade). What gives way: Breakable. What moves: Body (falling, still or ghost), Joint (holds a falling Body: a door, a rope, a bridge), Mover (lifts and doors), Swing
+    (on a hinge), Spin, Path (from point to point), LookAt. What comes
+    new: Countdown (a clock that ends the game or sends a signal), Spawner (copies of a prefab, again and again), Daytime (the hour, and signals such as `sunset` and `hour 8`). Ways: Ladder, Launcher (a jump pad), Portal, Zone (wind, water to swim
+    in, less gravity), Vehicle (a car, with a model that has its wheels under it: "use":true next to it gets in and out, `forward` and `right`
+    drive, "jump":true brakes, and `go_to` drives there). `go_to` walks and jumps, and does not take ladders, jump pads and portals by itself. Passage, and `next` of a Goal, lead to another
+    scene of the project: points, keys, lives and health go along, and the steps go on there with the names of that scene. A Switch sends a signal, a word of your choice, and what has the
+    same word in `signal` waits for it. Without any of them everything visible is solid, and a visitor walks through.
+    """
+
+fn play_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("play", tidy(PLAY), mcp.Schema.from_value(core.Shape.shape<play.PlayArgs>())?) }
+
+fn Desk.play(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+    d.sign("")
+    try {
+        let args = std.json.decode<play.PlayArgs>(steps_as_steps(arguments)) catch {
+            std.json.Bad { field, expected, .. } => {
+                let why = if expected == "a known field" { "is not something this tool takes" } else { "should be ${expected}" }
+                fail core.Refused.one(field ?? "arguments", why, "It takes `scene` as text, `steps` as a list such as [{\"go_to\":\"Coin\"},{\"seconds\":1,\"forward\":1,\"picture\":true}], `watch` as a list of names, and `size` as text")
+            }
+        }
+        let reply = d.ask("tree", "{\"since\":0}")?
+        if !reply.ok { return tell(reply) }
+        let m = mirror.Mirror.new()
+        m.take(reply.result)?
+        let (played, pictures) = match try code.run(m, d.link.root, args) { .Ok(x) => x, .Err(e) => fail play.real_reason(e, args.scene, d.ask("overview", "{}")?.result) }
+        reply.result = std.json.encode(played)
+        let out = tell(reply)
+        for png in pictures { out.content.push(mcp.Content.Image { data_base64: std.enc.base64_str(png, .Standard), mime_type: "image/png" }) }
+        out
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}
+
+/// Agents sometimes send the list as a text that holds it, or one step without a list.
+fn steps_as_steps(arguments: str) -> str {
+    let .Some(fields) = core.members(std.json.Value.parse(arguments) ?? .Null) else { return arguments.clone() }
+    for i in 0..fields.len() {
+        if fields[i].0 != "steps" { continue }
+        if fields[i].1.as_str() is .Some(text) {
+            match try std.json.Value.parse(text) { .Ok(inner) => { fields[i].1 = move inner }, .Err(_) => () }
+        }
+        if fields[i].1.is_object() { fields[i].1 = core.list([fields[i].1.clone()]) }
+    }
+    std.json.Value.encode(core.object(move fields))
+}

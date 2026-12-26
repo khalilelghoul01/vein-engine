@@ -1,0 +1,150 @@
+/// The lists with a search box: what to add to the scene, which component, which model.
+namespace editor
+
+/// One thing in such a list.
+pub struct Choice { pub name: str, pub note: str = "", pub symbol: str = "", pub slot: u32 = 0, pub group: str = "", pub on: bool = false, pub msg: Msg }
+
+/// What the open list offers, after the search.
+fn Editor.choices(e: Editor) -> Vec<Choice> {
+    let all: Vec<Choice> = []
+    let seek = std.text.lower(e.seek.trim())
+    match e.menu {
+        .Add => {
+            for o in offers() { all.push(Choice { name: o.name.clone(), note: e.lettered(o.note), symbol: o.symbol.clone(), group: o.group.clone(), msg: .Create { what: o.what.clone() } }) }
+            // The project's own things are in Files, and come up here when they are searched for.
+            if seek.len() > 0 { for g in e.goods { if !g.shape && !doc.is_scene(g.what) { all.push(Choice { name: stem(model_name(g.what)), note: "From Files", symbol: "cube", slot: g.slot, group: "Files", msg: .Place { prefab: g.what.clone() } }) } } }
+        }
+        .Components => for t in e.copy.types.list {
+            if core.is_coming(t.name) || e.sections.find_index({ s => s.kind == t.name }) is .Some { continue }
+            all.push(Choice { name: spaced(t.name), note: e.lettered(kind_note(t)), symbol: kind_symbol(t.name), group: kind_group(t), msg: .AddComponent { kind: t.name.clone() } })
+        }
+        .Model { at } => {
+            let now = if e.field_at(at) is .Some(f) { core.unquoted(f.value) ?? "" } else { "" }
+            // A Mesh always has one, and particles only when they should be pieces.
+            if at == "Particles|model" { all.push(Choice { name: "None", symbol: "xmark", group: "Shapes", on: now.len() == 0, msg: .Set { at: at.clone(), value: "\"\"" } }) }
+            for g in e.goods {
+                if doc.is_prefab(g.what) || doc.is_scene(g.what) || std.text.starts_with(g.what, MAKE) { continue }
+                all.push(Choice { name: stem(model_name(g.what)), symbol: "cube", slot: g.slot, group: if g.shape { "Shapes" } else { "Files" }, on: g.what == now, msg: .Set { at: at.clone(), value: core.quoted(g.what) } })
+            }
+        }
+        _ => ()
+    }
+    if seek.len() == 0 { return all }
+    // Names first, then what is only in the description.
+    let out = all.filter { c => std.text.contains(std.text.lower(c.name), seek) }
+    out.append_move(all.filter { c => !std.text.contains(std.text.lower(c.name), seek) && std.text.contains(std.text.lower("${c.note} ${c.group}"), seek) })
+    out
+}
+
+fn without_ticks(s: str) -> str { std.text.replace(s, "`", "") }
+
+const OFFER_H: f32 = 38.0
+const HEAD_H: f32 = 28.0
+const SEEK_H: f32 = 34.0
+
+fn tall(list: Vec<Choice>, name: str) -> f32 { HEAD_H + (list.filter { c => c.group == name }).len().to_f32() * OFFER_H }
+
+/// Everything there is to add is shown at once, side by side: what plays, what nature is made of, and shapes with lights.
+fn columns(groups: Vec<str>) -> Vec<Vec<str>> {
+    let rest: Vec<str> = groups.filter { g => g != "Play" && g != "Nature" }
+    [["Play"].to_vec(), ["Nature"].to_vec(), rest].to_vec()
+}
+
+fn chooser(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let list = e.choices()
+    let pictures = e.menu is .Model { .. }
+    let wide = e.menu is .Add && e.seek.trim().len() == 0
+    // Groups in the order they come, and which column each goes to.
+    let groups: Vec<str> = []
+    for name in ORDER { if e.menu is .Components && list.find_index({ c => c.group == name }) is .Some { groups.push(name.clone()) } }
+    for c in list { if !groups.contains(c.group) { groups.push(c.group.clone()) } }
+    let w: f32 = if pictures { 372.0 } else if wide { std.f32.min(860.0, e.win_w - 16.0) } else { 330.0 }
+    let content: f32 = 0.0
+    if pictures { for g in groups { content += HEAD_H + (((list.filter { c => c.group == g }).len() + 3) / 4).to_f32() * 96.0 } }
+    else if wide { for c in columns(groups) { let own: f32 = 0.0; for g in c { own += tall(list, g) }; content = std.f32.max(content, own) } }
+    else { for g in groups { content += tall(list, g) } }
+    if list.len() == 0 { content = 60.0 }
+    let h = std.f32.min(content + SEEK_H + 24.0, e.win_h - 24.0)
+    let (x, y) = if e.menu is .Add { (std.f32.max(12.0, e.left_w - 38.0), TOP_H + 42.0) } else { (e.win_w - e.right_w - w - 8.0, e.py_menu - h * 0.5) }
+    let left = std.f32.clamp(x, 8.0, std.f32.max(8.0, e.win_w - w - 8.0))
+    let high = std.f32.clamp(y, 12.0, std.f32.max(12.0, e.win_h - h - 12.0))
+    let cover = v.style(ui.Style { overlay: true })
+    v.col("cover", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left, top: high, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Open { menu: .None })
+        // A cover keeps the window's own keys away, so it needs this one itself.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        let st = v.style(ui.Style { radius: 13.0, bg: .Some(k.top), pad: ui.Insets.all(8.0), shadow_blur: 40.0, shadow_dy: 14.0, shadow_alpha: 0.5, clip_children: true })
+        v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(h), gap: 6.0, style: st }) { mut v =>
+            v.on_click(.Nothing)
+            seek_box(k, mut v, "seek", if e.menu is .Add { "Find something to add" } else if pictures { "Find a model" } else { "Find a component" }, e.seek, SEEK_H, k.well, |move text| Msg.Seek { text })
+            v.on_key(ui.KeyIn.Down, ui.Mods {}, .SeekMove { by: if pictures { 4 } else { 1 } })
+            v.on_key(ui.KeyIn.Up, ui.Mods {}, .SeekMove { by: if pictures { -4 } else { -1 } })
+            if pictures { v.on_key(ui.KeyIn.Tab, ui.Mods {}, .SeekMove { by: 1 }) }
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SeekTake)
+            v.scroll("s", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                if list.len() == 0 {
+                    let t = words(mut v, 12.5, ui.FACE_REGULAR, k.soft)
+                    v.col("none", ui.Box { h: .Fixed(50.0), align: .Center, justify: .Center }) { mut v => v.text("t", "Nothing is called ${e.seek.trim()}", t) }
+                    return
+                }
+                if !wide { for g in groups { group(e, k, mut v, list, g, pictures) }; return }
+                v.row("side", ui.Box { h: .Hug, gap: 8.0 }) { mut v =>
+                    let all = columns(groups)
+                    for i in 0..all.len() { v.col_ix(i, ui.Box { w: .Fill, h: .Hug }) { mut v => for g in all[i] { group(e, k, mut v, list, g, false) } } }
+                }
+            }
+        }
+    }
+}
+
+/// A box to search with. The hint is quieter than what somebody typed.
+fn seek_box(k: Ink, mut v: ui.View<Msg>, key: str, hint: str, text: str, h: f32, bg: ui.Color, say: |move str| -> Msg) {
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(bg), color: .Some(if text.len() > 0 { k.text } else { k.faint }), caret_ink: .Some(k.text), font: size(if h > 30.0 { 13.0 } else { 12.0 }, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 0.0) })
+    v.field(key, hint, text, ui.FieldSpec { h: .Fixed(h), style: st }, |move t| say(move t))
+}
+
+fn group(e: Editor, k: Ink, mut v: ui.View<Msg>, list: Vec<Choice>, name: str, pictures: bool) {
+    v.col(name, ui.Box { w: .Fill, h: .Hug }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(HEAD_H), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+            let t = words(mut v, 11.5, ui.FACE_MEDIUM, k.faint)
+            v.text("t", name, t)
+        }
+        let mine: Vec<u64> = []
+        for i in 0..list.len() { if list[i].group == name { mine.push(i) } }
+        if !pictures { for i in mine { offer(e, k, mut v, list[i], i) }; return }
+        let line: u64 = 0
+        while line * 4 < mine.len() {
+            v.row_ix(line, ui.Box { h: .Fixed(96.0) }) { mut v =>
+                for n in line * 4..std.num.min(line * 4 + 4, mine.len()) {
+                    let c = list[mine[n]]
+                    let on = e.seek_at == mine[n]
+                    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if c.on { k.mine_back } else if on { ui.Color.over_srgb(k.top, k.text, 0.08) } else { ui.Color.clear() }), hover_bg: .Some(if c.on { k.mine_back } else { ui.Color.over_srgb(k.top, k.text, 0.08) }) })
+                    v.col_ix(n, ui.Box { w: .Fixed(89.0), h: .Fixed(94.0), align: .Center, justify: .Center, gap: 4.0, pad: ui.Insets.xy(4.0, 0.0), style: st }) { mut v =>
+                        v.on_click(c.msg.clone())
+                        picture(mut v, c.slot, 82.0, 54.0)
+                        let t = v.style(ui.Style { font: ui.Font.aligned(11.5, ui.FACE_REGULAR, .Center), color: .Some(if c.on { k.text } else { k.soft }) })
+                        v.text_box("n", c.name, .Fill, .Fixed(16.0), t)
+                    }
+                }
+            }
+            line += 1
+        }
+    }
+}
+
+fn offer(e: Editor, k: Ink, mut v: ui.View<Msg>, c: Choice, i: u64) {
+    let on = e.seek_at == i
+    let light = ui.Color.over_srgb(k.top, k.text, 0.08)
+    let st = v.style(ui.Style { radius: 8.0, bg: .Some(if on { light } else { ui.Color.clear() }), hover_bg: .Some(light) })
+    v.row_ix(i, ui.Box { h: .Fixed(OFFER_H), align: .Center, gap: 10.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(c.msg.clone())
+        v.col("i", ui.Box { w: .Fixed(26.0), h: .Fill, align: .Center, justify: .Center }) { mut v => if c.slot > 0 { picture(mut v, c.slot, 30.0, 20.0) } else { mark(mut v, "m", c.symbol, 14.0, k.soft) } }
+        v.col("t", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+            let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+            let b = words(mut v, 11.0, ui.FACE_REGULAR, k.faint)
+            v.text_box("a", c.name, .Fill, .Fixed(16.0), a)
+            if c.note.len() > 0 { v.text_box("b", c.note, .Fill, .Fixed(14.0), b) }
+        }
+    }
+}

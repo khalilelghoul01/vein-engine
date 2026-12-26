@@ -1,0 +1,152 @@
+/// What the use key would do now, and with which thing: for the player's own press, for the words that stand beside a thing, and for agents.
+/// All of them ask here, so what is shown is what happens.
+namespace play
+
+@derive(Copy, Eq, Show)
+pub enum Does {
+    /// A Switch with `press`.
+    Press
+    /// Puts away the last words of a Sign, or goes to its next page.
+    Read, Turn
+    /// Takes what is Holdable, or throws what is in the hands.
+    Take, Throw
+    /// A Ladder and a Passage: one walks there, without a key.
+    Climb, Go
+    /// Gets into a Vehicle, and out of it.
+    Ride, Leave
+}
+
+pub struct Offer {
+    /// Its number in `scene().things`.
+    pub of: u32
+    pub does: Does
+    /// It takes the use key. Otherwise one only walks there.
+    pub key: bool = true
+    /// It does not work now, because `word` is missing: a key for a Switch, a signal for a Passage.
+    pub shut: bool = false
+    pub word: str = ""
+}
+
+/// How near one is to a Ladder or a Passage that is worth a word.
+const BESIDE: f32 = 1.5
+const MOST_OFFERS: u64 = 8
+
+/// Everything within reach, first what the key does, then the nearest. Nothing after the end.
+pub fn Game.offers(g: Game) -> Vec<Offer> { g.offers_in(g.copy) }
+/// What the use key does when it is pressed now.
+pub fn Game.offer(g: Game) -> Option<Offer> { let all = g.offers(); if all.len() > 0 && all[0].key { .Some(all[0].clone()) } else { .None } }
+
+/// The same in the middle of a step, where the game has its scene not at hand.
+fn Game.offers_in(g: Game, s: stage.Scene) -> Vec<Offer> {
+    if g.state != .Playing || g.next is .Some { return [] }
+    // With full hands there is nothing else to do.
+    // Nobody gets out of a car that drives, and the words are not in the way of the road.
+    if g.seat is .Some(k) { return if g.world.car_speed(g.wagons[k.wagon].car).abs() > 2.0 { [] } else { [Offer { of: g.wagons[k.wagon].of.to_u32(), does: .Leave }] } }
+    if g.carries is .Some(c) { return [Offer { of: g.fallers[c.n].of.to_u32(), does: .Throw }] }
+    let (eye, gaze) = (g.head(g.look), g.gaze())
+    // The first number is the turn: a Switch comes before words, and words before what lies there. The second says which of them, the smallest first.
+    let all: Vec<(u8, f32, Offer)> = []
+    for k in g.knobs {
+        if k.done || g.gone[k.of] { continue }
+        let .Some(w) = s.things[k.of].parts.switch else { continue }
+        if w.when != .Press { continue }
+        let far = g.far_from(k.of, k.box)
+        if far >= NEAR { continue }
+        // Of several the one it looks at.
+        let cost = far + (1.0 - k.box.center().sub(eye).normalize_or_zero().dot(gaze)) * 2.0
+        let shut = w.needs.len() > 0 && !g.keys.contains(w.needs)
+        all.push((0, cost, Offer { of: k.of.to_u32(), does: .Press, shut, word: if shut { w.needs.clone() } else { "" } }))
+    }
+    // Only the nearest Sign is open.
+    if g.says is .Some(w) {
+        for b in g.boards {
+            if !b.open || b.shut || g.gone[b.spot.of] || w.sign != b.spot.of.to_u32() { continue }
+            all.push((1, 0.0, Offer { of: w.sign, does: if w.page < w.pages { .Turn } else { .Read } }))
+        }
+    }
+    if g.has_holdable {
+        let (low, high) = (g.walker.feet, g.walker.feet.add(math.Vec3.Y.scale(g.walker.height)))
+        for n in 0..g.fallers.len() {
+            let at = g.fallers[n].pose.place
+            // First by its place alone: among ten thousand things that lie around hardly any is so near.
+            let far = at.distance(at.clamp(low, high))
+            if far > REACH + 2.0 { continue }
+            let f = g.fallers[n]
+            if f.lost || g.gone[f.of] || s.things[f.of].parts.holdable is .None { continue }
+            far = std.num.max(far - g.half_of(s, n), 0.0)
+            if far > REACH { continue }
+            all.push((2, far + (1.0 - at.sub(eye).normalize_or_zero().dot(gaze)) * 1.5, Offer { of: f.of.to_u32(), does: .Take }))
+        }
+    }
+    let me = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))
+    if g.wagons.len() > 0 {
+        for (far, of) in g.rides_near(s, me) { all.push((2, far + (1.0 - stage.origin(g.now[of]).sub(eye).normalize_or_zero().dot(gaze)) * 1.5, Offer { of: of.to_u32(), does: .Ride })) }
+    }
+    for x in g.ladders {
+        if g.gone[x.of] || g.climbing == Option.Some(x.of) { continue }
+        let far = me.distance(g.nearest(x, me))
+        if far < BESIDE { all.push((3, far, Offer { of: x.of.to_u32(), does: .Climb, key: false })) }
+    }
+    for x in g.exits {
+        if g.gone[x.of] { continue }
+        let .Some(k) = s.things[x.of].parts.passage else { continue }
+        let (l, _) = sides(g.now[x.of])
+        let far = std.num.max(me.distance(stage.origin(g.now[x.of])) - std.num.min(std.num.max(l.x, l.z), 6.0) * 0.5, 0.0)
+        let shut = !x.open && k.signal.len() > 0
+        if far < BESIDE { all.push((3, far, Offer { of: x.of.to_u32(), does: .Go, key: false, shut, word: if shut { k.signal.clone() } else { "" } })) }
+    }
+    if all.len() == 0 { return [] }
+    // The one that the key goes to, and then all others by how near they are.
+    let first = 0u64
+    for n in 1..all.len() { if all[n].0 < all[first].0 || (all[n].0 == all[first].0 && all[n].1 < all[first].1) { first = n } }
+    let out: Vec<Offer> = [all[first].2.clone()]
+    let rest: Vec<(f32, u64)> = []
+    for n in 0..all.len() { if n != first { rest.push((all[n].1, n)) } }
+    rest.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => if a.0 == b.0 { a.1.cmp(b.1) } else if a.0 < b.0 { .Less } else { .Greater } }
+    for (_, n) in rest { if out.len() < MOST_OFFERS { out.push(all[n].2.clone()) } }
+    out
+}
+
+/// Does it. `Read` and `Turn` are done where the words are shown.
+fn Game.take_up(mut g: Game, s: stage.Scene, o: Offer) {
+    let of = o.of.to_u64()
+    match o.does {
+        .Press => { if g.knobs.find_index({ k => k.of == of }) is .Some(n) { g.press_knob(s, n) } }
+        .Throw => g.throw_it(s)
+        .Ride => { if g.wagon_of(of) is .Some(w) { g.get_in(s, w) } }
+        .Leave => g.get_out(s)
+        .Take => { if g.role[of] is .Falls { n } { g.take_hold(s, n); g.tell(s, .Some(of), News { what: "held" }) } }
+        _ => ()
+    }
+}
+
+/// What is under a pointer, up to 200 metres away: the first solid thing, one that bends, or something that does something. Never the player itself.
+pub fn Game.pointed_at(g: Game, s: stage.Scene, from: math.Vec3, way: math.Vec3) -> Option<Struck> {
+    let solid = g.ray(from, way, 200.0, if g.played is .Some(p) { [p.to_u32()] } else { [] })
+    let .Some(d) = way.try_normalize() else { return solid }
+    // A coin or a letter lets everybody through and can be clicked on all the same. What nobody sees, as a Zone, cannot.
+    let far = if solid is .Some(hit) { hit.far } else { 200.0 }
+    for hit in g.world.ghosts_along(from, d, far, [PLAYER], 16) {
+        let of = g.number_of(hit.tag)
+        if of == NOBODY || g.gone[of.to_u64()] || !is_seen(s, of.to_u64()) { continue }
+        solid = .Some(Struck { of, at: hit.point, normal: hit.normal, far: hit.far })
+        break
+    }
+    if g.softs.len() == 0 { return solid }
+    let soft = g.soft_along(from, way, if solid is .Some(hit) { hit.far } else { 200.0 })
+    if soft is .Some { soft } else { solid }
+}
+
+/// Whether there is something to see of it.
+fn is_seen(s: stage.Scene, i: u64) -> bool {
+    for n in i..s.end(i) { if shows(s.things[n].parts) { return true } }
+    false
+}
+
+/// Somebody clicked in the picture.
+fn Game.click_on(mut g: Game, s: stage.Scene, p: Pointed) {
+    let .Some(hit) = g.pointed_at(s, p.from, p.way) else { return }
+    if hit.of == NOBODY { return }
+    let i = hit.of.to_u64()
+    g.tell(s, .Some(i), News { what: "clicked", word: s.things[i].name.clone(), place: hit.at, strength: hit.far })
+}

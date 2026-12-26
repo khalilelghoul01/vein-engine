@@ -1,0 +1,172 @@
+/// From the project's copy to the pixels of the viewport.
+namespace editor
+
+/// Draws the scene again when something in it, or the camera, changed, and goes on until the picture has settled.
+fn Editor.paint(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, mut front: face.Painter) needs { std.sys.Host, ui.WindowHost, ui.MacUnsafeHost, render.Native, face.Native } {
+    e.travel()
+    let flows = e.flow_on()
+    if !e.stale && !e.settling && !flows {
+        if e.wide_due > 0 && e.now > e.wide_due && e.aside is .None && r.ready() { e.ask_wide(mut r) }
+        return
+    }
+    let w = (e.view_w * e.scale).round().to_u32()
+    let h = (e.view_h * e.scale).round().to_u32()
+    // Asked for while the game is still in its place: the lines are mostly the game's.
+    let lines = if e.run is .Some(_) { e.debug_lines() } else { [] }
+    if move e.run.take() is .Some(run) {
+        e.stale = false
+        e.paint_game_screens(mut run, mut r, mut front)
+        let shown = e.play_frame(run)
+        run.seen = run.game.cuts()
+        shown.frame.lines.append_move(lines)
+        e.show(mut sh, mut r, shown.frame, w, h)
+        run.game.brushed(r.touched()); run.game.flocked(r.flocks())
+        let between = if run.paused { 1.0 } else { run.left }
+        let l = run.face.list(run.game.scene(), run.game.view(between, w.to_f32(), h.to_f32()), run.game.places(between), run.game.gone())
+        e.lay_over(mut sh, mut front, l, w, h)
+        e.run = .Some(run)
+        return
+    }
+    let rests = e.paint_screens(mut r, mut front)
+    if e.stale || !rests || flows {
+        if e.stale { e.wide_due = e.now + 150_000_000 }
+        e.stale = false
+        let v = e.lens()
+        let marks = stage.Marks { selected: e.picked.clone(), touched: e.touched.map { t => t.0.clone() }, grid: e.grid, signs: true }
+        if e.scenery.posed.len() == 0 && !e.time.live { play.stand_figures(mut e.scenery, e.forms) }
+        e.shown = stage.build(e.scenery, e.forms, v, e.over, marks)
+        if e.show_picked && e.picked.len() > 0 { if e.scenery.find(e.picked[0]) is .Some(_) { e.show_picked = false; e.look("picked") } }
+        e.gizmo = stage.gizmo(e.scenery, e.shown, e.picked, e.gizmo_tool(), e.local_axes, v)
+        if e.drag is .Some(d) { d.draw(v, mut e.shown) } else if e.gizmo is .Some(g) { g.draw(mut e.shown, e.hot) }
+    }
+    let frame = e.shown.frame.clone()
+    frame.lines.append_move(e.debug_lines())
+    e.show(mut sh, mut r, frame, w, h)
+    if !rests { e.settling = true }
+    e.paint_front(mut sh, mut front, w, h)
+    if e.click is .Some(_) { e.answer_click(mut r, w, h) }
+}
+
+/// Hands the newest picture to the window. It stays on the graphics card all the way.
+fn Editor.show(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, f: render.Frame, w: u32, h: u32) needs { ui.WindowHost, ui.MacUnsafeHost, render.Native } {
+    // The first start of a new version. The window works meanwhile and says so.
+    if e.texture == 0 && !r.ready() { e.settling = true; return }
+    if e.pace > 0 { r.pace(e.pace) }
+    match try r.live(f, w, h) {
+        .Ok(got) => {
+            e.settling = !got.settled
+            e.took = got.took
+            e.share = got.share
+            if got.texture != e.texture { e.texture = got.texture; e.fresh += 1 }
+            if ui.ExternalSlot.new(SLOT) is .Some(slot) { let _ = sh.bind_external(slot, .MetalTexture, got.texture, false) }
+        }
+        .Err(_) => { e.settling = false; e.say("The picture cannot be drawn", true) }
+    }
+}
+
+/// Half a degree in radians.
+const HALF_TURN: f32 = 0.008726646
+
+/// The same view with more around it, at half the sharpness. `take_picture` shows it when it is there.
+fn Editor.ask_wide(mut e: Editor, mut r: render.Renderer) needs { render.Native } {
+    e.wide_due = 0
+    let eye = e.eye
+    eye.fov = std.f32.min(170.0, std.f32.atan2(WIDER * std.f32.tan(eye.fov * HALF_TURN), 1.0) / HALF_TURN)
+    let w = std.f32.max(8.0, (e.view_w * e.scale * WIDER * 0.5).round())
+    let h = std.f32.max(8.0, (e.view_h * e.scale * WIDER * 0.5).round())
+    let v = eye.view(w, h)
+    v.unit = e.scale * 0.5
+    let shown = stage.build(e.scenery, e.forms, v, e.over, stage.Marks { grid: e.grid, signs: false })
+    if (try r.ask(shown.frame, w.to_u32(), h.to_u32(), .Draft)) is .Ok(true) { e.aside = .Some(.Wide { w: w.to_u64(), h: h.to_u64() }) }
+}
+
+/// Finds out what is under a click, from a picture whose colours are the objects.
+fn Editor.answer_click(mut e: Editor, mut r: render.Renderer, w: u32, h: u32) needs { render.Native } {
+    let .Some(c) = move e.click.take() else { return }
+    // The interface lies over everything else.
+    if e.front.at(c.x * e.scale, c.y * e.scale) is .Some(n) { e.clicked(c, .Some(e.scenery.things[n.to_u64()].id.clone())); return }
+    let t: Vec<u32> = []
+    let id: Option<str> = match try r.tags(e.shown.frame, w, h, mut t) {
+        .Err(_) => .None
+        .Ok(_) => {
+            let at = (c.y * e.scale).to_u64() * w.to_u64() + (c.x * e.scale).to_u64()
+            if at < t.len() { e.shown.id(t[at]) } else { .None }
+        }
+    }
+    e.clicked(c, id)
+}
+
+/// Takes in what changed in the project.
+fn Editor.follow(mut e: Editor, touched: Vec<str>, mut r: render.Renderer) needs { std.sys.Host, render.Native } {
+    if e.scenery.doc != e.scene || e.previewed {
+        e.previewed = false
+        e.scenery = stage.Scene.of(e.copy, e.scene)
+    } else { let _ = e.scenery.follow(e.copy, touched) }
+    e.load(mut r)
+    // Somebody opened another scene while this one plays: that ends the game.
+    if e.run is .Some(run) { if run.game.scene().doc != e.scenery.doc { e.leave_game() } }
+    if move e.run.take() is .Some(run) { run.game.follow(e.scenery, e.forms); run.face.renew(run.game.scene()); e.run = .Some(run) }
+    if e.grab is .None { e.over = [] }
+    e.stale = true
+}
+
+fn Editor.load(mut e: Editor, mut r: render.Renderer) needs { std.sys.Host, render.Native } {
+    match try e.forms.prepare(e.scenery, mut r) { .Ok(_) => (), .Err(_) => e.say("A model cannot be shown", true) }
+    if e.forms.surfaces_read() != e.surfaces_read { e.surfaces_read = e.forms.surfaces_read(); e.reread_sections() }
+}
+
+/// The first look at a scene shows all of it.
+fn Editor.frame_once(mut e: Editor) {
+    if e.framed || e.scenery.things.len() == 0 { return }
+    e.framed = true
+    e.shown = stage.build(e.scenery, e.forms, e.lens(), [], stage.Marks {})
+    if stage.worth_seeing(e.scenery, e.forms, e.shown, []) is .Some(all) {
+        // All of a wide land at once is far away in the haze. That one begins behind the player, near enough that no tree stands between.
+        if std.f32.max(all.max.x - all.min.x, all.max.z - all.min.z) > 120.0 {
+            for i in 0..e.scenery.things.len() {
+                if e.scenery.things[i].parts.player is .None || i >= e.shown.places.len() { continue }
+                let m = e.shown.places[i]
+                e.eye = stage.Eye { target: stage.origin(m).add(math.Vec3.new(0.0, 1.3, 0.0)), yaw: std.f32.atan2(m.z_axis.x, m.z_axis.z) * 180.0 / std.f32.PI, pitch: -13.0, distance: 5.5, ..e.eye }
+                return
+            }
+        }
+        e.eye.frame(all, e.view_w, e.view_h)
+        // One small thing alone would fill the view, with no room for the next.
+        e.eye.distance = std.f32.max(e.eye.distance, 7.0)
+    }
+}
+
+/// Glides and flies.
+fn Editor.travel(mut e: Editor) {
+    if e.glide is .Some(g) {
+        let t = std.f32.min(1.0, (e.now - g.start).to_f32() / GLIDE.to_f32())
+        e.eye = stage.Eye.between(g.from, g.to, 1.0 - (1.0 - t) * (1.0 - t) * (1.0 - t))
+        if t >= 1.0 { e.glide = .None }
+        e.stale = true
+    }
+    let dt = std.f32.min(0.1, (e.now - e.last_time).to_f32() / 1.0e9)
+    e.last_time = e.now
+    let h = e.pad
+    let right = pad.axis(h.right, h.left)
+    let up = pad.axis(h.up, h.down)
+    let forward = pad.axis(h.forward, h.back)
+    if e.grab is .Fly && (right != 0.0 || up != 0.0 || forward != 0.0) {
+        e.eye.fly(right, up, forward, std.f32.clamp(e.eye.distance * 0.8, 2.0, 40.0), dt)
+        e.moved = true
+        e.stale = true
+    }
+}
+
+fn Editor.gizmo_tool(e: Editor) -> stage.Tool { match e.tool { .Select => .Select, .Move => .Move, .Turn => .Turn, .Scale => .Scale } }
+
+/// Fire, smoke and the like move while one builds, 60 pictures a second, but not in a window that is behind others. `true` when their next picture is due.
+fn Editor.flow_on(mut e: Editor) -> bool {
+    if e.run is .Some(_) || e.shown.frame.dust.len() == 0 || e.pad.away || e.now < e.flow_due { return false }
+    // After a rest they go on where they were.
+    if e.now < e.flow_due + 100_000_000 { e.flow += (e.now - e.flow_due + 16_000_000).to_f64() * 1.0e-9 }
+    e.flow_due = e.now + 16_000_000
+    true
+}
+
+/// Something is moving, so the next picture should come at once.
+fn Editor.lively(e: Editor) -> bool { e.run is .Some(_) || e.time.plays || !(e.grab is .None) || e.glide is .Some(_) || e.click is .Some(_) || e.stale || e.settling || (e.shown.frame.dust.len() > 0 && !e.pad.away) }

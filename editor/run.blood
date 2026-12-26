@@ -1,0 +1,215 @@
+/// The loop: hears what others changed, sends what the person asked for (post.blood), draws.
+namespace editor
+
+/// Opens the window on a project and returns when it is closed.
+pub fn run(root: str, me: str) -> u8 needs { std.sys.Host, std.sys.Threads, std.sys.Stdio, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, render.Native, face.Native, keep.Native, pad.Native, sound.Native } {
+    let talk = client.Connection.new(root, me, "human")
+    defer talk.close()
+    let ears = client.Connection.new(root, me, "human")
+    defer ears.close()
+    let e = blank(root, me)
+    try { let _ = e.copy.refresh(mut talk)? } catch {
+        core.Refused { problems } => { for p in problems { std.sys.Stdio.eprintln("${p.at}: ${p.reason}. ${p.fix}") }; return 1 }
+    }
+    let _ = ears.ask("subscribe", "{}")
+    e.reread()
+    e.read_own()
+    e.read_history(talk.ask("history", ALL_NEWS))
+    e.sizes = read_sizes()
+    e.kept = e.sizes
+    remember(root, e.project)
+    let script = Script.read()
+    e.script_on = script.on
+    if !script.on { e.win_w = std.f32.clamp(e.sizes.w, 900.0, 4000.0); e.win_h = std.f32.clamp(e.sizes.h, 560.0, 3000.0) }
+    // A script runs without a window on the screen, so that nobody's mouse gets into it.
+    let look = if script.on && !script.shown { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 900.0, min_h_pt: 560.0 } }
+    let sh = ui.Window.open(e.win_w, e.win_h, e.project, ui.tokens.Theme.Dark, look)
+    if !sh.is_open() { std.sys.Stdio.eprintln("Cannot open a window here"); return 2 }
+    defer sh.close()
+    let r = try { render.Renderer.open()? } catch { _ => { std.sys.Stdio.eprintln("This computer cannot draw 3D pictures"); return 2 } }
+    defer r.close()
+    let front = try { face.Painter.open(root)? } catch { _ => { std.sys.Stdio.eprintln("This computer cannot draw 3D pictures"); return 2 } }
+    defer front.close()
+    pad.open()
+    pad.watch_gamepads()
+    defer pad.mode(false, false)
+    e.learn_keys()
+    let files: u64 = 0
+    // Shader files and materials are looked at more often, as somebody writes one with the window beside it.
+    let surfaces: u64 = 0
+    // Since when nothing happens.
+    let calm: u64 = 0
+    // When somebody did something last, and where the camera was then.
+    let hand: u64 = 0
+    let looked = e.eye
+    let work: Option<asset.Errand> = .None
+    let sounds: Option<Listening> = .None
+    let mind = code.open(e.copy, root)
+    defer mind.stop()
+    // Trees grow beside the picture, on some of the cores.
+    e.forms.beside = true
+    let plants = stage.Beside.new(4)
+    defer { stage.Beside.close(move plants) }
+    defer { match move sounds { .Some(l) => l.player.close(), .None => () } }
+    defer { match move work { .Some(w) => asset.Errand.stop(move w), .None => () } }
+    let w = ui.Scene.new<Msg>(e.win_w, e.win_h)
+    let ev = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let text = ui.OutlineText {}
+    loop {
+        e.now = std.perf.now_ns()
+        e.pointer_x = w.eph.pointer_x
+        e.pointer_y = w.eph.pointer_y
+        e.fit(w.slab.v.vp(), sh.pixel_size())
+        e.listen(mut ears)
+        e.send(mut talk)
+        let changed = std.mem.take(mut e.news)
+        if changed.len() > 0 { e.stock(); e.repaint_prefabs(changed) }
+        let painted = e.take_picture(mut sh, mut r)
+        e.go_over(mut mind)
+        if changed.len() > 0 || e.scenery.doc != e.scene {
+            let other = e.scenery.doc != e.scene
+            e.unveil()
+            e.follow(changed, mut r)
+            e.take_things(changed, other)
+            e.time_news()
+        }
+        if e.dock is .Activity && e.dock_h > TABS_H { e.tell_more() }
+        if e.now > files + 1_000_000_000 {
+            files = e.now
+            e.wall = std.sys.Clock.wall().ns / 1_000_000
+            if e.forms.refresh() { e.load(mut r); e.stale = true }
+            if front.refresh() { e.stale = true }
+            e.look_at_files()
+            e.ask_forms()
+        }
+        if e.now > surfaces + 100_000_000 { surfaces = e.now; if e.forms.refresh_looks() { e.load(mut r); e.stale = true; e.hear_surfaces() } }
+        if e.forms.compiled(r) { e.load(mut r); e.stale = true; e.hear_surfaces() }
+        e.do_brush()
+        if e.new_look { e.new_look = false; e.load(mut r) }
+        e.read_models(mut work, mut r)
+        if e.forms.tend(mut plants) { e.load(mut r); e.stale = true }
+        e.frame_once()
+        // A box that lost the focus is done.
+        if e.typing is .Some(t) { if t.touched && !e.sliding && w.focused() != e.box_id(t.at) { e.leave_box() } }
+        if e.toast.len() > 0 && e.now > e.toast_until { e.toast = "" }
+        e.in_field(w.field_route(w.focused()) is .Some(_))
+        let away = e.pad.away
+        e.mind_code(mut mind, mut r, changed.len() > 0)
+        e.play_on(mut mind)
+        e.mind_saves(mut mind)
+        // Back in front: the person may have changed the keyboard meanwhile.
+        if away && !e.pad.away { e.learn_keys() }
+        e.follow_game()
+        e.sound_out(mut sounds)
+        // What is typed may start the game, and that has everything in it, also what is hidden here.
+        if e.console.asks.len() > 0 && !e.is_asking() { e.unveil(); e.do_typed(mut mind) }
+        e.hear()
+        e.hear_code(mut mind)
+        e.keep_watch()
+        e.list_on(mut w)
+        e.time_on()
+        let fresh = e.stale && e.run is .None
+        e.paint(mut sh, mut r, mut front)
+        if fresh { e.cover_old = true }
+        w.invalidate()
+        let kind = w.step_host_with(e, mut sh, draw)
+        let _ = sh.present(mut w, kind, false)
+        e.rest_on(w.hovered(), w.rect_of(w.hovered()))
+        let _ = sh.set_cursor(e.pointer(w.hovered()))
+        e.keep_sizes()
+        e.keep_own(false)
+        if script.play(mut e, mut sh) { e.leave_game(); e.mind_saves(mut mind); e.send_last(mut talk); e.unveil(); e.keep_own(true); e.keep_cover(mut r); return 0 }
+        let moved = e.pointer_x != w.eph.pointer_x || e.pointer_y != w.eph.pointer_y
+        if painted || moved || changed.len() > 0 || e.lively() || e.list_moves() || e.typing is .Some(_) { calm = e.now }
+        if moved || changed.len() > 0 || e.list_moves() || e.typing is .Some(_) || e.eye.target.distance(looked.target) + (e.eye.distance - looked.distance).abs() + (e.eye.yaw - looked.yaw).abs() + (e.eye.pitch - looked.pitch).abs() > 0.0 { hand = e.now }
+        looked = e.eye
+        // The picture for the start window: soon after the project opened, then now and then, but only while nobody does anything.
+        if e.cover_old && e.framed && e.run is .None && e.aside is .None && e.goods.len() > 0 && e.now > e.cover_due && e.now > hand + 2_000_000_000 && e.veils.len() == 0 && r.ready() && !e.forms.lacks(e.scenery) {
+            e.cover_old = false
+            e.cover_due = e.now + 30_000_000_000
+            e.ask_cover(mut r)
+        }
+        // Input always wakes at once. The longer rest is only how soon a change made by somebody else shows after a quiet while.
+        let wait: u64 = if e.on_way is .Some(_) { 2 } else if e.is_asking() || e.console.asks.len() > 0 { 0 } else if painted || e.lively() || e.list_moves() || script.running(e.now) { 1 } else if plants.open() > 0 || e.aside is .Some(_) { 4 } else if e.mind.busy { 8 } else if e.now > calm + 3_000_000_000 { 100 } else { 40 }
+        if !sh.poll_inputs_with(wait, mut ev, mut w, mut e, text, draw, on) { e.leave_game(); e.mind_saves(mut mind); e.send_last(mut talk); e.unveil(); e.keep_own(true); e.keep_cover(mut r); return 0 }
+    }
+}
+
+fn Editor.bring_in(mut e: Editor, asked: Vec<str>) needs { std.sys.Host, ui.desktop.Host } {
+    let files = if asked.len() > 0 { asked.clone() } else {
+        let options = ui.desktop.OpenFileOptions { title: .Some("Import models"), allowed_extensions: ["glb", "gltf"], allows_multiple: true }
+        try { ui.desktop.open_files(options)? ?? [] } catch { _ => { e.say("The file window cannot be opened", true); return } }
+    }
+    for f in files { e.to_read.push((f.clone(), false)) }
+}
+
+/// Reads models one after another in a second process, so that the window goes on. `work` is the one being read now.
+fn Editor.read_models(mut e: Editor, mut work: Option<asset.Errand>, mut r: render.Renderer) needs { std.sys.Host, render.Native } {
+    match move work {
+        .None => { work = e.next_errand() }
+        .Some(w) => { if w.done() { e.end_errand(move w, mut r); work = e.next_errand() } else { work = .Some(move w) } }
+    }
+}
+
+fn Editor.end_errand(mut e: Editor, move w: asset.Errand, mut r: render.Renderer) needs { std.sys.Host, render.Native } {
+    if w.forms {
+        let name = w.file.clone()
+        asset.Errand.close(move w)
+        e.forms.read_again(name)
+        e.stale = true
+    } else {
+        e.toast = ""
+        try {
+            let got = asset.Errand.imported(move w)?
+            e.dock = .Files
+            e.say("${stem(model_name(got.model))} is in Files", false)
+        } catch { core.Refused { problems } => { e.say(if problems.len() > 0 { "${problems[0].at}: ${problems[0].reason}" } else { "The file cannot be imported" }, true) } }
+        e.look_at_files()
+    }
+    e.load(mut r)
+}
+
+fn Editor.next_errand(mut e: Editor) -> Option<asset.Errand> needs { std.sys.Host } {
+    let .Some((file, forms)) = (try e.to_read.remove(0)).ok() else { return .None }
+    if !forms { e.say("Reading ${model_name(file)}", false); e.toast_until = std.u64.MAX }
+    try { .Some(asset.send_errand(e.root, file, forms)?) } catch { core.Refused { problems } => { if !forms && problems.len() > 0 { e.say("${problems[0].at}: ${problems[0].reason}", true) }; .None } }
+}
+
+/// Asks for the coarser forms of heavy models that have none, each once.
+fn Editor.ask_forms(mut e: Editor) {
+    for name in e.forms.missing() { if !e.asked_forms.contains(name) { e.asked_forms.push(name.clone()); e.to_read.push((name.clone(), true)) } }
+}
+
+/// The model files that can be placed, and what is wrong with any.
+fn Editor.look_at_files(mut e: Editor) needs { std.sys.Host } {
+    e.look_at_surfaces()
+    e.stock()
+    e.all_problems()
+}
+
+/// Follows the size of the window.
+fn Editor.fit(mut e: Editor, vp: ui.Size, px: ui.PixelSize) {
+    if vp.w < 10.0 || e.frozen { return }
+    let scale = if px.w > 0 { px.w.to_f32() / vp.w } else { 1.0 }
+    e.win_w = vp.w
+    e.win_h = vp.h
+    e.share_room()
+    let w = std.f32.max(80.0, vp.w - e.left_w - e.right_w)
+    let h = std.f32.max(80.0, vp.h - TOP_H - e.dock_h)
+    if scale == e.scale && w == e.view_w && h == e.view_h { return }
+    e.scale = scale
+    e.view_w = w
+    e.view_h = h
+    e.stale = true
+}
+
+fn Editor.box_id(e: Editor, at: str) -> ui.Id {
+    if std.text.starts_with(at, "name|") && e.renaming.len() > 0 { return row_id(e.renaming).child("box") }
+    ui.Id.none()
+}
+
+/// Which letters are on the keys for walking and flying.
+fn Editor.learn_keys(mut e: Editor) needs { pad.Native } { e.walk_keys = pad.walk_keys(); e.lift_keys = pad.lift_keys(); e.letters = pad.letters() }
+
+/// Words about keys, with the letters of this keyboard. The project's own descriptions always say W A S D.
+fn Editor.lettered(e: Editor, text: str) -> str { std.text.replace(text, "W A S D", e.walk_keys) }

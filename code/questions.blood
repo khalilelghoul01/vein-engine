@@ -1,0 +1,97 @@
+/// What the code of a game wants to know at once. Each question of `game/wire.blood` is answered with a list of `play.Struck`.
+namespace code
+
+/// The answer to one question. `docs/CODE.md` tells how to add one.
+fn Runner.answer_to(mut r: Runner, mut g: play.Game, mut m: game.Reader) -> Vec<play.Struck> {
+    match m.byte() {
+        game.RAY => {
+            let from = vec(m.spot())
+            let way = vec(m.spot())
+            let far = m.number()
+            let but: Vec<u32> = []
+            with_all_under(g, m.word(), mut but)
+            let most = m.word().to_u64()
+            let hits = along(g, from, way, far, but, most, m.text())
+            r.show_ray(from, if hits.len() > 0 { hits[0].at } else { from.add(way.scale(far)) }, from.add(way.scale(far)))
+            hits
+        }
+        game.SEES => {
+            let a = m.word()
+            let b = m.word()
+            if !g.there(a) || !g.there(b) { return [] }
+            let (from, to) = (eyes(g, a), eyes(g, b))
+            let wall = between(g, a, b, from, to)
+            r.show_ray(from, if wall is .Some(h) { h.at } else { to }, to)
+            if wall is .None { [play.Struck { of: b, at: math.Vec3.ZERO, normal: math.Vec3.ZERO, far: 0.0 }] } else { [] }
+        }
+        game.WAY => {
+            let from = vec(m.spot())
+            g.path(from, vec(m.spot())).map { p => play.Struck { of: play.NOBODY, at: p, normal: math.Vec3.ZERO, far: 0.0 } }
+        }
+        game.NOTICES => {
+            let a = m.word()
+            let b = m.word()
+            if g.notices(a, b) { [play.Struck { of: b, at: math.Vec3.ZERO, normal: math.Vec3.ZERO, far: 0.0 }] } else { [] }
+        }
+        // How many, how many near the player and how many startled stand where the direction of a wall stands in other answers.
+        game.FLOCK => {
+            let of = m.word()
+            if g.ask_flock(of) is .Some(f) { [play.Struck { of, at: f.place, normal: math.Vec3.new(f.count.to_f32(), f.near.to_f32(), f.startled.to_f32()), far: f.nearest }] } else { [] }
+        }
+        _ => []
+    }
+}
+
+fn Runner.answer_questions(mut r: Runner, mut g: play.Game, mut m: game.Reader, mut to: Vec<u8>) {
+    let n = m.word()
+    game.open(mut to, game.ANSWER)
+    for _ in 0..n {
+        let hits = r.answer_to(mut g, mut game.Reader.of(m.some()))
+        game.put_word(mut to, hits.len().to_u32())
+        for h in hits { game.put_word(mut to, h.of); put_vec(mut to, h.at); put_vec(mut to, h.normal); game.put_number(mut to, h.far) }
+    }
+    game.close(mut to)
+}
+
+fn Runner.show_ray(mut r: Runner, from: math.Vec3, met: math.Vec3, end: math.Vec3) {
+    if r.rays.len() + 2 > MOST_RAYS { return }
+    r.rays.push(play.Line { a: from, b: met, kind: .Free })
+    if met != end { r.rays.push(play.Line { a: met, b: end, kind: .Met }) }
+}
+
+/// Everything along a line, or its first `most` things. With `groups` only things whose Body is in one of them.
+fn along(g: play.Game, from: math.Vec3, way: math.Vec3, far: f32, but: Vec<u32>, most: u64, groups: str) -> Vec<play.Struck> {
+    let out: Vec<play.Struck> = []
+    let without = but.clone()
+    let wanted = std.text.split(groups, " ")
+    for _ in 0..256 {
+        if out.len() >= most { break }
+        let .Some(h) = g.ray(from, way, far, without) else { break }
+        without.push(h.of)
+        if groups.len() > 0 {
+            let group = if h.of == play.NOBODY { "" } else if g.scene().things[h.of.to_u64()].parts.body is .Some(b) { b.group.clone() } else { "" }
+            if group.len() == 0 || !wanted.contains(group) { continue }
+        }
+        out.push(h)
+        if h.of == play.NOBODY { break }
+    }
+    out
+}
+
+/// Whoever looks does not see its own arm.
+fn with_all_under(g: play.Game, of: u32, mut out: Vec<u32>) { if g.there(of) { for i in of.to_u64()..g.scene().end(of.to_u64()) { out.push(i.to_u32()) } } }
+
+/// What stands between the two.
+fn between(g: play.Game, a: u32, b: u32, from: math.Vec3, to: math.Vec3) -> Option<play.Struck> {
+    let without: Vec<u32> = []
+    with_all_under(g, a, mut without)
+    with_all_under(g, b, mut without)
+    let way = to.sub(from)
+    if way.length() < 0.001 { return .None }
+    g.ray(from, way, way.length(), without)
+}
+/// Those who walk stand on their own place. Their feet are hidden behind every doorstep.
+fn eyes(g: play.Game, of: u32) -> math.Vec3 {
+    let p = g.scene().things[of.to_u64()].parts
+    stage.origin(g.place(of)).add(math.Vec3.new(0.0, if p.player is .Some(_) || p.chaser is .Some(_) || p.creature is .Some(_) { 1.2 } else { 0.1 }, 0.0))
+}

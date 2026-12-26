@@ -1,0 +1,160 @@
+namespace render
+
+/// A flock that shines red in front of a grey sky, `t` seconds after its beginning, or with `none` only the sky.
+priv fn flying(model: ModelId, count: u32, t: f64, none: bool) -> Frame {
+    let eye = math.Vec3.new(0.0, 0.0, 30.0)
+    let red: [f32; 3] = [1.0, 0.0, 0.0]
+    Frame {
+        view_from: math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.9, 1.6, 0.1, 500.0), eye
+        around: Surroundings { top: [0.2, 0.2, 0.2], horizon: [0.2, 0.2, 0.2], ground: [0.2, 0.2, 0.2] }
+        many: if none { [] } else { [Many { model, count, place: math.Vec3.ZERO, around: 9.0, moves: .Flock, speed: 5.0, scale: 0.9, glow: 4.0, color: red, other: red, seed: 3, time: t, tag: 5, flock: .Some(Flock {}) }] }
+    }
+}
+
+/// How many pixels are more red than green, of a picture with blue, green, red, alpha.
+priv fn red_in(p: Vec<u8>) -> u64 { let n: u64 = 0; for k in 0..p.len() / 4 { if p[k * 4 + 2].to_u32() > p[k * 4 + 1].to_u32() + 40 { n += 1 } }; n }
+
+priv fn red_now(mut r: Renderer, f: Frame) -> u64 needs { Native } fails { Error } {
+    // The picture that comes back is mostly the one before.
+    for _ in 0..4 { let _ = r.live(f, 480, 300)? }
+    let out: Vec<u8> = []
+    let _ = r.live_picture(mut out)?
+    red_in(out)
+}
+
+priv fn as_in_the_window() -> str needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let bird = FlockKind.Starling.model()
+    let id = r.put(bird)?
+    r.crowd(id, bird, FlockKind.Starling.forms(), 4096)?
+    // The editor: the same moment again and again.
+    let begun = red_now(mut r, flying(id, 2000, 0.0, false))?
+    if begun < 100 { return "nobody is there before the game begins: ${begun}" }
+    // Between two of its pictures: a glance at a file without any, at another flock, and what is under the pointer.
+    let (small, tags): (Vec<u8>, Vec<u32>) = ([], [])
+    r.draft(flying(id, 0, 0.0, true), 160, 100, mut small)?
+    if red_in(small) > 0 { return "birds in a picture that has none" }
+    r.draft(flying(id, 900, 0.0, false), 160, 100, mut small)?
+    if red_in(small) < 10 { return "the glance at another flock shows nobody" }
+    r.tags(flying(id, 2000, 0.0, false), 480, 300, mut tags)?
+    let hit: u64 = 0
+    for t in tags { if t == 5 { hit += 1 } }
+    if hit < 100 { return "a click finds nobody" }
+    let still = red_now(mut r, flying(id, 2000, 0.0, false))?
+    if still * 10 < begun * 9 || begun * 10 < still * 9 { return "the glances changed the picture: ${begun}, then ${still}" }
+    // Play. After a while somebody stops and begins again.
+    for n in 0u32..240 {
+        let f = flying(id, 2000, n.to_f64() / 120.0, false)
+        let _ = r.live(f, 480, 300)?
+        if n == 100 { r.draft(flying(id, 0, 0.0, true), 160, 100, mut small)? }
+        if n == 101 { r.draft(flying(id, 900, 0.0, false), 160, 100, mut small)? }
+        if n % 60 == 59 { if red_now(mut r, f)? < 100 { return "nobody is left after ${n} pictures" } }
+    }
+    if red_now(mut r, flying(id, 2000, 0.0, false))? < 100 { return "nobody comes back after the end" }
+    r.close()
+    ""
+}
+
+/// Without graphics nothing runs.
+test "a flock is there in the window: at rest, while others are glanced at, in the game and after it" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = as_in_the_window() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}
+
+/// Two seconds of a flock with the player at `me`, and with `bang` a noise at the end.
+priv fn told_of(me: math.Vec3, bang: bool) -> Vec<FlockNow> needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let bird = FlockKind.Starling.model()
+    let id = r.put(bird)?
+    r.crowd(id, bird, FlockKind.Starling.forms(), 4096)?
+    for n in 0u32..121 {
+        let f = flying(id, 2000, n.to_f64() / 60.0, false)
+        f.many[0].player = math.Vec4.new(me.x, me.y, me.z, 0.5)
+        if bang && n > 110 { f.scares = [Scare { place: math.Vec3.ZERO, far: 60.0, noise: true }] }
+        r.step(f)?
+    }
+    let out = r.flocks()
+    r.close()
+    out
+}
+
+priv fn told_right() -> str needs { Native } fails { Error } {
+    let a = told_of(math.Vec3.new(100.0, 0.0, 0.0), false)?
+    if a.len() != 1 || a[0].tag != 5 || a[0].count != 2000 { return "not one flock with everybody in it" }
+    if a[0].place.length() > 14.0 { return "its middle is ${a[0].place.length()} metres from where it lives" }
+    if a[0].near != 0 || a[0].nearest < 60.0 || a[0].nearest > 100.0 { return "with the player 100 metres away ${a[0].near} are near, and the nearest is ${a[0].nearest} away" }
+    let b = told_of(math.Vec3.new(100.0, 0.0, 0.0), false)?
+    if b[0].place != a[0].place || b[0].nearest != a[0].nearest || b[0].startled != a[0].startled { return "the same game counts something else" }
+    let c = told_of(a[0].place, false)?
+    if c[0].near < 100 || c[0].near > 2000 || c[0].nearest > 10.0 { return "around the player ${c[0].near} are near, the nearest ${c[0].nearest} metres away" }
+    let d = told_of(math.Vec3.new(100.0, 0.0, 0.0), true)?
+    if d[0].startled < a[0].startled + 1000 { return "a loud noise startles ${d[0].startled}, silence ${a[0].startled}" }
+    ""
+}
+
+test "the game hears how many a flock has around the player and how many are startled, the same every time" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = told_right() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}
+
+/// How many are left of 2000 after something with jaws was among them for a second, right then and a second later.
+priv fn left_of(takes: f32) -> (u32, u32) needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let bird = FlockKind.Starling.model()
+    let id = r.put(bird)?
+    r.crowd(id, bird, FlockKind.Starling.forms(), 4096)?
+    let left: Vec<u32> = [0, 0]
+    for n in 0..150 {
+        let f = flying(id, 2000, n.to_f64() / 60.0, false)
+        // It comes to where the most of them are, as the card told it.
+        if n >= 30 && n < 90 { if r.flocks().find({ x => x.tag == 5 }) is .Some(x) { f.scares = [Scare { place: x.place, far: 2.0, id: 9, takes }] } }
+        r.step(f)?
+        let now = if r.flocks().find({ x => x.tag == 5 }) is .Some(x) { x.count } else { 0 }
+        if n == 95 { left[0] = now }
+        if n == 149 { left[1] = now }
+    }
+    r.close()
+    (left[0], left[1])
+}
+
+priv fn caught_right() -> str needs { Native } fails { Error } {
+    let none = left_of(0.0)?
+    if none.0 != 2000 || none.1 != 2000 { return "without jaws ${none.0} and ${none.1} of 2000 are left" }
+    let some = left_of(0.8)?
+    if some.0 >= 2000 || some.0 < 200 { return "with jaws ${some.0} of 2000 are left" }
+    if some.1 != some.0 { return "${some.0} were left, and later ${some.1}" }
+    let again = left_of(0.8)?
+    if again.0 != some.0 { return "the same hunt leaves ${some.0} once and ${again.0} then" }
+    ""
+}
+
+test "whoever of a flock gets into the jaws of a hunter is gone for good, and the same ones every time" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = caught_right() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}
+
+test "every kind of a flock has a body from near to far, about a metre large, and a picture" {
+    for name in flock_names() {
+        let kind = flock_kind(name) ?? .Thing
+        let f = kind.forms()
+        let m = kind.model()
+        assert f.errors.len() == 4 && f.parts.len() == 8 && f.errors[0] == 0.0 && m.pictures.len() == 1
+        let (low, high) = (1.0e9f32, -1.0e9f32)
+        for i in 0..f.vertices.len() { let q = f.vertices[i]; assert q == q && q.abs() < 10.0; if i % asset.STRIDE < 3 { low = low.min(q); high = high.max(q) } }
+        assert high - low > 0.7 && high - low < 1.1
+        for k in 1..4 { assert f.parts[k * 2 + 1] < f.parts[k * 2 - 1] }
+        for i in f.indices { assert i.to_u64() < f.vertices.len() / asset.STRIDE }
+    }
+}

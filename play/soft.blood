@@ -1,0 +1,455 @@
+/// Things that bend, `core.Soft`: from the model of a thing to something soft in the world of physics, and its corners back into the picture.
+namespace play
+
+/// The wind that leaves and grass move in too, in metres per second: `many_gust` in render/many.metal.
+const WIND: math.Vec3 = math.Vec3 { x: 3.6, y: 0.0, z: 2.7 }
+/// So many knots along the longer side, and about so many in all. More look no better and cost more. A lump bends in fewer places than a sheet.
+const FINE: f32 = 32.0
+const FINE_LUMP: f32 = 14.0
+const KNOTS: f32 = 1100.0
+/// A model with more corners than this is too heavy to bend.
+const TOO_MANY: u64 = 20000
+
+/// One of them.
+struct Limb {
+    of: u64
+    id: physics.SoftId
+    /// All of it but the places of its corners, which are as in the beginning.
+    look: render.Bent
+    /// For a model with bumps: how the picture on it runs at each corner.
+    along: Vec<Along> = []
+    /// Corners that are only drawn, behind the others: each in the middle between two of them.
+    halves: Vec<(u32, u32)> = []
+    /// What it is made of. Only in a mould.
+    cast: Vec<physics.Soft> = []
+    /// Where its thing is, when nothing holds it that moves.
+    place: Option<math.Mat4> = .None
+}
+
+/// The way to the right in the picture, as shares of the ways from a corner to two others.
+@derive(Copy)
+struct Along { a: u32 = 0, b: u32 = 0, by_a: f32 = 0.0, by_b: f32 = 0.0 }
+
+/// Makes everything that bends, when all solids are there.
+fn Game.hang(mut g: Game, s: stage.Scene, models: stage.Models) {
+    for i in 0..s.things.len() {
+        if s.things[i].parts.camera is .Some { g.lenses.push(i) }
+        let .Some(soft) = s.things[i].parts.soft.clone() else { continue }
+        let .Some(mesh) = s.things[i].parts.mesh.clone() else { continue }
+        if !mesh.visible { continue }
+        let done = if models.skin(stage.skin_name(s.things[i])) is .Some(k) { g.hang_one(s, i, soft, k) } else { false }
+        if !done { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "This cannot bend: it needs a model with triangles, and at most ${TOO_MANY} corners" }) }
+    }
+}
+
+priv fn Game.hang_one(mut g: Game, s: stage.Scene, i: u64, soft: core.Soft, k: stage.Skin) -> bool {
+    if k.corners.len() == 0 || k.vertices.len() > TOO_MANY * stage.SKIN { return false }
+    let place = g.now[i]
+    if soft.kind == .Cloth { if one_side(k, place) is .Some(sheet) { return g.hang_one(s, i, soft, sheet) } }
+    let vertices = in_the_world(k.vertices, place)
+    let (most, area) = measures(vertices, k.corners)
+    let longest = std.num.max(most / if soft.kind == .Jelly { FINE_LUMP } else { FINE }, std.f32.sqrt(area / KNOTS))
+    let (a, b, c) = axes(place)
+    let mirrored = a.dot(b.cross(c)) < 0.0
+    let look = render.Bent { key: 0, both: soft.kind == .Cloth }
+    for (first, count) in k.parts {
+        let part: Vec<u32> = Vec.with_capacity(count.to_u64())
+        for n in first.to_u64()..first.to_u64() + count.to_u64() { part.push(k.corners[n]) }
+        if soft.kind == .Rope { physics.sliced(mut vertices, stage.SKIN, mut part, k.corners, std.num.clamp(most / 0.1, 12.0, 48.0).to_u64()) } else if !physics.woven(mut vertices, stage.SKIN, mut part, longest) { physics.finer(mut vertices, stage.SKIN, mut part, longest) }
+        look.parts.push((look.corners.len().to_u32(), part.len().to_u32()))
+        for t in 0..part.len() / 3 { look.corners.append_copy(if mirrored { [part[t * 3], part[t * 3 + 2], part[t * 3 + 1]] } else { [part[t * 3], part[t * 3 + 1], part[t * 3 + 2]] }) }
+    }
+    let many = vertices.len() / stage.SKIN
+    if many > TOO_MANY { return false }
+    let points: Vec<f32> = Vec.with_capacity(many * 3)
+    for n in 0..many { points.append_copy([vertices[n * stage.SKIN], vertices[n * stage.SKIN + 1], vertices[n * stage.SKIN + 2]]) }
+    if soft.kind == .Cloth && held_of(soft.held) == .Top { pleat(mut points, longest, soft.stiff) }
+    let cast = physics.Soft {
+        kind: match soft.kind { .Cloth => .Cloth, .Jelly => .Jelly, .Rope => .Rope }, points, corners: look.corners.clone(), held: held_of(soft.held)
+        stiff: soft.stiff, mass: soft.mass, wind: soft.wind, tears: soft.tears
+    }
+    let along = if k.bumps { runs_of(vertices, look.corners) } else { [] }
+    look.vertices = move vertices
+    let halves = if soft.kind == .Rope { [] } else { halved(mut look) }
+    g.hang_up(s, i, move look, move along, move halves, move cast)
+}
+
+/// The same for a copy of the prefab `one`, which was moved by `way`.
+fn Game.hang_copy(mut g: Game, s: stage.Scene, one: Game, way: math.Mat4, first: u64) {
+    for l in one.softs {
+        let cast = l.cast[0].clone()
+        for n in 0..cast.points.len() / 3 {
+            let p = way.transform_point3(math.Vec3.new(cast.points[n * 3], cast.points[n * 3 + 1], cast.points[n * 3 + 2]))
+            cast.points[n * 3] = p.x; cast.points[n * 3 + 1] = p.y; cast.points[n * 3 + 2] = p.z
+        }
+        let look = l.look.clone()
+        look.vertices = in_the_world(l.look.vertices, way)
+        let _ = g.hang_up(s, l.of + first, move look, l.along.clone(), l.halves.clone(), move cast)
+    }
+}
+
+priv fn Game.hang_up(mut g: Game, s: stage.Scene, i: u64, move look: render.Bent, move along: Vec<Along>, move halves: Vec<(u32, u32)>, move cast: physics.Soft) -> bool {
+    g.drop_soft(i)
+    cast.to = g.holder(s, i)
+    // Something else at the same place in the list, or the same somewhere else, is another one for the picture.
+    let key = 14695981039346656037u64 ^ i ^ (if i >= g.base { g.steps << 32 } else { 0 })
+    for x in cast.points { key = (key ^ std.f32.to_bits(x).to_u64()).wrapping_mul(1099511628211u64) }
+    look.key = key
+    look.stays = cast.to.n == 0 && cast.held != .None
+    let place: Option<math.Mat4> = if cast.to.n == 0 { .Some(g.now[i]) } else { .None }
+    let one = Limb { of: i, id: physics.SoftId {}, place, look: move look, along: move along, halves: move halves, cast: if g.casting { [cast.clone()] } else { [] } }
+    one.id = g.world.add_soft(move cast)
+    if one.id.n == 0 { return false }
+    g.world.blow(WIND)
+    // In the order of the things, as `drape` needs them.
+    g.softs.push(move one)
+    let at = g.softs.len() - 1
+    while at > 0 && g.softs[at - 1].of > i { g.softs.swap(at - 1, at); at -= 1 }
+    true
+}
+
+/// The body it hangs on: nothing when that never moves. What moves without falling takes along a little ghost of its own.
+priv fn Game.holder(mut g: Game, s: stage.Scene, i: u64) -> physics.BodyId {
+    if !g.moves[i] { return physics.BodyId {} }
+    let up: Option<u64> = .Some(i)
+    while up is .Some(n) {
+        if g.role[n] is .Falls { n: k } { return g.fallers[k].body }
+        if g.role[n] != .Rides { break }
+        up = s.parent(n)
+    }
+    if g.solid[i] == NONE { g.put_in(Part { shape: .Ball(0.05) }, i, i, .None, true, true) }
+    g.solids[g.solid[i].to_u64()].body
+}
+
+/// It is gone, or does not bend any more.
+fn Game.drop_soft(mut g: Game, i: u64) {
+    let .Some(n) = g.softs.find_index({ l => l.of == i }) else { return }
+    g.world.remove_soft(g.softs[n].id)
+    let _ = (try g.softs.remove(n)).ok()
+}
+
+/// How far away something is seen for each metre of its size, and how far around the player nothing stops, as its shadow may be in the picture.
+const AFAR: f32 = 60.0
+const ABOUT: f32 = 14.0
+
+/// What nobody sees rests. This only looks at where the player and the cameras look in the game, never at a picture: without one the game must be the same.
+fn Game.mind_softs(mut g: Game, s: stage.Scene) {
+    if g.softs.len() == 0 { return }
+    let way = way_of(g.look.yaw, tilt_of_view(g.who(s).view, g.look))
+    let eyes: Vec<(math.Vec3, math.Vec3)> = [(g.head(g.look).sub(way.scale(g.look.boom)), way)]
+    for i in g.lenses { if !g.gone[i] { eyes.push((stage.origin(g.now[i]), g.now[i].transform_vector3(math.Vec3.NEG_Z).normalize_or_zero())) } }
+    for n in 0..g.softs.len() {
+        let (id, now) = (g.softs[n].id, g.now[g.softs[n].of])
+        if g.softs[n].place is .Some(p) {
+            // Code has put it somewhere else.
+            if p != now { g.world.move_soft(id, p, now); g.softs[n].place = .Some(now) }
+        }
+        let (middle, reach) = g.world.soft_ball(id)
+        let seen = false
+        for (eye, way) in eyes {
+            let to = middle.sub(eye)
+            let far = to.length() - reach
+            if far < ABOUT || (far < AFAR * (1.0 + reach) && to.dot(way) + reach > to.length() * 0.3) { seen = true }
+        }
+        g.world.pause_soft(id, !seen)
+    }
+}
+
+/// Bends what `stage.build_at` has put into the picture, `between` 0, the step before, and 1, the last one.
+pub fn Game.drape(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
+    g.show_wrecks(between, mut f)
+    if g.actors.len() > 0 { g.enact(g.copy, m, between, mut f) }
+    if f.flats.len() > 0 { g.tread(g.copy, mut f); g.fill_in(g.copy, m, between, mut f) }
+    let n: u64 = 0
+    if g.softs.len() == 0 { return }
+    for k in 0..f.items.len() {
+        // Both are in the order of the things.
+        let tag = f.items[k].tag.to_u64()
+        while n < g.softs.len() && g.softs[n].of + 1 < tag { n += 1 }
+        if n == g.softs.len() { return }
+        if g.softs[n].of + 1 != tag { continue }
+        f.bent.push(g.softs[n].as_seen(g.world, between))
+        f.items[k].bent = f.bent.len().to_u32()
+        f.items[k].world = math.Mat4.IDENTITY
+    }
+}
+
+priv fn Limb.as_seen(l: Limb, w: physics.World, between: f32) -> render.Bent {
+    let out = l.look.clone()
+    let shape = physics.SoftShape {}
+    let _ = w.soft_shape(l.id, between, mut shape)
+    let given = out.vertices.len() / stage.SKIN - l.halves.len()
+    if shape.tears > 0 {
+        // One that tore goes on without them.
+        out.vertices.truncate(given * stage.SKIN)
+        if l.halves.len() > 0 { for part in mut out.parts { part = (part.0 / 4, part.1 / 4) } }
+        out.corners = std.mem.take(mut shape.corners)
+        for c in shape.from { for n in 0..stage.SKIN { out.vertices.push(out.vertices[c.to_u64() * stage.SKIN + n]) } }
+    }
+    let v = out.vertices.view_of_mut()
+    let p = shape.points.view_of()
+    let q = shape.normals.view_of()
+    for c in 0..p.len() / 3 {
+        let at = c * stage.SKIN
+        v[at] = p[c * 3]; v[at + 1] = p[c * 3 + 1]; v[at + 2] = p[c * 3 + 2]
+        v[at + 3] = q[c * 3]; v[at + 4] = q[c * 3 + 1]; v[at + 5] = q[c * 3 + 2]
+    }
+    if l.along.len() > 0 { for c in 0..p.len() / 3 {
+        let r = l.along[if c < given { c } else { shape.from[c - given].to_u64() }]
+        let (o, n) = (point_at(p, c), point_at(q, c))
+        let t = point_at(p, r.a.to_u64()).sub(o).scale(r.by_a).add(point_at(p, r.b.to_u64()).sub(o).scale(r.by_b))
+        t = t.sub(n.scale(t.dot(n)))
+        let long = t.length()
+        if !(long > 1.0e-9) { continue }
+        let at = c * stage.SKIN + 8
+        v[at] = t.x / long; v[at + 1] = t.y / long; v[at + 2] = t.z / long
+    } }
+    if shape.tears > 0 { return out }
+    for h in 0..l.halves.len() {
+        let (a, b) = (l.halves[h].0.to_u64(), l.halves[h].1.to_u64())
+        let (pa, pb, na, nb) = (point_at(p, a), point_at(p, b), point_at(q, a), point_at(q, b))
+        let d = pb.sub(pa)
+        // On the curve that leaves both ends at a right angle to the way they look.
+        let m = pa.add(pb).scale(0.5).sub(na.scale(d.dot(na)).sub(nb.scale(d.dot(nb))).scale(0.125))
+        let n = na.add(nb).normalize_or_zero()
+        let at = (given + h) * stage.SKIN
+        v[at] = m.x; v[at + 1] = m.y; v[at + 2] = m.z
+        v[at + 3] = n.x; v[at + 4] = n.y; v[at + 5] = n.z
+        if l.along.len() == 0 { continue }
+        for k in 8..11u64 { v[at + k] = (v[a * stage.SKIN + k] + v[b * stage.SKIN + k]) * 0.5 }
+    }
+    out
+}
+
+/// Cuts every triangle into four for the picture: a fold between two rows of knots would show the triangles it is made of. Leaves a thing with
+/// hard edges as it is, since it would open there.
+priv fn halved(mut look: render.Bent) -> Vec<(u32, u32)> {
+    let many = look.vertices.len() / stage.SKIN
+    if many * 4 > TOO_MANY || !round_all_over(look.vertices) { return [] }
+    let sides: Vec<(u64, u32)> = Vec.with_capacity(look.corners.len())
+    for t in 0..look.corners.len() / 3 { for k in 0..3u64 {
+        let (a, b) = (look.corners[t * 3 + k].to_u64(), look.corners[t * 3 + (k + 1) % 3].to_u64())
+        sides.push((std.num.min(a, b) << 32 | std.num.max(a, b), (t * 3 + k).to_u32()))
+    } }
+    sides.sort()
+    let out: Vec<(u32, u32)> = []
+    let half: Vec<u32> = Vec.filled<u32>(look.corners.len(), 0)
+    for n in 0..sides.len() {
+        let (key, at) = (sides[n].0, sides[n].1)
+        if n == 0 || sides[n - 1].0 != key {
+            let (a, b) = (key >> 32, key & 0xffff_ffff)
+            out.push((a.to_u32(), b.to_u32()))
+            for k in 0..stage.SKIN { look.vertices.push(if k == 11 { look.vertices[a * stage.SKIN + k] } else { (look.vertices[a * stage.SKIN + k] + look.vertices[b * stage.SKIN + k]) * 0.5 }) }
+        }
+        half[at.to_u64()] = (many + out.len() - 1).to_u32()
+    }
+    let corners: Vec<u32> = Vec.with_capacity(look.corners.len() * 4)
+    for t in 0..look.corners.len() / 3 {
+        let (a, b, c) = (look.corners[t * 3], look.corners[t * 3 + 1], look.corners[t * 3 + 2])
+        let (x, y, z) = (half[t * 3], half[t * 3 + 1], half[t * 3 + 2])
+        corners.append_copy([a, x, z, x, b, y, z, y, c, x, y, z])
+    }
+    look.corners = move corners
+    for part in mut look.parts { part = (part.0 * 4, part.1 * 4) }
+    out
+}
+
+/// Whether all corners at the same place look the same way.
+priv fn round_all_over(v: Vec<f32>) -> bool {
+    let order: Vec<(u32, u32, u32, u32)> = Vec.with_capacity(v.len() / stage.SKIN)
+    // Nothing and less than nothing are the same place.
+    for n in 0..v.len() / stage.SKIN { let at = n * stage.SKIN; order.push((std.f32.to_bits(v[at] + 0.0), std.f32.to_bits(v[at + 1] + 0.0), std.f32.to_bits(v[at + 2] + 0.0), n.to_u32())) }
+    order.sort()
+    for n in 1..order.len() {
+        let (a, b) = (order[n - 1], order[n])
+        if a.0 != b.0 || a.1 != b.1 || a.2 != b.2 { continue }
+        let (x, y) = (a.3.to_u64() * stage.SKIN + 3, b.3.to_u64() * stage.SKIN + 3)
+        if v[x] * v[y] + v[x + 1] * v[y + 1] + v[x + 2] * v[y + 2] < 0.9 { return false }
+    }
+    true
+}
+
+priv fn point_at(p: [f32], n: u64) -> math.Vec3 { math.Vec3 { x: p[n * 3], y: p[n * 3 + 1], z: p[n * 3 + 2] } }
+
+/// For each corner two others of one of its triangles, and what of the ways to them makes the way to the right in the picture.
+priv fn runs_of(v: Vec<f32>, corners: Vec<u32>) -> Vec<Along> {
+    let out: Vec<Along> = Vec.filled(v.len() / stage.SKIN, Along {})
+    for t in 0..corners.len() / 3 { for k in 0..3u64 {
+        let c = corners[t * 3 + k]
+        if out[c.to_u64()].a != out[c.to_u64()].b { continue }
+        let a = corners[t * 3 + (k + 1) % 3]
+        let b = corners[t * 3 + (k + 2) % 3]
+        let (o, p, q) = (c.to_u64() * stage.SKIN + 6, a.to_u64() * stage.SKIN + 6, b.to_u64() * stage.SKIN + 6)
+        let (ua, va, ub, vb) = (v[p] - v[o], v[p + 1] - v[o + 1], v[q] - v[o], v[q + 1] - v[o + 1])
+        let whole = ua * vb - ub * va
+        if whole.abs() > 1.0e-12 { out[c.to_u64()] = Along { a, b, by_a: vb / whole, by_b: -va / whole } }
+    } }
+    out
+}
+
+/// Nobody hangs up a cloth as flat as a board: it is a little wider than what holds it, and falls in upright folds. Leather hardly does. `apart`:
+/// how far its knots are from each other, as finer folds than they can make would look torn.
+priv fn pleat(mut points: Vec<f32>, apart: f32, stiff: f32) {
+    let box = math.Aabb.EMPTY
+    for n in 0..points.len() / 3 { box = box.expand(point_at(points, n)) }
+    let (mid, top) = (box.min.add(box.max).scale(0.5), box.max.y - 0.02 * (box.max.y - box.min.y))
+    // Along its upper edge.
+    let side = math.Vec3.ZERO
+    for n in 0..points.len() / 3 {
+        let p = point_at(points, n).sub(mid)
+        if p.y + mid.y >= top && p.x * p.x + p.z * p.z > side.length_sq() { side = math.Vec3.new(p.x, 0.0, p.z) }
+    }
+    let half = side.length()
+    if half < 2.0 * apart { return }
+    side = side.scale(1.0 / half)
+    let out = math.Vec3.new(-side.z, 0.0, side.x)
+    // One that lies or leans has no upright folds.
+    for n in 0..points.len() / 3 { if point_at(points, n).sub(mid).dot(out).abs() > 0.2 * half { return } }
+    let long = std.num.max(5.0 * apart, 0.24)
+    let deep = 0.13 * long * std.num.clamp(1.0 - stiff, 0.0, 1.0)
+    for n in 0..points.len() / 3 {
+        let x = point_at(points, n).sub(mid).dot(side)
+        // No two folds are the same. At its ends it is where it was.
+        let turns = x / long + 0.35 * std.f32.sin(x * 1.7 / long) + 0.2 * std.f32.sin(x * 0.9 / long + 1.0)
+        let by = out.scale(deep * std.f32.sin(turns * 6.2831853) * std.num.min((half - x.abs()) / (0.5 * long), 1.0))
+        points[n * 3] += by.x
+        points[n * 3 + 2] += by.z
+    }
+}
+
+/// The front of a flat box, which is how most people make a flag: its two sides on each other would be a bag that flutters in itself and shows now
+/// one and now the other. Nothing for what is a sheet already or too thick for one.
+priv fn one_side(k: stage.Skin, place: math.Mat4) -> Option<stage.Skin> {
+    let box = math.Aabb.EMPTY
+    for c in k.corners { box = box.expand(corner_of(k.vertices, c)) }
+    let (a, b, c) = axes(place)
+    let long = box.max.sub(box.min)
+    let size: [f32; 3] = [long.x * a.length(), long.y * b.length(), long.z * c.length()]
+    let thin: u64 = if size[0] < size[1] && size[0] < size[2] { 0 } else if size[1] < size[2] { 1 } else { 2 }
+    if size[thin] > 0.15 * std.num.min(size[(thin + 1) % 3], size[(thin + 2) % 3]) { return .None }
+    // How far each triangle looks along the thin way, times its area.
+    let ahead: Vec<f32> = Vec.with_capacity(k.corners.len() / 3)
+    let (front, back) = (0.0f32, 0.0f32)
+    for t in 0..k.corners.len() / 3 {
+        let o = corner_of(k.vertices, k.corners[t * 3])
+        let n = corner_of(k.vertices, k.corners[t * 3 + 1]).sub(o).cross(corner_of(k.vertices, k.corners[t * 3 + 2]).sub(o))
+        let w: [f32; 3] = [n.x * size[1] * size[2] / std.num.max(long.y * long.z, 1.0e-12), n.y * size[2] * size[0] / std.num.max(long.z * long.x, 1.0e-12), n.z * size[0] * size[1] / std.num.max(long.x * long.y, 1.0e-12)]
+        let whole = std.f32.sqrt(w[0] * w[0] + w[1] * w[1] + w[2] * w[2])
+        let x = if w[thin].abs() > 0.3 * whole { w[thin] } else { 0.0 }
+        if x > 0.0 { front += x } else { back -= x }
+        ahead.push(x)
+    }
+    if std.num.min(front, back) < 0.3 * std.num.max(front, back) { return .None }
+    let side: f32 = if front >= back * 0.99 { 1.0 } else { -1.0 }
+    let out = stage.Skin { vertices: [], corners: [], parts: [], bumps: k.bumps }
+    let now: Vec<u32> = Vec.filled<u32>(k.vertices.len() / stage.SKIN, u32.MAX)
+    for (first, count) in k.parts {
+        let from = out.corners.len()
+        for t in first.to_u64() / 3..(first + count).to_u64() / 3 {
+            if ahead[t] * side <= 0.0 { continue }
+            for n in 0..3u64 {
+                let c = k.corners[t * 3 + n].to_u64()
+                if now[c] == u32.MAX {
+                    now[c] = (out.vertices.len() / stage.SKIN).to_u32()
+                    for x in 0..stage.SKIN { out.vertices.push(k.vertices[c * stage.SKIN + x]) }
+                }
+                out.corners.push(now[c])
+            }
+        }
+        out.parts.push((from.to_u32(), (out.corners.len() - from).to_u32()))
+    }
+    .Some(move out)
+}
+
+priv fn corner_of(v: Vec<f32>, n: u32) -> math.Vec3 {
+    let at = n.to_u64() * stage.SKIN
+    math.Vec3 { x: v[at], y: v[at + 1], z: v[at + 2] }
+}
+
+/// The corners of a model at a place in the world.
+priv fn in_the_world(vertices: Vec<f32>, place: math.Mat4) -> Vec<f32> {
+    let (a, b, c) = axes(place)
+    // Ways of looking go with the areas, not with the lengths.
+    let side: f32 = if a.dot(b.cross(c)) < 0.0 { -1.0 } else { 1.0 }
+    let (na, nb, nc) = (b.cross(c).scale(side), c.cross(a).scale(side), a.cross(b).scale(side))
+    let out = vertices.clone()
+    for k in 0..out.len() / stage.SKIN {
+        let at = k * stage.SKIN
+        let p = place.transform_point3(math.Vec3.new(out[at], out[at + 1], out[at + 2]))
+        let n = na.scale(out[at + 3]).add(nb.scale(out[at + 4])).add(nc.scale(out[at + 5])).normalize_or_zero()
+        let t = a.scale(out[at + 8]).add(b.scale(out[at + 9])).add(c.scale(out[at + 10])).normalize_or_zero()
+        out[at] = p.x; out[at + 1] = p.y; out[at + 2] = p.z
+        out[at + 3] = n.x; out[at + 4] = n.y; out[at + 5] = n.z
+        out[at + 8] = t.x; out[at + 9] = t.y; out[at + 10] = t.z
+    }
+    out
+}
+
+/// The longest side of the box around it, and the area of all triangles.
+priv fn measures(v: Vec<f32>, corners: Vec<u32>) -> (f32, f32) {
+    let box = math.Aabb.EMPTY
+    let area: f32 = 0.0
+    for t in 0..corners.len() / 3 {
+        let p: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        for k in 0..3u64 {
+            let at = corners[t * 3 + k].to_u64() * stage.SKIN
+            p[k] = math.Vec3.new(v[at], v[at + 1], v[at + 2])
+            box = box.expand(p[k])
+        }
+        area += p[1].sub(p[0]).cross(p[2].sub(p[0])).length() * 0.5
+    }
+    let l = box.max.sub(box.min)
+    (std.num.max(l.x, std.num.max(l.y, l.z)), area)
+}
+
+priv fn held_of(word: str) -> physics.Held {
+    match word { "corners" => .Corners, "left" => .Left, "ends" => .Ends, "middle" => .Middle, "none" => .None, _ => .Top }
+}
+
+/// The form of something soft in a saved game: 2 bytes for each number of its knots, counted from `low` in steps of so many metres.
+@derive(Eq, std.Json)
+pub struct SavedSoft { pub id: str = "", pub low: core.Vec3 = core.Vec3 {}, pub step: f32 = 0.0, pub knots: str = "" }
+
+fn Game.softs_kept(g: Game) -> Vec<SavedSoft> {
+    let out: Vec<SavedSoft> = []
+    for l in g.softs {
+        // One that tore has other threads by now, and comes back whole.
+        let all = g.world.soft_knots(l.id)
+        if all.len() == 0 { continue }
+        let box = math.Aabb.EMPTY
+        for n in 0..all.len() / 3 { box = box.expand(point_at(all, n)) }
+        let long = box.max.sub(box.min)
+        // About a millimetre. Always a half of a half, so that what was read and is written again stays the same.
+        let step: f32 = 1.0 / 1024.0
+        while std.num.max(long.x, std.num.max(long.y, long.z)) / step > 65000.0 { step *= 2.0 }
+        let low = [std.f32.floor(box.min.x / step + 0.5), std.f32.floor(box.min.y / step + 0.5), std.f32.floor(box.min.z / step + 0.5)]
+        let bytes: Vec<u8> = Vec.with_capacity(all.len() * 2)
+        for n in 0..all.len() {
+            let q = (std.f32.floor(all[n] / step + 0.5) - low[n % 3]).to_u32()
+            bytes.append_copy([(q & 255).to_u8(), (q >> 8 & 255).to_u8()])
+        }
+        out.push(SavedSoft { id: g.id_of(l.of), low: core.Vec3 { x: low[0] * step, y: low[1] * step, z: low[2] * step }, step, knots: std.enc.base64_str(bytes, .Standard) })
+    }
+    out
+}
+
+/// What does not fit stays as it was made.
+fn Game.softs_back(mut g: Game, all: Vec<SavedSoft>, at: Map<str, u64>) {
+    for k in all {
+        let .Some(i) = at.get_cloned(k.id) else { continue }
+        let .Some(n) = g.softs.find_index({ l => l.of == i }) else { continue }
+        let .Ok(bytes) = try std.enc.base64_decode_vec(std.bytes.of_str(k.knots), .Standard) else { continue }
+        let (low, step) = ([sound_number(k.low.x), sound_number(k.low.y), sound_number(k.low.z)], sound_number(k.step))
+        let knots: Vec<f32> = Vec.with_capacity(bytes.len() / 2)
+        for m in 0..bytes.len() / 2 { knots.push(low[m % 3] + (bytes[m * 2].to_u32() | bytes[m * 2 + 1].to_u32() << 8).to_f32() * step) }
+        let _ = g.world.put_soft(g.softs[n].id, knots)
+    }
+}
+
+/// The scene was changed while it plays: what is the same goes on as it was. `was`: which thing of the old game each one is.
+fn Game.softs_go_on(mut g: Game, old: Game, was: Vec<Option<u64>>) {
+    for n in 0..g.softs.len() {
+        let .Some(o) = was[g.softs[n].of] else { continue }
+        for l in old.softs { if l.of == o && l.look.key == g.softs[n].look.key { let _ = g.world.put_soft(g.softs[n].id, old.world.soft_knots(l.id)) } }
+    }
+}

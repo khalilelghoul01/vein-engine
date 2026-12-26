@@ -1,0 +1,100 @@
+/// What helps while editing and is not in the scene: signs for lights and cameras, and how far the selected ones reach.
+namespace stage
+
+const SIGN: f32 = 30.0
+const SOFT: [f32; 4] = [0.85, 0.82, 0.7, 0.35]
+
+/// `marked` holds the outline of every entity, or is empty. Only what is `chosen` itself shows its reach: the circles of a
+/// lamp inside a selected copy would cross the picture without telling what they belong to.
+fn add_signs(s: Scene, v: View, marked: Vec<u32>, chosen: Vec<str>, mut shown: Shown) {
+    let tools = shown.tools
+    let signs: Vec<(f32, math.Vec3, render.ModelId, [f32; 4], u32, bool)> = []
+    for i in 0..s.things.len() {
+        let t: view Thing = s.things[i]
+        if t.parts.light is .None && t.parts.camera is .None && t.parts.scatter is .None { continue }
+        let place = shown.places[i]
+        let at = origin(place)
+        let selected = marked.len() > 0 && marked[i] == 1
+        if selected && chosen.contains(t.id) {
+            if t.parts.light is .Some(l) { show_light(l, place, v, mut shown.frame) }
+            if t.parts.camera is .Some(c) { show_camera(c, place, v, mut shown.frame) }
+            if t.parts.scatter is .Some(k) { circle(mut shown.frame, v, at, math.Vec3.Y, k.around) }
+        }
+        if t.parts.light is .None && t.parts.camera is .None { continue }
+        // Whatever has a mesh can be clicked there. A sign right at the camera would cover everything.
+        if !shown.boxes[i].is_empty() { continue }
+        let .Some((_, _, far)) = v.place(at) else { continue }
+        if !v.flat && far < 0.3 { continue }
+        let (model, c) = if t.parts.light is .Some(l) { (if l.kind == .Sun { tools.sun } else { tools.lamp }, bright(linear(l.color))) } else { (tools.camera, [0.8f32, 0.8, 0.8]) }
+        signs.push((far, at, model, [c[0], c[1], c[2], 1.0], i.to_u32() + 1, selected))
+    }
+    // The farthest first, so that nearer ones cover them.
+    signs.sort_by({ a, b => if a.0 > b.0 { .Less } else if a.0 < b.0 { .Greater } else { .Equal } })
+    for (_, at, model, color, tag, selected) in signs {
+        let size = v.metres(at) * SIGN * v.unit
+        let out = v.forward.neg()
+        let plate: [f32; 4] = if selected { [LIT[0], LIT[1], LIT[2], 1.0] } else { [0.02, 0.02, 0.025, 0.7] }
+        shown.frame.handles.push(render.Handle { model: tools.plate, world: posed(at, v.right, v.up, out, size, size, size), color: plate, tag })
+        shown.frame.handles.push(render.Handle { model, world: posed(at.add(out.scale(size * 0.02)), v.right, v.up, out, size, size, size), color: if selected { [0.02, 0.02, 0.025, 1.0] } else { color }, tag })
+    }
+}
+
+/// The same hue at full brightness, so that a dark light still has a sign one can see.
+fn bright(c: [f32; 3]) -> [f32; 3] {
+    let most = std.num.max(c[0], std.num.max(c[1], c[2]))
+    if most < 0.001 { return [0.5, 0.5, 0.5] }
+    [0.2 + 0.8 * c[0] / most, 0.2 + 0.8 * c[1] / most, 0.2 + 0.8 * c[2] / most]
+}
+
+fn line(mut f: render.Frame, v: View, a: math.Vec3, b: math.Vec3) { f.lines.push(render.Line { a, b, color: SOFT, width: v.unit }) }
+
+fn circle(mut f: render.Frame, v: View, at: math.Vec3, axis: math.Vec3, r: f32) {
+    let (level, _) = beside(axis)
+    let steps: u64 = 48
+    for i in 0..steps { line(mut f, v, on_ring(at, axis, level, r, i.to_f32() * std.f32.TAU / steps.to_f32()), on_ring(at, axis, level, r, (i + 1).to_f32() * std.f32.TAU / steps.to_f32())) }
+}
+
+fn show_light(l: core.Light, place: math.Mat4, v: View, mut f: render.Frame) {
+    let at = origin(place)
+    let (right, up, forward) = facing(place)
+    match l.kind {
+        .Point => { for axis in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { circle(mut f, v, at, axis, l.range) } }
+        .Spot => {
+            let half = std.num.clamp(l.angle, 0.1, 179.0) * TURN * 0.5
+            let (s, c) = std.f32.sin_cos(half)
+            let rim = at.add(forward.scale(l.range * c))
+            circle(mut f, v, rim, forward, l.range * s)
+            for way in [right, right.neg(), up, up.neg()] { line(mut f, v, at, rim.add(way.scale(l.range * s))) }
+        }
+        .Sun => {
+            let size = v.metres(at) * SIGN * v.unit
+            circle(mut f, v, at, forward, size)
+            for i in 0..8 {
+                let a = on_ring(at, forward, right, size, i.to_f32() * std.f32.TAU / 8.0)
+                line(mut f, v, a, a.add(forward.scale(size * 3.0)))
+            }
+        }
+    }
+}
+
+fn show_camera(c: core.Camera, place: math.Mat4, v: View, mut f: render.Frame) {
+    let at = origin(place)
+    let (right, up, forward) = facing(place)
+    // To its far end it would fill the scene. A few metres show where it looks.
+    let far = std.num.min(c.far, 6.0)
+    let tall = std.f32.tan(std.num.clamp(c.fov, 1.0, 175.0) * TURN * 0.5)
+    let wide = tall * 16.0 / 9.0
+    let around: Vec<(math.Vec3, math.Vec3)> = []
+    for (x, y) in [(-1.0f32, -1.0f32), (1.0, -1.0), (1.0, 1.0), (-1.0, 1.0)] {
+        let way = forward.add(right.scale(wide * x)).add(up.scale(tall * y))
+        around.push((at.add(way.scale(std.num.min(c.near, far))), at.add(way.scale(far))))
+    }
+    for i in 0..4 {
+        let (a, b) = (around[i], around[(i + 1) % 4])
+        line(mut f, v, a.0, a.1)
+        line(mut f, v, a.1, b.1)
+    }
+    // Which side is up.
+    line(mut f, v, around[2].1, at.add(forward.add(up.scale(tall * 1.35)).scale(far)))
+    line(mut f, v, around[3].1, at.add(forward.add(up.scale(tall * 1.35)).scale(far)))
+}

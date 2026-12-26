@@ -1,0 +1,241 @@
+/// The project's own code in the window: it is built when it changes, plays along, and says what is wrong with it. The program belongs
+/// to the loop. What the panels need to know of it stands in `Mind`.
+namespace editor
+
+pub struct Mind {
+    pub files: Vec<code.File> = []
+    pub problems: Vec<core.Problem> = []
+    /// Somebody else wrote it, and nobody has allowed it on this Mac.
+    pub asks: bool = false
+    /// "Not now", said the person. The question does not come again in this window.
+    later: bool = false
+    allowed: bool = false
+    /// The game waits for it, since when.
+    held: u64 = 0
+    pub busy: bool = false
+    pub plays: bool = false
+    /// Another game begins.
+    again: bool = false
+    /// What the code knew of the game that was left, until it is saved.
+    left: Option<str> = .None
+    /// The game whose console has heard what is wrong.
+    round: u64 = 0
+    wants: Vec<str> = []
+    rays: Vec<play.Line> = []
+    /// Microseconds of the latest step.
+    pub took: u32 = 0
+    /// Files to open in the person's own editor.
+    opens: Vec<str> = []
+}
+
+pub enum MindAct { Allow, Later, Files, Open { path: str } }
+
+/// How long a picture may wait for the code. After that the game goes a little slower, and the window does not stand still.
+const SHORT_NS: u64 = 3_000_000
+
+fn is_code(what: str) -> bool { std.text.starts_with(what, "src/") && std.text.ends_with(what, ".blood") }
+fn name_of_file(path: str) -> str { let parts = std.text.split(path, "/"); parts[parts.len() - 1].clone() }
+
+fn Editor.on_mind(mut e: Editor, move act: MindAct) {
+    match move act {
+        .Allow => e.mind.allowed = true
+        .Later => e.mind.later = true
+        .Files => { e.dock = .Files; e.sizes.folded = false; e.bare = false }
+        .Open { path } => e.mind.opens.push(path)
+    }
+}
+
+/// Once per picture, before the game goes on.
+fn Editor.mind_code(mut e: Editor, mut b: code.Runner, mut r: render.Renderer, changed: bool) needs { std.sys.Host, render.Native } {
+    if changed && b.files.len() > 0 { b.read(e.copy) }
+    if e.mind.allowed {
+        e.mind.allowed = false
+        match try code.agree(e.root) { .Ok(_) => (), .Err(p) => e.say(p.problems[0].reason, true) }
+    }
+    // The next step may already be one of another game.
+    if e.left.len() > 0 && e.mind.left is .None { e.mind.left = .Some(b.state(mut e.left[0])) }
+    if e.mind.again { e.mind.again = false; b.again() }
+    let _ = b.look()
+    if b.files != e.mind.files { e.mind.files = b.files.clone() }
+    let wrong: Vec<core.Problem> = if b.asks { [] } else { b.problems.clone() }
+    if wrong != e.mind.problems { e.mind.problems = wrong }
+    e.mind.asks = b.asks
+    e.mind.busy = b.busy()
+    e.mind.plays = b.plays()
+    e.mind.took = b.took_us
+    e.mind.held = if e.run is .None || !b.holds() { 0 } else if e.mind.held == 0 { e.now } else { e.mind.held }
+    let wants = b.wants()
+    if wants.len() > 0 { e.scenery.want(e.copy, wants) }
+    if wants != e.mind.wants {
+        e.mind.wants = wants
+        e.load(mut r)
+        if move e.run.take() is .Some(run) { run.game.follow(e.scenery, e.forms); e.run = .Some(run) }
+    }
+    for path in std.mem.take(mut e.mind.opens) { e.open_file(path) }
+}
+
+/// Whether the game can go one step further. What the code wanted in the last one is in it then.
+fn can_go(mut b: code.Runner, mut g: play.Game, wait: u64) -> bool needs { std.sys.Host } { !b.holds() && b.answer(mut g, wait) }
+
+/// One step of the game with its code. Without an answer from the code nothing happens.
+fn one_step(mut b: code.Runner, mut r: Playing, i: play.Input, wait: u64) -> bool needs { std.sys.Host } {
+    if !can_go(mut b, mut r.game, wait) { return false }
+    r.game.timed(i)
+    let t = r.game.told()
+    b.tell(mut r.game, t)
+    r.told.push(t)
+    true
+}
+
+/// What the code has to say, for the console. A new game empties that, so what is wrong is said again.
+fn Editor.hear_code(mut e: Editor, mut b: code.Runner) {
+    let news = std.mem.take(mut b.news)
+    if e.run is .Some(r) {
+        if r.round != e.mind.round {
+            e.mind.round = r.round
+            if news.len() == 0 { for p in e.mind.problems { news.push(code.as_news(p, 0.0)) } }
+        }
+    }
+    for n in news {
+        let (level, text) = in_console(n, "")
+        e.tell(level, text, "")
+        let last = e.console.lines.len() - 1
+        e.console.lines[last].file = n.file.clone()
+    }
+    if e.debug.rays && e.run is .Some(_) { e.mind.rays = b.rays.clone() } else if e.mind.rays.len() > 0 { e.mind.rays = [] }
+}
+
+/// Everything that is wrong, for the list of problems: files, and the code.
+fn Editor.wrongs(e: Editor) -> Vec<core.Problem> { let all = e.problems.clone(); all.append_move(e.mind.problems.clone()); all }
+
+fn Editor.faults_of(e: Editor, path: str) -> u64 { e.mind.problems.filter({ p => std.text.starts_with(p.at, "${path}:") || p.at == path }).len() }
+
+/// In the program that the person uses for such files, or as text when there is none. A script opens nothing.
+fn Editor.open_file(mut e: Editor, path: str) needs { std.sys.Host } {
+    if !(e.mind.files.any { f => f.path == path }) { return }
+    if e.script_on { e.tell(.Note, "Opens ${path}", ""); return }
+    let cmd = std.sys.command("/bin/sh")
+    cmd.args = ["-c", "open \"$0\" 2>/dev/null || open -t \"$0\"", "${e.root}/${path}"]
+    match try std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Null, stderr: .Null, own_group: true, reset_sigpipe: true, detached: true }) {
+        .Ok(child) => match child.detach() {
+            .Ok(_) => e.say("Opening ${name_of_file(path)}", false)
+            .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child)
+        }
+        .Err(_) => e.say("${name_of_file(path)} cannot be opened", true)
+    }
+}
+
+/// `code`, `code guard` and `code agree` in the console.
+fn Editor.code_typed(mut e: Editor, rest: str) {
+    if e.mind.files.len() == 0 { e.bad("This project has no code. Type engine code new NAME in the terminal to begin"); return }
+    if rest == "agree" { e.mind.allowed = true; e.tell(.Answer, "The code of this project runs on this Mac from now on", ""); return }
+    let page = words.Page {}
+    if rest.len() == 0 {
+        page.table(e.mind.files.map { f =>
+            let n = e.faults_of(f.path)
+            [f.path.clone(), if n > 0 { "${n} ${if n == 1 { "mistake" } else { "mistakes" }}" } else if e.mind.asks { "not allowed yet" } else if e.mind.busy { "being built" } else { "in order" }, std.text.join(f.components, ", ")]
+        }, [])
+        if e.mind.asks { page.line("Somebody else wrote it. It runs after you type code agree") }
+        else if e.mind.plays && e.run is .Some(_) { page.line(if e.mind.took < 50 { "It takes less than 0.1 ms a step" } else { "It takes ${ms_of(e.mind.took)} ms a step" }) }
+        e.console.answer(page.text)
+        return
+    }
+    let low = std.text.lower(rest)
+    let found = e.mind.files.filter { f => std.text.lower(f.path) == low || std.text.lower(name_of_file(f.path)) == low || std.text.lower(name_of_file(f.path)) == "${low}.blood" || f.components.any { c => std.text.lower(c) == low } }
+    if found.len() == 0 { e.bad("There is no code called ${rest}. ${core.suggest(rest, e.mind.files.map { f => name_of_file(f.path) })}"); return }
+    let path = found[0].path.clone()
+    let said = e.console.lines.filter { l => l.file == path }
+    for p in e.mind.problems { if std.text.starts_with(p.at, path) { page.line("${p.at}: ${p.reason}${if p.fix.len() > 0 { ". ${p.fix}" } else { "" }}") } }
+    for l in said[(if said.len() > MOST_SAID { said.len() - MOST_SAID } else { 0 })..said.len()] { if !(l.level is .Error) || page.text.len() == 0 { page.line("${l.when}  ${l.text}${if l.times > 1 { " (${l.times} times)" } else { "" }}") } }
+    if page.text.len() == 0 { page.line("${path} is in order and has said nothing") }
+    e.console.answer(page.text)
+}
+const MOST_SAID: u64 = 12
+
+/// What the code watches with `s.watch`, with the name of whose it is.
+fn Editor.code_watches(e: Editor) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    if e.run is .Some(r) {
+        for w in r.game.watched[0..std.num.min(r.game.watched.len(), 100)] {
+            let i = w.of.to_u64()
+            out.push((if i < r.game.scene().things.len() { "${r.game.scene().things[i].name}: ${w.name}" } else { w.name.clone() }, w.value.clone()))
+        }
+    }
+    out
+}
+
+/// The words that code writes into the scene with `s.text`.
+fn drawn_words(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let .Some(r) = e.run else { return }
+    let lens = r.game.view(if r.paused { 1.0 } else { r.left }, e.view_w * e.scale, e.view_h * e.scale)
+    let n: u64 = 0
+    let all = r.game.drawn.clone()
+    if e.debug.minds { all.append_move(r.game.thoughts()) }
+    for d in all {
+        if d.shape != .Text || n >= 100 { continue }
+        let .Some((x, y, _)) = lens.place(d.a) else { continue }
+        if x < 0.0 || y < 0.0 || x > e.view_w * e.scale || y > e.view_h * e.scale { continue }
+        n += 1
+        let w = v.measure_text(d.text, size(11.5, ui.FACE_MEDIUM)).ceil() + 14.0
+        v.col("said${n}", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.clamp(x / e.scale - w * 0.5, 2.0, std.f32.max(2.0, e.view_w - w - 2.0)), top: std.f32.clamp(y / e.scale - 10.0, 2.0, std.f32.max(2.0, e.view_h - 22.0)), right: 0.0, bottom: 0.0 } }) { mut v =>
+            let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x101112).with_alpha(0.68)), pad: ui.Insets.xy(7.0, 0.0) })
+            v.row("n", ui.Box { w: .Hug, h: .Fixed(20.0), align: .Center, style: st }) { mut v => let t = words(mut v, 11.5, ui.FACE_MEDIUM, ui.Color.srgb(byte(d.color.x.to_f64()), byte(d.color.y.to_f64()), byte(d.color.z.to_f64()), 1.0)); v.text("t", d.text, t) }
+        }
+    }
+}
+
+/// One quiet line at the top of the view: the question about code from somebody else, and why the game waits.
+fn code_bar(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let m = e.mind
+    let asks = m.asks && !m.later
+    let waits = m.held > 0 && e.now > m.held + 400_000_000
+    let wrong = m.problems.len() > 0 && e.run is .Some(_)
+    if !asks && !waits && !wrong { return }
+    let st = v.style(ui.Style { radius: 11.0, bg: .Some(rgb(0x101112).with_alpha(0.86)), pad: ui.Insets { left: 14.0, top: 7.0, right: 8.0, bottom: 7.0 }, fade_enter: true })
+    v.col("code", ui.Box { w: .Fill, h: .Fill, align: .Center, pad: ui.Insets { left: 14.0, top: if e.run is .None && e.view_w < 900.0 { 62.0 } else { 14.0 }, right: 14.0, bottom: 0.0 } }) { mut v =>
+        v.row("bar", ui.Box { w: .Hug, h: .Hug, max_w: e.view_w - 28.0, align: .Center, gap: 10.0, style: st }) { mut v =>
+            if asks {
+                mark(mut v, "i", "curlybraces", 13.0, k.mine)
+                two_lines(e, k, mut v, "This project brings code of its own", "It runs on this Mac only if you allow it")
+                bar_button(k, mut v, "see", "Show files", false, .Files)
+                bar_button(k, mut v, "yes", "Allow", true, .Allow)
+                bar_button(k, mut v, "no", "Not now", false, .Later)
+            } else if wrong {
+                let p = m.problems[0].clone()
+                let path = std.text.split(p.at, ":")[0].clone()
+                mark(mut v, "i", "exclamationmark.octagon.fill", 13.0, k.bad)
+                two_lines(e, k, mut v, capital(p.reason), "${p.at}. ${if m.held > 0 { "The game holds still until this is changed" } else { "The code from before plays on until this is changed" }}")
+                if m.files.any({ f => f.path == path }) { bar_button(k, mut v, "open", "Open", false, .Open { path }) }
+            } else {
+                mark(mut v, "i", "hammer", 13.0, k.mine)
+                two_lines(e, k, mut v, "The code is being built", "The game begins when it is ready")
+            }
+        }
+    }
+}
+
+fn two_lines(e: Editor, k: Ink, mut v: ui.View<Msg>, first: str, second: str) {
+    let most = std.f32.max(v.measure_text(first, size(12.5, ui.FACE_MEDIUM)), v.measure_text(second, size(11.5, ui.FACE_REGULAR))).ceil() + 2.0
+    v.col("t", ui.Box { w: .Fixed(std.f32.min(most, std.f32.max(120.0, e.view_w - 330.0))), h: .Hug, gap: 1.0 }) { mut v =>
+        let a = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+        let b = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+        v.text_box("a", first, .Fill, .Fixed(16.0), a)
+        v.text_box("b", second, .Fill, .Fixed(15.0), b)
+    }
+}
+
+fn capital(text: str) -> str { if text.len() > 0 && text.byte(0) >= 'a' && text.byte(0) <= 'z' { "${std.text.upper(text[0..1])}${text[1..text.len()]}" } else { text.clone() } }
+
+fn bar_button(k: Ink, mut v: ui.View<Msg>, key: str, label: str, first: bool, move act: MindAct) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(if first { k.mine } else { k.raised }), hover_bg: .Some(if first { rgb(0xFFAC5E) } else { ui.Color.over_srgb(k.raised, k.text, 0.08) }), pad: ui.Insets.xy(11.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(28.0), align: .Center, style: st }) { mut v =>
+        v.on_click(.Mind { act })
+        let t = words(mut v, 12.0, ui.FACE_SEMIBOLD, if first { k.on_mine } else { k.text })
+        v.text("t", label, t)
+    }
+}
+
+test "names of code files" {
+    assert capital("no `sped`") == "No `sped`" && capital("`x` is") == "`x` is"
+    assert is_code("src/a/b.blood") && !is_code("assets/src/a.glb") && name_of_file("src/a/b.blood") == "b.blood"
+}

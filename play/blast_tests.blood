@@ -1,0 +1,47 @@
+/// A grenade that goes off in the hand, or forgets its fuse in a saved game, looks right until somebody loses by it.
+namespace play
+
+priv fn quarry(things: Vec<(str, str)>) -> Game needs { std.sys.Host } {
+    let all: Vec<(str, str)> = [("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,8]},"Player":{},"Health":{"points":100,"rest":0}}"#)]
+    for (a, b) in things { all.push((a.clone(), b.clone())) }
+    let s = scene(all)
+    Game.start(s, models_of(s))
+}
+
+priv fn mine(x: f32, z: f32) -> str { "{\"Transform\":{\"position\":[${x},0.02,${z}],\"scale\":[1,0.04,1]},\"Mesh\":{},\"Blast\":{\"reach\":3,\"harm\":40}}" }
+
+test "a mine goes off at a step, also a creature's, a barrel only at a hard hit, and a place with a signal as often as it hears it" {
+    let g = provide { std.sys.Host } { quarry([("mine", mine(0.0, 4.0)), ("other", mine(0.0, -6.0))
+        ("dog", r#"{"Transform":{"position":[0,0.4,-14],"scale":[0.6,0.8,0.6]},"Mesh":{},"Chaser":{"sees":100,"speed":4}}"#)
+        ("barrel", r#"{"Transform":{"position":[20,0.5,0]},"Mesh":{},"Body":{"mass":20},"Blast":{}}"#), ("spot", r#"{"Transform":{"position":[-20,1,0]},"Blast":{"signal":"boom","reach":2}}"#)]) }
+    go(mut g, 0.5, Input {})
+    assert count(g, "exploded") == 0
+    go(mut g, 1.3, Input { forward: 1.0 })
+    assert g.news.any({ n => n.what == "exploded" && n.id == "mine" }) && g.health < 100.0 && g.health > 40.0
+    go(mut g, 2.0, Input {})
+    assert g.news.any({ n => n.what == "exploded" && n.id == "other" }) && !g.gone[g.copy.find("barrel") ?? 0]
+    for _n in 0..2 { g.send("boom"); go(mut g, 0.2, Input {}) }
+    assert count(g, "exploded") == 4
+}
+
+test "a grenade burns from the moment it is thrown, and goes on burning in a saved game" {
+    let g = provide { std.sys.Host } { quarry([("egg", r#"{"Transform":{"position":[0,0.15,6.6],"scale":[0.3,0.3,0.3]},"Mesh":{},"Body":{"mass":1},"Holdable":{},"Blast":{"after":2,"reach":3}}"#)]) }
+    go(mut g, 3.0, Input {})
+    assert count(g, "exploded") == 0
+    go(mut g, 0.1, Input { use: true })
+    go(mut g, 2.5, Input {})
+    assert g.carries is .Some && count(g, "exploded") == 0
+    go(mut g, 0.1, Input { use: true })
+    go(mut g, 1.0, Input {})
+    provide { std.sys.Host } {
+        let models = models_of(g.copy)
+        let n = Game.start(g.copy, models)
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        go(mut n, 0.5, Input {})
+        go(mut g, 0.5, Input {})
+        assert count(g, "exploded") == 0 && !n.gone[n.copy.find("egg") ?? 0]
+        go(mut n, 0.7, Input {})
+        go(mut g, 0.7, Input {})
+        assert count(g, "exploded") == 1 && n.gone[n.copy.find("egg") ?? 0]
+    }
+}

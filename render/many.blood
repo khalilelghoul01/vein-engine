@@ -1,0 +1,639 @@
+/// A great many things that cost the game nothing: up to a million that drift, flock, orbit or stand about, as a few numbers each swarm.
+///
+/// Where a member is follows from the swarm, the member's number and the time. The graphics card works it out in every picture, for all
+/// of them, and draws only what is seen: near ones as the model, farther ones in coarser forms of it, tiny ones as dots. So the same
+/// moment always looks the same, and starting a swarm takes no longer than drawing it.
+namespace render
+
+/// How the members of a swarm move. `Still` stand where they began.
+@derive(Copy, Eq, Show)
+pub enum Moves { Still, Drift, Flock, Chase, Flee, Orbit, Fall }
+
+/// What it means that the player touches a member. `Collect`: it is gone from then on. `Count`: it stays, and counts again each time.
+@derive(Copy, Eq, Show)
+pub enum Contact { Nothing, Collect, Count }
+
+/// The player touched members of the swarm with this `Many.tag`: `count` is 1, `member` its number and `place` where it was. When a great
+/// many are touched at once, the last ones come together, with only their count, and `member` is `u32.MAX`.
+@derive(Copy)
+pub struct Touch { pub tag: u32, pub member: u32, pub count: u32, pub place: math.Vec3 }
+
+/// One swarm.
+@derive(Copy)
+pub struct Many {
+    /// A model that `Renderer.crowd` knows.
+    pub model: ModelId
+    /// At most 16 million, all swarms together.
+    pub count: u32 = 1000
+    /// What they are around, and how many metres around it.
+    pub place: math.Vec3 = math.Vec3.ZERO
+    pub around: f32 = 20.0
+    pub moves: Moves = .Drift
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// How large one is, and how much that differs, from 0 to 1.
+    pub scale: f32 = 0.2
+    pub differs: f32 = 0.3
+    /// Two colours they are mixed from, linear.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub other: [f32; 3] = [1.0, 1.0, 1.0]
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    pub glow: f32 = 0.0
+    /// They stand and run on the ground.
+    pub ground: bool = false
+    /// How much the wind moves what stands there, from 0 to 1.
+    pub wind: f32 = 0.0
+    /// The middle of the player and how wide the player is around it, or 0, and half the player's height. Members flee from there, and grass bends away.
+    pub player: math.Vec4 = math.Vec4.ZERO
+    pub tall: f32 = 0.9
+    pub touch: Contact = .Nothing
+    /// What they are like that move as a `.Flock`, `.Chase` or `.Flee`. None is any thing that moves with others.
+    pub flock: Option<Flock> = .None
+    /// They are pieces of an effect, see `Dust.model`: then `scale` is how many metres they are wide.
+    pub pieces: bool = false
+    /// Another number gives other places.
+    pub seed: u32 = 1
+    /// They stand where `Renderer.plant` was told, around `place`: then `count`, `around`, `moves` and `ground` do not matter.
+    pub planted: PlantedId = PlantedId {}
+    /// Seconds since it began.
+    pub time: f64 = 0.0
+    /// What the id picture holds where a member shows. Also tells the swarm from others in the picture after: give each its own.
+    pub tag: u32 = 0
+}
+
+/// Members at given places, once `Renderer.plant` has them. 0 is none.
+@derive(Copy, Eq)
+pub struct PlantedId { pub n: u32 = 0 }
+
+/// One member at a given place. Size, turn and colour follow from its number, so they stay when others come or go.
+@derive(Copy)
+pub struct Planted {
+    /// From `Many.place`.
+    pub place: math.Vec3
+    /// How much the ground there rises along x and z, for those that lean with it.
+    pub rise: [f32; 2] = [0.0, 0.0]
+    /// Below 2^24.
+    pub number: u32
+    /// From 0 to 1: how much of its size it has.
+    pub share: f32 = 1.0
+}
+
+/// How many there are, the highest number, and the ball around them. `turn`: how often this list was given.
+priv struct PlantedList { count: u32, most: u32, ball: math.Vec4, turn: u32 }
+
+/// One material of a crowd's model. `runs`: for every form the first index and how many.
+priv struct CrowdPiece { material: u32, kind: u32, runs: Vec<u32> }
+
+/// A model in several forms, for swarms.
+priv struct Crowd {
+    id: u32
+    /// How far each form is from the model, in metres.
+    errors: Vec<f32>
+    pieces: Vec<CrowdPiece>
+    /// The middle and half the width of the ball around it, and how far it reaches down.
+    ball: math.Vec4
+    down: f32
+    /// How much of the view it covers, looked at along x, y and z.
+    area: [f32; 3]
+    /// The colour of all of it as one.
+    plain: [f32; 3]
+    /// It is a ball in one colour, so that a disc looks the same.
+    round: bool
+    grass: bool
+    /// Its vertices know their boughs, see `asset.Forms.sways`.
+    sways: bool = false
+    bark: bool = false
+    /// The materials of its leaves and twigs, that lie in lists of their own. 0: it has none.
+    leaf: u32 = 0
+    twig: u32 = 0
+    /// Half its width and half its height, and where the two triangles of its flat picture are among its indices. 0: it has none.
+    half_size: [f32; 2] = [0.0, 0.0]
+    card: u32 = 0
+    /// It has a mesh that rays meet. With the first of its indices that are for the outline, and how many.
+    solid: bool = false
+    outline: [u32; 2] = [0, 0]
+    /// See `asset.Solid`.
+    thick: f32 = 0.0
+}
+
+const MANY: u32 = 16
+/// Kinds of draw records with MANY that are not parts of a model.
+const DOT: u32 = 4
+const DISC: u32 = 5
+const GRASS: u32 = 6
+const LEAF: u32 = 8
+const TWIG: u32 = 10
+const CARD: u32 = 12
+/// The form of a plant that is a flat picture.
+const CARD_FORM: u32 = 7
+/// In the draws of leaves, in place of where their first record is: then the view and which crown of the picture follow.
+const CROWN: u32 = 0x80000000
+const FORMS: u64 = 8
+const SWARM: u64 = 128
+const DOT_LISTS: u64 = 64
+/// So many swarms one picture can show, as in many_own.h. One Scatter needs one for each form of its plants, and plants that stand alone one for each form and colour.
+pub const MOST_SWARMS: u64 = 256
+
+/// Makes a model fit for swarms. `forms` come from `asset.forms_of(m)`, and `most` is how many members there will be at once in all
+/// swarms together: the memory for them is taken now, so that no picture has to wait for it. Call it before the first picture, for every
+/// model that a swarm uses.
+pub fn Renderer.crowd(mut r: Renderer, id: ModelId, m: asset.Model, forms: asset.Forms, most: u32) needs { Native } fails { Error } {
+    let n = id.n.to_u64()
+    let none = Error { reason: "a swarm needs a model that can be drawn" }
+    if n == 0 || n > r.models.len() || forms.errors.len() == 0 || forms.errors.len() > FORMS { fail none }
+    let .Some(h) = r.models.replace(n - 1, .None) ?? .None else { fail none }
+    let made = Native.many_put(r.gpu, forms.vertices, forms.indices, most)
+    let c: Option<Crowd> = .None
+    let wrong = none
+    if made == 0 { wrong = problem() } else { try { c = .Some(r.crowd_of(made, mut h, m, forms)?) } catch { e => { Native.many_free(r.gpu, made); wrong = e } } }
+    r.take_crowd(n, move h, move c, wrong)?
+}
+
+/// The same for a model without forms of its own: they are made here. Takes a few milliseconds for a model of some thousand triangles.
+pub fn Renderer.crowd_model(mut r: Renderer, id: ModelId, m: asset.Model, most: u32) needs { Native } fails { Error } {
+    let n = id.n.to_u64()
+    let none = Error { reason: "a swarm needs a model that can be drawn" }
+    if n == 0 || n > r.models.len() { fail none }
+    let .Some(h) = r.models.replace(n - 1, .None) ?? .None else { fail none }
+    let parts: Vec<u32> = []
+    for p in m.parts { parts.append_copy([p.first, p.count]) }
+    // How many forms, how far each is from the model, and where its parts are.
+    let table: Vec<u32> = Vec.filled(1 + FORMS + FORMS * parts.len(), 0)
+    let far: Vec<f32> = Vec.filled(7, 0.0)
+    let made = Native.many_cook(r.gpu, m.vertices, m.indices, parts, asset.looks_of(m), most, mut table, mut far)
+    let c: Option<Crowd> = .None
+    let wrong = none
+    if made == 0 { wrong = problem() } else {
+        let f = asset.Forms { area: [far[0], far[1], far[2]], color: [far[3], far[4], far[5]], open: far[6] }
+        for k in 0..table[0].to_u64() { f.errors.push(std.f32.from_bits(table[1 + k])); for q in 0..parts.len() { f.parts.push(table[1 + FORMS + k * parts.len() + q]) } }
+        try { c = .Some(r.crowd_of(made, mut h, m, f)?) } catch { e => { Native.many_free(r.gpu, made); wrong = e } }
+    }
+    r.take_crowd(n, move h, move c, wrong)?
+}
+
+/// Puts a model back, with what makes it fit for swarms.
+fn Renderer.take_crowd(mut r: Renderer, n: u64, move h: Held, move c: Option<Crowd>, wrong: Error) needs { Native } fails { Error } {
+    let good = c is .Some(_)
+    if good {
+        if h.crowd is .Some(old) { Native.many_free(r.gpu, old.id) }
+        h.crowd = move c
+        r.many = true
+    }
+    r.models[n - 1] = .Some(move h)
+    if !good { fail wrong.clone() }
+}
+
+/// The list of those that stand alone and look the same. `key` tells which look, and `packed` what the graphics card has of it.
+priv struct AloneList { key: u64, id: PlantedId, packed: Vec<u32>, used: bool }
+
+/// Makes swarms of the plants that stand alone, one for each model, colour and wind, and gives the graphics card those lists again that changed.
+fn Renderer.stand(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    r.plan.crowds = f.many.clone()
+    r.plan.alone = f.many.len()
+    if f.plants.len() == 0 && r.alone.len() == 0 { return }
+    let groups: Vec<Vec<Alone>> = []
+    let keys: Vec<u64> = []
+    let known: Map<u64, u64> = Map.new()
+    for x in f.plants {
+        if x.model.n == 0 || !x.place.is_finite() || !(x.size > 0.0) { continue }
+        let (a, b) = (x.model.n, x.model.n ^ 0x5bd1e995)
+        for q in [x.color[0], x.color[1], x.color[2], x.wind] { a = mixed(a ^ q.to_bits()); b = mixed(b.wrapping_add(q.to_bits())) }
+        let key = a.to_u64() << 32 | b.to_u64()
+        if known.get_cloned(key) is .Some(n) { groups[n].push(x) } else { known.insert(key, groups.len()); keys.push(key); groups.push([x]) }
+    }
+    for i in 0..r.alone.len() { r.alone[i].used = false }
+    for g in 0..groups.len() {
+        let first = groups[g][0]
+        let packed: Vec<u32> = Vec.with_capacity(groups[g].len() * 5)
+        let members: Vec<Planted> = Vec.with_capacity(groups[g].len())
+        let largest: f32 = 0.0
+        for x in groups[g] {
+            // From the first one of them, so that a single one that moves needs no new list.
+            let at = x.place.sub(first.place)
+            packed.append_copy([at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), turned(x.yaw) | sized(x.size) << 16, (x.tag & 0xffffff) | 0xff000000])
+            members.push(Planted { place: at, rise: [x.yaw, x.size], number: x.tag & 0xffffff })
+            largest = largest.max(x.size)
+        }
+        let n = r.alone.find_index({ q => q.key == keys[g] }) ?? r.alone.len()
+        if n == r.alone.len() { r.alone.push(AloneList { key: keys[g], id: PlantedId {}, packed: [], used: true }) }
+        r.alone[n].used = true
+        if r.alone[n].packed != packed {
+            let old = r.alone[n].id
+            r.alone[n].id = r.give_places(old, packed, move members)?
+            r.alone[n].packed = move packed
+        }
+        r.plan.crowds.push(Many { model: first.model, planted: r.alone[n].id, place: first.place, scale: largest, differs: 0.0, color: first.color, other: first.color,
+            wind: first.wind, time: first.time, tag: first.tag })
+    }
+    let i: u64 = 0
+    while i < r.alone.len() {
+        if r.alone[i].used { i += 1; continue }
+        let _ = r.give_places(r.alone[i].id, [], [])?
+        let _ = try { r.alone.swap_remove(i)? } catch { std.NotFound => break }
+    }
+}
+/// A turn in 16 bits, and a size from 1/256 to 256.
+priv fn turned(yaw: f32) -> u32 { let t = yaw / std.f32.TAU; ((t - t.floor()) * 65536.0).round().to_u32() & 0xffff }
+priv fn sized(x: f32) -> u32 { std.f32.clamp((std.f32.log2(std.f32.clamp(x, 0.00391, 255.0)) + 8.0) * 4096.0, 0.0, 65535.0).round().to_u32() }
+
+/// Gives members their places, in place of those that `old` had. Without any, `old` is forgotten.
+pub fn Renderer.plant(mut r: Renderer, old: PlantedId, all: Vec<Planted>) -> PlantedId needs { Native } fails { Error } {
+    let packed: Vec<u32> = Vec.with_capacity(all.len() * 5)
+    for q in all {
+        packed.append_copy([q.place.x.to_bits(), q.place.y.to_bits(), q.place.z.to_bits(), risen(q.rise[0]) | risen(q.rise[1]) << 16,
+            (q.number & 0xffffff) | (std.f32.clamp(q.share, 0.0, 1.0) * 255.0).round().to_u32() << 24])
+    }
+    r.give_places(old, packed, all.clone())?
+}
+
+/// `packed` is `all` as the graphics card gets it.
+priv fn Renderer.give_places(mut r: Renderer, old: PlantedId, packed: Vec<u32>, move all: Vec<Planted>) -> PlantedId needs { Native } fails { Error } {
+    let most: u32 = 0
+    let low = math.Vec3.new(1.0e30, 1.0e30, 1.0e30)
+    let high = low.neg()
+    for q in all {
+        most = std.num.max(most, q.number & 0xffffff)
+        low = low.min(q.place)
+        high = high.max(q.place)
+    }
+    let count = all.len().to_u32()
+    let id = Native.many_plant(r.gpu, old.n, packed)
+    if all.len() == 0 { if old.n > 0 && old.n.to_u64() <= r.planted.len() { r.planted[old.n.to_u64() - 1] = .None; r.members[old.n.to_u64() - 1] = [] }; return PlantedId {} }
+    if id == 0 { fail problem() }
+    while r.planted.len() < id.to_u64() { r.planted.push(.None) }
+    r.plantings += 1
+    let middle = low.add(high).scale(0.5)
+    while r.members.len() < id.to_u64() { r.members.push([]) }
+    r.members[id.to_u64() - 1] = move all
+    r.planted[id.to_u64() - 1] = .Some(PlantedList { count, most, ball: middle.extend(middle.distance(high)), turn: r.plantings })
+    PlantedId { n: id }
+}
+/// Metres in 16 bits, up to 255.
+priv fn sixteenth(x: f32) -> u32 { (std.f32.clamp(x, 0.0, 255.0) * 256.0).round().to_u32() }
+/// From -4 to 4, in 16 bits.
+priv fn risen(x: f32) -> u32 { ((std.f32.clamp(x, -4.0, 4.0) + 4.0) * 8191.0).round().to_u32() }
+
+priv fn Renderer.crowd_of(r: Renderer, made: u32, mut h: Held, m: asset.Model, forms: asset.Forms) -> Crowd needs { Native } fails { Error } {
+    let half = m.high.sub(m.low).scale(0.5)
+    let middle = m.high.add(m.low).scale(0.5)
+    let reach: f32 = 0.0
+    for k in 0..m.vertices.len() / asset.STRIDE {
+        let away = math.Vec3.new(m.vertices[k * asset.STRIDE], m.vertices[k * asset.STRIDE + 1], m.vertices[k * asset.STRIDE + 2]).distance(middle)
+        reach = reach.max(away)
+    }
+    let bare = m.materials.all { x => x.color_map is .None && x.normal_map is .None && x.orm_map is .None }
+    // It covers as much of the view as the ball around it, from every side.
+    let round = bare && forms.area[0].min(forms.area[1]).min(forms.area[2]) > reach * reach * 3.14159 * 0.97
+    let c = Crowd { id: made, errors: forms.errors.clone(), pieces: [], ball: middle.extend(reach), down: -m.low.y,
+        area: forms.area, plain: [forms.color[0] * forms.open, forms.color[1] * forms.open, forms.color[2] * forms.open], round, grass: forms.grass }
+    let copied: Vec<(u32, bool, u32)> = []
+    for k in 0..h.pieces.len() {
+        let q = h.pieces[k]
+        let runs: Vec<u32> = []
+        for f in 0..forms.errors.len() {
+            let at = (f * m.parts.len() + q.part.to_u64()) * 2
+            runs.append_copy([forms.parts[at], forms.parts[at + 1]])
+        }
+        let material = q.material
+        let kind = q.kind & (CUT | TWO_SIDED)
+        if q.through {
+            // Nobody can sort a million things by distance: what one can see through a little has holes instead.
+            let x = m.materials[m.parts[q.part.to_u64()].material.to_u64()].clone()
+            x.cutoff = 0.5
+            let maps: [u32; 4] = [
+                r.picture(mut h, mut copied, m, x.color_map, true)?, r.picture(mut h, mut copied, m, x.normal_map, false)?,
+                r.picture(mut h, mut copied, m, x.orm_map, false)?, r.picture(mut h, mut copied, m, x.glow_map, true)?,
+            ]
+            material = r.material(x, maps)?
+            h.materials.push(material)
+            kind |= CUT
+        }
+        c.pieces.push(CrowdPiece { material, kind, runs: move runs })
+    }
+    c
+}
+
+/// Puts the swarms of a frame into the lists. See `ManySwarm` in many.metal for the numbers.
+fn Plan.swarms(mut p: Plan, f: Frame, models: Vec<Option<Held>>, planted: Vec<Option<PlantedList>>) {
+    p.many.clear()
+    p.many_args.clear()
+    p.many_of.clear()
+    p.scare(f)
+    p.many_lists = DOT_LISTS.to_u32()
+    if p.crowds.len() == 0 { return }
+    p.many_args = Vec.filled<u32>(DOT_LISTS * 8, 0)
+    for i in 0..p.crowds.len() {
+        let x = p.crowds[i]
+        let n = x.model.n.to_u64()
+        let list: Option<PlantedList> = if x.planted.n > 0 && x.planted.n.to_u64() <= planted.len() { planted[x.planted.n.to_u64() - 1] } else { .None }
+        if x.planted.n > 0 && list is .None { continue }
+        if (x.count == 0 && list is .None) || n == 0 || n > models.len() || p.many_of.len() == MOST_SWARMS || !x.place.is_finite() || !(x.around >= 0.0 && x.scale > 0.0) { continue }
+        let .Some(h) = models[n - 1] else { continue }
+        let .Some(c) = h.crowd else { continue }
+        let count = if list is .Some(q) { q.count } else { x.count }
+        let moves: u32 = if list is .Some(_) { 0 } else { match x.moves { .Still => 0, .Drift => 1, .Flock => 7, .Chase => 7, .Flee => 7, .Orbit => 5, .Fall => 6 } }
+        let differs = std.f32.clamp(x.differs, 0.0, 1.0)
+        let numbers: Vec<f32> = [
+            x.place.x, x.place.y, x.place.z, x.around.max(0.01),
+            0.0, 0.0, 0.0, 0.0,
+            x.time.to_f32(), x.speed.max(0.0), if x.pieces { x.scale / (2.0 * c.ball.w).max(0.0001) } else { x.scale }, differs,
+            x.color[0], x.color[1], x.color[2], x.metallic,
+            x.other[0], x.other[1], x.other[2], x.roughness,
+            c.plain[0], c.plain[1], c.plain[2], x.glow,
+            c.ball.x, c.ball.y, c.ball.z, c.ball.w,
+            c.down, c.thick, 0.0, std.f32.clamp(x.wind, 0.0, 1.0),
+            x.player.x, x.player.y, x.player.z, x.player.w, 0.0, 0.0, 0.0, x.tall,
+        ]
+        for q in numbers { p.many.push(q.to_bits()) }
+        p.many.append_copy([count, x.seed, moves, if x.ground || list is .Some(_) { 1u32 } else { 0u32 } | if list is .Some(_) { 32u32 } else { 0u32 } | if c.round { 2u32 } else { 0u32 } | if c.grass { 4u32 } else { 0u32 } | if i >= p.alone { 128u32 } else { 0u32 } | if i >= p.folks { 512u32 } else { 0u32 } | if c.sways { 64u32 } else { 0u32 } | if c.bark { 256u32 } else { 0u32 } | match x.touch { .Nothing => 0u32, .Collect => 8u32, .Count => 16u32 }, 0, 0, x.tag, 0])
+        for k in 0..FORMS { p.many.push((if k < c.errors.len() { c.errors[k] } else { asset.ENDLESS }).to_bits()) }
+        for _ in 0..32 { p.many.push(0) }
+        for q in c.area { p.many.push(q.to_bits()) }
+        while p.many.len() % SWARM != 108 { p.many.push(0) }
+        if list is .Some(q) { p.many.append_copy([x.planted.n, q.most, q.turn]) }
+        while p.many.len() % SWARM != 112 { p.many.push(0) }
+        if c.leaf + c.twig != 0 { p.many.append_copy([c.id, 0, 0, sixteenth(c.half_size[0]) | sixteenth(c.half_size[1]) << 16]) }
+        while p.many.len() % SWARM != 0 { p.many.push(0) }
+        if x.pieces { let at = p.many.len() - 4; p.many[at] = 72.0f32.to_bits() } else if moves == 7 { p.flock(x, c) }
+        // How far away one can be.
+        let more = if moves == 7 { x.around * 0.6 + x.speed } else { 0.0 }
+        let own = x.scale * (1.0 + differs) * if x.pieces { 1.0f32 } else { c.ball.truncate().length() + c.ball.w }
+        // Grass is also higher here and lower there.
+        p.many_of.push((n - 1, if list is .Some(q) { x.place.add(q.ball.truncate()).extend(q.ball.w + own * 1.5) } else { x.place.extend(x.around * 1.05 + more + own) }))
+    }
+}
+
+/// So far from the eye rays meet plants, and so many at most, those first that hide the most. They are chosen anew when the eye comes into another
+/// square of the ground, not in every picture, as all light that bounces is worked out again after a change.
+const SOLID_REACH: f32 = 40.0
+const SOLID_PLANTS: u64 = 256
+const SOLID_SQUARE: f32 = 8.0
+
+/// Lets rays meet the plants near the eye. Without that the sky would shine into every crown as if nothing stood in its way. Last of all
+/// instances, as nothing draws them.
+fn Plan.solid_plants(mut p: Plan, eye: math.Vec3, models: Vec<Option<Held>>, planted: Vec<Option<PlantedList>>, members: Vec<Vec<Planted>>) {
+    let middle = math.Vec3.new((eye.x / SOLID_SQUARE).floor() + 0.5, 0.0, (eye.z / SOLID_SQUARE).floor() + 0.5).scale(SOLID_SQUARE)
+    let what: Vec<u32> = [middle.x.to_bits(), middle.z.to_bits()]
+    let some: Vec<u64> = []
+    for k in 0..p.crowds.len() {
+        let x = p.crowds[k]
+        let (n, at) = (x.model.n.to_u64(), x.planted.n.to_u64())
+        if at == 0 || at > planted.len() || n == 0 || n > models.len() || !x.place.is_finite() || !(x.scale > 0.0) { continue }
+        let .Some(list) = planted[at - 1] else { continue }
+        let .Some(h) = models[n - 1] else { continue }
+        let .Some(c) = h.crowd else { continue }
+        if !c.solid { continue }
+        some.push(k)
+        what.append_copy([h.mesh, list.turn, x.seed])
+        for q in [x.place.x, x.place.y, x.place.z, x.scale, x.differs, x.color[0], x.color[1], x.color[2], x.other[0], x.other[1], x.other[2]] { what.push(q.to_bits()) }
+    }
+    if what != p.solid_for {
+        p.solid_for = move what
+        p.solid.clear()
+        let near: Vec<(f32, SolidOne)> = []
+        for k in some {
+            let x = p.crowds[k]
+            let .Some(h) = models[x.model.n.to_u64() - 1] else { continue }
+            let .Some(c) = h.crowd else { continue }
+            let differs = std.f32.clamp(x.differs, 0.0, 1.0)
+            let all = members[x.planted.n.to_u64() - 1]
+            for i in 0..all.len() {
+                let at = x.place.add(all[i].place)
+                let (dx, dz) = (at.x - middle.x, at.z - middle.z)
+                let far = dx * dx + dz * dz
+                if far > SOLID_REACH * SOLID_REACH { continue }
+                if k >= p.alone {
+                    let wide = all[i].rise[1] * c.ball.w
+                    near.push((far / (wide * wide).max(1.0e-6), SolidOne { mesh: h.mesh, world: stands(at, [0.0, 0.0], all[i].rise[0], all[i].rise[1]), color: x.color }))
+                    continue
+                }
+                let own = mixed(all[i].number ^ mixed(x.seed))
+                let size = x.scale * (1.0 + differs * (chance(own, 3) * 2.0 - 1.0)) * std.f32.clamp(all[i].share, 0.0, 1.0)
+                let wide = size * c.ball.w
+                near.push((far / (wide * wide).max(1.0e-6), SolidOne { mesh: h.mesh, world: stands(at, all[i].rise, chance(own, 11) * 6.2831853, size), color: tint(x, own) }))
+            }
+        }
+        near.sort_by { (a: (f32, SolidOne), b: (f32, SolidOne)) -> Ordering => a.0.cmp(b.0) }
+        for i in 0..std.num.min(near.len(), SOLID_PLANTS) { p.solid.push(near[i].1) }
+    }
+    for i in 0..p.solid.len() {
+        let q = p.solid[i]
+        let _ = p.add(q.world, math.Vec3.ZERO, math.Vec3.ZERO, q.color, [0.0, 1.0, 0.0, 0.0], 0)
+        p.which.push(q.mesh)
+    }
+}
+
+/// The outlines of plants that stand alone. After everything that is drawn, as it adds to the same lists.
+fn Plan.outline_plants(mut p: Plan, f: Frame, models: Vec<Option<Held>>) {
+    for x in f.plants {
+        let n = x.model.n.to_u64()
+        if x.mark % 4 == 0 || n == 0 || n > models.len() || !x.place.is_finite() { continue }
+        let .Some(h) = models[n - 1] else { continue }
+        let .Some(c) = h.crowd else { continue }
+        if !c.solid { continue }
+        let item = p.tags.len().to_u32()
+        let _ = p.add(stands(x.place, [0.0, 0.0], x.yaw, x.size), math.Vec3.ZERO, math.Vec3.ZERO, x.color, [0.0, 1.0, 0.0, 0.0], x.tag)
+        p.which.push(0)
+        let first = p.order.len()
+        p.order.push(item | (x.mark % 4) << 30)
+        p.record(TWO_SIDED, h.mesh, c.outline[0], c.outline[1], 0, first, 1)
+    }
+}
+
+@derive(Copy)
+priv struct SolidOne { mesh: u32, world: math.Mat4, color: [f32; 3] }
+
+/// As `many_turn` in many.metal puts one there that stands across a slope.
+priv fn stands(at: math.Vec3, rise: [f32; 2], yaw: f32, size: f32) -> math.Mat4 {
+    let up = math.Vec3.new(-rise[0], 1.0, -rise[1]).normalize_or_zero()
+    let lean = math.Quat { x: up.z, y: 0.0, z: -up.x, w: 1.0 + up.y }
+    math.Mat4.from_translation(at).mul(math.Mat4.from_quat(lean.normalize_or_identity())).mul(math.Mat4.from_rotation_y(yaw)).mul(math.Mat4.from_scale(math.Vec3.new(size, size, size)))
+}
+
+/// Its colour, as fs_many_leaf has it.
+priv fn tint(x: Many, own: u32) -> [f32; 3] {
+    let (mix, light) = (chance(own, 9), 0.85 + 0.3 * chance(own, 12))
+    [(x.color[0] + (x.other[0] - x.color[0]) * mix) * light, (x.color[1] + (x.other[1] - x.color[1]) * mix) * light, (x.color[2] + (x.other[2] - x.color[2]) * mix) * light]
+}
+
+/// What view number `view` sees of the swarms: 0 is the camera, then come the shadows. Makes the draw records. Returns whether there are any.
+priv fn Plan.see_swarms(mut p: Plan, models: Vec<Option<Held>>, s: [math.Vec4; 6], count: u64, view: u32) -> bool {
+    let any = false
+    let discs = false
+    if view >= 32 { return false }
+    let crowns: u32 = 0
+    for k in 0..p.many_of.len() {
+        let (model, ball) = p.many_of[k]
+        let crown = crowns
+        if p.many[k * SWARM + 112] != 0 { crowns += 1 }
+        let out = false
+        for i in 0..count { if s[i].truncate().dot(ball.truncate()) + s[i].w < -ball.w * s[i].truncate().length() { out = true } }
+        if out { continue }
+        let .Some(h) = models[model] else { continue }
+        let .Some(c) = h.crowd else { continue }
+        any = true
+        if c.round { discs = true }
+        p.many[k * SWARM + 44] |= 1u32 << view
+        p.many[k * SWARM + 56 + view.to_u64()] = p.many_lists
+        for q in c.pieces {
+            let first = (p.many_args.len() / 8).to_u32()
+            for f in 0..c.errors.len() { p.many_args.append_copy([q.runs[f * 2 + 1], 0, q.runs[f * 2], 0, 0, p.many_lists + f.to_u32(), 0, 0]) }
+            if c.grass { p.draws.append_copy([MANY | GRASS, c.id, first, c.errors.len().to_u32(), 0, 0, 1, 0]); continue }
+            p.draws.append_copy([MANY | q.kind, c.id, first, c.errors.len().to_u32(), q.material, 0, 1, 0])
+        }
+        if c.card != 0 && view == 0 {
+            p.draws.append_copy([MANY | CARD, c.id, (p.many_args.len() / 8).to_u32(), 1, 0, 0, 1, 0])
+            p.many_args.append_copy([6, 0, c.card, 0, 0, p.many_lists + CARD_FORM, 0, 0])
+        }
+        p.many_lists += FORMS.to_u32()
+        if c.leaf != 0 { p.draws.append_copy([MANY | LEAF, c.id, CROWN | view << 8 | crown, 0, c.leaf, 0, 1, 0]) }
+        if c.twig != 0 { p.draws.append_copy([MANY | TWIG, c.id, CROWN | view << 8 | crown, 1, c.twig, 0, 1, 0]) }
+    }
+    if any { p.draws.append_copy([MANY | DOT, 0, view * 2, 1, 0, 0, 1, 0]) }
+    if discs { p.draws.append_copy([MANY | DISC, 0, view * 2 + 1, 1, 0, 0, 1, 0]) }
+    any
+}
+
+/// The swarms in the camera's picture. Answers how near and how far the visible things are; without the swarms that is `before` and `behind`.
+fn Plan.look_at_swarms(mut p: Plan, models: Vec<Option<Held>>, l: Lens, before: f32, behind: f32) -> (f32, f32) {
+    let near = before
+    let far = behind
+    let s = sides(l.clip)
+    if !p.see_swarms(models, s, 6, 0) { return (near, far) }
+    for k in 0..p.many_of.len() {
+        if p.many[k * SWARM + 44] == 0 { continue }
+        let (_, ball) = p.many_of[k]
+        let depth = ball.truncate().sub(l.eye).dot(l.forward)
+        near = near.min(depth - ball.w)
+        far = far.max(depth + ball.w)
+    }
+    (near, far)
+}
+
+/// The shadows of the swarms, for the view that was last added to `shadows`.
+fn Plan.cast_swarms(mut p: Plan, models: Vec<Option<Held>>, from_where: Looker) {
+    let _ = p.see_swarms(models, from_where.sides, from_where.count, (p.shadows.len() / 24).to_u32())
+}
+
+/// The ground under the swarms: for each the things below it that swarms can stand on, to be drawn as seen from above. Swarms at the same
+/// place share it. After everything that is drawn, as it adds to the same lists.
+fn Plan.under_swarms(mut p: Plan, f: Frame, models: Vec<Option<Held>>) {
+    p.lands.clear()
+    if p.many_of.len() == 0 || !f.items.any({ x => x.ground }) || !p.crowds.any({ x => x.planted.n == 0 }) { return }
+    // The corner, how wide, and just above the height of the swarm, for each piece.
+    let had: Vec<[f32; 4]> = []
+    let squares: u32 = 0
+    for k in 0..p.many_of.len() {
+        let (_, ball) = p.many_of[k]
+        if p.many[k * SWARM + 43] & 32 != 0 { continue }
+        // It lies on steps, so that it stays the same while a swarm moves along a little.
+        let step = std.f32.exp2(std.f32.ceil(std.f32.log2(ball.w.max(0.5)))) * 0.25
+        let half = std.f32.ceil(ball.w / step + 0.5) * step
+        let x = std.f32.floor(ball.x / step + 0.5) * step
+        let z = std.f32.floor(ball.z / step + 0.5) * step
+        // What is lower than this one can step on.
+        let own = std.f32.floor(std.f32.from_bits(p.many[k * SWARM + 1]) * 2.0 + 0.5) * 0.5 + 1.5
+        let mine: [f32; 4] = [x - half, z - half, half * 2.0, own]
+        let same = had.find_index({ q => q[0] == mine[0] && q[1] == mine[1] && q[2] == mine[2] && q[3] == mine[3] }) ?? had.len()
+        if same == had.len() {
+            let first = p.draws_len_now()
+            let low: f32 = 1.0e9
+            let high: f32 = -1.0e9
+            for g in 0..p.groups.len() {
+                let group = p.groups[g]
+                let .Some(h) = models[group.model] else { continue }
+                let from = p.order.len()
+                for n in group.first..group.first + group.count {
+                    let item = p.sorted[n]
+                    if !f.items[item.to_u64()].ground { continue }
+                    let b = item.to_u64() * 6
+                    if (p.boxes[b] - x).abs() > half + p.boxes[b + 3] || (p.boxes[b + 2] - z).abs() > half + p.boxes[b + 5] { continue }
+                    low = low.min(p.boxes[b + 1] - p.boxes[b + 4])
+                    high = high.max(p.boxes[b + 1] + p.boxes[b + 4])
+                    p.order.push(item)
+                }
+                let copies = p.order.len() - from
+                if copies > 0 { p.draws.append_copy([0, h.mesh, 0, h.count, 0, from.to_u32(), copies.to_u32(), 0]) }
+            }
+            had.push(mine)
+            // A square is about 15 cm wide, for a large swarm more.
+            let side: u32 = 128
+            let most: u32 = if p.many_of.len() <= 8 { 1024 } else { 512 }
+            while side < most && half * 2.0 > side.to_f32() * 0.15 { side *= 2 }
+            let count = p.draws_len_now() - first
+            for q in [mine[0], mine[1], mine[2], high + 0.1, low - 0.1, own] { p.lands.push(q.to_bits()) }
+            // Nothing below it at all: then there is no ground, and none of it stands there.
+            p.lands.append_copy([side, squares, first, count, 0, 0])
+            squares += side * side
+        }
+        let at = same * 12
+        let per = p.lands[at + 6].to_f32() / mine[2]
+        let to = k * SWARM + 92
+        for q in 0u64..2 { p.many[to + q] = mine[q].to_bits() }
+        p.many[to + 2] = per.to_bits()
+        p.many[to + 4] = p.lands[at + 7]
+        p.many[to + 5] = p.lands[at + 6]
+    }
+}
+
+priv fn mixed(x: u32) -> u32 {
+    let a = (x ^ (x >> 16)).wrapping_mul(0x7feb352d)
+    let b = (a ^ (a >> 15)).wrapping_mul(0x846ca68b)
+    b ^ (b >> 16)
+}
+/// Number `n` of the numbers that belong to a member, from 0 up to 1. As `many_chance` in many.metal.
+priv fn chance(own: u32, n: u32) -> f32 { (mixed(own.wrapping_add(n.wrapping_mul(0x9e3779b9))) >> 8).to_f32() / 16777216.0 }
+
+/// Where a member stands: `place` has the height of `Many.place`, as only the graphics card and the physics know the ground there.
+@derive(Copy)
+pub struct Stood { pub place: math.Vec3, pub scale: f32, pub turn: math.Quat }
+
+/// Where member `i` of a swarm stands that is `.Still` on the ground, the same as in the picture, so that the physics can put something
+/// solid there. Drop it straight down to the first ground below. In the picture it is missing where there is no ground and where that is
+/// steeper than 1.5 up for 1 along, and on a slope it stands a little deeper, by up to 6 hundredths of its half width.
+pub fn Many.stood(x: Many, i: u32) -> Stood {
+    let own = mixed(i ^ mixed(x.seed))
+    let turn = std.f32.TAU
+    let a = chance(own, 0) * turn
+    let far = chance(own, 1).sqrt() * x.around
+    let half = chance(own, 11) * turn * 0.5
+    Stood { place: math.Vec3.new(x.place.x + a.cos() * far, x.place.y, x.place.z + a.sin() * far),
+        scale: x.scale * (1.0 + std.f32.clamp(x.differs, 0.0, 1.0) * (chance(own, 3) * 2.0 - 1.0)), turn: math.Quat.from_xyzw(0.0, half.sin(), 0.0, half.cos()) }
+}
+
+/// What the player touched since the last call. `live` finds it with every picture and knows it one or two pictures later; without a window,
+/// `step` finds it at once.
+pub fn Renderer.touched(mut r: Renderer) -> Vec<Touch> needs { Native } {
+    let out: Vec<Touch> = []
+    if !r.many { return out }
+    let n = Vec.filled<u32>(256 * 6, 0)
+    let found = Native.many_touched(r.gpu, mut n).to_u64()
+    for k in 0..if found < 256 { found } else { 256u64 } {
+        let at = k * 6
+        out.push(Touch { tag: n[at], member: n[at + 1], count: n[at + 2],
+            place: math.Vec3.new(std.f32.from_bits(n[at + 3]), std.f32.from_bits(n[at + 4]), std.f32.from_bits(n[at + 5])) })
+    }
+    out
+}
+
+/// Takes the swarms to the moment of `f` without a picture: for a game that runs without a window. Call it once for every step of the game
+/// or let `live` do it, not both. The same steps always give the same places and as many touches in every step, and the same members too as long as
+/// one step touches no more than 64.
+pub fn Renderer.step(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    if !r.many { return }
+    r.plan.hold = false
+    r.lay(f, 1, 1, false)?
+    let p = r.plan
+    if Native.step(r.gpu, p.globals, p.instances, p.tags, p.order, p.draws, p.ranges,
+        p.lamps, p.shadows, p.views, p.masks, p.lines, p.which, p.lights) == 0 { fail problem() }
+}
+
+priv fn Plan.draws_len_now(p: Plan) -> u32 { (p.draws.len() / 8).to_u32() }
+
+/// Hands the lists to the graphics card.
+fn Renderer.lay_swarms(r: Renderer) needs { Native } fails { Error } {
+    if Native.many_lands(r.gpu, r.plan.lands) == 0 { fail problem() }
+    if Native.flock_set(r.gpu, r.plan.flocks, r.plan.scares) == 0 { fail problem() }
+    if Native.many_set(r.gpu, r.plan.many, r.plan.many_args, r.plan.many_lists) == 0 { fail problem() }
+}

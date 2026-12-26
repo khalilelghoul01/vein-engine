@@ -1,0 +1,166 @@
+/// A square full of people, without a window.
+/// `crowd_demo same FOLDER` draws eight figures as a crowd and the same eight through `Frame.bent`, both in their finest form, and says how many pixels differ.
+/// `crowd_demo live FOLDER [WIDTH HEIGHT [COUNT [PICTURES]]]` says what a picture costs, with and without the people.
+/// `crowd_demo row FOLDER WIDTH HEIGHT COUNT FROM STEP HOW_MANY` keeps a picture every STEP hundredths of a second.
+namespace crowd_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let n: Vec<u32> = []
+        for k in 0..args.len() { n.push(if k < 2 { 0 } else { std.num.parse_u32(args[k])? }) }
+        provide { render.Native, asset.Cook } {
+            if args.len() == 2 && args[0] == "same" { same(args[1])? }
+            else if args.len() >= 2 && args[0] == "live" { live(args[1], if n.len() > 3 { n[2] } else { 1600 }, if n.len() > 3 { n[3] } else { 1000 }, if n.len() > 4 { n[4] } else { 1000 }, if n.len() > 5 { n[5] } else { 480 })? }
+            else if args.len() == 8 && args[0] == "row" { row(args[1], n[2], n[3], n[4], n[5], n[6], n[7])? }
+            else { std.sys.Stdio.eprintln("usage: crowd_demo same FOLDER | live FOLDER [WIDTH HEIGHT [COUNT [PICTURES]]] | row FOLDER WIDTH HEIGHT COUNT FROM STEP HOW_MANY"); return 2 }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+/// Eight figures between the poses, turned and of different sizes.
+fn eight() -> Vec<render.Person> {
+    let out: Vec<render.Person> = []
+    for i in 0u32..8 {
+        let a = [3.0f32, WALK + 5.0, WALK + 12.5, RUN + 4.0, RUN + 15.25, WALK + 22.0, 10.0, WALK + 30.0][i.to_u64()]
+        out.push(render.Person { key: i, place: math.Vec3.new((i.to_f32() - 3.5) * 1.05, 0.0, (i % 2).to_f32() * -1.2), turn: i.to_f32() * 0.8, size: 0.8 + i.to_f32() * 0.05, a, b: RUN + 4.0, mix: if i == 6 { 0.35 } else { 0.0 }, tag: 100 + i })
+    }
+    out
+}
+
+/// Number `n` of a pose, or of what is between two of them.
+fn pose(k: People, at: f32, n: u64) -> f32 {
+    let first = at.floor().to_u64() * k.holds * 12
+    let part = at - at.floor()
+    if part > 0.0 { k.poses[first + n] + (k.poses[first + k.holds * 12 + n] - k.poses[first + n]) * part } else { k.poses[first + n] }
+}
+
+/// The rows of one of them, as `Bent` wants them: into the world.
+fn rows_of(k: People, p: render.Person) -> Vec<f32> {
+    let world = math.Mat4.from_translation(p.place).mul(math.Mat4.from_rotation_y(p.turn)).mul(math.Mat4.from_scale(math.Vec3.new(p.size, p.size, p.size)))
+    let out: Vec<f32> = Vec.with_capacity(k.holds * 12)
+    for h in 0..k.holds {
+        let m: Vec<f32> = Vec.from_fn(12, { n => let a = pose(k, p.a, h * 12 + n); if p.mix > 0.0 { a + (pose(k, p.b, h * 12 + n) - a) * p.mix } else { a } })
+        let own = math.Mat4 { x_axis: math.Vec4.new(m[0], m[4], m[8], 0.0), y_axis: math.Vec4.new(m[1], m[5], m[9], 0.0), z_axis: math.Vec4.new(m[2], m[6], m[10], 0.0), w_axis: math.Vec4.new(m[3], m[7], m[11], 1.0) }
+        let q = world.mul(own)
+        out.append_copy([q.x_axis.x, q.y_axis.x, q.z_axis.x, q.w_axis.x, q.x_axis.y, q.y_axis.y, q.z_axis.y, q.w_axis.y, q.x_axis.z, q.y_axis.z, q.z_axis.z, q.w_axis.z])
+    }
+    out
+}
+
+fn same(folder: str) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let k = People.load(mut r, false)?
+    let (w, h) = (1600u32, 700u32)
+    let bare = scene(k, math.Vec3.new(0.0, 1.5, 7.2), math.Vec3.new(0.0, 0.85, 0.0), 1600.0 / 700.0, 0.0)
+    let folk = bare.clone()
+    folk.folks = [render.Folk { model: k.model, members: eight() }]
+    let bent = bare.clone()
+    for p in eight() {
+        bent.bent.push(render.Bent { key: p.key.to_u64() + 1, skin: k.skin, rows: rows_of(k, p), parts: k.parts.clone(), low: p.place.sub(math.Vec3.new(1.2, 0.2, 1.2)), high: p.place.add(math.Vec3.new(1.2, 2.0, 1.2)) })
+        bent.items.push(render.Item { model: k.model, world: math.Mat4.IDENTITY, bent: bent.bent.len().to_u32(), tag: p.tag })
+    }
+    let (a, b, none): (Vec<u8>, Vec<u8>, Vec<u8>) = ([], [], [])
+    r.draw(folk, w, h, mut a)?
+    r.draw(bent, w, h, mut b)?
+    r.draw(bare, w, h, mut none)?
+    std.sys.Fs.write("${folder}/same.crowd.png", png(a, w, h)?)?
+    std.sys.Fs.write("${folder}/same.bent.png", png(b, w, h)?)?
+    let (people, other, far, most): (u64, u64, u64, u32) = (0, 0, 0, 0)
+    for i in 0..a.len() / 4 {
+        let (d, there): (u32, bool) = (0, false)
+        for c in 0..3u64 {
+            let (x, y) = (a[i * 4 + c].to_u32(), b[i * 4 + c].to_u32())
+            d = std.num.max(d, if x > y { x - y } else { y - x })
+            there = there || none[i * 4 + c] != b[i * 4 + c]
+        }
+        if there { people += 1 }
+        if d > 8 { other += 1 }
+        if d > 40 { far += 1 }
+        most = std.num.max(most, d)
+    }
+    std.sys.Stdio.write_out("of ${people} pixels that the figures change, ${other} differ by more than 8 of 255 and ${far} by more than 40; the most is ${most}\n")?
+    let (ta, tb): (Vec<u32>, Vec<u32>) = ([], [])
+    r.tags(folk, w, h, mut ta)?
+    r.tags(bent, w, h, mut tb)?
+    let (all, wrong): (u64, u64) = (0, 0)
+    for i in 0..ta.len() { if tb[i] >= 100 { all += 1 }; if ta[i] != tb[i] { wrong += 1 } }
+    std.sys.Stdio.write_out("ids: ${wrong} of ${all} pixels of figures name somebody else\n")?
+    r.close()
+}
+
+fn view(k: People, count: u32, aspect: f32, t: f64) -> render.Frame {
+    let s = t.to_f32()
+    let f = scene(k, math.Vec3.new(-3.0 + s * 0.5, 3.2, 30.0 - s * 0.7), math.Vec3.new(0.0, 0.6, 0.0), aspect, t)
+    if count > 0 { f.folks = [crowd(k, count, 56.0, s)] }
+    f
+}
+
+fn row(folder: str, w: u32, h: u32, count: u32, from: u32, step: u32, many: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let k = People.load(mut r, true)?
+    r.pace(1_000_000)
+    let (next, kept): (u32, u32) = (from, 0)
+    for n in 0..(from + step * (many - 1)) * 120 / 100 + 1 {
+        let a = std.perf.now_ns()
+        let _ = r.live(view(k, count, w.to_f32() / h.to_f32(), n.to_f64() / 120.0), w, h)?
+        let now = std.perf.now_ns()
+        if now < a + 8333333 { std.time.sleep(std.time.nanos(a + 8333333 - now)) }
+        if n * 100 >= next * 120 {
+            let pixels: Vec<u8> = []
+            let (pw, ph) = r.live_picture(mut pixels)?
+            std.sys.Fs.write("${folder}/crowd.${kept}.png", png(pixels, pw, ph)?)?
+            kept += 1
+            next += step
+        }
+    }
+    r.close()
+}
+
+fn middle(v: Vec<u64>, share: u64) -> u64 { let s = v.clone(); s.sort(); s[(s.len() - 1) * share / 100] }
+
+/// As a window would, with the camera walking. The work of the graphics card for this program alone comes from `render.worked`.
+fn live(folder: str, w: u32, h: u32, count: u32, pictures: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let k = People.load(mut r, true)?
+    r.pace(1_000_000)
+    let aspect = w.to_f32() / h.to_f32()
+    // Turn about, so that whatever else the Mac does meets both alike.
+    let (card, own, lists): (Vec<Vec<u64>>, Vec<Vec<u64>>, Vec<u64>) = ([[], []], [[], []], [])
+    for round in 0u32..9 {
+        for which in 0u64..2 {
+            let n = pictures / 16
+            let before: u64 = 0
+            for i in 0..n + 24 {
+                let t = 2.0 + (round * n + i).to_f64() / 120.0
+                let at = std.perf.now_ns()
+                let f = view(k, if which == 1 { count } else { 0 }, aspect, t)
+                let a = std.perf.now_ns()
+                if which == 1 && round > 0 { lists.push((a - at) / 1000) }
+                let _ = r.live(f, w, h)?
+                let now = std.perf.now_ns()
+                if round > 0 && i >= 24 { own[which].push((now - a) / 1000) }
+                if now < at + 8333333 { std.time.sleep(std.time.nanos(at + 8333333 - now)) }
+                if i == 23 { before = render.worked() }
+            }
+            if round > 0 { card[which].push((render.worked() - before) / n.to_u64() / 1000) }
+            if which == 1 && round == 8 {
+                let pixels: Vec<u8> = []
+                let (pw, ph) = r.live_picture(mut pixels)?
+                std.sys.Fs.write("${folder}/crowd.live.png", png(pixels, pw, ph)?)?
+            }
+        }
+    }
+    std.sys.Stdio.write_out("${count} people ${w}x${h}, microseconds of the graphics card per picture: without ${middle(card[0], 50)}, with ${middle(card[1], 50)} (best ${middle(card[0], 0)} and ${middle(card[1], 0)})\nof the processor for a picture: without ${middle(own[0], 50)}, with ${middle(own[1], 50)} (best tenth ${middle(own[0], 10)} and ${middle(own[1], 10)}), and ${middle(lists, 50)} to make the list in this program\n")?
+    r.close()
+}

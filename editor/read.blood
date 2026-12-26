@@ -1,0 +1,144 @@
+/// From the project to what the panels show. Runs when something changed, not when something is drawn.
+namespace editor
+
+pub fn Editor.reread(mut e: Editor) {
+    if e.scene.len() == 0 || !e.copy.tree.live(e.scene) {
+        e.scene = e.copy.main_scene() ?? ""
+        e.picked = []
+    }
+    e.project = e.copy.setting("name") ?? "Untitled"
+    let kept: Vec<str> = []
+    for id in e.picked { if e.copy.tree.exists(e.scene, id) { kept.push(id.clone()) } }
+    e.picked = move kept
+    e.reread_sections()
+    e.stale = true
+}
+
+const GROUP: str = "square.stack.3d.up"
+
+/// A box is a crate. Prefabs are the pattern of one.
+const PREFAB: str = "cube.transparent"
+
+/// Names that say more than the field's own.
+fn field_label(kind: str, name: str) -> str {
+    match name {
+        "fov" => "Field of view"
+        "color" => "Colour"
+        "by" => if kind == "Mover" { "Distance" } else { "By" }
+        "near" => if kind == "Camera" { "Nearest" } else { "Near" }
+        "far" => if kind == "Camera" { "Farthest" } else { "Far" }
+        "sees" => "Sees from"
+        "seconds" => if kind == "Mover" { "One way" } else { "Seconds" }
+        _ => plain(name)
+    }
+}
+
+/// The unit a description names.
+fn unit_of(note: str) -> str {
+    let n = std.text.lower(note)
+    for (words, unit) in [("degrees per second", "°/s"), ("metres per second", "m/s"), ("degrees", "°"), ("kilograms", "kg"), ("seconds", "s"), ("metres", "m")] {
+        if std.text.starts_with(n, words) || std.text.contains(n, "in ${words}") { return unit.clone() }
+    }
+    ""
+}
+
+/// Natural limits of a number: from its schema, from what its description says about 0 and 1, or known.
+fn limits(kind: str, name: str, note: str, schema: Option<view std.json.Value>) -> (f64, f64) {
+    if schema is .Some(s) {
+        if s.get_view("minimum") is .Some(a) { if s.get_view("maximum") is .Some(b) { return (a.as_f64() ?? 0.0, b.as_f64() ?? 0.0) } }
+    }
+    if (std.text.starts_with(note, "0 is ") && std.text.contains(note, ", 1 ")) || (std.text.starts_with(note, "From 0") && std.text.contains(note, "to 1,")) { return (0.0, 1.0) }
+    match "${kind}.${name}" { "Camera.fov" => (10.0, 120.0), "Light.angle" => (5.0, 160.0), _ => (0.0, 0.0) }
+}
+
+/// A field's value as JSON text, defaults included. Empty when there is none.
+pub fn Editor.value(e: Editor, id: str, kind: str, field: str) -> str {
+    let all = e.copy.tree.full(e.copy.types, e.scene, id, kind)
+    let .Some(v) = all.get_view(field) else { return "" }
+    std.json.Value.encode(v)
+}
+
+pub fn Editor.reread_sections(mut e: Editor) {
+    let out: Vec<Section> = []
+    if e.mark_section() is .Some(s) { out.push(s) }
+    if e.picked.len() > 0 {
+        let id = e.picked[e.picked.len() - 1].clone()
+        let kinds = e.copy.tree.components(e.scene, id)
+        // Where it is comes first, the rest by name.
+        if kinds.contains("Transform") {
+            let rest = kinds.filter { k => k != "Transform" }
+            kinds = ["Transform"]
+            kinds.append_move(rest)
+        }
+        for kind in kinds {
+            let schema: Option<view core.ComponentType> = e.copy.types.find(kind)
+            let props: Option<view std.json.Value> = if schema is .Some(s) { s.schema.get_view("properties") } else { .None }
+            let own = e.copy.tree.own_fields(e.scene, id, kind)
+            let fields: Vec<Field> = []
+            for (name, value) in core.members(e.copy.tree.full(e.copy.types, e.scene, id, kind)) ?? [] {
+                // A field that does nothing yet is only shown to somebody who has set it.
+                if core.is_coming("${kind}.${name}") && own.find_index({ f => f.0 == name }) is .None { continue }
+                // What a shader can be set to stands there like every other field, see surfaces.blood.
+                if kind == "Mesh" && name == "settings" { e.setting_rows(id, value, mut fields); continue }
+                let about: Option<view std.json.Value> = if props is .Some(p) { p.get_view(name) } else { .None }
+                let note = if about is .Some(a) { text_in(a, "description") } else { "" }
+                fields.push(Field {
+                    label: field_label(kind, name), unit: unit_of(note), low: limits(kind, name, note, about).0, high: limits(kind, name, note, about).1, control: control(kind, name, note, about, value), value: std.json.Value.encode(value), numbers: numbers(value), note
+                    own: own.find_index({ f => f.0 == name }) is .Some, name: name.clone()
+                })
+            }
+            if kind == "Mesh" { e.show_shared(id, mut fields) }
+            let about_kind = if schema is .Some(s) { without_ticks(text_in(s.schema, "description")) } else { "" }
+            out.push(Section { note: about_kind, from_prefab: e.copy.tree.inherits(e.scene, id, kind), shut: e.shut_sections.contains(kind), kind: kind.clone(), fields })
+        }
+    }
+    e.sections = move out
+}
+
+fn text_in(v: std.json.Value, key: str) -> str {
+    let .Some(one) = v.get_view(key) else { return "" }
+    one.as_str() ?? ""
+}
+
+fn numbers(v: std.json.Value) -> Vec<f64> {
+    if v.as_f64() is .Some(n) { return [n] }
+    let out: Vec<f64> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(one.as_f64() ?? 0.0) } } }
+    out
+}
+
+fn control(kind: str, name: str, note: str, schema: Option<view std.json.Value>, value: std.json.Value) -> Control {
+    if kind == "Mesh" && (name == "shader" || name == "material") { return .File { folder: if name == "shader" { "shaders/" } else { "materials/" } } }
+    if kind == "Particles" && name == "effect" { return .File { folder: "effects/" } }
+    if schema is .Some(s) {
+        if s.get_view("enum") is .Some(choices) {
+            let of: Vec<str> = []
+            for i in 0..choices.len() { if choices.at_view(i) is .Some(c) { of.push(c.as_str() ?? "") } }
+            return .Choice { of }
+        }
+    }
+    if value.is_bool() { return .Switch }
+    if value.is_number() { return .Number }
+    // What has moments is changed on the time line.
+    if (kind == "Animation" && name == "tracks") || (kind == "Cutscene" && name == "shots") { return .Line }
+    if value.is_array() && value.len() == 3 && value.at_view(0) is .Some(first) && first.is_number() {
+        return if std.text.starts_with(note, "Red, green and blue") || std.text.contains(note, ". Red, green and blue") { .Color } else { .Vector }
+    }
+    if value.is_str() { return if (kind == "Mesh" || kind == "Particles") && name == "model" { .Model } else { .Text } }
+    .Json
+}
+
+fn of(kind: str, name: str) -> (str, f64) {
+    let types = core.Types.engine()
+    let .Some(t) = types.find(kind) else { return ("", 0.0) }
+    let .Some(p) = t.schema.get_view("properties") else { return ("", 0.0) }
+    let .Some(f) = p.get_view(name) else { return ("", 0.0) }
+    let note = text_in(f, "description")
+    (unit_of(note), limits(kind, name, note, .Some(f)).1)
+}
+
+test "units and limits come from what the schema says" {
+    assert of("Transform", "position").0 == "m" && of("Transform", "rotation").0 == "°" && of("Player", "speed").0 == "m/s" && of("Spin", "turn").0 == "°/s"
+    assert of("Mover", "seconds").0 == "s" && of("Body", "mass").0 == "kg" && of("Light", "range").0 == "m"
+    assert of("Mesh", "roughness").1 == 1.0 && of("Mesh", "metallic").1 == 1.0 && of("Body", "friction").1 == 1.0 && of("Body", "bounce").1 == 1.0 && of("Mesh", "glow").1 == 0.0
+}

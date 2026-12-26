@@ -1,0 +1,274 @@
+/// Leaves: one outline for both, the shape that is drawn near and the picture that lies on it.
+///
+/// The shape has the real edge of the leaf, folded along its middle vein and bent, so the graphics card need not ask the picture where the leaf
+/// ends. Coarser shapes cover as much as the finest. Each picture holds two leaves side by side, no two of which wear the same spots.
+namespace grow
+
+/// How the leaves of a kind look. Lengths as shares of the leaf's, from the stalk's foot to the tip.
+@derive(Copy)
+struct Blade {
+    salt: u32
+    stalk: f32
+    /// Half its width, and where it is widest, from 0 to 1.
+    wide: f32
+    belly: f32
+    /// 1 is a round tip and foot, less is pointed.
+    tip: f32
+    foot: f32
+    /// Lobes on each side, and how deep the bays between them are.
+    lobes: u32 = 0
+    bays: f32 = 0.0
+    /// Five fingers with a vein for each, see hand.blood. Then `wide`, `belly`, `tip` and `foot` do not make its edge.
+    hand: bool = false
+    /// Fine teeth along the edge, only in the picture.
+    teeth: f32 = 0.0
+    ribs: f32
+    /// How far a side rib climbs on its way to the edge.
+    climb: f32
+    /// How much the halves are folded up, and how far the tip hangs back.
+    fold: f32
+    curl: f32
+    dark: [f32; 3]
+    light: [f32; 3]
+    rib: [f32; 3]
+    /// How far from the tip the second leaf of the picture is dry, from 0 to 1.
+    dry: f32 = 0.0
+}
+
+/// Half its width at `t` along it, from 0, the foot of the stalk, to 1.
+fn Blade.half(b: Blade, t: f32) -> f32 {
+    if t < b.stalk { return 0.011 }
+    let u = (t - b.stalk) / (1.0 - b.stalk)
+    if u >= 1.0 { return 0.0 }
+    let x = if u < b.belly { u / b.belly } else { (1.0 - u) / (1.0 - b.belly) }
+    let round = std.f32.sqrt((1.0 - (1.0 - x) * (1.0 - x)).max(0.0))
+    let sharp = if u < b.belly { b.foot } else { b.tip }
+    let out = b.wide * (x * (1.0 - sharp) + round * sharp)
+    if b.lobes > 0 {
+        let wave = 0.5 + 0.5 * std.f32.cos(u * b.lobes.to_f32() * std.f32.TAU)
+        out *= 1.0 - b.bays * wave * step(0.04, 0.24, u) * (1.0 - step(0.86, 1.0, u))
+    }
+    out.max(0.011)
+}
+
+const LEAF_W: u32 = 512
+
+/// The picture of two leaves. The fourth number of the relief says how much light passes.
+fn Blade.paint(b: Blade) -> Cover {
+    let w = LEAF_W
+    let n = Noise.new(b.salt)
+    let big = clouds(w, w, 8, 8, 0.6, b.salt + 1)
+    let fine = clouds(w, w, 64, 64, 0.8, b.salt + 2)
+    let soft = clouds(w, w, 8, 8, 0.28, b.salt + 3)
+    let high: Vec<f32> = Vec.with_capacity((w * w).to_u64())
+    let rgba: Vec<u8> = Vec.with_capacity((w * w * 4).to_u64())
+    let through: Vec<u8> = Vec.with_capacity((w * w).to_u64())
+    let across = b.wide * 1.08 / 122.0
+    let field = if b.hand { b.hand_field(across) } else { [] }
+    let blade = 1.0 - b.stalk
+    let ribs = b.ribs
+    for y in 0..w {
+        let t = (506.0 - y.to_f32()) / 500.0
+        let u = (t - b.stalk) / (1.0 - b.stalk)
+        let half = b.half(t.max(0.0).min(1.0))
+        for x in 0..w {
+            let right = x >= 256
+            let i = (y * w + x).to_u64()
+            let px = if right { x.to_f32() - 383.5 } else { x.to_f32() - 127.5 }
+            let g = big[i]
+            let f = fine[i]
+            // The middle vein is never quite straight.
+            let bend = soft[i]
+            let s = px * across + bend * 0.006
+            let far = s.abs()
+            let side: f32 = if s > 0.0 { 0.17 } else { 0.0 }
+            // Side ribs climb to the edge, each to the tip of a lobe when there are any.
+            let (along, off, thin): (f32, f32, f32) = if b.hand && t > b.stalk { let (a, o, l) = vein_at(far / blade, u); (a / l, o * blade / (0.35 + 0.65 * l), o / 0.22) } else { (u, far, far / (half + 0.02)) }
+            let lane = (along - off * b.climb + off * off * b.climb * 0.8) * ribs + side + bend * 0.12
+            let apart = (lane - std.f32.floor(lane) - 0.5).abs() * 2.0
+            let rib = std.f32.clamp(1.0 - (1.0 - apart) * (0.9 / ribs) / (0.0100 * (1.15 - thin).max(0.35)), 0.0, 1.0)
+            let mid = std.f32.clamp(1.6 - off / (0.0105 * (1.25 - (if b.hand { along } else { t }))), 0.0, 1.0)
+            let inside = if b.hand { field[(y * 128 + std.num.min(px.abs().to_u32(), 127)).to_u64()] } else { half - far }
+            // The net between the ribs.
+            let (gap, _) = plates(n, s * 34.0 + 9.0 + side * 20.0, t * 34.0, 64, 64, 1.0)
+            let net = std.f32.clamp(1.0 - gap * 6.0, 0.0, 1.0)
+            let veins = mid.max(rib * 0.8)
+            let old = if right { 0.22 } else { 0.0 }
+            let edge = std.f32.clamp(1.0 - inside / 0.03, 0.0, 1.0)
+            let spot = std.f32.clamp((f * 0.6 + g * 0.7 - 0.78 + old * 0.35) * 6.0, 0.0, 1.0)
+            // The older of the two has dry edges here and there, and caterpillars were at it.
+            let dry = if right { std.f32.clamp((edge * 1.1 + g * 0.8 - 1.05) * 3.0, 0.0, 1.0).max(std.f32.clamp((t - 1.0 + b.dry) * 4.0 + g * 0.6, 0.0, 1.0) * step(0.0, 0.1, b.dry)) } else { 0.0 }
+            let pale = std.f32.clamp(0.45 + g * 0.42 + f * 0.10 + old - edge * 0.18, 0.0, 1.0)
+            let light = 1.0 + f * 0.05 - net * 0.05 - 0.10 * (1.0 - apart) * (1.0 - veins)
+            for k in 0u64..3 {
+                let v = blend(b.dark[k], b.light[k], pale) * light
+                v = blend(v, b.rib[k], veins * 0.75)
+                v = blend(v, SPOT[k], (spot * 0.7 + edge * edge * 0.18).max(dry * 0.85))
+                rgba.push(byte(v))
+            }
+            let teeth = if b.teeth > 0.0 { let q = u * 34.0 - std.f32.floor(u * 34.0); b.teeth * (0.5 - q) } else { 0.0 }
+            rgba.push(if t < 0.0 || t > 1.0 { 0 } else { byte(127.5 + (inside + half * teeth) / across * 40.0) })
+            // Between the ribs it bulges.
+            high.push(apart * 0.0 + (1.0 - veins) * 0.9 + (1.0 - apart) * 1.1 - net * 0.28 + f * 0.06)
+            through.push(byte((if t < b.stalk { 40.0 } else { 235.0 }) - veins * 130.0 - net * 26.0 - spot * 60.0 - dry * 60.0 + f * 12.0))
+        }
+    }
+    let relief = relief_of(high, w, w, 1.3)
+    for i in 0..through.len() { relief.rgba[i * 4 + 3] = through[i] }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief }
+}
+const SPOT: [f32; 3] = [112.0, 88.0, 44.0]
+
+/// Its shapes, from the real outline to two triangles.
+fn Blade.shapes(b: Blade) -> Vec<asset.LeafShape> {
+    if b.hand { return b.hand_shapes() }
+    let edges: Vec<f32> = [b.stalk]
+    let blade = 1.0 - b.stalk
+    if b.lobes > 0 {
+        for i in 0..b.lobes {
+            // Lobes are round: two points on each.
+            edges.push(b.stalk + blade * (i.to_f32() + 0.33) / b.lobes.to_f32())
+            edges.push(b.stalk + blade * (i.to_f32() + 0.66) / b.lobes.to_f32())
+            if i + 1 < b.lobes { edges.push(b.stalk + blade * (i + 1).to_f32() / b.lobes.to_f32()) }
+        }
+    } else {
+        for x in [0.08f32, 0.2, 0.38, 0.58, 0.77, 0.91] { edges.push(b.stalk + blade * x) }
+    }
+    let first = b.shape(edges, [0.0, 0.3, 0.62, 1.0], 0.0)
+    let area = area_of(first)
+    let middle = b.stalk + blade * b.belly
+    let rest: f32 = 1.0 - middle
+    let out: Vec<asset.LeafShape> = [first]
+    out.push(b.shape([b.stalk, middle - blade * b.belly * 0.45, middle + rest * 0.25, middle + rest * 0.66], [0.0, middle, 1.0], area))
+    out.push(b.shape([middle], [0.0, middle, 1.0], area))
+    out.push(b.shape([middle], [0.0, 1.0], area))
+    out
+}
+
+/// A shape with these places on its edge and along its middle. `area`: what it has to cover; 0 is as it comes.
+fn Blade.shape(b: Blade, edges: Vec<f32>, middle: Vec<f32>, area: f32) -> asset.LeafShape {
+    let s = asset.LeafShape {}
+    let wider: f32 = 1.0
+    for turn in 0u32..2 {
+        s.points.clear()
+        s.corners.clear()
+        for t in middle { b.point(mut s, 0.0, t, 1.0) }
+        for side in [1.0f32, -1.0] { for t in edges { b.point(mut s, side, t, wider) } }
+        let m = middle.len()
+        for side in 0u64..2 {
+            let base = m + side * edges.len()
+            let i: u64 = 0
+            let j: u64 = 0
+            // Up along the middle and the edge, always from the one that is behind.
+            while i + 1 < m || j + 1 < edges.len() {
+                let go = if i + 1 >= m { false } else if j + 1 >= edges.len() { true } else { middle[i + 1] < edges[j + 1] }
+                let (a, e) = (i.to_u32(), (base + j).to_u32())
+                let next = if go { i += 1; i.to_u32() } else { j += 1; (base + j).to_u32() }
+                if side == 0 { s.corners.append_copy([a, e, next]) } else { s.corners.append_copy([a, next, e]) }
+            }
+        }
+        if area == 0.0 || turn == 1 { break }
+        wider = area / area_of(s).max(0.0001)
+    }
+    s
+}
+
+fn Blade.point(b: Blade, mut s: asset.LeafShape, side: f32, t: f32, wider: f32) {
+    let half = side.abs() * b.half(t)
+    let x = side * half * wider
+    // The edge waves a little, one half not as the other.
+    let wave = std.f32.sin(t * 9.0 + side * 1.3) * 0.02 * side.abs()
+    let z = b.fold * half + wave - b.curl * t * t
+    s.points.append_copy([x, t * (1.0 - 0.25 * b.curl * t), z, 0.249 + side * half / (b.wide * 1.08) * 122.0 / 512.0, (506.0 - t * 500.0) / 512.0])
+}
+
+/// How much a shape covers, seen from the front.
+fn area_of(s: asset.LeafShape) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..s.corners.len() / 3 {
+        let a = s.corners[i * 3].to_u64() * 5
+        let b = s.corners[i * 3 + 1].to_u64() * 5
+        let c = s.corners[i * 3 + 2].to_u64() * 5
+        sum += ((s.points[b] - s.points[a]) * (s.points[c + 1] - s.points[a + 1]) - (s.points[c] - s.points[a]) * (s.points[b + 1] - s.points[a + 1])) * 0.5
+    }
+    sum
+}
+
+/// How large its surface is, however it lies.
+fn skin_of(s: asset.LeafShape) -> f32 {
+    let sum: f32 = 0.0
+    for i in 0..s.corners.len() / 3 {
+        let a = point_of(s, i * 3)
+        sum += long(point_of(s, i * 3 + 1).sub(a).cross(point_of(s, i * 3 + 2).sub(a))) * 0.5
+    }
+    sum
+}
+
+fn point_of(s: asset.LeafShape, i: u64) -> math.Vec3 { let at = s.corners[i].to_u64() * 5; math.Vec3.new(s.points[at], s.points[at + 1], s.points[at + 2]) }
+
+/// A bent stick, 1 long: what twigs look like. `young`: its colour is the spot in the middle of the bark's picture. `thick`: against the sky, without
+/// leaves around them, twigs have to be a little thicker to be seen from afar.
+fn sticks(young: bool, thick: f32) -> Vec<asset.LeafShape> {
+    let out: Vec<asset.LeafShape> = []
+    for rings in [3u32, 2] {
+        let s = asset.LeafShape {}
+        for k in 0..rings {
+            let t = k.to_f32() / (rings - 1).to_f32()
+            for i in 0u32..3 {
+                let (sn, cs) = std.f32.sin_cos(i.to_f32() * 2.0943951)
+                let r = (0.017 - 0.006 * t) * thick
+                s.points.append_copy([cs * r + 0.03 * std.f32.sin(t * 3.14159), t, sn * r, 0.1 * i.to_f32(), 0.5 - 0.5 * t])
+            }
+            if k == 0 { continue }
+            for i in 0u32..3 {
+                let a = (k - 1) * 3 + i
+                let b = (k - 1) * 3 + (i + 1) % 3
+                s.corners.append_copy([a, a + 3, b, b, a + 3, b + 3])
+            }
+        }
+        out.push(s)
+    }
+    out.push(asset.LeafShape { points: [-0.016 * thick, 0.0, 0.0, 0.0, 0.5, 0.016 * thick, 0.0, 0.0, 0.2, 0.5, 0.012 * thick, 1.0, 0.0, 0.2, 0.0, -0.012 * thick, 1.0, 0.0, 0.0, 0.0], corners: [0, 1, 2, 0, 2, 3] })
+    if young {
+        for s in 0..out.len() {
+            for i in 0..out[s].points.len() / 5 {
+                out[s].points[i * 5 + 3] = 0.45 + out[s].points[i * 5 + 3] * 0.4
+                out[s].points[i * 5 + 4] = 0.48 + out[s].points[i * 5 + 4] * 0.08
+            }
+        }
+    }
+    out
+}
+
+fn oak_blade() -> Blade {
+    Blade { salt: 40, stalk: 0.07, wide: 0.27, belly: 0.62, tip: 1.0, foot: 0.45, lobes: 4, bays: 0.42, ribs: 4.0, climb: 0.62, fold: 0.30, curl: 0.16,
+        dark: [52.0, 80.0, 30.0], light: [100.0, 126.0, 46.0], rib: [150.0, 162.0, 92.0] }
+}
+
+/// Pointed, with teeth and a long stalk, on which it trembles.
+fn birch_blade() -> Blade {
+    Blade { salt: 50, stalk: 0.24, wide: 0.29, belly: 0.30, tip: 0.30, foot: 0.85, teeth: 0.16, ribs: 7.0, climb: 0.75, fold: 0.22, curl: 0.12,
+        dark: [58.0, 88.0, 30.0], light: [112.0, 138.0, 48.0], rib: [158.0, 170.0, 96.0] }
+}
+
+/// Small, round and firm.
+fn bush_blade() -> Blade {
+    Blade { salt: 60, stalk: 0.10, wide: 0.25, belly: 0.52, tip: 0.75, foot: 0.7, teeth: 0.05, ribs: 6.0, climb: 0.8, fold: 0.28, curl: 0.14,
+        dark: [44.0, 72.0, 28.0], light: [88.0, 118.0, 44.0], rib: [128.0, 146.0, 82.0] }
+}
+
+/// The small leaves of a fern's frond, cut in themselves.
+fn fern_blade() -> Blade {
+    Blade { salt: 70, stalk: 0.0, wide: 0.135, belly: 0.16, tip: 0.35, foot: 0.8, lobes: 9, bays: 0.50, ribs: 9.0, climb: 0.7, fold: 0.18, curl: 0.34, dry: 0.5,
+        dark: [34.0, 62.0, 20.0], light: [64.0, 98.0, 30.0], rib: [84.0, 112.0, 46.0] }
+}
+
+/// Small leaves in threes, on the ground.
+fn sorrel_blade() -> Blade {
+    Blade { salt: 75, stalk: 0.0, wide: 0.47, belly: 0.72, tip: 1.0, foot: 0.2, ribs: 6.0, climb: 0.9, fold: 0.0, curl: 0.0, dark: [46.0, 78.0, 26.0], light: [84.0, 120.0, 42.0], rib: [110.0, 140.0, 66.0] }
+}
+
+/// Leaves of oaks from last autumn: brown, dry and rolled up.
+fn fallen_blade() -> Blade {
+    Blade { dark: [70.0, 50.0, 33.0], light: [134.0, 100.0, 62.0], rib: [132.0, 106.0, 72.0], salt: 44, fold: 0.42, curl: 0.42, ..oak_blade() }
+}

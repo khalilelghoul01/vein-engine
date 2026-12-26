@@ -1,0 +1,53 @@
+/// Over the view while the game runs: what the editor itself has to say. Everything else on the screen belongs to the game, and comes from `face`.
+namespace editor
+
+/// While a box is being typed in, the keys are not for the game, also before the first letter.
+fn Editor.in_field(mut e: Editor, on: bool) {
+    if on && e.typing is .None { e.typing = .Some(Typing { at: "", text: "" }) }
+    if !on && e.typing is .Some(t) { if t.at.len() == 0 { e.typing = .None } }
+}
+
+fn clock(seconds: f32) -> str {
+    let s = seconds.floor().to_u64()
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}
+
+fn hud(e: Editor, r: Playing, mut v: ui.View<Msg>) {
+    // Above the row of keys that the game itself may show there.
+    let up = 14.0 + e.view_h * 0.1
+    if r.paused && e.gamepad is .Some { hints_at(e.ink(), mut v, [("Menu", "Play on")], up) }
+    else if r.paused { hints_at(e.ink(), mut v, [("Shift Cmd P", "Play on"), ("Opt Cmd P", "One step"), ("Cmd P", "Stop")], up) }
+    else if !r.caught && !r.again && e.turns_with_mouse() && r.game.state == play.State.Playing && !r.face.menu(r.game.scene()) { hints(e.ink(), mut v, [("Click", "Play on"), ("Esc", "Stop")]) }
+}
+
+/// Keys and what they do, along the bottom of the view.
+fn hints(k: Ink, mut v: ui.View<Msg>, all: Vec<(str, str)>) { hints_at(k, mut v, all, 14.0) }
+
+fn hints_at(k: Ink, mut v: ui.View<Msg>, all: Vec<(str, str)>, up: f32) {
+    if all.len() == 0 { return }
+    v.col("hints", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets { left: 14.0, top: 14.0, right: 14.0, bottom: up } }) { mut v =>
+        let st = v.style(ui.Style { corners: .Capsule, bg: .Some(rgb(0x101112).with_alpha(0.72)), pad: ui.Insets.xy(12.0, 0.0), fade_enter: true })
+        v.row("h", ui.Box { w: .Hug, h: .Fixed(30.0), gap: 14.0, align: .Center, style: st }) { mut v =>
+            for i in 0..all.len() {
+                v.row_ix(i, ui.Box { w: .Hug, h: .Fill, gap: 6.0, align: .Center }) { mut v =>
+                    keycap(k, mut v, "k", all[i].0)
+                    let t = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+                    v.text("t", all[i].1, t)
+                }
+            }
+        }
+    }
+}
+
+/// A button with words, and its key.
+fn press(k: Ink, mut v: ui.View<Msg>, name: str, label: str, key: str, first: bool, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 9.0, bg: .Some(if first { k.mine } else { k.raised }), hover_bg: .Some(if first { rgb(0xFFAC5E) } else { ui.Color.over_srgb(k.raised, k.text, 0.08) }), pad: ui.Insets.xy(14.0, 0.0) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(34.0), gap: 9.0, align: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        let t = words(mut v, 13.0, ui.FACE_SEMIBOLD, if first { k.on_mine } else { k.text })
+        v.text("t", label, t)
+        if key.len() > 0 { let c = words(mut v, 11.0, ui.FACE_MEDIUM, if first { k.on_mine.with_alpha(0.65) } else { k.faint }); v.text("k", key, c) }
+    }
+}
+
+test "game time" { assert clock(5.2) == "0:05" && clock(75.0) == "1:15" }

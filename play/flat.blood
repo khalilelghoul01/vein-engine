@@ -1,0 +1,51 @@
+/// Sprites of those who walk.
+namespace play
+
+/// Slower than this, in metres a second, it stands.
+const STANDS: f32 = 0.25
+
+/// Which of its pictures a sprite on a Player or a Creature, or right under one, shows: the first while it stands, the others one after the other while it
+/// walks, and the second in the air. All others run on by themselves.
+fn Game.tread(g: Game, s: stage.Scene, mut f: render.Frame) {
+    for k in 0..f.flats.len() {
+        let tag = f.flats[k].tag.to_u64()
+        if tag == 0 || tag > s.things.len() { continue }
+        let i = tag - 1
+        let .Some(own) = s.things[i].parts.sprite else { continue }
+        if own.frames < 2.0 { continue }
+        let .Some(w) = s.walker_of(i) else { continue }
+        let way = stage.origin(g.now[w]).sub(stage.origin(g.before[w]))
+        let goes = g.stirred[w] && way.x * way.x + way.z * way.z > STANDS * STANDS * DT * DT
+        let on_ground = if g.played == Option.Some(w) { g.walker.on_ground || g.seat is .Some } else { true }
+        let wide = 1.0 / own.frames.floor()
+        let n = if !on_ground { 1.0 } else if !goes { 0.0 } else if own.frames < 3.0 || own.speed <= 0.0 { f.flats[k].part[0] / wide } else {
+            let left = own.frames.floor().to_u64() - 1
+            1.0 + ((g.seconds() * own.speed).to_u64() % left).to_f32()
+        }
+        f.flats[k].part = [n * wide, 0.0, (n + 1.0) * wide, 1.0]
+    }
+}
+
+/// Words in the world with `{points}` and its like, as they are now.
+fn Game.fill_in(g: Game, s: stage.Scene, m: stage.Models, between: f32, mut f: render.Frame) {
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.text else { continue }
+        if k.place != .World || g.gone[i] || !stage.is_filled(k.text) { continue }
+        let tag = i.to_u32() + 1
+        let was: Option<render.Flat> = .None
+        for x in f.flats { if x.tag == tag && x.letters > 0.0 { was = .Some(x); break } }
+        // The camera does not see it.
+        let .Some(was) = was else { continue }
+        f.flats.retain { x => x.tag != tag || x.letters <= 0.0 }
+        let left = g.time_left(false)
+        let v = f.view_from
+        let counts = stage.Counts {
+            points: face.number(g.points), health: face.number(if g.most_health > 0.0 { g.health } else { g.lives }), lives: face.number(g.lives)
+            time: face.clock(if left is .Some((t, _)) { std.f32.ceil(t) } else { g.seconds() })
+        }
+        let place = if g.stirred[i] { mix(g.before[i], g.now[i], between) } else { g.now[i] }
+        let from = f.flats.len()
+        m.write(k, .Some(counts), place, tag, was.mark, math.Vec3.new(v.x_axis.x, v.y_axis.x, v.z_axis.x), math.Vec3.new(v.x_axis.y, v.y_axis.y, v.z_axis.y), mut f)
+        for n in from..f.flats.len() { f.flats[n].base = was.base; f.flats[n].off = was.off }
+    }
+}

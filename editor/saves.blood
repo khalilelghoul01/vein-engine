@@ -1,0 +1,78 @@
+/// Saved games in the window: what the game asks for, what is typed in the console, and saving when it is left.
+namespace editor
+
+/// Noted down by whoever cannot reach the disk, and done once per picture.
+enum Wish { Save { slot: str }, Load { slot: str }, Show, Forget { slot: str }, Unlock { word: str } }
+
+fn Editor.wish(mut e: Editor, move w: Wish) { e.wishes.push(move w) }
+
+/// When the game is left: whoever wants it saved gets it saved, in the next picture.
+fn Editor.leave_game(mut e: Editor) {
+    if move e.run.take() is .Some(r) { if r.game.saves_itself() && r.game.save_rules().leaving && r.game.state == .Playing { r.game.map = r.face.trodden(); e.left.push(r.game) } }
+}
+
+/// Once per picture, after the game went on, and once more before the window closes. `b` adds what the game's own code knows.
+fn Editor.mind_saves(mut e: Editor, mut b: code.Runner) needs { std.sys.Host, keep.Native } {
+    if e.run is .None && e.wishes.len() == 0 && e.left.len() == 0 && e.keeper is .None { return }
+    let k = move e.keeper.take() ?? play.Keeper.open(e.root)
+    for g in move std.mem.take(mut e.left) { let own = std.mem.replace(mut e.mind.left, .None) ?? b.state(mut g); k.at_once(mut g, "auto", own) }
+    if move e.run.take() is .Some(r) {
+        if e.kept_round != r.round {
+            e.kept_round = r.round
+            if r.game.saves_itself() && !k.locked(r.game) {
+                match try k.look(r.game) { .Err(x) => k.said.push((.Warning, x.text())), .Ok(_) => () }
+                if r.game.save_rules().resumes && k.cards.len() > 0 { let all: Vec<Wish> = [.Load { slot: "" }]; all.append_move(std.mem.take(mut e.wishes)); e.wishes = all }
+            }
+        }
+        // It asks once, before the game goes on.
+        if r.game.saves_itself() && k.locked(r.game) { r.face.ask_password(k.is_new()) }
+        if std.mem.replace(mut r.game.loads, .None) is .Some(slot) { e.wishes.push(.Load { slot }) }
+        let own = ""
+        if k.wants(r.game) { own = b.state(mut r.game); r.game.map = r.face.trodden() }
+        k.pass(mut r.game, own)
+        e.run = .Some(r)
+    }
+    if std.mem.replace(mut e.word, .None) is .Some(word) {
+        let right = (try k.unlock(word)) is .Ok
+        if move e.run.take() is .Some(r) {
+            if right { r.face.let_in(); if r.game.save_rules().resumes && k.cards.len() > 0 { e.wishes.push(.Load { slot: "" }) } } else { r.face.wrong_password() }
+            e.run = .Some(r)
+        }
+    }
+    for w in move std.mem.take(mut e.wishes) { match try e.grant(mut k, mut b, move w) { .Err(x) => k.said.push((.Error, x.text())), .Ok(_) => () } }
+    if move e.run.take() is .Some(r) { r.face.kept = r.game.saves_itself() && k.cards.len() > 0; e.run = .Some(r) }
+    for (level, text) in std.mem.take(mut k.said) { e.tell(match level { .Note => .Note, .Warning => .Warning, .Error => .Error }, text, "") }
+    b.shelf(k.cards)
+    e.keeper = .Some(k)
+}
+
+fn Editor.grant(mut e: Editor, mut k: play.Keeper, mut b: code.Runner, move w: Wish) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    match move w {
+        .Save { slot } => if move e.run.take() is .Some(r) { let own = b.state(mut r.game); r.game.map = r.face.trodden(); k.at_once(mut r.game, slot, own); e.run = .Some(r) } else { fail core.Refused.one("save", "nothing is playing", "Type play first") }
+        .Load { slot } => {
+            if e.run is .None { e.start_playing() }
+            let .Some(r) = move e.run.take() else { return }
+            let wrong: Option<core.Refused> = match try k.load(mut r.game, slot, e.copy, b.wants(), mut e.forms) { .Ok(_) => .None, .Err(x) => .Some(x) }
+            // It may have been saved in another scene. That one opens in the window too, and Stop is back in this one.
+            let name = r.game.scene().doc.clone()
+            let elsewhere = name != e.scene
+            if elsewhere { r.game.check(e.copy, e.mind.files.len() > 0); if r.home.len() == 0 { r.home = e.scene.clone() } }
+            if wrong is .None { r.face.start(r.game.scene()); r.face.recall(r.game.map); r.left = 0.0; r.caught = turned_by_mouse(r.game.scene()); e.kept_round = r.round }
+            if std.mem.replace(mut k.code, .None) is .Some(text) { b.restore(mut r.game, text) }
+            e.run = .Some(r)
+            if elsewhere { e.show_scene(name) }
+            e.stale = true
+            if wrong is .Some(x) { fail x }
+        }
+        .Show => {
+            // Without a game there is nobody whose password counts, so only what this computer's key opens is shown.
+            if e.run is .Some(r) { k.look(r.game)? } else { k.look_alone()? }
+            if k.cards.len() == 0 { e.tell(.Answer, "There is no saved game yet. Type save while it plays, or give an object a Save", ""); return }
+            let page = words.Page {}
+            page.table(k.cards.map { c => [c.slot.clone(), if c.title.len() > 0 { c.title.clone() } else { "Damaged, or saved with a password" }, if c.at > 0 { ago(e.wall - c.at * 1000) } else { "" }] }, [])
+            e.console.answer(page.text)
+        }
+        .Forget { slot } => { k.forget(slot)?; e.tell(.Answer, "The saved game ${slot} is gone", "") }
+        .Unlock { word } => { k.unlock(word)?; e.tell(.Answer, if k.cards.len() > 0 { "Open. There are ${k.cards.len()} saved games" } else { "From now on this game is saved with that password" }, "") }
+    }
+}

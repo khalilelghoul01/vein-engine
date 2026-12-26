@@ -1,0 +1,99 @@
+/// Signs for places: the symbols of a Marker, on the small map and over the thing itself.
+namespace face
+
+/// In the order of draw.metal.
+const SYMBOLS: [str; 10] = ["dot", "star", "flag", "heart", "key", "door", "person", "danger", "house", "lock"]
+
+fn symbol(name: str) -> u32 { (SYMBOLS.to_vec().index_of(name) ?? 0).to_u32() }
+
+/// One sign, `r` is half its height. `solid` is how much of it is to be seen.
+fn List.sign(mut l: List, name: str, x: f32, y: f32, r: f32, c: core.Vec3, solid: f32) {
+    if solid <= 0.002 { return }
+    let one = Piece { kind: .Sign, x: x - r, y: y - r, w: r * 2.0, h: r * 2.0, color: tint(c, solid), more: [symbol(name).to_f32(), std.num.max(r * 0.16, 1.2), 0.0, 0.0], other: tint(NIGHT, 0.82 * solid) }
+    l.under(one, r * 0.7, 0.3 * solid)
+    l.pieces.push(one)
+}
+
+/// A small point beside a sign that says where the thing is. `angle` is 0 for up, and goes to the right.
+fn List.toward(mut l: List, x: f32, y: f32, r: f32, away: f32, angle: f32, c: core.Vec3, solid: f32) {
+    if solid <= 0.002 { return }
+    l.pieces.push(Piece { kind: .Arrow, x: x - r, y: y - away - r, w: r * 2.0, h: r * 2.0, color: tint(c, solid), more: [std.num.max(r * 0.3, 1.0), 0.0, 0.0, 0.0], other: tint(NIGHT, 0.82 * solid), turn: angle, about_x: x, about_y: y })
+}
+
+/// `42 m`, `1.2 km`.
+fn way(metres: f32) -> str { if metres < 1000.0 { "${std.f32.round(metres).to_i64()} m" } else { "${number(metres / 1000.0)} km" } }
+
+/// So near that nobody needs a sign any more, in metres, and where it begins to go.
+const ARRIVED: f32 = 1.5
+const NEARLY: f32 = 4.0
+
+/// The signs that float in the picture, the farthest first. What lies outside of it waits at the edge, on the side where one has to turn.
+fn Face.float(f: Face, s: stage.Scene, v: stage.View, places: Vec<math.Mat4>, gone: Vec<bool>, mut l: List) needs { Native } {
+    let all: Vec<(f32, u64)> = []
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.marker else { continue }
+        if !k.floats || i >= places.len() || (i < gone.len() && gone[i]) { continue }
+        all.push((-stage.origin(places[i]).distance(f.m.feet), i))
+    }
+    if all.len() == 0 { return }
+    all.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => a.0.cmp(b.0) }
+    let u = unit(v.w, v.h)
+    let safe = margin(v)
+    for (minus, i) in all {
+        let .Some(k) = s.things[i].parts.marker else { continue }
+        let far = -minus
+        let solid = std.num.clamp((far - ARRIVED) / (NEARLY - ARRIVED), 0.0, 1.0) * f.calm
+        if solid <= 0.0 { continue }
+        let r = 1.7 * u * std.num.clamp(k.size, 0.3, 5.0)
+        // Over the thing: a built-in shape reaches half a metre from its middle, times its size.
+        let at = stage.origin(places[i])
+        if s.things[i].parts.mesh is .Some { at.y += (places[i].x_axis.y.abs() + places[i].y_axis.y.abs() + places[i].z_axis.y.abs()) * 0.5 }
+        at.y += 0.25
+        let c = v.clip.mul_vec4(at.extend(1.0))
+        let words = way(far)
+        let cap = std.num.max(1.25 * u, LEAST_PIXELS * 1.2)
+        let t = lay_words(words, cap, SEMIBOLD | FIGURES, 0.0, 0.5)
+        // The room that sign and words need around the sign's middle.
+        let (left, up, down) = (std.num.max(r, t.w * 0.5) + safe, r + safe, r + 0.8 * u + t.h + safe)
+        let (x, y): (f32, f32) = (0.0, 0.0)
+        let out = true
+        if c.w > 0.05 {
+            x = (c.x / c.w * 0.5 + 0.5) * v.w
+            y = (0.5 - c.y / c.w * 0.5) * v.h - r - t.h - 1.6 * u
+            out = x < left || x > v.w - left || y < up || y > v.h - down
+        }
+        if out {
+            if !k.edge { continue }
+            // Seen from the middle of the picture, whatever lies behind the back belongs to the lower edge or to a side.
+            let d = at.sub(v.eye)
+            let (dx, dy) = (d.dot(v.right), -d.dot(v.up))
+            if c.w <= 0.05 { dy = std.num.max(dy, 0.0) + d.length() * 0.35 }
+            let long = std.num.max(std.f32.sqrt(dx * dx + dy * dy), 0.0001)
+            dx /= long
+            dy /= long
+            let (mx, my) = (v.w * 0.5, (up + v.h - down) * 0.5)
+            let (hx, hy) = (mx - left, (v.h - down - up) * 0.5)
+            let by = std.num.min(hx / std.num.max(dx.abs(), 0.0001), hy / std.num.max(dy.abs(), 0.0001))
+            x = mx + dx * by
+            y = my + dy * by
+        }
+        // Not under a small map, where it stands anyway.
+        for p in f.parts {
+            if p.sort != .Minimap { continue }
+            let .Some(a) = l.area(p.of) else { continue }
+            let (dx, dy) = (x - a.x - a.w * 0.5, y - a.y - a.h * 0.5)
+            solid *= std.num.clamp((std.f32.sqrt(dx * dx + dy * dy) - std.num.min(a.w, a.h) * 0.5) / r - 0.6, 0.0, 1.0)
+        }
+        if solid <= 0.0 { continue }
+        if out {
+            let turn = std.f32.atan2(x - v.w * 0.5, (up + v.h - down) * 0.5 - y)
+            l.toward(x, y, r * 0.42, r * 1.62, turn, k.color, solid)
+        }
+        // A faint dark ground, so that it can be read before leaves, snow and a bright sky.
+        let h = r * 1.15
+        l.box(Area { x: x - h, y: y - h, w: h * 2.0, h: h * 2.0 }, NIGHT, 0.36 * solid, h, r * 0.95)
+        l.sign(k.symbol, x, y, r, k.color, solid)
+        l.put(t, x - t.w * 0.5, y + r + 0.8 * u, Ink { alpha: 0.95 * solid, shade: 0.85 })
+        l.read(if k.words.len() > 0 { "${k.words}, ${words}" } else { words })
+    }
+}

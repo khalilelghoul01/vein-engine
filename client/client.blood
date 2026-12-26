@@ -1,0 +1,415 @@
+/// Talks to a project's host, and starts one when there is none.
+namespace client
+
+const START_NS: u64 = 10_000_000_000
+/// How often a starting host is given company. A second host leaves at once when the first one holds the project.
+const AGAIN_NS: u64 = 700_000_000
+const MAX_DEATHS: u64 = 3
+
+/// One conversation with a project's host. It connects by itself when something is asked, and stays connected.
+pub linear struct Connection {
+    /// Empty while the project does not exist yet.
+    pub root: str
+    pub name: str
+    /// `human`, `agent` or `script`.
+    pub kind: str
+    link: Option<std.os.Fd> = .None
+    inbox: std.bytes.Bytes
+    /// Events that arrived while waiting for a reply.
+    events: Vec<str> = []
+    /// The revision this side was last told about.
+    known: Option<u64> = .None
+    /// News that came with a reconnection. The next answer hands it on.
+    missed: Vec<std.json.Value> = []
+    count: u64 = 0
+    /// `wire.program_date` of this side, and of the host it talks to.
+    program: i64 = 0
+    host_program: i64 = 0
+    /// What `send_off` sent.
+    away: Option<Away> = .None
+}
+
+/// A request that is on its way while its owner goes on with something else.
+struct Away {
+    id: u64
+    line: std.bytes.Bytes
+    /// How much of the line the host has got.
+    sent: u64 = 0
+    deaths: u64 = 0
+    reply: Option<wire.Reply> = .None
+}
+
+/// `root` as `find` or `create_project` answers it.
+pub fn Connection.new(root: str, name: str, kind: str) -> Connection {
+    Connection { root: root.clone(), name: name.clone(), kind: kind.clone(), inbox: std.bytes.Bytes.new() }
+}
+
+/// Asks the host, and starts it first when needed. If the host dies meanwhile, the same request goes to the next
+/// one, under the same id, so a change is never made twice. Trouble on the way is a refusal like any other.
+pub fn Connection.ask(mut c: Connection, method: str, params: str) -> wire.Reply needs { std.sys.Host } {
+    try {
+        let request = if changes(method, params) { random_id(16)? } else { "" }
+        for _death in 0..MAX_DEATHS {
+            if c.link is .None { c.connect(true)? }
+            if c.push_away() { if c.exchange(method, params, request) is .Some(reply) { return c.with_missed(reply) } }
+            c.drop_link()
+        }
+        fail c.gave_up()
+    } catch { core.Refused { problems } => c.refused(problems) }
+}
+
+fn Connection.gave_up(c: Connection) -> core.Refused {
+    core.Refused.one("", "the host stopped ${MAX_DEATHS} times while working on this", "Look at the history before you try again, since the change may be in. The reason may be in ${log_path(c.root)}")
+}
+
+fn Connection.refused(c: Connection, problems: Vec<core.Problem>) -> wire.Reply { wire.Reply { id: 0, ok: false, revision: c.known ?? 0, problems: problems.clone() } }
+
+/// Sends a request and comes back at once, for somebody who has pictures to draw meanwhile. `answer` hands over the
+/// reply. One at a time: collect it before the next `send_off`. `ask` may be used in between.
+pub fn Connection.send_off(mut c: Connection, method: str, params: str) needs { std.sys.Host } {
+    c.count += 1
+    let away = Away { id: c.count, line: std.bytes.Bytes.new() }
+    try {
+        let request = if changes(method, params) { random_id(16)? } else { "" }
+        away.line.push_str(line_of(away.id, method, params, request))
+    } catch { core.Refused { problems } => { away.reply = .Some(c.refused(problems)) } }
+    c.away = .Some(move away)
+    let _ = c.pump()
+}
+
+/// The reply to what was sent off, if it is here within `patience` nanoseconds. A host that dies gets a successor and the
+/// same request again, as with `ask`.
+pub fn Connection.answer(mut c: Connection, patience: u64) -> Option<wire.Reply> needs { std.sys.Host } {
+    let until = std.sys.Clock.now() + patience
+    loop {
+        let .Some(a) = move c.away.take() else { return .None }
+        if move a.reply.take() is .Some(reply) { return .Some(c.with_missed(reply)) }
+        let deaths = a.deaths
+        c.away = .Some(move a)
+        if deaths >= MAX_DEATHS { let gone = c.gave_up(); c.away = .None; return .Some(c.refused(gone.problems)) }
+        if c.link is .None {
+            let trouble = try { c.connect(true)?; [] } catch { core.Refused { problems } => problems }
+            if trouble.len() > 0 { c.away = .None; return .Some(c.refused(trouble)) }
+        }
+        if !c.pump() { c.drop_link(); if move c.away.take() is .Some(b) { b.deaths += 1; c.away = .Some(move b) }; continue }
+        if c.has_reply() { continue }
+        if std.sys.Clock.now() >= until { return .None }
+        std.sys.Clock.sleep(std.time.Duration { ns: 100_000 })
+    }
+}
+
+fn Connection.has_reply(c: Connection) -> bool { if c.away is .Some(a) { a.reply is .Some(_) } else { false } }
+
+/// Sends and takes in what can be without waiting. `false` once the host is gone.
+fn Connection.pump(mut c: Connection) -> bool needs { std.sys.Host } {
+    let .Some(fd) = c.link else { return true }
+    let .Some(a) = move c.away.take() else { return true }
+    let open = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        while a.sent < a.line.len() { a.sent += std.sys.Net.send_from(fd, a.line, a.sent)? }
+        true
+    } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+    c.away = .Some(move a)
+    if open { open = c.take_in() }
+    while c.next_line() is .Some(text) { let _ = c.sort(text) }
+    open || c.has_reply()
+}
+
+/// Whatever is left of the line that was sent off, before another one follows it.
+fn Connection.push_away(mut c: Connection) -> bool needs { std.sys.Host } {
+    let .Some(fd) = c.link else { return false }
+    let .Some(a) = move c.away.take() else { return true }
+    let well = a.reply is .Some(_) || (try { while a.sent < a.line.len() { a.sent += std.sys.Net.send_from(fd, a.line, a.sent)? }; true } catch { std.sys.IoError { .. } => false })
+    c.away = .Some(move a)
+    well
+}
+
+/// Reads everything that has arrived. `false` once the host is gone.
+fn Connection.take_in(mut c: Connection) -> bool needs { std.sys.Host } {
+    let .Some(fd) = c.link else { return false }
+    let open = try {
+        std.sys.Net.set_nonblocking(fd, true)?
+        loop { if std.sys.Net.recv_upto(fd, mut c.inbox, 65536)? == 0 { break } }
+        false
+    } catch { std.sys.IoError { kind, .. } => kind is .WouldBlock }
+    let _ = try std.sys.Net.set_nonblocking(fd, false)
+    open
+}
+
+/// A whole line of what arrived.
+fn Connection.next_line(mut c: Connection) -> Option<str> {
+    let n = c.inbox.len()
+    let end = std.bytes.find_byte(c.inbox.view_of(), 0, n, '\n')
+    if end >= n { return .None }
+    let line = std.text.from_utf8_lossy(c.inbox.view_range(0, end))
+    c.inbox.consume(end + 1)
+    .Some(line)
+}
+
+/// Puts a line where it belongs: with the events, or with what was sent off. Anything else is a reply to the one who is asking now.
+fn Connection.sort(mut c: Connection, text: str) -> Option<wire.Reply> {
+    if is_event(text) { c.events.push(text.clone()); return .None }
+    let reply = try { std.json.decode<wire.Reply>(text)? } catch { _ => c.refused([core.Problem { at: "", reason: "the host answered something that is no reply" }]) }
+    if move c.away.take() is .Some(a) {
+        // 0: the host could not even read the request, because it was too long for example. It answers in order.
+        let mine = a.reply is .None && a.sent > 0 && (reply.id == a.id || reply.id == 0)
+        if mine { c.known = .Some(reply.revision); a.reply = .Some(reply); c.away = .Some(move a); return .None }
+        c.away = .Some(move a)
+    }
+    .Some(reply)
+}
+
+/// Whether a host is there, without starting one.
+pub fn Connection.reach(mut c: Connection) -> bool needs { std.sys.Host } fails { core.Refused } {
+    if c.link is .None { c.connect(false)? }
+    c.link is .Some
+}
+
+/// The next event after `subscribe`, or `None` once the host is gone.
+pub fn Connection.next_event(mut c: Connection) -> Option<str> needs { std.sys.Host } {
+    if (try c.events.remove(0)).ok() is .Some(line) { return .Some(line) }
+    loop {
+        let .Some(line) = c.read_line() else { c.drop_link(); return .None }
+        if is_event(line) { return .Some(line) }
+    }
+}
+
+/// Stops the host and waits until it has left. `false` when there was none. It says no hello first, because a host
+/// that could not open its project refuses that, and has to be stopped all the same.
+pub fn Connection.stop(mut c: Connection) -> bool needs { std.sys.Host } fails { core.Refused } {
+    if c.link is .None {
+        match try std.sys.Unix.connect(wire.socket_path(c.root)) {
+            .Ok(fd) => close_link(std.mem.replace<Option<std.os.Fd>>(mut c.link, .Some(move fd)))
+            .Err(_) => return false
+        }
+    }
+    let _ = c.exchange("stop", "{}", "")
+    let deadline = std.sys.Clock.now() + START_NS
+    while std.sys.Clock.now() < deadline {
+        let gone = match c.link {
+            .None => true
+            .Some(fd) => try {
+                std.sys.Net.set_nonblocking(fd, true)?
+                std.sys.Net.recv_upto(fd, mut c.inbox, 65536)? == 0
+            } catch { std.sys.IoError { kind, .. } => !(kind is .WouldBlock) }
+        }
+        if gone { c.drop_link(); return true }
+        nap(10)
+    }
+    fail core.Refused.one(c.root, "the project's host was asked to stop, but it is still there after 10 seconds", "")
+}
+
+pub fn Connection.close(move c: Connection) needs { std.sys.Host } {
+    let Connection { link, .. } = move c
+    close_link(move link)
+}
+
+fn Connection.drop_link(mut c: Connection) needs { std.sys.Host } {
+    let old = std.mem.replace<Option<std.os.Fd>>(mut c.link, .None)
+    close_link(move old)
+    c.inbox.clear()
+    // The next host has to hear it from the start.
+    if move c.away.take() is .Some(a) { a.sent = 0; c.away = .Some(move a) }
+}
+
+fn close_link(move link: Option<std.os.Fd>) needs { std.sys.Host } {
+    match move link {
+        .Some(fd) => { let _ = try std.sys.Net.close(move fd) }
+        .None => ()
+    }
+}
+
+/// Connects and says hello. Without `start`, no host is no failure: the link just stays empty.
+fn Connection.connect(mut c: Connection, start: bool) needs { std.sys.Host } fails { core.Refused } {
+    let path = wire.socket_path(c.root)
+    let log = log_path(c.root)
+    let log_from: u64 = 0
+    let started: Option<u64> = .None
+    let replaced = false
+    if c.program == 0 { c.program = wire.program_date() }
+    let deadline = std.sys.Clock.now() + START_NS
+    loop {
+        match try std.sys.Unix.connect(path) {
+            .Ok(fd) => {
+                close_link(std.mem.replace<Option<std.os.Fd>>(mut c.link, .Some(move fd)))
+                if c.hello()? {
+                    // An older program's host makes room for a new one. Everything it confirmed is on disk.
+                    if !start || replaced || c.host_program >= c.program { return }
+                    replaced = true
+                    let _ = c.stop()?
+                    continue
+                }
+                // It was just leaving.
+                c.drop_link()
+            }
+            .Err(std.sys.IoError { kind, .. }) => {
+                if !nobody_there(kind) { fail core.Refused.one(path, "cannot reach the project's host: ${kind.message()}", if path.len() > 103 { "Set VEIN_RUN to a folder with a shorter path" } else { "" }) }
+            }
+        }
+        if !start { return }
+        let now = std.sys.Clock.now()
+        if now > deadline {
+            fail core.Refused.one(c.root, "the project's host did not start within ${START_NS / 1_000_000_000} seconds", "${last_lines(log, log_from)}The whole log is in ${log}")
+        }
+        let due = match started { .Some(t) => now - t > AGAIN_NS, .None => true }
+        if due {
+            if started is .None { log_from = prepare_log(c.root)? }
+            start_host(c.root, log)?
+            started = .Some(now)
+        }
+        nap(10)
+    }
+}
+
+/// `false` when the host left without an answer.
+fn Connection.hello(mut c: Connection) -> bool needs { std.sys.Host } fails { core.Refused } {
+    let hello = wire.Hello { protocol: wire.PROTOCOL, name: c.name.clone(), kind: c.kind.clone(), base: c.known }
+    let .Some(reply) = c.exchange("hello", std.json.encode(hello), "") else { return false }
+    if reply.ok {
+        c.host_program = match try std.json.decode<wire.Welcome>(reply.result) { .Ok(w) => w.program, .Err(_) => 0 }
+        c.missed.append_move(list(reply.news))
+        return true
+    }
+    // Not kept open, so that a host that could not open the project can leave, and the next one can try again.
+    c.drop_link()
+    fail core.Refused { problems: reply.problems }
+}
+
+fn Connection.with_missed(mut c: Connection, move reply: wire.Reply) -> wire.Reply {
+    if c.missed.len() == 0 { return reply }
+    let all = std.mem.take(mut c.missed)
+    all.append_move(list(reply.news))
+    reply.news = std.json.Value.encode(core.list(move all))
+    reply
+}
+
+fn list(json: str) -> Vec<std.json.Value> {
+    let v = std.json.Value.parse(json) ?? .Null
+    let out: Vec<std.json.Value> = []
+    for i in 0..v.len() { if v.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+    out
+}
+
+/// Sends one request and reads its reply. `None` when the host went away.
+fn Connection.exchange(mut c: Connection, method: str, params: str, request: str) -> Option<wire.Reply> needs { std.sys.Host } {
+    c.count += 1
+    let id = c.count
+    let line = line_of(id, method, params, request)
+    let .Some(fd) = c.link else { return .None }
+    match try std.sys.Net.send(fd, std.bytes.of_str(line)) { .Ok(_) => (), .Err(_) => return .None }
+    loop {
+        let .Some(text) = c.read_line() else { return .None }
+        if c.sort(text) is .Some(reply) { if reply.id == id || reply.id == 0 { c.known = .Some(reply.revision); return .Some(reply) } }
+    }
+}
+
+/// One request is one line. JSON has bare line breaks only between its values, as in a file somebody wrote by hand.
+fn line_of(id: u64, method: str, params: str, request: str) -> str {
+    let line = std.json.encode(wire.Request { id, method: method.clone(), params: params.clone(), request: request.clone() })
+    line = line.replace("\n", " ").replace("\r", " ")
+    line.push("\n")
+    line
+}
+
+fn Connection.read_line(mut c: Connection) -> Option<str> needs { std.sys.Host } {
+    let from: u64 = 0
+    loop {
+        let n = c.inbox.len()
+        let end = std.bytes.find_byte(c.inbox.view_of(), from, n, '\n')
+        if end < n {
+            let line = std.text.from_utf8_lossy(c.inbox.view_range(0, end))
+            c.inbox.consume(end + 1)
+            return .Some(line)
+        }
+        from = n
+        let .Some(fd) = c.link else { return .None }
+        match try std.sys.Net.recv_upto(fd, mut c.inbox, 65536) {
+            .Ok(got) => if got == 0 { return .None }
+            .Err(_) => return .None
+        }
+    }
+}
+
+fn is_event(line: str) -> bool { line.starts_with("{\"event\"") }
+
+fn changes(method: str, params: str) -> bool {
+    if method == "apply" { return true }
+    if method != "history" { return false }
+    let args = try { std.json.decode<command.HistoryArgs>(params)? } catch { _ => return false }
+    args.action == "undo" || args.action == "redo" || args.action == "restore"
+}
+
+fn nobody_there(kind: std.sys.IoKind) -> bool {
+    match kind {
+        .NotFound => true
+        .Other(code) => code == std.os.ECONNREFUSED
+        _ => false
+    }
+}
+
+fn nap(ms: i64) needs { std.sys.Host } { std.sys.Clock.sleep(std.time.millis(ms)) }
+
+/// `n` random bytes as text.
+pub fn random_id(n: u64) -> str needs { std.sys.Host } fails { core.Refused } {
+    let bytes = try { std.sys.Random.bytes(n)? } catch { std.os.Errno { code } => fail core.Refused.one("", "the system gave no random numbers (${code})", "") }
+    let digits = "0123456789abcdef"
+    let out = ""
+    for b in bytes {
+        let v = b.to_u64()
+        out.push(digits[v / 16..v / 16 + 1])
+        out.push(digits[v % 16..v % 16 + 1])
+    }
+    out
+}
+
+fn log_path(root: str) -> str { "${root}/.engine/host.log" }
+
+/// Makes room for the log, and answers where the new part of it begins.
+fn prepare_log(root: str) -> u64 needs { std.sys.Host } fails { core.Refused } {
+    let log = log_path(root)
+    try { std.sys.Fs.make_dir_all("${root}/.engine")? } catch {
+        std.sys.IoError { kind, path } => fail core.Refused.one(path, "cannot create this folder: ${kind.message()}", "The engine needs to write in the project's folder")
+    }
+    let size = try { std.sys.Fs.stat(log)?.len } catch { _ => 0 }
+    if size < 1_000_000 { return size }
+    let _ = try std.sys.Fs.rename(log, "${log}.old")
+    0
+}
+
+fn start_host(root: str, log: str) needs { std.sys.Host } fails { core.Refused } {
+    try {
+        let cmd = std.sys.command(std.sys.Process.self_path()?)
+        for a in ["host", "--project", root.clone()] { std.sys.arg(mut cmd, a) }
+        std.sys.in_dir(mut cmd, root)
+        let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions {
+            stdin: .Null, stdout: .Null, stderr: .File { path: log.clone(), append: true },
+            own_group: true, reset_sigpipe: true, detached: true,
+        })?
+        match child.detach() {
+            .Ok(_) => ()
+            .Err(std.sys.IoDetachError { child, .. }) => std.sys.IoChild.abort(move child)
+        }
+    } catch {
+        std.sys.IoError { kind, path } => fail core.Refused.one(path, "cannot start the project's host: ${kind.message()}", "")
+    }
+}
+
+fn last_lines(log: str, from: u64) -> str needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text(log)? } catch { _ => return "" }
+    if from >= text.len() { return "" }
+    let lines = std.text.lines(text[from..])
+    let first = if lines.len() > 5 { lines.len() - 5 } else { 0 }
+    let out = "It said:\n"
+    for i in first..lines.len() { out.push("  ${lines[i]}\n") }
+    out
+}
+
+/// The events that have arrived, without waiting for more. `None` once the host is gone.
+pub fn Connection.events_now(mut c: Connection) -> Option<Vec<str>> needs { std.sys.Host } {
+    if c.link is .None { return .None }
+    let open = c.take_in()
+    let out = std.mem.take(mut c.events)
+    while c.next_line() is .Some(line) { out.push(line) }
+    if !open { c.drop_link(); if out.len() == 0 { return .None } }
+    .Some(out)
+}

@@ -1,0 +1,112 @@
+/// Moving parts of the interface by hand, in the editor's view. Nothing is changed here: it says what has to be changed so that a part comes to lie
+/// where the pointer holds it.
+namespace face
+
+/// A field of a component, its value as JSON text, for `component.set`. With `fresh` the entity does not have this component yet, which `component.set`
+/// refuses: it is for `component.add`.
+@derive(Eq, Show)
+pub struct Change { pub of: u32, pub component: str, pub field: str, pub value: str, pub fresh: bool = false }
+
+fn placed(s: stage.Scene, of: u32, p: core.Vec3) -> Change {
+    Change { of, component: "Transform", field: "position", value: std.json.encode(p), fresh: s.things[of.to_u64()].parts.transform is .None }
+}
+
+/// Nearer than this to a corner, to the middle or to an edge it goes there, in hundredths.
+const SNAP: f32 = 1.6
+
+/// `l` is the list from before the drag, and `dx`, `dy` are how far the pointer went since, in pixels. In a column or a row this gives the parts a new
+/// order. Empty when there is nothing to change.
+pub fn dragged(s: stage.Scene, v: stage.View, l: List, of: u32, dx: f32, dy: f32) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let .Some(a) = l.area(of) else { return out }
+    let u = unit(v.w, v.h)
+    let p: view stage.Parts = s.things[of.to_u64()].parts
+    let to = Area { x: a.x + dx, y: a.y + dy, w: a.w, h: a.h }
+    // The nearest panel around it.
+    let above: Option<u64> = s.parent(of.to_u64())
+    while above is .Some(n) { if s.things[n].parts.panel is .Some { break }; above = s.parent(n) }
+    let around = Area { w: v.w, h: v.h }
+    let inside = false
+    if above is .Some(n) {
+        let .Some(k) = s.things[n].parts.panel else { return out }
+        let .Some(b) = l.area(n.to_u32()) else { return out }
+        if k.order != .Free { return reordered(s, l, n, of, k.order == .Row, to) }
+        around = b.grown(-k.space * u)
+        inside = true
+    }
+    if p.panel is .Some(k) {
+        if k.place == .Over { out.push(Change { of, component: "Panel", field: "shift", value: std.json.encode(core.Vec3 { x: short(k.shift.x + dx / u), y: short(k.shift.y - dy / u), z: 0.0 }) }); return out }
+        let at = corner_near(to, around)
+        let (hx, hy) = if inside { let (x, y) = held(at, a.w, a.h, around.w, around.h, 0.0, 0.0); (around.x + x, around.y + y) } else { anchor(k, at, a.w, a.h, v, u) }
+        let (x, y) = ((to.x - hx) / u, (hy - to.y) / u)
+        if at != k.at { out.push(Change { of, component: "Panel", field: "at", value: std.json.encode(at) }) }
+        out.push(Change { of, component: "Panel", field: "shift", value: std.json.encode(core.Vec3 { x: if x.abs() < SNAP { 0.0 } else { short(x) }, y: if y.abs() < SNAP { 0.0 } else { short(y) }, z: 0.0 }) })
+        return out
+    }
+    if p.minimap is .Some(k) {
+        let at = corner_near(to, around)
+        if at != k.at { out.push(Change { of, component: "Minimap", field: "at", value: std.json.encode(at) }) }
+        return out
+    }
+    let safe = if inside { 0.0 } else { margin(v) }
+    let was = place_of(s, of.to_u64())
+    let x = share(to.x - around.x - safe, around.w - safe * 2.0 - a.w, u)
+    let y = -share(to.y - around.y - safe, around.h - safe * 2.0 - a.h, u)
+    out.push(placed(s, of, core.Vec3 { x, y, z: was.z }))
+    out
+}
+
+/// From -1 to 1, how far something is from one end of the room it has to the other.
+fn share(from: f32, room: f32, u: f32) -> f32 {
+    if room < 1.0 { return 0.0 }
+    let r = std.num.clamp(from / room * 2.0 - 1.0, -1.0, 1.0)
+    let near = SNAP * u / (room * 0.5)
+    if r < near - 1.0 { -1.0 } else if r > 1.0 - near { 1.0 } else if r.abs() < near { 0.0 } else { short(r) }
+}
+
+/// Two places after the point: nobody sees more, and files stay easy to read.
+fn short(x: f32) -> f32 { std.f32.round(x * 100.0) / 100.0 }
+
+fn third(at: f32, long: f32) -> u64 { if at < long / 3.0 { 0 } else if at < long * 2.0 / 3.0 { 1 } else { 2 } }
+
+/// The corner, edge or middle that is nearest, by thirds.
+fn corner_near(a: Area, around: Area) -> core.Corner {
+    let x = third(a.x + a.w * 0.5 - around.x, around.w)
+    match third(a.y + a.h * 0.5 - around.y, around.h) {
+        0 => if x == 0 { .TopLeft } else if x == 1 { .Top } else { .TopRight }
+        1 => if x == 0 { .Left } else if x == 1 { .Middle } else { .Right }
+        _ => if x == 0 { .BottomLeft } else if x == 1 { .Bottom } else { .BottomRight }
+    }
+}
+
+fn middle(a: Area, row: bool) -> f32 { if row { a.x + a.w * 0.5 } else { a.y + a.h * 0.5 } }
+fn nearer(a: (f32, u32), b: (f32, u32)) -> std.Ordering { if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } }
+
+/// The parts of a column or a row in the order that comes of it, each with a place that says so.
+fn reordered(s: stage.Scene, l: List, panel: u64, of: u32, row: bool, to: Area) -> Vec<Change> {
+    let out: Vec<Change> = []
+    let all: Vec<(f32, u32)> = []
+    let before: Vec<(f32, u32)> = []
+    for (n, a) in l.areas {
+        // Only those that lie in this panel and in no other between.
+        if n.to_u64() <= panel || n.to_u64() >= s.end(panel) || (all.any { x => x.1 == n }) { continue }
+        let up = s.parent(n.to_u64())
+        while up is .Some(m) { if s.things[m].parts.panel is .Some { break }; up = s.parent(m) }
+        if up != Option.Some(panel) { continue }
+        before.push((middle(a, row), n))
+        all.push((middle(if n == of { to } else { a }, row), n))
+    }
+    all.sort_by { a, b => nearer(a, b) }
+    before.sort_by { a, b => nearer(a, b) }
+    let same = true
+    for i in 0..all.len() { if all[i].1 != before[i].1 { same = false } }
+    if same { return out }
+    for i in 0..all.len() {
+        let n = all[i].1
+        let was = place_of(s, n.to_u64())
+        let at = if row { i.to_f32() } else { (all.len() - 1 - i).to_f32() }
+        if (if row { was.x } else { was.y }) == at { continue }
+        out.push(placed(s, n, if row { core.Vec3 { x: at, y: was.y, z: was.z } } else { core.Vec3 { x: was.x, y: at, z: was.z } }))
+    }
+    out
+}

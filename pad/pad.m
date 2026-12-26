@@ -1,0 +1,147 @@
+// Keys and mouse for playing. The interface library tells which letter was typed; a game needs which key is down, by its place
+// on the keyboard, and how far the mouse moved, also when the pointer stands still.
+#import <AppKit/AppKit.h>
+#import <Carbon/Carbon.h>
+#include <stdint.h>
+#include <string.h>
+
+enum { FORWARD = 1, BACK = 2, LEFT = 4, RIGHT = 8, JUMP = 16, RUN = 32, UP = 64, DOWN = 128, OK = 256, SHOOT = 512 };
+
+static id watcher;
+static uint32_t held;
+static uint32_t letters;                                                        // bit 0 is A, by their places on an American keyboard
+static double moved_x, moved_y;
+static int eating, holding;
+static int typing;
+static uint8_t typed[256];                                                      // UTF-8, only while a field of the game asks for it
+static uint64_t typed_count;
+static UInt32 dead_key;
+
+static uint32_t bit_of(unsigned short code) {
+    switch (code) {
+        case 13: case 126: return FORWARD;
+        case 1: case 125: return BACK;
+        case 0: case 123: return LEFT;
+        case 2: case 124: return RIGHT;
+        case 49: return JUMP;
+        case 14: return UP;
+        case 12: return DOWN;
+        case 36: case 76: return OK;                                             // Return and Enter
+        default: return 0;
+    }
+}
+
+// The places of A to Z.
+static const unsigned char places[26] = { 0, 11, 8, 2, 14, 3, 5, 4, 34, 38, 40, 37, 46, 45, 31, 35, 12, 15, 1, 17, 32, 9, 13, 7, 16, 6 };
+static uint32_t letter_of(unsigned short code) { for (int i = 0; i < 26; i++) if (places[i] == code) return 1u << i; return 0; }
+
+// What a key writes, with Shift, Option and the marks that wait for their letter. 8 takes the last letter away, 10 is Enter.
+static void write_key(NSEvent *e) {
+    unsigned short code = e.keyCode;
+    NSString *text = nil;
+    if (code == 51) text = @"\x08";
+    else if (code == 36 || code == 76) text = @"\n";
+    else {
+        TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+        CFDataRef data = source ? TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData) : NULL;
+        if (data) {
+            NSEventModifierFlags f = e.modifierFlags;
+            UInt32 with = (f & NSEventModifierFlagShift ? 2 : 0) | (f & NSEventModifierFlagCapsLock ? 4 : 0) | (f & NSEventModifierFlagOption ? 8 : 0);
+            UniChar out[8];
+            UniCharCount n = 0;
+            if (!UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), code, kUCKeyActionDown, with, LMGetKbdType(), 0, &dead_key, 8, &n, out) && n) text = [NSString stringWithCharacters:out length:n];
+        } else text = e.characters;
+        if (source) CFRelease(source);
+        // Arrows, Tab and their like write nothing.
+        if (text.length && ([text characterAtIndex:0] < 32 || [text characterAtIndex:0] == 127 || ([text characterAtIndex:0] >= 0xF700 && [text characterAtIndex:0] < 0xF900))) text = nil;
+    }
+    const char *bytes = text.UTF8String;
+    uint64_t n = bytes ? strlen(bytes) : 0;
+    if (n && typed_count + n <= sizeof typed) { memcpy(typed + typed_count, bytes, n); typed_count += n; }
+}
+
+void pad_open(void) {
+    if (watcher || !NSApp) return;
+    NSEventMask what = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
+    watcher = [NSEvent addLocalMonitorForEventsMatchingMask:what handler:^NSEvent *(NSEvent *e) {
+        switch (e.type) {
+            case NSEventTypeKeyDown: {
+                uint32_t bit = bit_of(e.keyCode);
+                if (e.modifierFlags & NSEventModifierFlagCommand) return e;      // Cmd and a key is for the window
+                if (typing && e.keyCode != 53) { write_key(e); return nil; }
+                held |= bit;
+                letters |= letter_of(e.keyCode);
+                return eating && e.keyCode != 53 ? nil : e;                      // so is Escape
+            }
+            case NSEventTypeKeyUp: held &= ~bit_of(e.keyCode); letters &= ~letter_of(e.keyCode); return e;
+            case NSEventTypeFlagsChanged:
+                if (e.modifierFlags & NSEventModifierFlagShift) held |= RUN; else held &= ~(uint32_t)RUN;
+                if (e.modifierFlags & NSEventModifierFlagCommand) { held &= RUN; letters = 0; }   // the system keeps back the letting go of keys pressed with Cmd
+                return e;
+            case NSEventTypeLeftMouseDown: held |= SHOOT; return e;
+            case NSEventTypeLeftMouseUp: held &= ~(uint32_t)SHOOT; return e;
+            default:
+                moved_x += e.deltaX; moved_y += e.deltaY;
+                return holding ? nil : e;
+        }
+    }];
+}
+
+// eat: keys do not reach the window. hold: the pointer is hidden and stands still, so that the mouse can turn without end.
+void pad_mode(uint32_t eat, uint32_t hold) {
+    eating = eat != 0;
+    int want = hold != 0;
+    if (want == holding) return;
+    holding = want;
+    CGAssociateMouseAndMouseCursorPosition(!want);
+    if (want) [NSCursor hide]; else [NSCursor unhide];
+    moved_x = moved_y = 0;
+}
+
+// on: keys write text for a field of the game, and are down for nobody.
+void pad_typing(uint32_t on) {
+    if (typing == (on != 0)) return;
+    typing = on != 0;
+    held = letters = 0;
+    dead_key = 0;
+    memset(typed, 0, sizeof typed);
+    typed_count = 0;
+}
+
+// What was typed since the last call. Nothing of it stays here.
+uint64_t pad_typed(uint8_t *out, uint64_t count) {
+    uint64_t n = typed_count <= count ? typed_count : 0;
+    memcpy(out, typed, n);
+    memset(typed, 0, sizeof typed);
+    typed_count = 0;
+    return n;
+}
+
+// The keys that are down, and how far the mouse moved since the last call: right and down, in points. Bit 31: another app is in front.
+uint32_t pad_read(float *out, uint64_t count) {
+    if (count >= 2) { out[0] = (float)moved_x; out[1] = (float)moved_y; }
+    moved_x = moved_y = 0;
+    if (NSApp && !NSApp.active) { held = letters = 0; return 1u << 31; }
+    return held;
+}
+
+// The letters that are down.
+uint32_t pad_letters(void) { return letters; }
+
+// The letter that this person's keyboard has at a place, as a big letter; 0 if it is not a plain letter or sign. On the window's thread only.
+uint32_t pad_letter(uint32_t code) {
+    if (code >= 1000) { if (code >= 1026) return 0; code = places[code - 1000]; }   // 1000 is A, 1025 is Z
+    TISInputSourceRef source = TISCopyCurrentKeyboardLayoutInputSource();
+    if (!source) return 0;
+    uint32_t out = 0;
+    CFDataRef data = TISGetInputSourceProperty(source, kTISPropertyUnicodeKeyLayoutData);
+    if (data) {
+        UInt32 dead = 0;
+        UniChar text[4];
+        UniCharCount n = 0;
+        OSStatus bad = UCKeyTranslate((const UCKeyboardLayout *)CFDataGetBytePtr(data), (UInt16)code, kUCKeyActionDisplay, 0, LMGetKbdType(), kUCKeyTranslateNoDeadKeysMask, &dead, 4, &n, text);
+        if (!bad && n == 1 && text[0] > 32 && text[0] < 127) out = (text[0] >= 'a' && text[0] <= 'z') ? text[0] - 32u : text[0];
+    }
+    CFRelease(source);
+    return out;
+}

@@ -1,0 +1,134 @@
+/// A player who loses on the way from one level to the next what was earned in the first has lost it for good.
+namespace play
+
+priv const HERO: str = r#"{"Transform":{"position":[0,0,0]},"Player":{"lives":3},"Health":{"points":5}}"#
+
+priv fn put_in(mut m: mirror.Mirror, scene: str, all: Vec<(str, str)>) {
+    m.tree.write(scene, .Some("true"))
+    for (id, text) in all { put_at(mut m, scene, id, text) }
+}
+
+/// A street with a coin, a key and a door, and a house with a coin of its own, a door back and a goal that ends the game.
+priv fn town() -> mirror.Mirror {
+    let m = mirror.Mirror.new()
+    put_in(mut m, "scenes/street", [("floor", FLOOR), ("me", HERO), ("coin", COIN.replace("ZZ", "-1.5")), ("key", r#"{"Transform":{"position":[0,1,-2.5]},"Mesh":{},"Pickup":{"key":"gold","points":0}}"#)
+        ("thorn", box_at(0.5, 0.5, 0.0, r#","Harm":{"points":2,"every":100}"#)), ("door", box_at(0.0, 1.0, -7.0, r#","Passage":{"scene":"scenes/house","arrive":"mat"}"#))])
+    put_in(mut m, "scenes/house", [("floor", FLOOR), ("me", HERO.replace("[0,0,0]", "[20,0,20]")), ("mat", r#"{"Transform":{"position":[5,0,5],"rotation":[0,90,0]}}"#), ("coin", COIN.replace("[0,0.8,ZZ]", "[3,0.8,9]"))
+        ("out", box_at(5.0, 1.0, 9.0, r#","Passage":{"scene":"scenes/street","change":"none"}"#)), ("flag", box_at(-5.0, 1.0, 5.0, r#","Goal":{"points":2}"#))])
+    m
+}
+
+test "through a door go points, keys, lives and health, what was found stays found, and a load ends in the same place" {
+    let m = town()
+    provide { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+        let steps: Vec<Step> = [Step { go_to: .Some(Target { name: "coin" }) }, Step { go_to: .Some(Target { name: "door" }), expect: .Some(Expect { scene: "scenes/house", near: .Some(Target { name: "mat" }), points: .Some(2.0), health: .Some(3.0), lives: .Some(3.0) }) }
+            // The goal needs two points from this house, and those that were brought along do not open it.
+            Step { go_to: .Some(Target { name: "out" }), wait_for: .Some(Until { scene: "scenes/street" }), expect: .Some(Expect { gone: ["coin", "key"], points: .Some(2.0) }) }
+            // It has come out of the door, so it has to step away from it before it leads into the house again.
+            Step { go_to: .Some(Target { name: "door" }), expect: .Some(Expect { scene: "scenes/house" }) }, Step { go_to: .Some(Target { name: "out" }) }]
+        let r = match try begin(m, "", PlayArgs { scene: "scenes/street", steps }, []) { .Ok(r) => r, .Err(e) => { dbg(e.text()); assert false; return } }
+        while r.next(m) {}
+        let g = r.game.clone()
+        let (out, _) = r.done()
+        for c in out.expectations { dbg("${c.expected}: ${c.but}"); assert c.ok }
+        for w in out.ways { dbg("${w.what}: ${w.why}"); assert w.ok }
+        assert out.scene == "scenes/street" && g.keys == ["gold"] && g.most == 4.0
+        assert g.news.filter({ n => n.what == "left" }).len() == 4 && g.seconds() > g.steps.to_f32() / 60.0 + 2.0
+
+        // The same in a game that is brought back from a file.
+        let models = stage.Models.new("")
+        let text = std.json.encode(g.kept())
+        let n = open_scene(m, "scenes/street", [], mut models)?
+        let _ = n.take_back(std.json.decode<Saved>(text)?, models)?
+        assert std.json.encode(n.kept()) == text && n.earned() == g.earned() && n.most == g.most && n.seconds() == g.seconds()
+    }
+}
+
+test "a closed Passage opens with its signal, a Goal with next goes on, and beginning again gives back what was brought along" {
+    let m = mirror.Mirror.new()
+    put_in(mut m, "scenes/one", [("floor", FLOOR), ("me", HERO), ("coin", COIN.replace("ZZ", "-1.5")), ("gate", box_at(0.0, 1.0, -5.0, r#","Passage":{"scene":"scenes/nowhere","signal":"open"}"#))
+        ("flag", box_at(8.0, 1.0, 0.0, r#","Goal":{"points":2,"next":"scenes/two"}"#))])
+    put_in(mut m, "scenes/two", [("floor", FLOOR), ("me", HERO), ("coin", COIN.replace("ZZ", "-1.5")), ("fire", box_at(0.0, 0.5, -5.0, r#","Hazard":{}"#))])
+    provide { std.sys.Host } {
+        let models = stage.Models.new("")
+        let g = open_scene(m, "scenes/one", [], mut models)?
+        go(mut g, 3.0, Input { forward: 1.0 })
+        // Closed: the player went through it as through air, and was told once.
+        assert g.next is .None && g.news.filter({ n => n.what == "closed" }).len() == 1
+        g.ask([.Put { of: g.played.unwrap_or(0).to_u32(), place: math.Vec3.new(0.0, 0.0, -5.0), turn: math.Quat.IDENTITY }, .Send { signal: "open" }])
+        go(mut g, 0.2, Input {})
+        assert (if g.next is .Some(n) { n.scene == "scenes/nowhere" } else { false })
+        // There is no such scene, so the game goes on, and does not try it again and again.
+        assert (try g.enter(m, [], mut models)) is .Err
+        go(mut g, 0.5, Input {})
+        assert g.next is .None && g.points == 2.0
+
+        g.stuck = false
+        g.ask([.Put { of: g.played.unwrap_or(0).to_u32(), place: math.Vec3.new(8.0, 0.0, 0.0), turn: math.Quat.IDENTITY }])
+        go(mut g, 0.2, Input {})
+        g.ask([.Keep { name: "torches", value: "3" }])
+        g.enter(m, [], mut models)?
+        assert g.copy.doc == "scenes/two" && g.state == .Playing && g.points == 2.0 && g.memory.len() == 1
+        go(mut g, 1.0, Input { forward: 1.0 })
+        assert g.points == 4.0 && g.most == 4.0 && g.state == .Won
+        // Won: the whole game again. Lost: only this scene, as the player came into it.
+        g.begin_again()
+        g.enter(m, [], mut models)?
+        assert g.copy.doc == "scenes/one" && g.points == 0.0 && g.most == 2.0 && g.steps == 0
+        g.next = .Some(Onward { scene: "scenes/two" })
+        g.points = 7.0
+        g.enter(m, [], mut models)?
+        g.ask([.Score { points: 5.0 }, .Lose { why: "" }])
+        go(mut g, 0.1, Input {})
+        g.begin_again()
+        g.enter(m, [], mut models)?
+        assert g.copy.doc == "scenes/two" && g.points == 7.0 && g.lives == 3.0
+    }
+}
+
+test "what the use key offers is what it does, and a click says what was meant" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("lever", box_at(0.6, 1.0, -1.5, r#","Switch":{"when":"press","sends":"gate","needs":"gold"}"#)), ("ball", r#"{"Transform":{"position":[-0.9,0.3,-1.0],"scale":[0.6,0.6,0.6]},"Mesh":{"model":"sphere"},"Body":{},"Holdable":{}}"#)
+        ("way", box_at(0.0, 1.0, 1.2, r#","Passage":{"scene":"scenes/x","signal":"gate"}"#))
+        // A coin behind something that nobody sees.
+        ("coin", r#"{"Transform":{"position":[0,5,-1]},"Mesh":{"model":"sphere"},"Pickup":{}}"#), ("air", r#"{"Transform":{"position":[0,5,3]},"Zone":{}}"#)])
+    provide { std.sys.Host } {
+        let g = Game.start(s, models_of(s))
+        go(mut g, 0.2, Input {})
+        let all = g.offers()
+        let names: Vec<str> = all.map { o => s.things[o.of.to_u64()].id.clone() }
+        assert all.len() == 3 && names[0] == "lever" && names.contains("ball") && all[0].shut && all[0].word == "gold"
+        assert all.any({ o => o.does == .Take }) && all.any({ o => o.does == .Go && !o.key && o.shut && o.word == "gate" })
+        go(mut g, 0.1, Input { use: true })
+        assert g.news.any({ n => n.what == "locked" }) && g.carries is .None
+        g.keys.push("gold")
+        go(mut g, 0.1, Input {})
+        go(mut g, 0.1, Input { use: true })
+        go(mut g, 0.1, Input {})
+        assert g.news.any({ n => n.what == "signal" && n.word == "gate" }) && !(g.offers().any({ o => o.shut }))
+        g.step(Input { click: .Some(Pointed { from: math.Vec3.new(0.6, 1.0, 10.0), way: math.Vec3.NEG_Z }) })
+        assert g.fresh.any({ n => n.what == "clicked" && n.id == "lever" })
+        g.step(Input { click: .Some(Pointed { from: math.Vec3.new(0.0, 5.0, 10.0), way: math.Vec3.NEG_Z }) })
+        assert g.fresh.any({ n => n.what == "clicked" && n.id == "coin" })
+    }
+}
+
+test "a Goal in a scene without points counts what was brought there, also after loading" {
+    let m = mirror.Mirror.new()
+    put_in(mut m, "scenes/room", [("floor", FLOOR), ("me", HERO), ("letter", COIN.replace("ZZ", "-1.5")), ("door", box_at(0.0, 1.0, -5.0, r#","Passage":{"scene":"scenes/road"}"#))])
+    put_in(mut m, "scenes/road", [("floor", FLOOR), ("me", HERO), ("box", box_at(0.0, 1.0, -5.0, r#","Goal":{"points":2}"#))])
+    provide { std.sys.Host } {
+        let models = stage.Models.new("")
+        let g = open_scene(m, "scenes/road", [], mut models)?
+        go(mut g, 2.0, Input { forward: 1.0 })
+        assert g.state == .Playing && g.news.any({ n => n.what == "too_early" && n.points == 2.0 })
+        let g = open_scene(m, "scenes/room", [], mut models)?
+        go(mut g, 2.0, Input { forward: 1.0 })
+        g.enter(m, [], mut models)?
+        assert g.copy.doc == "scenes/road" && g.points == 2.0
+        let n = open_scene(m, "scenes/road", [], mut models)?
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        go(mut g, 2.0, Input { forward: 1.0 })
+        go(mut n, 2.0, Input { forward: 1.0 })
+        assert g.state == .Won && n.state == .Won
+    }
+}

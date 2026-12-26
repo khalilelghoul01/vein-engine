@@ -1,0 +1,73 @@
+/// What stands on the screen over the picture. The package `face` makes it, and here the game tells it what happened.
+namespace play
+
+/// Once after each step.
+pub fn Game.tell_face(g: Game, mut f: face.Face) {
+    let (feet, ahead) = g.player()
+    let p = core.Player {}
+    if g.played is .Some(i) { if g.copy.things[i].parts.player is .Some(k) { p = k } }
+    let given: Vec<Option<f32>> = []
+    for w in f.wants() { given.push(g.number_for(w)) }
+    let signals: Vec<str> = []
+    let news: Vec<face.Event> = []
+    for n in g.fresh {
+        if n.what == "signal" { signals.push(n.word.clone()) }
+        news.push(face.Event { what: n.what.clone(), points: n.points, word: n.word.clone() })
+    }
+    let asks = g.asks()
+    // From behind only with something to shoot with.
+    let shoots = g.seat is .None && g.armed()
+    let dot: Option<bool> = if g.film is .Some { .None } else if p.view is .First && (g.has_uses() || shoots) { .Some(g.on_one(asks)) } else if p.view is .Behind && shoots { .Some(false) } else { .None }
+    let time = g.time_left(false)
+    let overs: Vec<face.Over> = []
+    let due = f.overs()
+    if due.len() > 0 {
+        let (eye, without) = (g.view(1.0, 16.0, 9.0).eye, g.never_hiding())
+        for (n, of) in due {
+            let i = of.to_u64()
+            if i >= g.now.len() || g.gone[i] { continue }
+            let box = g.box_seen(g.copy, i)
+            overs.push(face.Over { n, low: box.min, high: box.max, seen: g.clear_to(g.copy, i, box, eye, without) })
+        }
+    }
+    let covered = false
+    if f.aims() is .Some((from, to, of)) {
+        // What it hangs on lies behind it.
+        let without: Vec<u32> = [of]
+        let at = g.copy.parent(of.to_u64())
+        while at is .Some(u) { without.push(u.to_u32()); at = g.copy.parent(u) }
+        if g.played is .Some(i) { without.push(i.to_u32()) }
+        let way = to.sub(from)
+        covered = g.ray(from, way, std.num.max(way.length() - 0.03, 0.0), without) is .Some
+    }
+    f.step(g.copy, face.Moment {
+        film: if g.film is .Some(f) { if g.copy.things[f.of].parts.cutscene is .Some(c) { .Some(face.Film { bars: c.bars, skip: c.skip }) } else { .None } } else { .None }
+        state: match g.state { .Playing => .Playing, .Won => .Won, .Lost => .Lost }, reason: g.reason.clone(), points: g.points, most: g.most
+        health: g.health, most_health: g.most_health, lives: g.lives, most_lives: p.lives, seconds: g.seconds(), keys: g.keys.clone(), signals, news
+        says: if g.says is .Some(w) { .Some(face.Said { text: w.text.clone(), who: w.who.clone(), more: w.page < w.pages }) } else { .None }
+        left: if time is .Some((left, _)) { .Some(left) } else { .None }, whole: if time is .Some((_, whole)) { whole } else { 0.0 }, clock: g.time_left(true) is .Some
+        asks, dot, overs, covered, feet, tall: g.walker.height, ahead, eyes: p.view is .First, given
+    })
+}
+
+/// What a Bar shows: what is left of a Health, or any other number as it stands in the scene now.
+fn Game.number_for(g: Game, w: face.Want) -> Option<f32> {
+    let i = w.of.to_u64()
+    if !g.there(w.of) { return .None }
+    if w.field == "Health.points" { return .Some(std.num.max(g.life[i], 0.0)) }
+    let at = std.text.split(w.field, ".")
+    if at.len() != 2 { return .None }
+    for (name, text) in g.copy.things[i].parts.list() {
+        if name != at[0] { continue }
+        let v = std.json.Value.parse(text) ?? .Null
+        if v.get_view(at[1]) is .Some(x) { if x.as_f64() is .Some(n) { return .Some(n.to_f32()) } }
+    }
+    .None
+}
+
+/// Does what was pressed. What is left is for whoever runs it.
+pub fn Game.heed(mut g: Game, move deeds: Vec<face.Deed>) -> Vec<face.Deed> {
+    let rest: Vec<face.Deed> = []
+    for d in deeds { match d { .Skip => g.skip(), .Send { signal } => g.ask([Ask.Send { signal: signal.clone() }]), .Save { slot } => g.want_save(slot), .Load { slot } => g.loads = .Some(slot.clone()), .Again => g.begin_again(), .Go { scene } => { let s = std.mem.replace(mut g.copy, stage.Scene.new("")); g.leave(s, Onward { scene: scene.clone() }, .None, ""); g.copy = move s }, _ => rest.push(d.clone()) } }
+    rest
+}

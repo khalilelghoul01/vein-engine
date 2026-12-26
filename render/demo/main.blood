@@ -1,0 +1,87 @@
+/// Pictures and times of the renderer: `render_demo SCENE FILE.png [WIDTH HEIGHT]`, `render_demo time [SCENE]`,
+/// `render_demo live SCENE FOLDER [WIDTH HEIGHT]`.
+namespace render_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { render.Native } {
+            if args.len() >= 1 && args[0] == "time" {
+                times(if args.len() > 1 { args[1].clone() } else { "many" }, args.len() > 2)?
+            } else if args.len() == 1 && args[0] == "check" {
+                check()?
+            } else if args.len() >= 3 && args[0] == "live" {
+                let w = if args.len() > 4 { std.num.parse_u32(args[3])? } else { 1440 }
+                let h = if args.len() > 4 { std.num.parse_u32(args[4])? } else { 900 }
+                live(args[1], args[2], w, h)?
+            } else if args.len() >= 2 {
+                let w = if args.len() > 3 { std.num.parse_u32(args[2])? } else { 1280 }
+                let h = if args.len() > 3 { std.num.parse_u32(args[3])? } else { 720 }
+                paint(args[0], args[1], w, h)?
+            } else {
+                std.sys.Stdio.eprintln("usage: render_demo ${std.text.join(names(), "|")} FILE.png [WIDTH HEIGHT] | render_demo time [SCENE] [move] | render_demo live SCENE FOLDER [WIDTH HEIGHT] | render_demo check")
+                return 2
+            }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn paint(scene: str, path: str, w: u32, h: u32) needs { render.Native, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let f = build(scene, kit, w.to_f32() / h.to_f32())
+    let out: Vec<u8> = []
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(path, png(out, w, h)?)?
+    r.draft(f, w, h, mut out)?
+    std.sys.Fs.write("${path}.draft.png", png(out, w, h)?)?
+    let ids: Vec<u32> = []
+    r.tags(f, w, h, mut ids)?
+    let colors: Vec<u8> = Vec.with_capacity(ids.len() * 4)
+    for t in ids { colors.append_copy([(t % 5 * 60).to_u8(), (t % 7 * 40).to_u8(), (t % 11 * 25).to_u8(), 255]) }
+    std.sys.Fs.write("${path}.tags.png", png(colors, w, h)?)?
+    r.close()
+}
+
+/// `move`: something moves in every picture, so that all light has to be worked out again.
+fn times(scene: str, move_things: bool) needs { render.Native, std.sys.Stdio } fails { render.Error, std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let r = render.Renderer.open()?
+    let opened = (std.perf.now_ns() - t0) / 1000
+    let kit = Kit.load(mut r)?
+    let out: Vec<u8> = []
+    let ids: Vec<u32> = []
+    let all: Vec<u64> = []
+    let picks: Vec<u64> = []
+    let drafts: Vec<u64> = []
+    for n in 0u64..150 {
+        let f = build(scene, kit, 16.0 / 9.0)
+        // A slowly turning camera, as when somebody works.
+        f.view_from = f.view_from.mul(math.Mat4.from_rotation_y(n.to_f32() * 0.004))
+        if move_things { f.items[f.items.len() - 1].world = f.items[f.items.len() - 1].world.mul(math.Mat4.from_rotation_y(n.to_f32() * 0.01)) }
+        let a = std.perf.now_ns()
+        r.draw(f, 1920, 1080, mut out)?
+        let b = std.perf.now_ns()
+        r.tags(f, 1920, 1080, mut ids)?
+        let c = std.perf.now_ns()
+        r.draft(f, 1920, 1080, mut out)?
+        let d = std.perf.now_ns()
+        if n >= 30 { all.push((b - a) / 1000); picks.push((c - b) / 1000); drafts.push((d - c) / 1000) }
+    }
+    all.sort()
+    picks.sort()
+    drafts.sort()
+    std.sys.Stdio.write_out("${scene}, 1920x1080, microseconds: open ${opened}, picture middle ${all[60]} slow ${all[118]} fast ${all[0]}, draft middle ${drafts[60]}, ids middle ${picks[60]}\n")?
+    r.close()
+}
+
+/// Blue green red alpha as a PNG.
+fn png(bgra: [u8], w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(bgra.len())
+    for i in 0..bgra.len() / 4 { rgba.append_copy([bgra[i * 4 + 2], bgra[i * 4 + 1], bgra[i * 4], bgra[i * 4 + 3]]) }
+    image.png_encode(image.Image { w, h, pixels: rgba })?
+}

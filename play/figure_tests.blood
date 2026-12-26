@@ -1,0 +1,114 @@
+namespace play
+
+/// Where a joint of the figure of `id` is in the world, as it is drawn.
+priv fn joint_at(g: Game, id: str, name: str) -> math.Vec3 {
+    let i = g.copy.find(id) ?? 0
+    let n = g.actors.find_index { a => a.of == i } ?? 0
+    let c: view Cast = g.figures[g.actors[n].cast.to_u64()]
+    let clip = if g.copy.things[i].parts.animated is .Some(x) { x.clip.clone() } else { "" }
+    let w = c.figure.worlds(g.actors[n].pose(c, clip, 1.0))
+    let j = c.figure.joints.find_index { x => x.name == name } ?? 0
+    stage.origin(g.now[i].mul(w[j]))
+}
+
+test "a figure walks as it moves, stands when it stands, and its feet do not slide" {
+    let person = r#""Mesh":{"model":"person"},"Animated":{}"#
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME), ("me/body", "{${person}}"), ("other", "{\"Transform\":{\"position\":[3,0,-3]},${person}}")], [("prefabs/guest", [("guest", "{${person}}")])])
+        assert g.figures[0].body is .Some
+        assert g.actors.len() == 2 && g.figures.len() == 1
+        go(mut g, 0.5, Input {})
+        assert g.actors[0].speed == 0.0 && g.actors[0].act == Act.Going
+        go_on(mut g, 60)
+        // Whichever foot is on the ground stays where it is, and each of them is there now and then.
+        let (left, right, slid): (u64, u64, f32) = (0, 0, 0.0)
+        let (l, r) = (joint_at(g, "body", "left foot"), joint_at(g, "body", "right foot"))
+        for _ in 0..60 {
+            go_on(mut g, 1)
+            let (a, b) = (joint_at(g, "body", "left foot"), joint_at(g, "body", "right foot"))
+            if a.y < 0.0851 && l.y < 0.0851 { left += 1; slid = std.num.max(slid, a.distance(l)) }
+            if b.y < 0.0851 && r.y < 0.0851 { right += 1; slid = std.num.max(slid, b.distance(r)) }
+            l = a
+            r = b
+        }
+        assert left > 5 && right > 5 && slid < 0.004
+        assert g.actors[0].speed > 3.5 && g.actors[1].speed == 0.0
+        let shown = stage.build_at(g.copy, models_of(g.copy), g.view(1.0, 640.0, 360.0), g.places(0.5), g.gone(), stage.Marks {}).frame
+        g.drape(models_of(g.copy), 0.5, mut shown)
+        for i in shown.items { if (i.tag == 1) != (i.bent == 0) { assert false } }
+        g.step(Input { jump: true })
+        go(mut g, 0.2, Input {})
+        assert g.actors[0].act == Act.Flying
+        // One that comes later has its own, and nothing is left when it goes.
+        let made = made_now(mut g, "prefabs/guest", math.Vec3.new(-3.0, 0.0, -3.0), math.Quat.IDENTITY)
+        assert g.actors.len() == 3 && g.actors[2].of == made && g.figures.len() == 1
+        go(mut g, 0.1, Input {})
+    }
+}
+
+priv fn go_on(mut g: Game, steps: u64) { for _ in 0..steps { g.step(Input { forward: 1.0 }) } }
+
+test "what is worn goes along with its bone, on the player, on copies and in a still picture" {
+    let person = r#""Mesh":{"model":"person"},"Animated":{}"#
+    let hat = "{\"Transform\":{\"position\":[0,0.2,0]},\"Worn\":{\"on\":\"head\"}}"
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME), ("me/body", "{${person}}"), ("body/hat", hat), ("hat/plume", "{\"Transform\":{\"position\":[0,0.1,0]},\"Mesh\":{}}"),
+            ("body/lamp", "{\"Worn\":{\"on\":\"left hand\"}}")], [])
+        assert g.wears.len() == 2
+        let (hat, plume, lamp) = (g.copy.find("hat") ?? 0, g.copy.find("plume") ?? 0, g.copy.find("lamp") ?? 0)
+        go(mut g, 0.5, Input {})
+        let low = stage.origin(g.now[lamp]).y
+        let swing = 0.0f32
+        for _ in 0..90 {
+            go_on(mut g, 1)
+            let head = joint_at(g, "body", "head")
+            // It sits on the head, however that leans, and does not lag behind it.
+            assert (stage.origin(g.now[hat]).distance(head) - 0.2).abs() < 0.002
+            assert (stage.origin(g.now[plume]).distance(head) - 0.3).abs() < 0.004
+            swing = std.num.max(swing, (stage.origin(g.now[lamp]).y - low).abs())
+        }
+        assert swing > 0.02
+        // Nobody plays: the same place, and the scene itself keeps what is written in it.
+        let s = g.copy.clone()
+        stand_figures(mut s, models_of(s))
+        let places = s.places([])
+        assert stage.origin(places[hat]).y > stage.origin(places[lamp]).y + 0.6
+        assert s.things[hat].local == g.copy.things[hat].local
+    }
+}
+
+test "a game that begins from the scene in the editor puts people where they stand" {
+    provide { std.sys.Host } {
+        let s = scene([("near", r#"{"Transform":{"position":[5,0,2]},"Mesh":{"model":"person"}}"#)])
+        let m = models_of(s)
+        stand_figures(mut s, m)
+        assert s.posed.len() == 1
+        let g = Game.start(s, m)
+        let shown = stage.build_at(g.copy, m, g.view(1.0, 640.0, 360.0), g.places(1.0), g.gone(), stage.Marks {}).frame
+        g.drape(m, 1.0, mut shown)
+        assert shown.bent.len() == 1 && (shown.bent[0].vertices[0] - 5.0).abs() < 1.0
+    }
+}
+
+test "the short way to the bones gives the same as the long one, for people and animals" {
+    provide { std.sys.Host } {
+        for model in ["person", "wolf", "stag"] {
+            let g = making([("floor", FLOOR), ("me", ME), ("me/body", "{\"Mesh\":{\"model\":\"${model}\"},\"Animated\":{}}")], [])
+            let c: view Cast = g.figures[0]
+            let .Some(k) = c.swift.clone() else { assert false; continue }
+            let at = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(1.3), math.Quat.from_rotation_y(0.7), math.Vec3.new(3.0, 1.0, -2.0))
+            let seen: u64 = 0
+            for (act, speed) in [(Act.Going, 0.0f32), (Act.Going, 1.6), (Act.Going, 5.0), (Act.Flying, 3.0), (Act.Sitting, 0.0), (Act.Striking, 0.0)] {
+                let a = Actor { of: 0, cast: 0, act, speed, step: 0.37, was: 0.3, time: 2.0, up: 1.0, lean: 0.1, landed: 0.4, blow: 0.5, blow_was: 0.45, jolt: 0.6 }
+                let .Some(r) = a.bearing(c, "auto", 0.6) else { continue }
+                seen += 1
+                let worlds = c.figure.worlds(a.pose(c, "auto", 0.6))
+                for w in mut worlds { w = at.mul(w) }
+                let (long, short) = (c.figure.rows(worlds), k.rows(r, at))
+                assert long.len() == short.len()
+                for n in 0..long.len() { if (long[n] - short[n]).abs() > 0.002 { assert false } }
+            }
+            assert seen == 6
+        }
+    }
+}

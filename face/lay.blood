@@ -1,0 +1,404 @@
+/// Where the parts of the interface go. Sizes are hundredths of the picture's height, or of a little more than its width when it stands upright. First every part says how large it is, from the inside out,
+/// then each gets its place, from the outside in.
+namespace face
+
+/// The distance to the edge of the picture that nothing goes beyond, in hundredths of its height. What fills the picture from side to side may.
+const SAFE: f32 = 4.2
+/// The smallest letters, in hundredths and in pixels: smaller ones nobody can read.
+const LEAST: f32 = 1.05
+const LEAST_PIXELS: f32 = 6.5
+
+/// One layout on its way.
+struct Plan {
+    /// Pixels of a hundredth.
+    u: f32
+    /// Height of the picture.
+    tall: f32
+    least: f32
+    size: Vec<(f32, f32)>
+    line: Vec<Line>
+    text: Vec<str>
+}
+
+/// What is on the screen now. `places` and `gone` are where everything is and what is not there any more, as for `stage.build_at`; both may be empty.
+pub fn Face.list(mut f: Face, s: stage.Scene, v: stage.View, places: Vec<math.Mat4>, gone: Vec<bool>) -> List needs { Native } {
+    Native.turn()
+    let l = List.new(v.w, v.h)
+    f.size = Area { w: v.w, h: v.h }
+    if v.w < 8.0 || v.h < 8.0 { return l }
+    let o = unit(v.w, v.h)
+    if (f.stepped || f.stand.len() != places.len()) && (f.parts.any { p => p.sort == .Minimap }) { f.stand = places.clone(); f.stepped = false }
+    // A cut scene has the picture for itself, but not a menu over it.
+    let menus: Vec<u64> = []
+    for i in 0..f.parts.len() {
+        if f.parts[i].up is .Some || f.hung.any({ h => h.part == i }) || f.is_board(i) { continue }
+        if f.parts[i].sort == .Panel { if s.things[f.parts[i].of.to_u64()].parts.panel is .Some(k) { if k.holds { menus.push(i); continue } } }
+        f.show_root(s, i, v, places, gone, mut l)
+    }
+    // What floats in the scene lies behind the rest, but has to know where that is.
+    let from = l.pieces.len()
+    if !f.bare { f.float(s, v, places, gone, mut l); f.at_things(v, places, mut l) }
+    if f.hung.len() > 0 { if places.len() == s.things.len() { f.show_over(s, v, places, gone, mut l) } else { let shown = s.places([]); f.show_over(s, v, shown, gone, mut l) } }
+    l.to_back(from)
+    if !f.bare { f.own(s, o, mut l); f.say_it(o, mut l); f.show_large(s, v, gone, mut l) }
+    for i in menus {
+        let t = f.open_part(i)
+        // Quiet behind a menu, so that it can be read, unless it fills the picture itself.
+        if t > 0.0 && !f.fills(s, i, v.w, v.h) && !f.bare { l.dim(0.66 * t, 0.86) }
+        f.show_root(s, i, v, places, gone, mut l)
+    }
+    if !f.bare {
+        if f.m.state != .Playing && f.own_end { f.end(o, mut l) }
+        f.cut_scene(o, mut l)
+        if f.secret is .Some(q) { f.show_word(q, o, mut l) }
+        f.cover_up(v, mut l)
+    }
+    f.spots = l.spots.clone()
+    l
+}
+
+/// The interface of a scene as it is written, without a game: for the editor. `picked` opens Panels that wait for a signal.
+pub fn still(s: stage.Scene, v: stage.View, picked: Vec<str>) -> List needs { Native } {
+    let f = Face { bare: true }
+    f.start(s)
+    f.open_picked(s, picked)
+    f.settle(s)
+    f.list(s, v, [], [])
+}
+
+fn Face.open_picked(mut f: Face, s: stage.Scene, picked: Vec<str>) {
+    for i in 0..f.curtains.len() {
+        let of = f.parts[f.curtains[i].part].of.to_u64()
+        // Its own name or that of anything in it.
+        for id in picked { if s.find(id) is .Some(n) { if n >= of && n < s.end(of) { f.curtains[i].open = true } } }
+    }
+}
+
+/// How far a part has appeared, with everything around it.
+fn Face.open_part(f: Face, part: u64) -> f32 {
+    let t: f32 = 1.0
+    let at: Option<u64> = .Some(part)
+    while at is .Some(n) {
+        if f.parts[n].sort == .Panel { for c in f.curtains { if c.part == n { t = std.num.min(t, c.t) } } }
+        at = f.parts[n].up
+    }
+    t
+}
+
+fn Face.there(f: Face, part: u64, gone: Vec<bool>) -> bool {
+    let of = f.parts[part].of.to_u64()
+    if of < gone.len() { !gone[of] } else { true }
+}
+
+/// Whether a panel covers the whole picture.
+fn Face.fills(f: Face, s: stage.Scene, part: u64, w: f32, h: f32) -> bool {
+    let .Some(k) = s.things[f.parts[part].of.to_u64()].parts.panel else { return false }
+    k.width * unit(w, h) >= w * 0.98 && k.height >= 98.0
+}
+
+/// A part that lies in no other: held at the picture.
+fn Face.show_root(mut f: Face, s: stage.Scene, i: u64, v: stage.View, places: Vec<math.Mat4>, gone: Vec<bool>, mut l: List) needs { Native } {
+    if !f.there(i, gone) || f.open_part(i) <= 0.0 { return }
+    let u = unit(v.w, v.h)
+    let q = Plan { u, tall: v.h, least: std.num.max(u * LEAST, LEAST_PIXELS), size: Vec.filled(f.parts.len(), (0.0, 0.0)), line: Vec.filled(f.parts.len(), Line {}), text: Vec.filled(f.parts.len(), "") }
+    let safe = margin(v)
+    let of = f.parts[i].of.to_u64()
+    let sort = f.parts[i].sort
+    if sort == .Minimap {
+        if s.things[of].parts.minimap is .Some(k) {
+            let side = std.num.min(k.size * u, v.w * 0.5).round()
+            let (x, y) = held(k.at, side, side, v.w, v.h, safe, safe)
+            f.map(s, i, k, Area { x, y, w: side, h: side }, v, gone, mut l)
+        }
+        return
+    }
+    let room = v.w - safe * 2.0
+    let (w, h) = f.measure(s, mut q, i, room, gone)
+    // On a narrow picture everything gets smaller together until it fits.
+    let fixed = if s.things[of].parts.panel is .Some(k) { k.width > 0.0 } else { false }
+    let most_w = if fixed { v.w } else { room }
+    let most_h = if fixed || h >= v.h * 0.98 { v.h } else { v.h - safe * 2.0 }
+    let k = std.num.min(1.0, std.num.min(most_w / std.num.max(w, 1.0), most_h / std.num.max(h, 1.0)))
+    if k < 0.98 && !(fixed && w < v.w * 1.5 && h <= v.h) {
+        q.u = u * k
+        q.least = std.num.max(q.least * k, 5.0)
+        let (nw, nh) = f.measure(s, mut q, i, room, gone)
+        w = nw
+        h = nh
+    }
+    let (x, y): (f32, f32) = (0.0, 0.0)
+    if s.things[of].parts.panel is .Some(p) {
+        if w >= v.w * 0.98 { w = v.w }
+        if h >= v.h * 0.98 { h = v.h }
+        let (hx, hy) = anchor(p, p.at, w, h, v, q.u)
+        x = hx + p.shift.x * u
+        y = hy - p.shift.y * u
+        q.size[i] = (w, h)
+    } else {
+        // From -1 to 1, the left end at the left edge, the middle in the middle, the right end at the right edge.
+        let at = if of < places.len() { let p = stage.origin(places[of]); core.Vec3 { x: p.x, y: p.y, z: p.z } } else { place_of(s, of) }
+        x = safe + (std.num.clamp(at.x, -4.0, 4.0) + 1.0) * 0.5 * (v.w - safe * 2.0 - w)
+        y = safe + (1.0 - std.num.clamp(at.y, -4.0, 4.0)) * 0.5 * (v.h - safe * 2.0 - h)
+    }
+    let from = l.pieces.len()
+    let ground = if s.things[of].parts.panel is .Some(p) { if p.holds && !f.bare { -1.0 } else { 0.0 } } else { 0.0 }
+    f.place(s, q, i, x.round(), y.round(), ground, f.parts[i].of, gone, mut l)
+    let t = f.open_part(i)
+    if t < 1.0 {
+        let soft = 1.0 - (1.0 - t) * (1.0 - t)
+        l.fade(from, x + w * 0.5, y + h * 0.5, 0.965 + 0.035 * soft, soft)
+    }
+}
+
+fn place_of(s: stage.Scene, of: u64) -> core.Vec3 { if s.things[of].parts.transform is .Some(t) { t.position } else { core.Vec3 {} } }
+
+/// Nothing goes nearer to the edge, in pixels.
+fn margin(v: stage.View) -> f32 { std.num.min(SAFE * unit(v.w, v.h), v.w * 0.06) }
+
+/// The left top of a panel on the picture that is held at `at`, before its shift.
+fn anchor(p: core.Panel, at: core.Corner, w: f32, h: f32, v: stage.View, u: f32) -> (f32, f32) {
+    // The room inside of a panel that cannot be seen counts as distance to the edge.
+    let own = if p.opacity <= 0.01 && p.image.len() == 0 { p.space * u } else { 0.0 }
+    let safe = std.num.max(margin(v) - own, 0.0)
+    held(at, w, h, v.w, v.h, safe, if w >= v.w { 0.0 } else { safe })
+}
+
+/// The left top of something held at a corner.
+fn held(at: core.Corner, w: f32, h: f32, all_w: f32, all_h: f32, side: f32, top: f32) -> (f32, f32) {
+    let (x, y) = parts_of(at)
+    let left = std.num.min(side, (all_w - w) * 0.5)
+    let up = std.num.min(top, (all_h - h) * 0.5)
+    (left + (all_w - left * 2.0 - w) * x, up + (all_h - up * 2.0 - h) * y)
+}
+
+/// 0 is left and top, 0.5 the middle, 1 right and bottom.
+fn parts_of(at: core.Corner) -> (f32, f32) {
+    match at {
+        .TopLeft => (0.0, 0.0), .Top => (0.5, 0.0), .TopRight => (1.0, 0.0), .Left => (0.0, 0.5), .Middle => (0.5, 0.5), .Right => (1.0, 0.5)
+        .BottomLeft => (0.0, 1.0), .Bottom => (0.5, 1.0), .BottomRight => (1.0, 1.0)
+    }
+}
+
+/// Makes everything from a piece on smaller around a point, and thinner.
+fn List.fade(mut l: List, from: u64, x: f32, y: f32, k: f32, alpha: f32) {
+    for i in from..l.pieces.len() {
+        let p = l.pieces[i]
+        p.color[3] *= alpha
+        if p.kind == .Bar || p.kind == .Heart || p.kind == .Arrow { p.other[3] *= alpha }
+        if p.kind != .Dim && k != 1.0 {
+            let (ax, ay) = (x + (p.about_x - x) * k, y + (p.about_y - y) * k)
+            if p.kind == .Words {
+                p.x += ax - p.about_x
+                p.y += ay - p.about_y
+                p.w *= k
+            } else {
+                p.x = x + (p.x - x) * k
+                p.y = y + (p.y - y) * k
+                p.w *= k
+                p.h *= k
+                if p.kind == .Box || p.kind == .Image { p.more[0] *= k; p.more[1] *= k }
+            }
+            p.about_x = ax
+            p.about_y = ay
+        }
+        l.pieces[i] = p
+    }
+}
+
+/// How large a part is with everything in it. `room` is how wide it may be.
+fn Face.measure(f: Face, s: stage.Scene, mut q: Plan, i: u64, room: f32, gone: Vec<bool>) -> (f32, f32) needs { Native } {
+    let of = f.parts[i].of.to_u64()
+    let p: view stage.Parts = s.things[of].parts
+    let size: (f32, f32) = match f.parts[i].sort {
+        .Text => if p.text is .Some(t) {
+            let text = if t.text.contains("{name}") { if f.hung_at(i) is .Some(n) { std.text.replace(f.filled(t.text), "{name}", s.things[f.hung[n].of.to_u64()].name) } else { f.filled(t.text) } } else { f.filled(t.text) }
+            let cap = std.num.max(t.size * q.u, q.least)
+            let line = lay_words(text, cap, weight_of(cap / q.u) | (if t.text.contains("{") { FIGURES } else { 0 }), room, f.side_of(s, i))
+            q.line[i] = line
+            q.text[i] = text
+            (line.w, line.h)
+        } else { (0.0, 0.0) }
+        .Button => if p.button is .Some(b) {
+            let cap = std.num.max(b.size * q.u * 0.72, q.least)
+            let line = lay_words(b.text, cap, SEMIBOLD, 0.0, 0.5)
+            q.line[i] = line
+            q.text[i] = b.text.clone()
+            (std.f32.ceil(line.w + cap * 3.4), std.f32.round(cap * 2.9))
+        } else { (0.0, 0.0) }
+        .Bar => if p.bar is .Some(b) { (std.num.min(b.width * q.u, room), std.num.max(b.height * q.u, 3.0)) } else { (0.0, 0.0) }
+        .Minimap => if p.minimap is .Some(m) { (std.num.min(m.size * q.u, room), std.num.min(m.size * q.u, room)) } else { (0.0, 0.0) }
+        .Panel => if p.panel is .Some(k) {
+            let space = std.num.max(k.space * q.u, 0.0)
+            let gap = k.gap * q.u
+            let inner = std.num.max((if k.width > 0.0 { k.width * q.u } else { room }) - space * 2.0, 8.0)
+            let kids: Vec<u64> = []
+            for n in f.parts[i].kids { if f.there(n, gone) && f.open_part(n) > 0.0 { kids.push(n) } }
+            let (w, h): (f32, f32) = (0.0, 0.0)
+            for n in kids {
+                let (kw, kh) = f.measure(s, mut q, n, inner, gone)
+                match k.order {
+                    .Column => { w = std.num.max(w, kw); h += kh }
+                    .Row => { w += kw; h = std.num.max(h, kh) }
+                    .Free => { w = std.num.max(w, kw); h = std.num.max(h, kh) }
+                }
+            }
+            let between = if kids.len() > 1 { gap * (kids.len() - 1).to_f32() } else { 0.0 }
+            if k.order == .Column { h += between; for x in 0..kids.len() { if x + 1 < kids.len() { h += f.foot(q, kids[x]) } } }
+            if k.order == .Row { w += between; if w > inner { w = f.squeeze(s, mut q, kids, w, inner) } }
+            // Buttons below each other are all equally wide.
+            if k.order == .Column {
+                let wide: f32 = 0.0
+                for n in kids { if f.parts[n].sort == .Button { wide = std.num.max(wide, q.size[n].0) } }
+                for n in kids { if f.parts[n].sort == .Button { q.size[n] = (wide, q.size[n].1) } }
+            }
+            (if k.width > 0.0 { k.width * q.u } else { w + space * 2.0 }, if k.height >= 98.0 { q.tall } else if k.height > 0.0 { k.height * q.u } else { h + space * 2.0 })
+        } else { (0.0, 0.0) }
+    }
+    q.size[i] = size
+    size
+}
+
+/// Words have ends that hang below their line, and large ones want more room under them.
+fn Face.foot(f: Face, q: Plan, i: u64) -> f32 { if f.parts[i].sort == .Text { q.line[i].cap * 0.42 } else { 0.0 } }
+
+/// A row that is too wide: its longest words go into more lines.
+fn Face.squeeze(f: Face, s: stage.Scene, mut q: Plan, kids: Vec<u64>, w: f32, inner: f32) -> f32 needs { Native } {
+    let most: Option<u64> = .None
+    for n in kids { if f.parts[n].sort == .Text { if most is .Some(m) { if q.size[n].0 <= q.size[m].0 { continue } }; most = .Some(n) } }
+    let .Some(n) = most else { return w }
+    let was = q.size[n].0
+    let (now, _) = f.measure(s, mut q, n, std.num.max(was - (w - inner), inner * 0.2), [])
+    w - was + now
+}
+
+/// Large words are bold and small ones calm.
+fn weight_of(size: f32) -> u32 { if size >= 4.0 { BOLD } else if size >= 2.3 { SEMIBOLD } else { MEDIUM } }
+
+/// Words lie to the side where their panel is held, and in the middle otherwise.
+fn Face.side_of(f: Face, s: stage.Scene, i: u64) -> f32 {
+    let .Some(u) = f.parts[i].up else {
+        let x = place_of(s, f.parts[i].of.to_u64()).x
+        return if x < -0.4 { 0.0 } else if x > 0.4 { 1.0 } else { 0.5 }
+    }
+    if s.things[f.parts[f.root(u)].of.to_u64()].parts.panel is .Some(k) { parts_of(k.at).0 } else { 0.5 }
+}
+
+/// `{points}` and its like as what they are now.
+fn Face.filled(f: Face, text: str) -> str {
+    if !text.contains("{") { return text.clone() }
+    let m = f.m
+    let out = std.text.replace(text, "{points}", number(m.points))
+    out = std.text.replace(out, "{health}", number(if m.most_health > 0.0 { m.health } else { m.lives }))
+    out = std.text.replace(out, "{lives}", number(m.lives))
+    std.text.replace(out, "{time}", clock(if m.left is .Some(left) { std.f32.ceil(left) } else { m.seconds }))
+}
+
+/// Draws a part and what is in it. `ground` is how dark or bright it is behind it: 0 is the picture itself, below 0 is dark, above is bright.
+fn Face.place(f: Face, s: stage.Scene, q: Plan, i: u64, x: f32, y: f32, ground: f32, panel: u32, gone: Vec<bool>, mut l: List) needs { Native } {
+    let of = f.parts[i].of
+    let p: view stage.Parts = s.things[of.to_u64()].parts
+    let (w, h) = q.size[i]
+    let me = Area { x, y, w, h }
+    match f.parts[i].sort {
+        .Text => {
+            let .Some(t) = p.text else { return }
+            l.areas.push((of, me))
+            l.read(q.text[i])
+            let pops = f.pop > 0.0 && t.text.contains("{points}")
+            l.put(q.line[i], x, y, Ink { color: t.color, shade: if ground == 0.0 { 0.62 } else if ground < 0.0 { 0.15 } else { 0.0 }, scale: if pops { 1.0 + 0.16 * bump(f.pop) } else { 1.0 } })
+        }
+        .Button => { if p.button is .Some(b) { l.areas.push((of, me)); f.button(q.line[i], q.text[i], me, b.color, ground, of, act_of(b, panel), f.parts[f.root(i)].of, mut l) } }
+        .Bar => {
+            let .Some(b) = p.bar else { return }
+            l.areas.push((of, me))
+            for k in f.levels { if k.part == i { l.bar(me, b.color, k.now, k.late, ground); l.read("${if b.of.len() > 0 { "${b.of} " } else { "" }}${b.shows} ${(k.real * 100.0).round().to_u64()} of 100") } }
+        }
+        // The map needs the scene around the player; only `show_root` has it.
+        .Minimap => ()
+        .Panel => {
+            let .Some(k) = p.panel else { return }
+            l.areas.push((of, me))
+            let whole = w >= l.w && h >= l.h
+            let round = if whole { 0.0 } else { std.num.min(k.round * q.u, std.num.min(w, h) * 0.5) }
+            if k.opacity > 0.9 && !whole { l.box(Area { x, y: y + q.u * 0.7, w, h }, NIGHT, 0.32, round, q.u * 2.6) }
+            l.box(me, k.color, k.opacity, round, 0.0)
+            if k.image.len() > 0 {
+                l.pieces.push(Piece { kind: .Image, x, y, w, h, color: [1.0, 1.0, 1.0, 1.0], more: [round, 0.0, 0.0, 0.0], id: l.images.len().to_u32() })
+                l.images.push(k.image.clone())
+            }
+            let behind = if k.image.len() > 0 { 0.0 } else if k.opacity >= 0.35 { if bright(k.color) > 0.55 { 1.0 } else { -1.0 } } else { ground }
+            f.arrange(s, q, i, k, me, behind, if k.signal.len() > 0 || k.opacity > 0.02 || f.parts[i].up is .None { of } else { panel }, gone, mut l)
+        }
+    }
+}
+
+/// Gives the parts in a panel their places.
+fn Face.arrange(f: Face, s: stage.Scene, q: Plan, i: u64, k: core.Panel, me: Area, ground: f32, panel: u32, gone: Vec<bool>, mut l: List) needs { Native } {
+    let kids: Vec<u64> = []
+    for n in f.parts[i].kids { if f.there(n, gone) && f.open_part(n) > 0.0 { kids.push(n) } }
+    let space = std.num.max(k.space * q.u, 0.0)
+    let gap = k.gap * q.u
+    let (sx, sy) = parts_of(k.at)
+    let (left, top, w, h) = (me.x + space, me.y + space, me.w - space * 2.0, me.h - space * 2.0)
+    let long: f32 = if kids.len() > 1 { gap * (kids.len() - 1).to_f32() } else { 0.0 }
+    for x in 0..kids.len() { long += if k.order == .Row { q.size[kids[x]].0 } else { q.size[kids[x]].1 + (if x + 1 < kids.len() { f.foot(q, kids[x]) } else { 0.0 }) } }
+    let at = if k.order == .Row { left + (w - long) * sx } else { top + (h - long) * sy }
+    for n in kids {
+        let (kw, kh) = q.size[n]
+        let inner = s.things[f.parts[n].of.to_u64()].parts.panel
+        let (x, y) = match k.order {
+            .Column => (left + (w - kw) * sx, at)
+            .Row => (at, top + (h - kh) * 0.5)
+            .Free => if inner is .Some(p) { let (hx, hy) = held(p.at, kw, kh, w, h, 0.0, 0.0); (left + hx, top + hy) } else {
+                let p = place_of(s, f.parts[n].of.to_u64())
+                (left + (p.x + 1.0) * 0.5 * (w - kw), top + (1.0 - p.y) * 0.5 * (h - kh))
+            }
+        }
+        if inner is .Some(p) { x += p.shift.x * q.u; y -= p.shift.y * q.u }
+        at += (if k.order == .Row { kw } else { kh + f.foot(q, n) }) + gap
+        let from = l.pieces.len()
+        f.place(s, q, n, x.round(), y.round(), ground, panel, gone, mut l)
+        for c in f.curtains { if c.part == n && c.t < 1.0 { let soft = 1.0 - (1.0 - c.t) * (1.0 - c.t); l.fade(from, x + kw * 0.5, y + kh * 0.5, 0.965 + 0.035 * soft, soft) } }
+    }
+}
+
+fn act_of(b: core.Button, panel: u32) -> Act {
+    match b.does { .Signal => .Send { signal: b.sends.clone() }, .Close => .Close { panel }, .Restart => .Again, .Save => .Save { slot: b.sends.clone() }, .Load => .Load { slot: b.sends.clone() }, .Scene => .Go { scene: b.scene.clone() }, .Quit => .Quit }
+}
+
+/// Up quickly, then softly down, for `t` from 1 to 0.
+fn bump(t: f32) -> f32 { let x = 1.0 - t; if x < 0.22 { x / 0.22 } else { let r = (1.0 - x) / 0.78; r * r } }
+
+/// A button. The chosen one is filled with its colour, the others hold back.
+fn Face.button(f: Face, line: Line, words: str, a: Area, color: core.Vec3, ground: f32, key: u32, move act: Act, root: u32, mut l: List) {
+    let active = if f.front == NONE { true } else { f.front == root }
+    let t: f32 = 0.0
+    if active { for (k, x) in f.lit { if k == key { t = x } } }
+    let near = t
+    let from = l.pieces.len()
+    let round = std.num.min(a.h * 0.5, a.w * 0.5)
+    // On a bright ground dark, on a dark one light, and on the picture dark enough to be read.
+    let (quiet, thin): (core.Vec3, f32) = if ground > 0.0 { (NIGHT, 0.09) } else if ground < 0.0 { (WHITE, 0.09) } else { (NIGHT, 0.5) }
+    if f.on_board(root) {
+        // On a thing in the scene nobody goes from one to the next with keys: each has its own colour, so that it is seen from far that it can be pressed.
+        l.box(a, blend(color, WHITE, 0.24 * t), 1.0, round, 0.0)
+        t = 1.0
+    } else {
+        l.box(a, quiet, thin * (1.0 - t), round, 0.0)
+        l.box(a, color, t, round, 0.0)
+    }
+    let on = if bright(color) > 0.5 { core.Vec3 { x: 0.09, y: 0.07, z: 0.05 } } else { PALE }
+    let off = if ground > 0.0 { core.Vec3 { x: 0.12, y: 0.12, z: 0.14 } } else { PALE }
+    l.put(line, a.x + (a.w - line.w) * 0.5, a.y + (a.h - line.h) * 0.5, Ink { color: blend(off, on, t), shade: 0.0 })
+    let down = (f.held == key && f.chosen == key) || (f.pushed == key && f.push_t > 0.0)
+    let k = (1.0 + 0.035 * near) * (if down { 0.96 } else { 1.0 })
+    if k != 1.0 { l.fade(from, a.x + a.w * 0.5, a.y + a.h * 0.5, k, 1.0) }
+    l.read("[${words}]")
+    if f.bare { return }
+    l.spots.push(Spot { area: a, words: words.clone(), of: if key >= OWN { .None } else { .Some(key) }, chosen: active && f.chosen == key, key: if active { key } else { NONE }, act })
+}
+
+fn List.bar(mut l: List, a: Area, c: core.Vec3, now: f32, late: f32, ground: f32) {
+    let (back, thin): (core.Vec3, f32) = if ground > 0.0 { (NIGHT, 0.14) } else if ground < 0.0 { (WHITE, 0.13) } else { (NIGHT, 0.55) }
+    l.pieces.push(Piece { kind: .Bar, x: a.x, y: a.y, w: a.w, h: a.h, color: tint(c, 1.0), more: [now, late, 0.0, 0.0], other: tint(back, thin) })
+}

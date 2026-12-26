@@ -1,0 +1,42 @@
+/// Screens, mirrors and the map's camera in the view.
+namespace editor
+
+/// Draws them before the view itself. `true` when all of them are as good as they get; without a game that takes a moment, one after the other.
+fn Editor.paint_screens(mut e: Editor, mut r: render.Renderer, mut front: face.Painter) -> bool needs { render.Native, face.Native } {
+    if e.stale { e.forms.repaint() }
+    let places = e.scenery.places(e.over)
+    let how = stage.Painting { now: .Some(seconds(e.now)), still: true, middle: e.scenery.player_stands(places), through: e.peeks(), also: face.screens_of(e.scenery) }
+    let painted = e.said(try e.forms.paint(e.scenery, e.lens(), places, [], how, mut r))
+    // Panels that stand in the scene.
+    e.said(try face.still_boards(e.scenery, e.lens(), places, e.picked, mut e.forms, mut front, mut r, false)) && painted
+}
+
+/// While a camera is picked, a small picture in the corner of the view shows what it sees.
+fn Editor.peeks(e: Editor) -> Option<stage.Through> {
+    if e.picked.len() != 1 { return .None }
+    let i = e.scenery.find(e.picked[0])?
+    let c = (e.scenery.things[i].parts.camera.clone())?
+    let own = c.onto.len() > 0 && c.wide > 0.0
+    let tall = std.num.clamp(if own { (if c.tall > 0.0 { c.tall } else { c.wide }) / c.wide } else { e.view_h / std.num.max(e.view_w, 1.0) }, 0.2, 4.0)
+    let w = std.num.clamp(e.view_w * 0.27, 180.0, 420.0)
+    if w * tall > e.view_h * 0.42 { w = e.view_h * 0.42 / tall }
+    .Some(stage.Through { of: i, w: (w * e.scale).round(), h: (w * tall * e.scale).round() })
+}
+
+fn Editor.paint_game_screens(mut e: Editor, mut run: Playing, mut r: render.Renderer, mut front: face.Painter) needs { render.Native, face.Native } {
+    let between = if run.paused { 1.0 } else { run.left }
+    if run.face.has_boards() {
+        run.face.lay_boards(run.game.scene(), run.game.view(between, e.view_w * e.scale, e.view_h * e.scale), run.game.places(between), run.game.gone(), e.forms)
+        let _ = e.said(try run.face.paint_boards(run.game.scene(), mut e.forms, mut front, mut r, false))
+    }
+    let _ = e.said(try run.game.paint(mut e.forms, run.game.view(between, e.view_w * e.scale, e.view_h * e.scale), between, .Some(seconds(e.now)), mut r, run.face.screens(run.game.scene())))
+}
+
+priv fn seconds(ns: u64) -> f64 { ns.to_f64() * 1.0e-9 }
+
+priv fn Editor.said(mut e: Editor, done: Result<bool, render.Error>) -> bool {
+    match done {
+        .Ok(rests) => rests
+        .Err(render.Error { reason }) => { e.say("A camera's picture cannot be drawn: ${reason}", true); true }
+    }
+}

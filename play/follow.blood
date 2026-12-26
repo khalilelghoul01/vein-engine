@@ -1,0 +1,206 @@
+/// Changes to the scene while it plays.
+namespace play
+
+/// Takes in that the project's scene, `s`, was changed while it plays: new values count at once, and things that did not move by
+/// themselves go to their new place. What the game itself changed stays, except on the entities that are different now.
+pub fn Game.follow(mut g: Game, s: stage.Scene, models: stage.Models) {
+    if g.same(s, models) {
+        for i in 0..s.things.len() {
+            if g.given[i] == s.things[i].parts { continue }
+            let tracks = g.given[i].animation != s.things[i].parts.animation
+            // Whoever changes how long a day is has not set the hour.
+            let runs = if g.given[i].daytime is .Some(a) { if s.things[i].parts.daytime is .Some(b) { a.hour == b.hour } else { false } } else { false }
+            g.given[i] = s.things[i].parts.clone()
+            g.copy.things[i].parts = s.things[i].parts.clone()
+            if !runs && s.things[i].parts.daytime is .Some && g.day is .None { g.day = begin_day(s) }
+            if runs { if g.day is .Some(d) { let c = std.mem.replace(mut g.copy, stage.Scene.new("")); g.set_hour(mut c, d.hour); g.copy = move c } }
+            g.copy.things[i].name = s.things[i].name.clone()
+            if tracks && s.things[i].parts.animation is .Some { g.load_reel(s, i, false) }
+            if s.things[i].parts.cutscene is .Some { g.add_plot(i) }
+        }
+        return
+    }
+    let n = build(s, models)
+    // Two different people, so the new one begins.
+    let other = (g.played is .Some) != (n.played is .Some)
+    n.state = g.state
+    n.reason = g.reason.clone()
+    n.points = g.points
+    n.steps = g.steps
+    n.news = g.news.clone()
+    n.harm = g.harm
+    n.refused = g.refused
+    n.held = g.held
+    n.using = g.using
+    n.lives = g.lives
+    n.keys = g.keys.clone()
+    n.sent = g.sent.clone()
+    n.memory = g.memory.clone()
+    n.settle_up(s, g.brought)
+    n.next = g.next.clone()
+    n.stuck = g.stuck
+    n.chance = g.chance
+    n.saves = g.saves.clone()
+    n.saved_at = g.saved_at
+    n.fresh = g.fresh.clone()
+    let old: Map<str, u64> = Map.new()
+    for i in 0..g.made.len() { old.insert(g.made[i].id.clone(), i) }
+    let was: Vec<Option<u64>> = Vec.with_capacity(n.made.len())
+    for i in 0..n.made.len() {
+        let at = old.get_cloned(n.made[i].id)
+        // Placed anew, by itself or with its parent.
+        if at is .Some(o) { if g.made_place(o) != n.made_place(i) { at = .None } }
+        was.push(at)
+    }
+    if !other {
+        let stays = if n.played is .Some(i) { was[i] is .Some } else { true }
+        if stays {
+            n.walker.feet = g.walker.feet
+            n.walker.velocity = g.walker.velocity
+            n.walker.on_ground = g.walker.on_ground
+            n.pace = g.pace
+            n.airborne = g.airborne
+            n.wished = g.wished
+            n.leapt = g.leapt
+            n.top = g.top
+        }
+        n.facing = g.facing
+        n.look = Sight { feet: n.walker.feet, ..g.look }
+        n.earlier = n.look
+    }
+    let sat: Option<u64> = if g.seat is .Some(k) { .Some(g.wagons[k.wagon].of) } else { .None }
+    let now_at: Vec<Option<u64>> = Vec.filled(g.now.len(), .None)
+    for i in 0..n.made.len() {
+        let .Some(o) = old.get_cloned(n.made[i].id) else { continue }
+        now_at[o] = .Some(i)
+        if g.given[o] == s.things[i].parts { if g.altered.contains(o) { n.copy.things[i].parts = g.copy.things[o].parts.clone(); let _ = n.altered.insert(i) } }
+        if n.frail[i] == i.to_u32() && g.frail[o] == o.to_u32() { n.life[i] = g.life[o]; n.calm[i] = g.calm[o] }
+        if g.reached.contains(o) { n.reached.push(i) }
+        for a in 0..n.exits.len() { if n.exits[a].of == i { for w in g.exits { if w.of == o { n.exits[a] = Exit { of: i, ..w } } } } }
+        for a in 0..n.knobs.len() {
+            if n.knobs[a].of != i { continue }
+            for b in g.knobs { if b.of == o { n.knobs[a].down = b.down; n.knobs[a].done = b.done } }
+        }
+        for a in 0..n.questions.len() {
+            if n.questions[a].of != i { continue }
+            for b in g.questions { if b.of == o { n.questions[a].done = b.done; n.questions[a].clicked = b.clicked } }
+        }
+    }
+    for a in 0..n.eyes.len() { for b in g.eyes { if now_at[b.of] == Option.Some(n.eyes[a].of) { n.eyes[a].on = b.on; n.eyes[a].busy = b.busy; n.eyes[a].hurt = b.hurt } } }
+    if !other {
+        n.seat = .None
+        if sat is .Some(o) { if now_at[o] is .Some(i) { if n.wagon_of(i) is .Some(w) { n.seat = .Some(Seat { wagon: w }) } } }
+    }
+    n.effects = Effects { all: g.effects.all.clone(), burning: [], count: g.effects.count, files: n.effects.files.clone() }
+    for b in g.effects.burning { if now_at[b.of] is .Some(i) { n.effects.burning.push(Burning { of: i, began: b.began }) } }
+    if g.back.of is .Some(o) { if now_at[o] is .Some(i) { n.back = Back { of: .Some(i), ..g.back } } }
+    if n.played is .Some(p) { n.health = std.num.max(n.life[p], 0.0) }
+    for i in 0..n.made.len() {
+        let .Some(o) = was[i] else { continue }
+        n.bumped[i] = g.bumped[o]
+        if n.role[i] is .Falls { n: a } { if g.role[o] is .Falls { n: b } { n.resume(a, g.fallers[b], g.world) } }
+        if n.role[i] is .Driven { n: a } {
+            if g.role[o] is .Driven { n: b } {
+                let d = g.drivers[b]
+                n.drivers[a] = Driver { turned: d.turned, go: d.go, sway: d.sway, trail: d.trail, aim: d.aim, on: d.on, changed: true, ..n.drivers[a] }
+            }
+        }
+        if n.role[i] is .Hunts { n: a } {
+            if g.role[o] is .Hunts { n: b } {
+                let h = g.hunters[b].clone()
+                n.hunters[a].walker.feet = h.walker.feet
+                n.hunters[a].walker.velocity = h.walker.velocity
+                n.hunters[a].turned = h.turned
+                n.hunters[a].pace = h.pace
+            }
+        }
+        // What was collected stays away.
+        if g.gone[o] && !n.gone[i] {
+            if g.found.contains(o) && is_pickup(s, i) { n.found.push(i); if n.to_find > 0 { n.to_find -= 1 } }
+            n.take_out_at(i)
+        }
+    }
+    // Movers stand where they had come to, and take their bodies along at once.
+    for a in 0..n.drivers.len() { n.place_driver(s, a) }
+    n.settle(s)
+    for x in n.solids {
+        if !x.carried || x.of == GONE { continue }
+        let p = pose_of(n.now[x.of]).then(x.at)
+        n.world.put(x.body, p.place, p.turn)
+    }
+    n.softs_go_on(g, was)
+    n.before = n.now.clone()
+    for i in n.moving { n.stirred[i] = false }
+    n.make_again(g, mut now_at)
+    n.shots_go_on(g, now_at)
+    n.ties_go_on(g, now_at)
+    n.clocks_go_on(g, now_at)
+    n.bombs_go_on(g, now_at)
+    if g.day is .Some(d) {
+        // It goes on, unless somebody has just set it.
+        let same = if n.day is .Some(e) { if s.things[e.of].parts.daytime is .Some(b) { if g.given[d.of].daytime is .Some(a) { a.hour == b.hour } else { false } } else { false } } else { false }
+        if same { let c = std.mem.replace(mut n.copy, stage.Scene.new("")); n.set_hour(mut c, d.hour); n.copy = move c }
+    }
+    n.reels_go_on(g, now_at)
+    n.film_goes_on(g, now_at)
+    g = move n
+}
+
+/// What was made while it plays is made again where it is now, and keeps its health and its speed. Its numbers are other ones.
+fn Game.make_again(mut n: Game, g: Game, mut now_at: Vec<Option<u64>>) {
+    let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
+    for k in 0..n.nests.len() {
+        for x in g.nests { if x.of < g.base && now_at[x.of] == Option.Some(n.nests[k].of) { n.nests[k] = Nest { of: n.nests[k].of, kit: n.nests[k].kit, there: 0, ..x }; n.to_find -= std.num.min(x.found, n.to_find) } }
+    }
+    for c in g.copies {
+        if g.gone[c.first] { continue }
+        let .Some(kit) = s.kit(g.copy.kits[c.mould].name) else { continue }
+        let root = g.moulds[c.mould].root
+        let at = pose_of(g.now[c.first])
+        let by: Option<u64> = .None
+        if c.by is .Some(b) { if now_at[g.nests[b].of] is .Some(of) { by = n.nests.find_index { x => x.of == of } } }
+        let turn = at.turn.mul(root.turn.conjugate()).normalize_or_identity()
+        let .Some(first) = n.make(mut s, kit, Pose { place: at.place, turn }, g.copy.things[c.first].name, 0, by) else { continue }
+        if by is .Some(b) { n.nests[b].there += 1 }
+        for i in 0..std.num.min(g.copy.end(c.first) - c.first, s.end(first) - first) {
+            let (a, b) = (c.first + i, first + i)
+            now_at[a] = .Some(b)
+            if g.gone[a] { n.take_out_at(b); continue }
+            n.life[b] = g.life[a]
+            n.calm[b] = g.calm[a]
+            if n.role[b] is .Falls { n: x } { if g.role[a] is .Falls { n: y } { n.resume(x, g.fallers[y], g.world) } }
+        }
+    }
+    n.came.clear()
+    n.went.clear()
+    n.copy = move s
+}
+
+fn is_pickup(s: stage.Scene, i: u64) -> bool { s.things[i].parts.pickup is .Some }
+
+/// Whether everything that decides how the world is built is as it was, as after a change of colour or speed.
+fn Game.same(g: Game, s: stage.Scene, models: stage.Models) -> bool {
+    if g.made.len() != s.things.len() || g.copy.kits.len() != s.kits.len() { return false }
+    for k in 0..s.kits.len() {
+        if g.copy.kits[k].name != s.kits[k].name || g.copy.kits[k].things.len() != s.kits[k].things.len() { return false }
+        for i in 0..s.kits[k].things.len() { if g.copy.kits[k].things[i].parts != s.kits[k].things[i].parts || g.copy.kits[k].things[i].parent != s.kits[k].things[i].parent { return false } }
+    }
+    for i in 0..g.made.len() { if g.made[i] != made_of(s, i) { return false } }
+    for (name, size) in g.models.entries() {
+        let count: u64 = if models.form(name) is .Some((points, _)) { points.len() } else { 0 }
+        if (count, models.box(name)) != size { return false }
+    }
+    for (image, wide) in g.cards.entries() { if models.wide_of(image) != wide { return false } }
+    true
+}
+
+/// Goes on falling from where it was, with the shape and weight it has now.
+fn Game.resume(mut g: Game, n: u64, f: Faller, old: physics.World) {
+    let turn = f.pose.turn.mul(f.first.turn.conjugate()).normalize_or_identity()
+    let to = g.fallers[n].first
+    let now = Pose { place: f.pose.place.add(turn.mul_vec3(to.place.sub(f.first.place))), turn: turn.mul(to.turn).normalize_or_identity() }
+    g.fallers[n].pose = now
+    let (linear, turning) = old.velocity(f.body)
+    g.world.put(g.fallers[n].body, now.place, now.turn)
+    g.world.set_velocity(g.fallers[n].body, linear, turning)
+}

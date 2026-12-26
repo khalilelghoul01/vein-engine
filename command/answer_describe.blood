@@ -1,0 +1,83 @@
+/// Help and schemas, all generated from the types themselves.
+namespace command
+
+/// Commands, component types and settings by name, or a short list of everything.
+pub fn describe(types: core.Types, args: DescribeArgs) -> std.json.Value fails { core.Refused } {
+    let commands = all()
+    if args.names.len() == 0 {
+        let first = commands.map { h => (h.name.clone(), core.text(in_short(h.schema))) }
+        let second = types.list.map { t => (t.name.clone(), core.text("${if core.is_coming(t.name) { NOT_YET } else { "" }}${in_short(t.schema)}")) }
+        return core.object([("commands", core.object(move first)), ("components", core.object(move second))
+            ("next", core.text("In brackets: the fields, with ? for those you may leave out. Ask again with names for types, defaults and examples."))])
+    }
+    let out: Vec<std.json.Value> = []
+    let problems: Vec<core.Problem> = []
+    for name in args.names {
+        if commands.find_index({ h => h.name == name }) is .Some(i) {
+            let h = commands[i]
+            out.push(core.object([("name", core.text(name)), ("is", core.text("command")), ("schema", h.schema.clone()), ("example", std.json.Value.parse(h.example) ?? .Null)]))
+        } else if types.find(name) is .Some(t) {
+            out.push(core.object([("name", core.text(name)), ("is", core.text(if t.game { "component of this game" } else if core.is_coming(t.name) { "component, ${NOT_YET}" } else { "component" })), ("not_working_yet", core.list(core.field_names(t.schema).filter { f => core.is_coming("${t.name}.${f}") }.map { f => core.text(f) })), ("schema", t.schema.clone()), ("defaults", t.defaults.clone()), ("example", use_of(t))]))
+        } else {
+            let known = commands.map { h => h.name.clone() }
+            known.append_move(types.names())
+            problems.push(core.Problem { at: name.clone(), reason: "no command or component has this name", fix: core.suggest(name, known) })
+        }
+    }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    core.list(move out)
+}
+
+const NOT_YET: str = "does nothing yet in this version. "
+
+/// `(entity, name?) What it is for.`
+fn in_short(schema: std.json.Value) -> str {
+    let needed: Vec<str> = []
+    if schema.get_view("required") is .Some(r) { for i in 0..r.len() { if r.at_view(i) is .Some(n) { needed.push(n.as_str() ?? "") } } }
+    // Every field of a component may be left out, so marking them says nothing.
+    let marks = needed.len() > 0
+    let fields: Vec<str> = []
+    for f in core.field_names(schema) { if f != "do" { fields.push(if marks && !needed.contains(f) { "${f}?" } else { f.clone() }) } }
+    let text = ""
+    if schema.get_view("description") is .Some(d) { text = d.as_str() ?? "" }
+    let stop = std.text.find(text, ". ") ?? text.len()
+    if stop < text.len() { text = text[0..stop + 1].clone() }
+    std.text.trim("(${std.text.join(fields, ", ")}) ${text}")
+}
+
+/// Adds the component with its first field set to the default.
+fn use_of(t: core.ComponentType) -> std.json.Value {
+    let set: Vec<(str, std.json.Value)> = []
+    for f in core.members(t.defaults) ?? [] { if set.len() == 0 { set.push((f.0.clone(), f.1.clone())) } }
+    core.object([("do", core.text("component.add")), ("entity", core.text("Lamp")), ("type", core.text(t.name)), ("set", core.object(move set))])
+}
+
+/// The JSON Schema of the arguments of `apply`, `describe`, `query` or `history`, for the agent tools.
+pub fn arguments(method: str) -> std.json.Value {
+    match method {
+        "apply" => apply_arguments()
+        "describe" => core.Shape.shape<DescribeArgs>()
+        "query" => core.Shape.shape<QueryArgs>()
+        "history" => core.Shape.shape<HistoryArgs>()
+        _ => .Null
+    }
+}
+
+fn apply_arguments() -> std.json.Value {
+    let schema = core.Shape.shape<ApplyArgs>()
+    let commands = core.object([("type", core.text("array")), ("minItems", whole(1)), ("items", core.Shape.shape<Command>())])
+    with(schema, "properties", with(schema.get_view("properties") ?? schema, "commands", commands))
+}
+
+/// An object with one member replaced. The description it had stays.
+fn with(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    for f in core.members(object) ?? [] {
+        if f.0 != name { out.push((f.0.clone(), f.1.clone())); continue }
+        let inner: Vec<(str, std.json.Value)> = []
+        if f.1.get_view("description") is .Some(d) { inner.push(("description", d.to_owned())) }
+        for g in core.members(value) ?? [] { inner.push((g.0.clone(), g.1.clone())) }
+        out.push((name.clone(), core.object(move inner)))
+    }
+    core.object(move out)
+}

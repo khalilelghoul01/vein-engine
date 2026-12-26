@@ -1,0 +1,65 @@
+/// How a window gets its pictures: `Renderer.live` until it has settled, and again when something changed.
+namespace render_demo
+
+/// In an app with a window, once per picture that the window shows and with the capability `ui.MacUnsafeHost`:
+///
+///     let got = r.live(frame, w, h)?
+///     let _ = sh.bind_external(slot, ui.ExternalSource.MetalTexture, got.texture, false)
+///     busy = !got.settled                    // ask for another picture soon
+///
+/// Bind it again each time, as the texture is another one in every picture. `draw` stays for pictures that go into files.
+///
+/// Here there is no window: the camera walks for two seconds, stands still, then the last thing in the scene moves, then every fourth
+/// while the camera walks, then everything but the first. Pictures from
+/// each part go to `folder`, next to `draw`'s picture of the same place.
+fn live(scene: str, folder: str, w: u32, h: u32) needs { render.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let aspect = w.to_f32() / h.to_f32()
+    let pixels: Vec<u8> = []
+    let f = build(scene, kit, aspect)
+    let start = (f.view_from.try_inverse() ?? math.Mat4.IDENTITY)
+    for part in ["walk", "still", "move", "some", "all"] {
+        let took: Vec<u32> = []
+        let own: Vec<u64> = []
+        let settled: Option<u64> = .None
+        let last = render.Live { texture: 0, w: 0, h: 0, settled: false, took: 0, share: 0 }
+        let next = std.perf.now_ns()
+        for n in 0u64..120 {
+            let t = n.to_f32() / 60.0
+            if part == "walk" || part == "some" {
+                let place = start.mul(math.Mat4.from_translation(math.Vec3.new(std.f32.sin(t * 2.0) * 0.8, 0.0, -t * 1.4))).mul(math.Mat4.from_rotation_y(std.f32.sin(t * 3.0) * 0.1))
+                f.view_from = (place.try_inverse() ?? math.Mat4.IDENTITY)
+                f.eye = math.Vec3.new(place.w_axis.x, place.w_axis.y, place.w_axis.z)
+            }
+            if part == "move" && f.items.len() > 0 {
+                let k = f.items.len() - 1
+                f.items[k].world = math.Mat4.from_translation(math.Vec3.new(0.0, 0.0, 0.02)).mul(f.items[k].world)
+            }
+            if part == "some" || part == "all" {
+                for k in 1..f.items.len() {
+                    if part == "some" && k % 4 != 0 { continue }
+                    let by = std.f32.sin(t * 6.0 + k.to_f32()) * 0.01
+                    f.items[k].world = math.Mat4.from_translation(math.Vec3.new(by, 0.0, 0.0)).mul(f.items[k].world).mul(math.Mat4.from_rotation_y(0.03))
+                }
+            }
+            let a = std.perf.now_ns()
+            last = r.live(f, w, h)?
+            own.push((std.perf.now_ns() - a) / 1000)
+            took.push(last.took)
+            if last.settled && settled is .None { settled = .Some(n) }
+            next += 8_333_000                                // 120 times a second
+            let now = std.perf.now_ns()
+            if next > now { std.time.sleep(std.time.nanos(next - now)) } else { next = now }
+        }
+        let (pw, ph) = r.live_picture(mut pixels)?
+        std.sys.Fs.write("${folder}/${part}.png", png(pixels, pw, ph)?)?
+        took.sort()
+        own.sort()
+        let rest = if settled is .Some(n) { ", settled after ${n}" } else { "" }
+        std.sys.Stdio.write_out("${scene} ${part}, ${w}x${h}, microseconds: graphics card middle ${took[60]} slow ${took[114]}, call middle ${own[60]} slow ${own[114]}, pixels ${last.share} of 1000 each way${rest}\n")?
+        r.draw(f, w, h, mut pixels)?
+        std.sys.Fs.write("${folder}/${part}.drawn.png", png(pixels, w, h)?)?
+    }
+    r.close()
+}

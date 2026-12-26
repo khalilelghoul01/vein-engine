@@ -1,0 +1,145 @@
+/// From what a thing looks like to what it bumps with.
+namespace play
+
+/// Where something is and how it is turned, without its size.
+@derive(Copy, Eq)
+struct Pose { place: math.Vec3 = math.Vec3.ZERO, turn: math.Quat = math.Quat.IDENTITY }
+
+/// A shape and where its middle is, seen from the pose of the thing it belongs to.
+struct Part { shape: physics.Shape, at: Pose = Pose {} }
+
+/// How far around a Pickup, Goal or Hazard counts as touching it, in metres.
+const NEARLY: f32 = 0.05
+/// Models larger than this are not one lump: a Hazard or Goal of that size counts where its surface is.
+const LUMP: f32 = 2.5
+
+fn axes(m: math.Mat4) -> (math.Vec3, math.Vec3, math.Vec3) {
+    (m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Y), m.transform_vector3(math.Vec3.Z))
+}
+
+/// The pose in a place in the world. What the size and a mirrored or slanted parent do stays in the shape.
+fn pose_of(m: math.Mat4) -> Pose {
+    let (a, b, c) = axes(m)
+    let x = a.try_normalize() ?? (b.cross(c).try_normalize() ?? math.Vec3.X)
+    let y = b.sub(x.scale(b.dot(x))).try_normalize() ?? (c.cross(x).try_normalize() ?? math.Vec3.Y)
+    Pose { place: stage.origin(m), turn: turn_of(x, y, x.cross(y)) }
+}
+
+/// The turn that brings the three directions of the world to these.
+fn turn_of(x: math.Vec3, y: math.Vec3, z: math.Vec3) -> math.Quat {
+    let sum = x.x + y.y + z.z
+    let q = if sum > 0.0 {
+        let s = std.f32.sqrt(sum + 1.0) * 2.0
+        math.Quat.from_xyzw((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25 * s)
+    } else if x.x > y.y && x.x > z.z {
+        let s = std.f32.sqrt(1.0 + x.x - y.y - z.z) * 2.0
+        math.Quat.from_xyzw(0.25 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s)
+    } else if y.y > z.z {
+        let s = std.f32.sqrt(1.0 + y.y - x.x - z.z) * 2.0
+        math.Quat.from_xyzw((y.x + x.y) / s, 0.25 * s, (z.y + y.z) / s, (z.x - x.z) / s)
+    } else {
+        let s = std.f32.sqrt(1.0 + z.z - x.x - y.y) * 2.0
+        math.Quat.from_xyzw((z.x + x.z) / s, (z.y + y.z) / s, 0.25 * s, (x.y - y.x) / s)
+    }
+    q.normalize_or_identity()
+}
+
+/// `b`, seen from `a`, in the world.
+fn Pose.then(a: Pose, b: Pose) -> Pose { Pose { place: a.place.add(a.turn.mul_vec3(b.place)), turn: a.turn.mul(b.turn).normalize_or_identity() } }
+/// The world, seen from here.
+fn Pose.from(a: Pose, p: math.Vec3) -> math.Vec3 { a.turn.conjugate().mul_vec3(p.sub(a.place)) }
+fn Pose.matrix(a: Pose) -> math.Mat4 { math.Mat4.from_rotation_translation(a.turn, a.place) }
+
+/// The length of each side, and whether the corners are still square.
+fn sides(m: math.Mat4) -> (math.Vec3, bool) {
+    let (a, b, c) = axes(m)
+    let l = math.Vec3.new(a.length(), b.length(), c.length())
+    let slant = std.num.max(a.dot(b).abs() / std.num.max(l.x * l.y, 0.000001), std.num.max(b.dot(c).abs() / std.num.max(l.y * l.z, 0.000001), a.dot(c).abs() / std.num.max(l.x * l.z, 0.000001)))
+    (l, slant < 0.002)
+}
+
+fn alike(a: f32, b: f32) -> bool { (a - b).abs() <= 0.01 * std.num.max(a.abs(), b.abs()) }
+
+/// A built-in shape as what it is, if its size leaves it one.
+fn plain(model: str, m: math.Mat4) -> Option<physics.Shape> {
+    let (l, square) = sides(m)
+    if !square { return .None }
+    match model {
+        "cube" => .Some(.Box(l.scale(0.5).max(math.Vec3.splat(0.001))))
+        "sphere" if alike(l.x, l.y) && alike(l.x, l.z) => .Some(.Ball(std.num.max(l.x * 0.5, 0.001)))
+        "cylinder" if alike(l.x, l.z) => .Some(.Cylinder { radius: std.num.max(l.x * 0.5, 0.001), half: std.num.max(l.y * 0.5, 0.001) })
+        _ => .None
+    }
+}
+
+/// The exact form of one mesh, for what stands still or is carried. `None` when there is nothing of it.
+fn exact(models: stage.Models, model: str, m: math.Mat4) -> Option<Part> {
+    if plain(model, m) is .Some(shape) { return .Some(Part { shape }) }
+    let .Some((points, corners)) = models.form(model) else { return .None }
+    if corners.len() < 3 { return .None }
+    let p = pose_of(m)
+    let out: Vec<f32> = Vec.with_capacity(points.len())
+    for i in 0..points.len() / 3 {
+        let v = p.from(m.transform_point3(math.Vec3.new(points[i * 3], points[i * 3 + 1], points[i * 3 + 2])))
+        out.push(v.x); out.push(v.y); out.push(v.z)
+    }
+    .Some(Part { shape: .Surface { points: out, corners: corners.to_owned() } })
+}
+
+/// The box around a mesh, seen from `p`.
+fn around(models: stage.Models, model: str, m: math.Mat4, p: Pose) -> math.Aabb {
+    let out = math.Aabb.EMPTY
+    let few = if models.form(model) is .Some((points, _)) {
+        let count = points.len() / 3
+        if count > 0 && count <= 20000 {
+            for i in 0..count { out = out.expand(p.from(m.transform_point3(math.Vec3.new(points[i * 3], points[i * 3 + 1], points[i * 3 + 2])))) }
+            true
+        } else { false }
+    } else { false }
+    if !few { for c in stage.corners(models.box(model)) { out = out.expand(p.from(m.transform_point3(c))) } }
+    out
+}
+
+fn join(a: math.Aabb, b: math.Aabb) -> math.Aabb { if b.is_empty() { a } else { a.expand(b.min).expand(b.max) } }
+
+/// Whether a model is as good as a ball: just as wide in every direction, with no point much nearer to the middle or, as the corners of a
+/// crate, much farther from it.
+fn round(models: stage.Models, model: str) -> bool {
+    let b = models.box(model)
+    let l = b.max.sub(b.min)
+    if !alike(l.x, l.y) || !alike(l.x, l.z) || l.x <= 0.0 { return false }
+    let .Some((points, _)) = models.form(model) else { return false }
+    if points.len() < 90 { return false }
+    let middle = b.center()
+    for i in 0..points.len() / 3 {
+        let far = math.Vec3.new(points[i * 3], points[i * 3 + 1], points[i * 3 + 2]).distance(middle)
+        if far < l.x * 0.42 || far > l.x * 0.56 { return false }
+    }
+    true
+}
+
+/// One rounded-off form for the box `b`, which is seen from the thing's pose.
+fn fitted(shape: core.BodyShape, b: math.Aabb) -> Part {
+    let half = b.max.sub(b.min).scale(0.5).max(math.Vec3.splat(0.01))
+    let wide = std.num.max(half.x, half.z)
+    let form: physics.Shape = match shape {
+        .Ball => .Ball((half.x + half.y + half.z) / 3.0)
+        .Capsule => .Capsule { radius: wide, half: std.num.max(half.y - wide, 0.0) }
+        .Cylinder => .Cylinder { radius: wide, half: half.y }
+        _ => .Box(half)
+    }
+    Part { shape: move form, at: Pose { place: b.center() } }
+}
+
+/// A little larger, so that standing next to it touches it.
+fn grown(p: Part) -> Part {
+    let shape: physics.Shape = match p.shape {
+        .Box(half) => .Box(half.add(math.Vec3.splat(NEARLY)))
+        .Ball(radius) => .Ball(radius + NEARLY)
+        .Capsule { radius, half } => .Capsule { radius: radius + NEARLY, half }
+        .Cylinder { radius, half } => .Cylinder { radius: radius + NEARLY, half: half + NEARLY }
+        .Surface { points, corners } => .Surface { points: points.clone(), corners: corners.clone() }
+        .Lump { n } => .Lump { n }
+    }
+    Part { shape: move shape, at: p.at }
+}

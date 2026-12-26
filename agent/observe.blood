@@ -1,0 +1,36 @@
+/// The tool that shows a scene to an agent.
+namespace agent
+
+const OBSERVE: str = """
+    See a scene: a picture, and a list of what is on it, the largest objects first. Use it to check your work after `apply`.
+    Every object has its id for `apply`, its rectangle `x`, `y`, `w`, `h` on the picture in pixels from the top left, its box in
+    the world from `min` to `max` in metres, and `visible`: the percent of it that nothing hides, with `hidden_by` when that is
+    less than half. A prefab copy is one object with its `parts`. `without_shape` are lights and cameras.
+    `more` counts smaller objects that are not listed, `outside` those that are not on the picture.
+    The answer tells where the picture was taken `from` and what it looks `at`: change these to look from somewhere else.
+    `second` shows a cut scene or an animation as it is then, without playing it: look at a few seconds to check a film you made.
+    Nothing is changed by looking, and nobody's window moves.
+    """
+
+fn observe_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("observe", tidy(OBSERVE), mcp.Schema.from_value(core.Shape.shape<stage.ObserveArgs>())?) }
+
+fn Desk.observe(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { std.sys.Host, render.Native, face.Native } {
+    d.sign("")
+    try {
+        let args = std.json.decode<stage.ObserveArgs>(arguments) catch {
+            std.json.Bad { field, expected, .. } => {
+                let why = if expected == "a known field" { "is not something this tool takes" } else { "should be ${expected}" }
+                fail core.Refused.one(field ?? "arguments", why, "It takes `scene`, `view` and `size` as text, `from` and `at` as [x, y, z], `limit` and `second` as numbers, and `picture` as true or false")
+            }
+        }
+        let reply = d.ask("tree", "{\"since\":0}")?
+        if !reply.ok { return tell(reply) }
+        let m = mirror.Mirror.new()
+        m.take(reply.result)?
+        let (list, png) = face.observe(m, d.link.root, args, |mut s, models, w, h| play.still(mut s, models, args.view, args.second ?? -1.0, w, h))?
+        reply.result = std.json.encode(list)
+        let out = tell(reply)
+        if png.len() > 0 { out.content.push(mcp.Content.Image { data_base64: std.enc.base64_str(png, .Standard), mime_type: "image/png" }) }
+        out
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}

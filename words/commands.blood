@@ -1,0 +1,233 @@
+/// Commands and questions as people type them, in a terminal or in the window's console.
+namespace words
+
+/// Wrong use: what to say about it.
+pub struct Misuse { pub text: str }
+
+/// The method and its arguments, and the names of the commands in it.
+pub fn request(verb: str, rest: Vec<str>, label: str, dry_run: bool) -> (str, str, Vec<str>) fails { Misuse } {
+    if verb == "overview" { need(rest, 0, 0, "engine overview")?; return ("overview", "{}", []) }
+    if verb == "describe" { return ("describe", std.json.encode(command.DescribeArgs { names: rest.clone() }), []) }
+    if verb == "query" { return ("query", std.json.encode(query_of(rest.view_of())?), []) }
+    if verb == "do" {
+        if rest.len() == 0 { fail Misuse { text: "Say what to do, as in: engine do entity.create name=Lamp. `engine help do` lists everything." } }
+        if rest[0] == "project.create" { fail Misuse { text: "A new project is made with: engine new NAME" } }
+        let one = command_of(rest[0], rest.view_of()[1..rest.len()])?
+        let args = command.ApplyArgs { commands: std.json.Value.encode(core.list([one])), label: label.clone(), dry_run: dry_run }
+        return ("apply", std.json.encode(args), [rest[0].clone()])
+    }
+    let h = command.HistoryArgs { action: verb.clone(), dry_run: dry_run }
+    match verb {
+        "history" => { h = list_of(rest.view_of())? }
+        "undo" | "redo" => {
+            need(rest, 0, 1, "engine ${verb} [N]")?
+            if rest.len() > 0 { h.revision = .Some(number(rest[0], "revision")?) }
+        }
+        "compare" => {
+            need(rest, 1, 2, "engine compare A [B]")?
+            h.from = .Some(number(rest[0], "revision")?)
+            if rest.len() > 1 { h.revision = .Some(number(rest[1], "revision")?) }
+        }
+        _ => {
+            need(rest, 1, 1, "engine ${verb} N")?
+            h.revision = .Some(number(rest[0], "revision")?)
+        }
+    }
+    ("history", std.json.encode(h), [])
+}
+
+pub fn need(rest: Vec<str>, least: u64, most: u64, usage: str) fails { Misuse } {
+    if rest.len() < least || rest.len() > most { fail Misuse { text: "Usage: ${usage}" } }
+}
+
+/// What the engine answered, as text for a person.
+pub fn told(verb: str, result: str, dry_run: bool, color: bool) -> str needs { std.sys.Host } {
+    let page = Page { color }
+    let v = std.json.Value.parse(result) ?? .Null
+    match verb {
+        "overview" => page.overview(v)
+        "describe" => if v.is_array() { for one in items_of(v) { page.description(one) } } else { page.names(v) }
+        "query" => page.found(v)
+        "history" => page.history(v)
+        "compare" => page.compared(v)
+        "show" => page.change(v, false, 1000)
+        _ => page.change(v, dry_run, 12)
+    }
+    page.text
+}
+
+/// `key=value` words in order.
+pub fn pairs(words: [str], example: str) -> Vec<(str, str)> fails { Misuse } {
+    let out: Vec<(str, str)> = []
+    for w in words {
+        let cut = std.text.find(w, "=") ?? 0
+        if cut == 0 { fail Misuse { text: "`${w}` should be written key=value, as in: ${example}" } }
+        out.push((w[0..cut].clone(), w[cut + 1..w.len()].clone()))
+    }
+    out
+}
+
+/// One command from its words. Dots in a key go into objects: `set.intensity=3`.
+pub fn command_of(name: str, words: [str]) -> std.json.Value fails { Misuse } {
+    let known = command.all()
+    let schema: std.json.Value = if known.find_index({ h => h.name == name }) is .Some(i) { known[i].schema.clone() } else { .Null }
+    let out = core.object([("do", core.text(name))])
+    for (key, text) in pairs(words, "engine do entity.create name=Lamp")? {
+        let type_name = type_of(schema, key)
+        // An id such as 1234567890 and a name such as 42 are text, whatever they look like.
+        let value = if type_name == "string" { core.text(core.unquoted(text) ?? text) }
+            else if type_name == "array" && !text.starts_with("[") { core.list(std.text.split(text, ",").map { s => core.text(s) }) }
+            else { value_of(text) }
+        out = put(out, std.text.split(key, "."), 0, value)?
+    }
+    out
+}
+
+pub fn type_of(schema: std.json.Value, field: str) -> str {
+    let .Some(props) = schema.get_view("properties") else { return "" }
+    let .Some(one) = props.get_view(field) else { return "" }
+    let .Some(t) = one.get_view("type") else { return "" }
+    t.as_str() ?? ""
+}
+
+/// JSON when it is JSON, a list for `1,0,0`, which needs no quotes in a shell, and otherwise text.
+pub fn value_of(text: str) -> std.json.Value {
+    match try std.json.Value.parse(text) { .Ok(v) => return v, .Err(_) => () }
+    let parts = std.text.split(text, ",")
+    if parts.len() > 1 {
+        let numbers: Vec<std.json.Value> = []
+        for p in parts { match try std.json.Value.parse(p) { .Ok(v) if v.is_number() => numbers.push(v.clone()), _ => return core.text(text) } }
+        return core.list(move numbers)
+    }
+    core.text(text)
+}
+
+pub fn put(object: std.json.Value, path: Vec<str>, at: u64, value: std.json.Value) -> std.json.Value fails { Misuse } {
+    let whole = std.text.join(path, ".")
+    let .Some(fields) = core.members(object) else { fail Misuse { text: "`${whole}` does not fit with a value given before it." } }
+    if path[at].len() == 0 { fail Misuse { text: "`${whole}` has an empty part between its dots." } }
+    let there = fields.find_index { f => f.0 == path[at] }
+    let last = at + 1 == path.len()
+    if last && there is .Some { fail Misuse { text: "`${whole}` is given twice." } }
+    let old = if there is .Some(i) { fields[i].1.clone() } else { core.object([]) }
+    let new = if last { value.clone() } else { put(old, path, at + 1, value)? }
+    match there { .Some(i) => { fields[i].1 = move new }, .None => fields.push((path[at].clone(), move new)) }
+    core.object(move fields)
+}
+
+pub const QUERY_EXAMPLE: str = "engine query component=Light 'where=Light.intensity>2' near=0,0,0,10"
+
+pub fn query_of(words: [str]) -> command.QueryArgs fails { Misuse } {
+    let q = command.QueryArgs {}
+    let given = pairs(words, QUERY_EXAMPLE)?
+    for (key, v) in move given {
+        match key {
+            "scene" => { q.scene = v }
+            "name" => { q.name = v }
+            "component" => { q.component = v }
+            "entity" => { q.entity = v }
+            "detail" => { q.detail = v }
+            "after" => { q.after = v }
+            "limit" => { q.limit = number(v, "limit")? }
+            "where" => q.conditions.push(condition(v)?)
+            "near" => {
+                let n: Vec<f64> = []
+                for part in std.text.split(v, ",") { n.push(std.num.parse_f64(std.text.trim(part)) ?? { fail Misuse { text: "`near` takes a point and a distance, as in near=0,0,0,10" } }) }
+                if n.len() != 4 { fail Misuse { text: "`near` takes a point and a distance, as in near=0,0,0,10" } }
+                q.near = .Some(command.Near { position: [n[0], n[1], n[2]], radius: n[3] })
+            }
+            _ => fail Misuse { text: "`query` has no filter called `${key}`. ${core.suggest(key, ["scene", "name", "component", "entity", "detail", "where", "near", "limit", "after"])}" }
+        }
+    }
+    q
+}
+
+/// `Light.intensity>2`, or `Mesh.model contains robot`.
+pub fn condition(text: str) -> command.Where fails { Misuse } {
+    if (try std.text.find(text, " contains ")).ok() is .Some(at) {
+        return command.Where { field: std.text.trim(text[0..at]), op: "contains", value: std.json.Value.encode(value_of(std.text.trim(text[at + 10..text.len()]))) }
+    }
+    for i in 1..text.len() {
+        let c = text.byte(i)
+        if c != '=' && c != '!' && c != '<' && c != '>' { continue }
+        let two = i + 1 < text.len() && text.byte(i + 1) == '='
+        if c == '!' && !two { continue }
+        let end = if two { i + 2 } else { i + 1 }
+        let op = if two && c == '=' { "=" } else { text[i..end].clone() }
+        let value = std.text.trim(text[end..text.len()])
+        if value.len() == 0 { break }
+        return command.Where { field: std.text.trim(text[0..i]), op, value: std.json.Value.encode(value_of(value)) }
+    }
+    fail Misuse { text: "`where` compares a field with a value, with = != < <= > >= or contains. Put it in quotes, because < and > mean something else to the terminal: 'where=Light.intensity>2'" }
+}
+
+pub fn list_of(words: [str]) -> command.HistoryArgs fails { Misuse } {
+    let h = command.HistoryArgs {}
+    let given = pairs(words, "engine history by=ann limit=50")?
+    for (key, v) in move given {
+        match key {
+            "by" => { h.by = v }
+            "before" => { h.before = .Some(number(v, "before")?) }
+            "limit" => { h.limit = number(v, "limit")? }
+            _ => fail Misuse { text: "`history` has no option called `${key}`. ${core.suggest(key, ["by", "before", "limit"])}" }
+        }
+    }
+    h
+}
+
+pub fn number(text: str, what: str) -> u64 fails { Misuse } {
+    std.num.parse_u64(text) ?? { fail Misuse { text: "`${what}` should be a whole number, not `${text}`." } }
+}
+
+/// Splits a line as a terminal does: at spaces, but not inside quotes.
+pub fn split_line(text: str) -> Vec<str> fails { Misuse } {
+    let out: Vec<str> = []
+    let one = ""
+    let within = false
+    let quote: u8 = 0
+    let from: u64 = 0
+    for i in 0..text.len() {
+        let c = text.byte(i)
+        if quote != 0 {
+            if c == quote { one.push(text[from..i]); from = i + 1; quote = 0 }
+        } else if c == '"' || c == '\'' {
+            one.push(text[from..i])
+            from = i + 1
+            quote = c
+            within = true
+        } else if c == ' ' {
+            one.push(text[from..i])
+            from = i + 1
+            if within || one.len() > 0 { out.push(std.mem.take(mut one)) }
+            within = false
+        }
+    }
+    if quote != 0 { fail Misuse { text: "A quote is still open." } }
+    one.push(text[from..text.len()])
+    if within || one.len() > 0 { out.push(one) }
+    out
+}
+
+test "a typed line splits at spaces outside quotes" {
+    assert split_line("query  name=\"Coin 1\" 'where=Light.intensity>2'")? == ["query", "name=Coin 1", "where=Light.intensity>2"]
+    assert split_line("")?.len() == 0 && split_line("a \"\"")? == ["a", ""]
+    assert (try split_line("say \"no")) is .Err(_)
+}
+
+test "do builds the command that was meant" {
+    let v = command_of("component.set", ["entity=1234567890", "type=Light", "set.intensity=3", "set.color=[1,0,0]", "set.kind=spot"])?
+    assert std.json.Value.encode(v) == r#"{"do":"component.set","entity":"1234567890","type":"Light","set":{"intensity":3,"color":[1,0,0],"kind":"spot"}}"#
+    let c = command_of("entity.create", ["name=Lamp", "components.Transform.position=0,2,0", "components.Light={}"])?
+    assert std.json.Value.encode(c) == r#"{"do":"entity.create","name":"Lamp","components":{"Transform":{"position":[0,2,0]},"Light":{}}}"#
+    let r = command_of("component.reset", ["entity=Lamp", "type=Light", "fields=intensity,range"])?
+    assert std.json.Value.encode(r) == r#"{"do":"component.reset","entity":"Lamp","type":"Light","fields":["intensity","range"]}"#
+}
+
+test "a condition is split at its comparison" {
+    let a = condition("Light.intensity>=2")?
+    assert a.field == "Light.intensity" && a.op == ">=" && a.value == "2"
+    let b = condition("Mesh.model contains a=b")?
+    assert b.op == "contains" && b.value == "\"a=b\""
+    let c = condition("Light.kind!=sun")?
+    assert c.op == "!=" && c.value == "\"sun\""
+}

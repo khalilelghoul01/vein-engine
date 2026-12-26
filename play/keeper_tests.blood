@@ -1,0 +1,100 @@
+namespace play
+
+/// So many steps, with the keeper after each.
+priv fn on(mut g: Game, mut k: Keeper, steps: u64, i: Input) needs { std.sys.Host, keep.Native } { for _ in 0..steps { g.step(i); k.pass(mut g, "") } }
+
+test "a checkpoint saves, and another day it goes on from there, also after the end" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("coin", COIN.replace("ZZ", "-2")), ("far", COIN.replace("ZZ", "-30")), ("flag", r#"{"Transform":{"position":[0,0.1,-4]},"Mesh":{"model":"cylinder"},"Checkpoint":{}}"#)
+        ("lava", LAVA.replace("PP", "0").replace("-3", "-8")), ("rules", r#"{"Save":{"every":0}}"#)])
+    provide { std.sys.Host, keep.Native } {
+        let home = "/tmp/bk-${std.sys.Clock.now()}-play"
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        let k = Keeper.within(home, "a game")
+        assert (try k.load(mut g, "", mirror.Mirror.new(), [], mut models)) is .Err
+        on(mut g, mut k, 30, Input { forward: 1.0 })
+        assert k.cards.len() == 0
+        on(mut g, mut k, 400, Input { forward: 1.0 })
+        keep.finish()
+        on(mut g, mut k, 1, Input {})
+        assert g.state == .Lost && k.cards.len() == 1 && k.cards[0].slot == "auto" && k.said.any { x => std.text.contains(x.1, "Saved by itself") }
+
+        // Another day: another program, and nothing in memory.
+        let n = Game.start(s, models)
+        let d = Keeper.within(home, "a game")
+        d.load(mut n, "", mirror.Mirror.new(), [], mut models)?
+        assert n.state == .Playing && n.points == 2.0 && n.gone()[s.find("coin") ?? 0]
+        assert (n.walker.feet.z + 4.0).abs() < 1.2 && d.code == Option.Some("")
+        // A number of one's own, in a slot of its own, by code.
+        n.ask([.Keep { name: "torches", value: "3" }, .Save { slot: "2" }])
+        on(mut n, mut d, 6, Input {})
+        keep.finish()
+        let third = Game.start(s, models)
+        let e = Keeper.within(home, "a game")
+        e.load(mut third, "2", mirror.Mirror.new(), [], mut models)?
+        assert third.memory.len() == 1 && third.memory[0] == (Kept { name: "torches", value: "3" })
+        // Another game finds nothing, and a name that leads out of the folder is no name.
+        let other = Keeper.within(home, "b game")
+        assert (try other.load(mut third, "2", mirror.Mirror.new(), [], mut models)) is .Err
+        assert (try e.load(mut third, "../auto", mirror.Mirror.new(), [], mut models)) is .Err
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "with a password nothing is saved before it is given, and a wrong one is refused" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("rules", r#"{"Save":{"password":true}}"#)])
+    provide { std.sys.Host, keep.Native } {
+        let home = "/tmp/bk-${std.sys.Clock.now()}-word"
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        let k = Keeper.within(home, "a game")
+        g.want_save("1")
+        on(mut g, mut k, 5, Input {})
+        assert k.locked(g) && k.cards.len() == 0 && k.said.len() == 1
+        // Whoever asks again gets an answer again.
+        g.want_save("1")
+        on(mut g, mut k, 5, Input {})
+        assert k.said.len() == 2 && k.cards.len() == 0
+        k.unlock("three good words")?
+        k.at_once(mut g, "1", "")
+        assert k.cards.len() == 1
+        let d = Keeper.within(home, "a game")
+        assert (try d.unlock("three bad words")) is .Err
+        d.unlock("three good words")?
+        d.load(mut g, "1", mirror.Mirror.new(), [], mut models)?
+        std.sys.Fs.remove_tree(home)?
+    }
+}
+
+test "a game that was saved in the second scene goes on there, whichever scene is open" {
+    let m = town()
+    provide { std.sys.Host, keep.Native } {
+        let home = "/tmp/bk-${std.sys.Clock.now()}-town"
+        let models = stage.Models.new("")
+        let g = open_scene(m, "scenes/street", [], mut models)?
+        // Straight to the coin, because a thorn stands in the way.
+        g.ask([.Put { of: g.played.unwrap_or(0).to_u32(), place: math.Vec3.new(0.0, 0.0, -1.5), turn: math.Quat.IDENTITY }])
+        for _ in 0..90 { g.step(Input {}) }
+        assert g.points == 2.0
+        g.next = .Some(Onward { scene: "scenes/house" })
+        g.enter(m, [], mut models)?
+        for _ in 0..60 { g.step(Input {}) }
+        let k = Keeper.within(home, "a game")
+        k.at_once(mut g, "1", "")
+        assert k.cards.len() == 1 && (k.cards[0].played - 2.5).abs() < 0.01 && std.text.contains(k.cards[0].title, "house")
+
+        let n = open_scene(m, "scenes/street", [], mut models)?
+        let d = Keeper.within(home, "a game")
+        d.load(mut n, "1", m, [], mut models)?
+        assert n.copy.doc == "scenes/house" && n.points == 2.0 && std.json.encode(n.kept()) == std.json.encode(g.kept())
+
+        // The scene is no more: it is refused, and the game that runs goes on.
+        let small = mirror.Mirror.new()
+        put_in(mut small, "scenes/street", [("floor", FLOOR), ("me", HERO)])
+        let s = open_scene(small, "scenes/street", [], mut models)?
+        assert (try d.load(mut s, "1", small, [], mut models)) is .Err
+        s.step(Input {})
+        assert s.copy.doc == "scenes/street" && s.steps == 1 && s.state == .Playing
+        std.sys.Fs.remove_tree(home)?
+    }
+}

@@ -1,0 +1,99 @@
+namespace game
+
+/// A component of your own game. Write a struct, a comment above every field, and `@derive(game.Component)`: it then stands in the inspector and
+/// is there for agents as the components of the engine are.
+///
+/// A field needs a value it starts with, as `pub speed: f32 = 2.0`. A field with `priv` is the component's own memory: it is kept like the
+/// others, also when the code changes, and not shown.
+@deriver(game.derive_component, uses: [game.Value, game.shape_record])
+pub trait Component {
+    fn title() -> str
+    /// The names of all fields, in the order in which `write` writes them.
+    fn fields() -> Vec<str>
+    fn shape() -> str
+    fn fresh() -> Self
+    fn write(v: Self, mut to: Vec<u8>)
+    fn read(from: [u8], mut at: u64) -> Self
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { fields, linear: false } => fields
+        _ => fail std.meta.Refused { field: "", reason: "a component is a struct" }
+    }
+    for f in fields {
+        if f.default is .Required { fail std.meta.Refused { field: f.name.clone(), reason: "needs a value it starts with, as in `${f.name}: ... = ...`" } }
+    }
+    let b = std.meta.builder(s)
+    let value = std.meta.declared_use(s, "game.Value")?
+    let me = std.meta.param(mut b, 0)
+    let to = std.meta.param(mut b, 1)
+    let names: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        names.push(std.meta.str_lit(mut b, f.name))
+        let own = std.meta.field_expr(mut b, me, f.name)
+        writes.push(std.meta.trait_call_typed(mut b, value, "write", [f.ty], [std.meta.read_arg(own), std.meta.inout_arg(to)]))
+        let local = std.meta.numbered("f_", i)
+        let read = std.meta.trait_call_typed(mut b, value, "read", [f.ty], [std.meta.read_arg(me), std.meta.inout_arg(to)])
+        steps.push(std.meta.Step.Let { name: local.clone(), ty: f.ty, value: read })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, local) })
+    }
+    let title = std.meta.str_lit(mut b, info.name)
+    let fresh = fresh_of(mut b, s, value, fields)
+    let shape = shape_of(mut b, s, value, fields, info.doc)?
+    let target = s.target
+    let read = std.meta.seq(mut b, steps, quote { $target { ..$inits } })
+    let list = quote { [..$names] }
+    all_fns(b, [("title", title), ("fields", list), ("shape", shape), ("fresh", fresh), ("write", quote { ..$writes; () }), ("read", read)])
+}
+
+/// The struct with the values it starts with.
+fn fresh_of(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Def, fields: Vec<std.meta.Field>) -> std.meta.Expr {
+    let needed: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        if f.default is .Required { needed.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, value, "fresh", [f.ty], []) }) }
+    }
+    let target = s.target
+    quote { $target { ..$needed } }
+}
+
+fn shape_of(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Def, fields: Vec<std.meta.Field>, doc: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let shapes: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.Expr> = []
+    let docs: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.private { continue }
+        names.push(std.meta.str_lit(mut b, f.name))
+        docs.push(std.meta.str_lit(mut b, f.doc))
+        shapes.push(std.meta.trait_call_typed(mut b, value, "shape", [f.ty], []))
+    }
+    let record = std.meta.declared_use(s, "game.shape_record")?
+    let words = std.meta.str_lit(mut b, doc)
+    quote { $record([..$names], [..$docs], [..$shapes], $words) }
+}
+
+fn all_fns(b: std.meta.Builder, all: Vec<(str, std.meta.Expr)>) -> std.meta.DerivePlan {
+    let fns: Vec<std.meta.ImplFn> = []
+    for f in all { fns.push(std.meta.ImplFn { name: f.0.clone(), overflow: std.meta.OverflowMode.Default, body: f.1 }) }
+    std.meta.emit(b, fns)
+}
+
+pub fn shape_record(names: Vec<str>, docs: Vec<str>, shapes: Vec<str>, doc: str) -> str {
+    let out = "{"
+    if doc.len() > 0 { out = "${out}\"description\":${line(doc)}," }
+    out = "${out}\"type\":\"object\",\"properties\":{"
+    for i in 0..names.len() {
+        // A description stands in front of what the type says about itself.
+        let shape = if docs[i].len() > 0 { "{\"description\":${line(docs[i])},${shapes[i][1..shapes[i].len()]}" } else { shapes[i].clone() }
+        out = "${out}${if i > 0 { "," } else { "" }}\"${names[i]}\":${shape}"
+    }
+    "${out}},\"additionalProperties\":false}"
+}
+
+fn line(s: str) -> str { std.json.Value.encode(.Str { value: std.text.trim(s).replace("\n", " ") }) }

@@ -1,0 +1,90 @@
+/// What code has wished for and what has not happened yet, for a saved game: a wish is only granted at the beginning of the next step.
+namespace play
+
+/// One `Ask`. `does` says which, and only what that one has is written.
+@derive(Eq, std.Json)
+pub struct SavedWish {
+    pub does: str = ""
+    /// The id of whom it is about.
+    @std.Json(omit_empty: true) pub who: str = ""
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub text: str = ""
+    @std.Json(omit_empty: true) pub more: str = ""
+    @std.Json(omit_empty: true) pub at: Option<core.Vec3> = .None
+    @std.Json(omit_empty: true) pub to: Option<core.Vec3> = .None
+    @std.Json(omit_empty: true) pub color: Option<core.Vec3> = .None
+    @std.Json(omit_empty: true) pub turn: Option<Turn> = .None
+    @std.Json(omit_empty: true) pub much: Option<f32> = .None
+    @std.Json(omit_empty: true) pub seconds: Option<f32> = .None
+    @std.Json(omit_empty: true) pub number: Option<u32> = .None
+}
+
+/// Nothing for Save and Load: a game that comes back would save or load itself again and again.
+fn Game.put_wish(g: Game, a: Ask) -> Option<SavedWish> {
+    .Some(match a {
+        .Put { of, place, turn } => SavedWish { does: "put", who: g.id_of(of.to_u64()), at: .Some(put3(place)), turn: .Some(put4(turn)) }
+        .Push { of, by } => SavedWish { does: "push", who: g.id_of(of.to_u64()), at: .Some(put3(by)) }
+        .Speed { of, to } => SavedWish { does: "speed", who: g.id_of(of.to_u64()), at: .Some(put3(to)) }
+        .Set { of, component, field, value } => SavedWish { does: "set", who: g.id_of(of.to_u64()), name: component.clone(), more: field.clone(), text: value.clone() }
+        .Give { of, component, values } => SavedWish { does: "give", who: g.id_of(of.to_u64()), name: component.clone(), text: values.clone() }
+        .Take { of, component } => SavedWish { does: "take", who: g.id_of(of.to_u64()), name: component.clone() }
+        .Make { prefab, place, turn, name, ticket } => SavedWish { does: "make", text: prefab.clone(), at: .Some(put3(place)), turn: .Some(put4(turn)), name: name.clone(), number: .Some(ticket) }
+        .Remove { of } => SavedWish { does: "remove", who: g.id_of(of.to_u64()) }
+        .Send { signal } => SavedWish { does: "send", text: signal.clone() }
+        .Score { points } => SavedWish { does: "score", much: .Some(points) }
+        .Hurt { of, points } => SavedWish { does: "hurt", who: g.id_of(of.to_u64()), much: .Some(points) }
+        .Burst { of, kind } => SavedWish { does: "burst", who: g.id_of(of.to_u64()), name: kind.clone() }
+        .Sound { name, of } => SavedWish { does: "sound", who: g.id_of(of.to_u64()), name: name.clone() }
+        .Log { level, text, file, line, of } => SavedWish { does: "log", who: g.id_of(of.to_u64()), text: text.clone(), more: file.clone(), number: .Some(line), name: match level { .Note => "", .Warning => "warning", .Error => "error" } }
+        .Watch { name, value, of } => SavedWish { does: "watch", who: g.id_of(of.to_u64()), name: name.clone(), text: value.clone() }
+        .Draw { shape, a, b, radius, text, color, seconds } => SavedWish { does: "draw", name: match shape { .Line => "line", .Arrow => "arrow", .Ball => "ball", .Text => "text" }, at: .Some(put3(a)), to: .Some(put3(b)), much: .Some(radius), text: text.clone(), color: .Some(color), seconds: .Some(seconds) }
+        .Say { text, who, seconds } => SavedWish { does: "say", text: text.clone(), more: who.clone(), seconds: .Some(seconds) }
+        .Keep { name, value } => SavedWish { does: "keep", name: name.clone(), text: value.clone() }
+        .SendTo { of, place } => SavedWish { does: "send_to", who: g.id_of(of.to_u64()), at: .Some(put3(place)) }
+        .Scare { at, far } => SavedWish { does: "scare", at: .Some(put3(at)), much: .Some(far) }
+        .Win { why } => SavedWish { does: "win", text: why.clone() }
+        .Lose { why } => SavedWish { does: "lose", text: why.clone() }
+        .Go { scene, arrive } => SavedWish { does: "go", text: scene.clone(), name: arrive.clone() }
+        .Save { .. } | .Load { .. } => return .None
+    })
+}
+
+/// Nothing when it is about something that is not there any more, or is no wish at all.
+fn get_wish(w: SavedWish, at: Map<str, u64>) -> Option<Ask> {
+    let place = get3(w.at ?? core.Vec3 {})
+    let turn = get4(w.turn ?? Turn {})
+    let much = sound_number(w.much ?? 0.0)
+    let seconds = sound_number(w.seconds ?? 0.0)
+    let found = at.get_cloned(w.who)
+    let of = if found is .Some(i) { i.to_u32() } else { NOBODY }
+    match w.does.clone() {
+        "make" => return .Some(.Make { prefab: w.text.clone(), place, turn, name: w.name.clone(), ticket: w.number ?? 0 })
+        "send" => return .Some(.Send { signal: w.text.clone() })
+        "score" => return .Some(.Score { points: much })
+        "sound" => return .Some(.Sound { name: w.name.clone(), of })
+        "log" => return .Some(.Log { level: match w.name.clone() { "warning" => .Warning, "error" => .Error, _ => .Note }, text: w.text.clone(), file: w.more.clone(), line: w.number ?? 0, of })
+        "watch" => return .Some(.Watch { name: w.name.clone(), value: w.text.clone(), of })
+        "draw" => return .Some(.Draw { shape: match w.name.clone() { "arrow" => .Arrow, "ball" => .Ball, "text" => .Text, _ => .Line }, a: place, b: get3(w.to ?? core.Vec3 {}), radius: much, text: w.text.clone(), color: w.color ?? core.Vec3 {}, seconds })
+        "say" => return .Some(.Say { text: w.text.clone(), who: w.more.clone(), seconds })
+        "keep" => return .Some(.Keep { name: w.name.clone(), value: w.text.clone() })
+        "scare" => return .Some(.Scare { at: place, far: much })
+        "win" => return .Some(.Win { why: w.text.clone() })
+        "lose" => return .Some(.Lose { why: w.text.clone() })
+        "go" => return .Some(.Go { scene: w.text.clone(), arrive: w.name.clone() })
+        _ => ()
+    }
+    if of == NOBODY { return .None }
+    match w.does.clone() {
+        "put" => .Some(.Put { of, place, turn })
+        "push" => .Some(.Push { of, by: place })
+        "speed" => .Some(.Speed { of, to: place })
+        "set" => .Some(.Set { of, component: w.name.clone(), field: w.more.clone(), value: w.text.clone() })
+        "give" => .Some(.Give { of, component: w.name.clone(), values: w.text.clone() })
+        "take" => .Some(.Take { of, component: w.name.clone() })
+        "remove" => .Some(.Remove { of })
+        "send_to" => .Some(.SendTo { of, place })
+        "burst" => .Some(.Burst { of, kind: w.name.clone() })
+        "hurt" => .Some(.Hurt { of, points: much })
+        _ => .None
+    }
+}

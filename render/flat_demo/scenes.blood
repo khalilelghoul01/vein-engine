@@ -1,0 +1,136 @@
+namespace flat_demo
+
+struct Kit { cube: render.ModelId, plane: render.ModelId, glass: render.ModelId, coin: u32, leaf: u32, face: u32, hill: u32, card: u32, more: Vec<u32> }
+
+fn shape(name: str) -> asset.Model { asset.shape(name) ?? asset.Model {} }
+
+fn shade(x: u64, y: u64) -> [u8; 3] { [(x * 17).to_u8(), (y * 17).to_u8(), ((x * 7 + y * 11) % 16 * 17).to_u8()] }
+
+/// Paints a picture: `of` gives red, green, blue and how much is there for a place from -1 to 1, four looks for each pixel.
+fn paint(mut r: render.Renderer, w: u32, h: u32, of: |f32, f32| -> [f32; 4]) -> u32 needs { render.Native } fails { render.Error } {
+    let out: Vec<u8> = []
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+            for k in 0u32..4 {
+                let c = of(((x.to_f32() + (k % 2).to_f32() * 0.5 + 0.25) / w.to_f32()) * 2.0 - 1.0, 1.0 - ((y.to_f32() + (k / 2).to_f32() * 0.5 + 0.25) / h.to_f32()) * 2.0)
+                for i in 0..3 { sum[i] += c[i] * c[3] }
+                sum[3] += c[3]
+            }
+            for i in 0..3 { out.push((std.num.clamp(if sum[3] > 0.0 { sum[i] / sum[3] } else { 0.0 }, 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+            out.push((sum[3] * 63.75 + 0.5).to_u8())
+        }
+    }
+    r.flat_image(out, w, h)?
+}
+
+const FACE: [str; 12] = ["....1111....", "..11222211..", ".1222222221.", ".1222222221.", "122322223221", "122322223221", "122222222221", "122422224221", ".1224444221.", ".1222222221.", "..11222211..", "....1111...."]
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native, asset.Cook } fails { render.Error } {
+    let coin = paint(mut r, 128, 128, { x, y =>
+        let d = std.f32.sqrt(x * x + y * y)
+        if d > 0.96 { [0.0, 0.0, 0.0, 0.0] } else if d > 0.8 { [0.80, 0.48, 0.10, 1.0] } else if x.abs() < 0.14 && y.abs() < 0.45 { [0.86, 0.55, 0.12, 1.0] } else { [1.0, 0.80 - d * 0.15 + (x + y) * 0.06, 0.25, 1.0] }
+    })?
+    let leaf = paint(mut r, 128, 256, { x, y =>
+        let wide = 0.85 * std.f32.sqrt(std.num.max(1.0 - y * y, 0.0)) * (0.75 - y * 0.25)
+        let vein = (x * 1.6 + y * 5.0 - (y * 5.0).floor()).abs() < 0.05
+        if x.abs() > wide { [0.0, 0.0, 0.0, 0.0] } else if x.abs() < 0.03 || vein { [0.62, 0.78, 0.35, 1.0] } else { [0.20 + 0.1 * x, 0.52 + y * 0.12, 0.20, 1.0] }
+    })?
+    let face: Vec<u8> = []
+    for row in FACE { for c in std.bytes.of_str(row) { face.append_copy(match c { 49 => [70u8, 30, 60, 255], 50 => [255, 205, 60, 255], 51 => [40, 30, 50, 255], 52 => [200, 60, 60, 255], _ => [0, 0, 0, 0] }) } }
+    let face = r.flat_image(face, 12, 12)?
+    let hill = paint(mut r, 1024, 256, { x, y =>
+        let top = 0.35 * std.f32.sin(x * 6.2831853) + 0.2 * std.f32.sin(x * 12.566371 + 1.0) + 0.05 * std.f32.sin(x * 50.265482)
+        if y > top { [0.0, 0.0, 0.0, 0.0] } else { [0.9 - (top - y) * 0.12, 0.92 - (top - y) * 0.1, 0.95, 1.0] }
+    })?
+    let card: Vec<u8> = []
+    for y in 0u64..256 { for x in 0u64..256 { let c = shade(x / 16, y / 16); card.append_copy([c[0], c[1], c[2], 255]) } }
+    let card = r.flat_image(card, 256, 256)?
+    let more: Vec<u32> = []
+    for k in 0u32..16 {
+        let t = k.to_f32() / 16.0
+        more.push(paint(mut r, 64, 64, { x, y =>
+            let d = std.f32.sqrt(x * x + y * y) - 0.7 - 0.2 * std.f32.cos(std.f32.atan2(y, x) * (3 + k % 5).to_f32())
+            if d > 0.0 { [0.0, 0.0, 0.0, 0.0] } else { [0.5 + 0.5 * std.f32.cos(t * 6.28), 0.5 + 0.5 * std.f32.cos(t * 6.28 + 2.1), 0.5 + 0.5 * std.f32.cos(t * 6.28 + 4.2), 1.0] }
+        })?)
+    }
+    let glass = shape("cube")
+    glass.materials = [asset.Material { color: [0.55, 0.85, 0.95, 0.35], roughness: 0.05, see_through: true }]
+    Kit { cube: r.put(shape("cube"))?, plane: r.put(shape("plane"))?, glass: r.put(glass)?, coin, leaf, face, hill, card, more }
+}
+
+fn at(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn box_at(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> math.Mat4 { math.Mat4.from_translation(at(x, y, z)).mul(math.Mat4.from_scale(at(w, h, d))) }
+
+fn deep(eye: math.Vec3, to: math.Vec3, degrees: f32, w: u32, h: u32) -> render.Frame {
+    render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(degrees / 57.29578, w.to_f32() / h.to_f32(), 0.05, 300.0), eye }
+}
+fn level(x: f32, y: f32, high: f32, w: u32, h: u32) -> render.Frame {
+    let wide = high * w.to_f32() / h.to_f32()
+    let eye = at(x, y, 20.0)
+    render.Frame { view_from: math.Mat4.look_at_rh(eye, at(x, y, 0.0), math.Vec3.Y), projection: math.Mat4.orthographic_rh_zo(-wide * 0.5, wide * 0.5, -high * 0.5, high * 0.5, 0.1, 100.0), eye }
+}
+fn card(picture: u32, middle: math.Vec3, w: f32, h: f32, lit: bool) -> render.Flat { render.Flat { picture, middle, right: at(w, 0.0, 0.0), up: at(0.0, h, 0.0), lit } }
+
+fn chance(n: u32) -> f32 { let x = n.wrapping_mul(2654435761u32); (((x >> 15) ^ x).wrapping_mul(2246822519u32) >> 8).to_f32() / 16777216.0 }
+
+fn build(scene: str, k: Kit, w: u32, h: u32, seconds: f64, count: u32) -> render.Frame {
+    let t = seconds.to_f32()
+    let sun = render.Lamp { kind: .Sun, direction: at(-0.45, -0.75, -0.5).normalize_or_zero(), color: [1.0, 0.95, 0.85], shadows: true }
+    let f = match scene {
+        // A flat game with very many of them, half of them lit.
+        "many" | "many plain" => {
+            let f = level(t * 1.5, 0.0, 10.0, w, h)
+            f.flats.push(card(k.hill, at(t * 1.5, -1.0, -8.0), 24.0, 9.0, false))
+            for i in 0..count {
+                let a = std.f32.sin(t * (1.0 + chance(i * 3)) + i.to_f32())
+                f.flats.push(render.Flat { picture: k.more[(i % 16).to_u64()], middle: at((chance(i) - 0.5) * 17.0 + t * 1.5, (chance(i + 9999) - 0.5) * 10.0 + a * 0.15, -0.001 * (i % 100).to_f32()),
+                    right: at(std.f32.cos(a), std.f32.sin(a), 0.0).scale(0.34), up: at(-std.f32.sin(a), std.f32.cos(a), 0.0).scale(0.34), lit: scene == "many" && i % 2 == 0, tag: i + 2 })
+            }
+            f.lamps.push(sun)
+            f.lamps.push(render.Lamp { kind: .Point, position: at(t * 1.5, 0.0, 1.5), color: [3.0, 1.6, 0.6], range: 6.0 })
+            f
+        }
+        // Hard pixels, turned, small, and moving along.
+        "pixels" => {
+            let f = level(t * 0.7, 0.0, 6.0, w, h)
+            for i in 0u32..6 { f.flats.push(render.Flat { picture: k.face, middle: at(i.to_f32() * 1.6 - 4.0, 1.4, 0.0), pixels: true, tag: i + 1 }) }
+            for i in 0u32..6 { let a = i.to_f32() * 0.25; f.flats.push(render.Flat { picture: k.face, middle: at(i.to_f32() * 1.6 - 4.0, 0.0, 0.0), right: at(std.f32.cos(a), std.f32.sin(a), 0.0), up: at(-std.f32.sin(a), std.f32.cos(a), 0.0), pixels: i % 2 == 0, tag: i + 9 }) }
+            for i in 0u32..20 { f.flats.push(render.Flat { picture: k.face, middle: at(i.to_f32() * 0.4 - 4.0, -1.2, 0.0), right: at(0.3, 0.0, 0.0), up: at(0.0, 0.3, 0.0), pixels: true, tag: i + 20 }) }
+            f
+        }
+        // With depth: lit ones that throw shadows, one as it is, glass before and behind, and a lamp.
+        "room" | "marked" => {
+            let eye = at(std.f32.sin(t * 0.25) * 2.2, 1.7, 6.2)
+            let f = deep(eye, at(0.0, 0.95, 0.0), 42.0, w, h)
+            f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 14.0, 1.0, 14.0), color: [0.62, 0.55, 0.45], roughness: 0.75, tag: 1 })
+            f.items.push(render.Item { model: k.cube, world: box_at(0.0, 1.5, -2.6, 9.0, 3.0, 0.2), color: [0.72, 0.70, 0.66], tag: 2 })
+            f.items.push(render.Item { model: k.cube, world: box_at(-1.1, 0.4, -0.7, 0.8, 0.8, 0.8), color: [0.7, 0.25, 0.18], tag: 3 })
+            f.items.push(render.Item { model: k.glass, world: box_at(1.05, 0.85, 0.75, 1.1, 1.7, 0.06), tag: 4 })
+            f.items.push(render.Item { model: k.glass, world: box_at(2.35, 0.85, -1.3, 1.1, 1.7, 0.06), tag: 5 })
+            f.flats.push(render.Flat { tag: 6, ..card(k.leaf, at(-2.2, 1.0, 0.3), 1.0, 2.0, true) })
+            f.flats.push(render.Flat { tag: 7, ..card(k.coin, at(0.95, 0.75, 0.0), 0.9, 0.9, true) })
+            f.flats.push(render.Flat { tag: 8, ..card(k.face, at(0.0, 0.55, 0.4), 0.9, 0.9, true) })
+            f.flats[2].pixels = true
+            f.flats.push(render.Flat { tag: 9, ..card(k.coin, at(2.2, 0.8, -0.6), 0.9, 0.9, false) })
+            f.flats.push(render.Flat { tag: 10, ..card(k.leaf, at(-0.2, 1.1, -1.4), 0.8, 1.6, true) })
+            f.flats.push(render.Flat { tag: 11, color: [1.0, 0.6, 0.3], glow: 2.5, ..card(k.coin, at(-1.1, 1.15, -0.7), 0.5, 0.5, true) })
+            if scene == "marked" { f.flats[0].mark = 1; f.flats[4].mark = 2; f.flats[2].mark = 3 }
+            f.lamps.push(sun)
+            f.lamps.push(render.Lamp { kind: .Point, position: at(0.5, 1.6, 1.6), color: [2.2, 1.2, 0.5], range: 7.0, shadows: true })
+            f
+        }
+        "card flat" => { let f = level(0.0, 0.0, 1.0, w, h); f.flats.push(card(k.card, at(0.0, 0.0, 0.0), 1.0, 1.0, false)); f.flats[0].pixels = true; f }
+        _ => {
+            let f = deep(at(0.0, 0.0, 1.0), at(0.0, 0.0, 0.0), 53.130102, w, h)
+            f.flats.push(card(k.card, at(0.0, 0.0, 0.0), 1.0, 1.0, false))
+            f.items.push(render.Item { model: k.cube, world: box_at(0.0, 0.0, -3.0, 1.0, 1.0, 1.0) })
+            let strength: f32 = if scene == "card dark" { 0.01 } else { 1.4 }
+            f.around = render.Surroundings { strength, ..render.Surroundings {} }
+            if scene != "card dark" { f.lamps.push(sun) }
+            f
+        }
+    }
+    f.on_pixels(w, h)
+    f
+}

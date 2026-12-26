@@ -1,0 +1,155 @@
+/// Cloth and ropes that tear.
+namespace physics
+
+/// How many knots of one thing come apart in a step at most.
+priv const RIPS: u64 = 16
+
+/// Tears it where it is pulled too long, at the worst places first.
+priv fn rip(mut l: Limp) {
+    let much = l.tears * l.tears
+    let worst: [(f32, u32); 16] = [(0.0, 0); 16]
+    let n: u64 = 0
+    for i in 0..l.threads.len() {
+        let t = l.threads[i]
+        let d = l.at[t.a.to_u64()] - l.at[t.b.to_u64()]
+        let far = square(d) / t.long
+        if far < much { continue }
+        // Kept in order, the longest one first.
+        let k = std.num.min(n, RIPS - 1)
+        if n == RIPS && far <= worst[k].0 { continue }
+        while k > 0 && worst[k - 1].0 < far { worst[k] = worst[k - 1]; k -= 1 }
+        worst[k] = (far, i.to_u32())
+        if n < RIPS { n += 1 }
+    }
+    if n == 0 || l.kind == .Jelly { return }
+    let first = l.torn
+    let done: [u32; 32] = [NOBODY; 32]
+    if l.kind == .Rope {
+        for k in 0..n { let t = l.threads[worst[k].1.to_u64()]; done[k] = low_of(t.a, t.b) }
+        for k in 0..n { snap(mut l, done[k]) }
+    } else {
+        // The threads move in their list when one is cut, so their knots are looked up before.
+        let ends: [(u32, u32); 16] = [(0, 0); 16]
+        for k in 0..n { let t = l.threads[worst[k].1.to_u64()]; ends[k] = (t.a, t.b) }
+        for k in 0..n {
+            let (a, b) = ends[k]
+            let again = false
+            for d in done { if d == a || d == b { again = true } }
+            if again { continue }
+            done[k * 2] = a
+            done[k * 2 + 1] = b
+            if !part_knot(mut l, a.to_u64(), b.to_u64()) { let _ = part_knot(mut l, b.to_u64(), a.to_u64()) }
+        }
+    }
+    if l.torn == first { return }
+    // It may be held by a longer way now, or not at all.
+    let held: Vec<bool> = Vec.with_capacity(l.at.len())
+    for p in l.at { held.push(p.lane(3) == 0.0) }
+    let _ = tether(mut l, held)
+}
+
+@inline
+priv fn low_of(a: u32, b: u32) -> u32 { if a < b { a } else { b } }
+
+/// Cuts a rope between the knot `a` and the next one.
+priv fn snap(mut l: Limp, a: u32) {
+    if !l.rope.tied[a.to_u64()] { return }
+    l.rope.tied[a.to_u64()] = false
+    l.threads.retain { t => low_of(t.a, t.b) != a }
+    l.folds.retain { t => let i = low_of(t.a, t.b); i != a && i + 1 != a }
+    let old = std.mem.replace(mut l.corners, [])
+    for t in 0..old.len() / 3 {
+        let below = false; let above = false
+        for j in 0..3u64 { if l.knot_of[old[t * 3 + j].to_u64()] <= a { below = true } else { above = true } }
+        if below && above { continue }
+        for j in 0..3u64 { l.corners.push(old[t * 3 + j]) }
+    }
+    l.torn += 1
+}
+
+priv fn has(t: Patch3, k: u32) -> bool { t.a == k || t.b == k || t.c == k }
+priv fn third(t: Patch3, i: u32, j: u32) -> u32 { if t.a != i && t.a != j { t.a } else if t.b != i && t.b != j { t.b } else { t.c } }
+
+/// Makes two knots of the knot `k`: one stays with the triangles on this side, and one goes with those towards the knot `to`. It does not
+/// when there is nothing on one of the sides.
+priv fn part_knot(mut l: Limp, k: u64, to: u64) -> bool {
+    let me = k.to_u32()
+    let p = three(l.at[k])
+    let way = minus(three(l.at[to]), p)
+    let stay: Vec<u32> = []; let go: Vec<u32> = []
+    for i in 0..l.tris.len() {
+        let t = l.tris[i]
+        if !has(t, me) { continue }
+        let mid = plus(plus(three(l.at[t.a.to_u64()]), three(l.at[t.b.to_u64()])), three(l.at[t.c.to_u64()]))
+        if dot(way, along(mid, p, -3.0)) > 0.0 { go.push(i.to_u32()) } else { stay.push(i.to_u32()) }
+    }
+    if stay.len() == 0 || go.len() == 0 || l.at.len() > 60000 { return false }
+    let new = l.at.len().to_u32()
+    let near = l.at[k] * XYZ + (all_four(1.0) - XYZ)
+    l.at.push(near)
+    // What comes apart does not snap back like rubber.
+    l.was[k] = l.at[k]
+    l.was.push(near)
+    l.last.push(l.last[k] * XYZ + (all_four(1.0) - XYZ))
+    l.seen.push(l.seen[k])
+    l.before.push(l.before[k])
+    l.drift.push(all_four(0.0))
+    l.planes.push(all_four(0.0))
+    l.plane_of.push(0)
+    l.area[k] *= 0.5
+    l.area.push(l.area[k])
+    let look = l.shades.len().to_u32()
+    l.shades.push(all_four(0.0))
+    l.knot_shade.push(look)
+    // The threads: those between the two sides are there twice now.
+    let folds: Vec<(u32, u32)> = []
+    let more: Vec<Thread> = []
+    for t in mut l.threads {
+        if t.a != me && t.b != me { continue }
+        let x = if t.a == me { t.b } else { t.a }
+        let here = NOBODY; let there = NOBODY
+        for i in stay { if has(l.tris[i.to_u64()], x) { here = i } }
+        for i in go { if has(l.tris[i.to_u64()], x) { there = i } }
+        if there == NOBODY { continue }
+        if here == NOBODY { if t.a == me { t.a = new } else { t.b = new }; continue }
+        more.push(Thread { a: new, b: x, ..t })
+        folds.push((third(l.tris[here.to_u64()], me, x), third(l.tris[there.to_u64()], me, x)))
+    }
+    for t in more { l.threads.push(t) }
+    // Nothing holds the two sides flat against each other any more.
+    l.folds.retain { t => t.a != me && t.b != me && !folds.contains((t.a, t.b)) && !folds.contains((t.b, t.a)) }
+    // The corners: one that both sides use is there twice from now on.
+    let given = (l.knot_of.len() - l.from.len()).to_u32()
+    let twins: Vec<(u32, u32)> = []
+    for i in go {
+        for j in 0..3u64 {
+            let c = l.corners[i.to_u64() * 3 + j]
+            if l.knot_of[c.to_u64()] != me && l.knot_of[c.to_u64()] != new { continue }
+            let twin = NOBODY
+            for t in twins { if t.0 == c || t.1 == c { twin = t.1 } }
+            if twin == NOBODY {
+                let used = false
+                for s in stay { for q in 0..3u64 { if l.corners[s.to_u64() * 3 + q] == c { used = true } } }
+                if used {
+                    twin = l.knot_of.len().to_u32()
+                    l.knot_of.push(new)
+                    l.shade_of.push(look)
+                    l.from.push(if c < given { c } else { l.from[(c - given).to_u64()] })
+                } else {
+                    twin = c
+                    l.knot_of[c.to_u64()] = new
+                    l.shade_of[c.to_u64()] = look
+                }
+                twins.push((c, twin))
+            }
+            l.corners[i.to_u64() * 3 + j] = twin
+        }
+        let t = l.tris[i.to_u64()]
+        if t.a == me { t.a = new; t.sa = look }
+        if t.b == me { t.b = new; t.sb = look }
+        if t.c == me { t.c = new; t.sc = look }
+        l.tris[i.to_u64()] = t
+    }
+    l.torn += 1
+    true
+}

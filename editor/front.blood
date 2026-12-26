@@ -1,0 +1,63 @@
+/// The interface of the game over the picture: while it runs, and standing still while somebody works on it.
+namespace editor
+
+/// Draws it as a see-through picture of its own, so that the scene behind it is not drawn again.
+fn Editor.lay_over(mut e: Editor, mut sh: ui.Window, mut front: face.Painter, l: face.List, w: u32, h: u32) needs { ui.WindowHost, ui.MacUnsafeHost, face.Native } {
+    match try front.layer(l, e.forms, w, h, false) {
+        .Ok(got) => {
+            e.fronted = got.texture != 0
+            e.front_took = got.took
+            if !got.settled { e.settling = true }
+            if e.fronted { if ui.ExternalSlot.new(FRONT_SLOT) is .Some(slot) { let _ = sh.bind_external(slot, .MetalTexture, got.texture, true) } }
+        }
+        .Err(_) => e.fronted = false
+    }
+}
+
+/// The interface of the scene without a game, with the values of the beginning. It lies where the tools of the view are, so it is only there while a
+/// part of it is picked.
+fn Editor.paint_front(mut e: Editor, mut sh: ui.Window, mut front: face.Painter, w: u32, h: u32) needs { ui.WindowHost, ui.MacUnsafeHost, face.Native } {
+    let l = face.still(e.scenery, e.lens(), e.picked)
+    if e.front_from is .None && !(e.picked.any { id => if e.scenery.find(id) is .Some(n) { l.area(n.to_u32()) is .Some } else { false } }) { l = face.empty() }
+    if e.peeks() is .Some(q) { l.peek(e.scenery.things[q.of].name, q, e.lens()) }
+    e.lay_over(mut sh, mut front, l, w, h)
+    e.front = move l
+}
+
+/// Takes hold of a picked part of the interface under the pointer, or of the picked panel around what is there.
+fn Editor.grab_front(mut e: Editor, x: f32, y: f32) -> bool {
+    let at: Option<u64> = if e.front.at(x * e.scale, y * e.scale) is .Some(n) { .Some(n.to_u64()) } else { .None }
+    while at is .Some(n) {
+        if e.picked.contains(e.scenery.things[n].id) { e.front_from = .Some((n.to_u32(), e.front.clone())); return true }
+        at = e.scenery.parent(n)
+    }
+    false
+}
+
+/// Shows it where the pointer is. The project is only changed at the end.
+fn Editor.pull_front(mut e: Editor, x: f32, y: f32) {
+    let .Some((of, l)) = e.front_from else { return }
+    let changes = face.dragged(e.scenery, e.lens(), l, of, (x - e.from_x) * e.scale, (y - e.from_y) * e.scale)
+    for c in changes {
+        if c.fresh { let _ = e.scenery.give(c.of.to_u64(), c.component) }
+        let _ = e.scenery.set(c.of.to_u64(), c.component, c.field, c.value)
+    }
+    e.previewed = true
+    e.stale = true
+}
+
+fn Editor.drop_front(mut e: Editor, x: f32, y: f32) {
+    let .Some((of, l)) = std.mem.replace(mut e.front_from, .None) else { return }
+    e.scenery = stage.Scene.of(e.copy, e.scene)
+    let list: Vec<str> = []
+    let moved = if e.moved { face.dragged(e.scenery, e.lens(), l, of, (x - e.from_x) * e.scale, (y - e.from_y) * e.scale) } else { [] }
+    if moved.len() > 0 {
+        for c in moved {
+            list.push("{\"do\":\"component.${if c.fresh { "add" } else { "set" }}\",\"entity\":${core.quoted(e.full(e.scenery.things[c.of.to_u64()].id))},\"type\":${core.quoted(c.component)},\"set\":{${core.quoted(c.field)}:${c.value}}}")
+        }
+    }
+    // The new place stays on show until the project has it.
+    if list.len() > 0 { for c in moved { if c.fresh { let _ = e.scenery.give(c.of.to_u64(), c.component) }; let _ = e.scenery.set(c.of.to_u64(), c.component, c.field, c.value) }; e.previewed = true }
+    if list.len() > 0 { e.apply("[${std.text.join(list, ",")}]", "") }
+    e.stale = true
+}

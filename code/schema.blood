@@ -1,0 +1,88 @@
+/// `schema.json`: the game's own components as the inspector, the project's host and agents see them. Written from the code, never by hand.
+namespace code
+
+/// Writes the file when the components are not the ones in it. What the code no longer has and a scene still uses stays, marked, because the
+/// host refuses a scene with a field that nobody knows.
+fn write_schema(root: str, about: str) needs { std.sys.Host } fails { core.Refused } {
+    let path = "${root}/schema.json"
+    let old = try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let new = schema_text(old, about, words_of_scenes(root))?
+    if new == old || (new.len() == 0 && old.len() == 0) { return }
+    try {
+        std.sys.write_text("${path}.new", new)?
+        std.sys.Fs.rename("${path}.new", path)?
+    } catch { std.sys.IoError { kind, .. } => fail core.Refused.one("schema.json", "cannot be written: ${kind.message()}", "") }
+}
+
+/// All scenes and prefabs as one text, to look for names in.
+fn words_of_scenes(root: str) -> str needs { std.sys.Host } {
+    let files: Vec<str> = []
+    for dir in ["scenes", "prefabs"] { walk(root, dir, ".json", 0, mut files) }
+    let out = ""
+    for f in files { out.push(read_quiet("${root}/${f}")) }
+    out
+}
+
+fn schema_text(old: str, about: str, scenes: str) -> str fails { core.Refused } {
+    let now = core.members(core.parse(about, "schema.json")?) ?? []
+    let before: Vec<(str, std.json.Value)> = []
+    if old.len() > 0 {
+        let v = std.json.Value.parse(old) catch { std.json.Bad { .. } => std.json.Value.Null }
+        if v.get_view("components") is .Some(c) { before = core.members(c) ?? [] }
+    }
+    let all: Vec<str> = []
+    for (name, v) in now {
+        let v = shown_only(v)
+        let kept: Vec<(str, std.json.Value)> = []
+        for (n, b) in before { if n == name { lost_fields(b, v, scenes, mut kept) } }
+        all.push("${core.quoted(name)}:${with_fields(v, kept)}")
+    }
+    for (name, v) in before {
+        if now.any({ x => x.0 == name }) || !std.text.contains(scenes, "\"${name}\"") { continue }
+        all.push("${core.quoted(name)}:${std.json.Value.encode(v)}")
+    }
+    if all.len() == 0 && old.len() == 0 { return "" }
+    let text = "{\"components\":{${std.text.join(all, ",")}}}"
+    let nice = std.json.format_pretty(text) catch { _ => text.clone() }
+    "${nice}\n"
+}
+
+/// Without the starting values of the fields that are only the component's own memory.
+fn shown_only(v: std.json.Value) -> std.json.Value {
+    let known = if v.get_view("schema") is .Some(s) { core.field_names(s) } else { [] }
+    let out: Vec<(str, std.json.Value)> = []
+    for (name, part) in core.members(v) ?? [] {
+        if name != "defaults" { out.push((name.clone(), part.clone())); continue }
+        let shown: Vec<(str, std.json.Value)> = []
+        for (f, x) in core.members(part) ?? [] { if known.contains(f) { shown.push((f.clone(), x.clone())) } }
+        out.push((name.clone(), core.object(move shown)))
+    }
+    core.object(move out)
+}
+
+/// Fields that `old` has and `new` does not, and that some scene still writes.
+fn lost_fields(old: std.json.Value, new: std.json.Value, scenes: str, mut out: Vec<(str, std.json.Value)>) {
+    let known: Vec<str> = []
+    if new.get_view("schema") is .Some(s) { known = core.field_names(s) }
+    let .Some(s) = old.get_view("schema") else { return }
+    let .Some(p) = s.get_view("properties") else { return }
+    for (name, v) in core.members(p) ?? [] { if !known.contains(name) && std.text.contains(scenes, "\"${name}\"") { out.push((name.clone(), v.clone())) } }
+}
+
+fn with_fields(v: std.json.Value, more: Vec<(str, std.json.Value)>) -> str {
+    if more.len() == 0 { return std.json.Value.encode(v) }
+    let out: Vec<str> = []
+    for (name, part) in core.members(v) ?? [] {
+        if name != "schema" { out.push("${core.quoted(name)}:${std.json.Value.encode(part)}"); continue }
+        let inner: Vec<str> = []
+        for (key, x) in core.members(part) ?? [] {
+            if key != "properties" { inner.push("${core.quoted(key)}:${std.json.Value.encode(x)}"); continue }
+            let fields: Vec<str> = []
+            for (f, y) in core.members(x) ?? [] { fields.push("${core.quoted(f)}:${std.json.Value.encode(y)}") }
+            for (f, _) in more { fields.push("${core.quoted(f)}:{\"description\":\"The code no longer has this field, and a scene still writes it.\"}") }
+            inner.push("\"properties\":{${std.text.join(fields, ",")}}")
+        }
+        out.push("\"schema\":{${std.text.join(inner, ",")}}")
+    }
+    "{${std.text.join(out, ",")}}"
+}

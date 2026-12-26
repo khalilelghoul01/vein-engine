@@ -1,0 +1,94 @@
+/// The short way from how a body stands to what the graphics card needs, for many figures in every picture. It gives the same as `pose`, `worlds` and `rows` one
+/// after the other, in a quarter of the time: whole parts turn, so the joints need no matrices of their own.
+namespace bone
+
+/// How a body stands, in its own axes: how each joint has turned from its resting place, and where the hips are. What has no turn goes along with the joint above.
+pub struct Bearing { pub turned: Vec<Option<math.Quat>>, pub hips: math.Vec3 }
+
+/// What of a figure is the same in every picture.
+pub struct Swift {
+    root: u64
+    above: Vec<u32>
+    /// From the joint above to this one at rest, in the axes of the body.
+    arms: Vec<math.Vec3>
+    /// From the axes of the body to the model's own.
+    back: math.Mat4
+    /// For each hold its joint, and how its corners lie around that joint at rest: twelve numbers, row by row.
+    joints: Vec<u32>
+    lies: Vec<f32>
+}
+
+/// None when a joint has a size, which the short way does not know.
+fn Figure.swift(f: Figure, turn: math.Quat, turns: Vec<math.Quat>, root: u32) -> Option<Swift> {
+    let arms: Vec<math.Vec3> = Vec.with_capacity(f.joints.len())
+    for j in f.joints {
+        if j.rest.size.sub(math.Vec3.ONE).length() > 1.0e-4 { return .None }
+        arms.push(if j.above == NONE { turn.mul_vec3(j.rest.place) } else { turns[j.above.to_u64()].mul_vec3(j.rest.place) })
+    }
+    let lies: Vec<f32> = Vec.with_capacity(f.holds.len() * 12)
+    for h in f.holds {
+        let m = math.Mat4.from_quat(turns[h.joint.to_u64()]).mul(h.back)
+        for v in [m.x_axis.x, m.y_axis.x, m.z_axis.x, m.w_axis.x, m.x_axis.y, m.y_axis.y, m.z_axis.y, m.w_axis.y, m.x_axis.z, m.y_axis.z, m.z_axis.z, m.w_axis.z] { lies.push(v) }
+    }
+    .Some(Swift { root: root.to_u64(), above: f.joints.map { j => j.above }, arms, back: math.Mat4.from_quat(turn.conjugate()), joints: f.holds.map { h => h.joint }, lies })
+}
+
+pub fn Body.swift(b: Body, f: Figure) -> Option<Swift> { f.swift(b.turn, b.turns, b.joints[HIPS]) }
+pub fn Beast.swift(b: Beast, f: Figure) -> Option<Swift> { f.swift(math.Quat.IDENTITY, b.turns, b.joints[HIPS]) }
+
+/// What `Figure.rows` gives for a figure that stands at `at`.
+pub fn Swift.rows(k: Swift, b: Bearing, at: math.Mat4) -> Vec<f32> {
+    let a = at.mul(k.back)
+    let n = k.above.len()
+    let by: Vec<math.Quat> = Vec.with_capacity(n)
+    let places: Vec<math.Vec3> = Vec.with_capacity(n)
+    // The turn of each joint, already in the world: nine numbers, row by row.
+    let turned: Vec<f32> = Vec.filled<f32>(n * 9, 0.0)
+    for j in 0..n {
+        let up = k.above[j].to_u64()
+        let top = k.above[j] == NONE
+        let over = if top { math.Quat.IDENTITY } else { by[up] }
+        places.push(if j == k.root { b.hips } else if top { k.arms[j] } else { places[up].add(over.mul_vec3(k.arms[j])) })
+        let o = j * 9
+        if b.turned[j] is .Some(q) {
+            by.push(q)
+            let (x, y, z) = (q.x + q.x, q.y + q.y, q.z + q.z)
+            let (xx, xy, xz, yy, yz, zz, wx, wy, wz) = (q.x * x, q.x * y, q.x * z, q.y * y, q.y * z, q.z * z, q.w * x, q.w * y, q.w * z)
+            let (r0, r1, r2, r3, r4, r5, r6, r7, r8) = (1.0 - yy - zz, xy - wz, xz + wy, xy + wz, 1.0 - xx - zz, yz - wx, xz - wy, yz + wx, 1.0 - xx - yy)
+            turned[o] = a.x_axis.x * r0 + a.y_axis.x * r3 + a.z_axis.x * r6
+            turned[o + 1] = a.x_axis.x * r1 + a.y_axis.x * r4 + a.z_axis.x * r7
+            turned[o + 2] = a.x_axis.x * r2 + a.y_axis.x * r5 + a.z_axis.x * r8
+            turned[o + 3] = a.x_axis.y * r0 + a.y_axis.y * r3 + a.z_axis.y * r6
+            turned[o + 4] = a.x_axis.y * r1 + a.y_axis.y * r4 + a.z_axis.y * r7
+            turned[o + 5] = a.x_axis.y * r2 + a.y_axis.y * r5 + a.z_axis.y * r8
+            turned[o + 6] = a.x_axis.z * r0 + a.y_axis.z * r3 + a.z_axis.z * r6
+            turned[o + 7] = a.x_axis.z * r1 + a.y_axis.z * r4 + a.z_axis.z * r7
+            turned[o + 8] = a.x_axis.z * r2 + a.y_axis.z * r5 + a.z_axis.z * r8
+        } else {
+            by.push(over)
+            if top {
+                turned[o] = a.x_axis.x; turned[o + 1] = a.y_axis.x; turned[o + 2] = a.z_axis.x
+                turned[o + 3] = a.x_axis.y; turned[o + 4] = a.y_axis.y; turned[o + 5] = a.z_axis.y
+                turned[o + 6] = a.x_axis.z; turned[o + 7] = a.y_axis.z; turned[o + 8] = a.z_axis.z
+            } else { for c in 0..9u64 { turned[o + c] = turned[up * 9 + c] } }
+        }
+    }
+    let out: Vec<f32> = Vec.filled<f32>(k.joints.len() * 12, 0.0)
+    for h in 0..k.joints.len() {
+        let j = k.joints[h].to_u64()
+        let p = places[j]
+        let (o, l) = (j * 9, h * 12)
+        let (l0, l1, l2, l3) = (k.lies[l], k.lies[l + 1], k.lies[l + 2], k.lies[l + 3])
+        let (l4, l5, l6, l7) = (k.lies[l + 4], k.lies[l + 5], k.lies[l + 6], k.lies[l + 7])
+        let (l8, l9, l10, l11) = (k.lies[l + 8], k.lies[l + 9], k.lies[l + 10], k.lies[l + 11])
+        let stands = [a.x_axis.x * p.x + a.y_axis.x * p.y + a.z_axis.x * p.z + a.w_axis.x, a.x_axis.y * p.x + a.y_axis.y * p.y + a.z_axis.y * p.z + a.w_axis.y, a.x_axis.z * p.x + a.y_axis.z * p.y + a.z_axis.z * p.z + a.w_axis.z]
+        for r in 0..3u64 {
+            let (x, y, z) = (turned[o + r * 3], turned[o + r * 3 + 1], turned[o + r * 3 + 2])
+            out[l + r * 4] = x * l0 + y * l4 + z * l8
+            out[l + r * 4 + 1] = x * l1 + y * l5 + z * l9
+            out[l + r * 4 + 2] = x * l2 + y * l6 + z * l10
+            out[l + r * 4 + 3] = x * l3 + y * l7 + z * l11 + stands[r]
+        }
+    }
+    move out
+}

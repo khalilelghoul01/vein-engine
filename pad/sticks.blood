@@ -1,0 +1,112 @@
+/// Gamepads. Two of them can be connected, and both move the same player, as long as a scene has only one.
+namespace pad
+
+/// The buttons, as they lie on every gamepad: A is below, B on the right, X on the left, Y above.
+pub const A: u32 = 1
+pub const B: u32 = 2
+pub const X: u32 = 4
+pub const Y: u32 = 8
+pub const LEFT_SHOULDER: u32 = 16
+pub const RIGHT_SHOULDER: u32 = 32
+pub const LEFT_STICK: u32 = 64
+pub const RIGHT_STICK: u32 = 128
+pub const UP: u32 = 256
+pub const DOWN: u32 = 512
+pub const LEFT: u32 = 1024
+pub const RIGHT: u32 = 2048
+pub const MENU: u32 = 4096
+pub const OPTIONS: u32 = 8192
+
+/// A stick that nobody touches is never quite in the middle.
+const DEAD: f32 = 0.16
+/// And one that is pressed against its edge does not always get there.
+const EDGE: f32 = 0.95
+
+@derive(Copy, Eq, Show)
+pub struct Gamepad {
+    pub there: bool = false
+    pub buttons: u32 = 0
+    /// What is printed on A, B, X and Y, as characters: another maker has a cross, a circle, a square and a triangle there.
+    pub a: u32 = 65
+    pub b: u32 = 66
+    pub c: u32 = 88
+    pub d: u32 = 89
+    /// The left stick, to the right and up, from -1 to 1.
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// The right one.
+    pub look_x: f32 = 0.0
+    pub look_y: f32 = 0.0
+    /// How far the triggers are pulled, from 0 to 1.
+    pub left_pull: f32 = 0.0
+    pub right_pull: f32 = 0.0
+}
+
+/// Begins to watch for gamepads. Once, after the window is open.
+pub fn watch_gamepads() needs { Native } { Native.sticks_open() }
+
+/// The first gamepad is 0, the second 1.
+pub fn gamepad(n: u32) -> Gamepad needs { Native } {
+    let m: Vec<f32> = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    let k = Native.stick(n, mut m)
+    if k == 0 { return Gamepad {} }
+    Gamepad { there: true, a: Native.sign(n, 0), b: Native.sign(n, 1), c: Native.sign(n, 2), d: Native.sign(n, 3), buttons: k & 0x3fff, x: m[0], y: m[1], look_x: m[2], look_y: m[3], left_pull: m[4], right_pull: m[5] }
+}
+
+pub fn Gamepad.down(g: Gamepad, button: u32) -> bool { g.buttons & button != 0 }
+
+/// Whether somebody has it in their hands.
+pub fn Gamepad.used(g: Gamepad) -> bool {
+    let (x, y) = calm(g.x, g.y)
+    let (lx, ly) = calm(g.look_x, g.look_y)
+    g.buttons != 0 || x != 0.0 || y != 0.0 || lx != 0.0 || ly != 0.0 || g.left_pull > 0.2 || g.right_pull > 0.2
+}
+
+/// How far a stick is meant: nothing near the middle, and everything at the edge, in every direction alike.
+pub fn calm(x: f32, y: f32) -> (f32, f32) {
+    if !std.f32.is_finite(x) || !std.f32.is_finite(y) { return (0.0, 0.0) }
+    let far = std.f32.sqrt(x * x + y * y)
+    if far <= DEAD { return (0.0, 0.0) }
+    let much = std.num.min((far - DEAD) / (EDGE - DEAD), 1.0) / far
+    (x * much, y * much)
+}
+
+/// What the keys and this gamepad say together. A jumps and says yes, X uses, B runs, as pressing the left stick does, the right trigger shoots
+/// and gives gas, the left one brakes.
+pub fn Held.with(h: Held, g: Gamepad) -> Held {
+    if !g.there { return h }
+    let (x, y) = calm(g.x, g.y)
+    let (lx, ly) = calm(g.look_x, g.look_y)
+    Held {
+        forward: h.forward || g.down(UP), back: h.back || g.down(DOWN), left: h.left || g.down(LEFT), right: h.right || g.down(RIGHT)
+        buttons: h.buttons | g.buttons, jump: h.jump || g.down(A), ok: h.ok || g.down(A), up: h.up || g.down(X), run: h.run || g.down(B) || g.down(LEFT_STICK), pull: h.pull || g.right_pull > 0.35
+        no: h.no || g.down(B), menu: h.menu || g.down(MENU), go_x: one(h.go_x + x), go_y: one(h.go_y + y)
+        // Finer near the middle, where one aims.
+        see_x: one(h.see_x + lx * lx.abs()), see_y: one(h.see_y + ly * ly.abs()), gas: one(h.gas + g.right_pull - g.left_pull), ..h
+    }
+}
+
+fn one(x: f32) -> f32 { std.num.clamp(x, -1.0, 1.0) }
+
+/// What is printed on one of the four buttons, and what the others are called.
+pub fn Gamepad.sign(g: Gamepad, button: u32) -> str {
+    match button {
+        A => letter_or(g.a, "A"), B => letter_or(g.b, "B"), X => letter_or(g.c, "X"), Y => letter_or(g.d, "Y")
+        LEFT_SHOULDER => "Left shoulder", RIGHT_SHOULDER => "Right shoulder", MENU => "Menu", _ => ""
+    }
+}
+
+fn letter_or(c: u32, or: str) -> str {
+    if c >= 65 && c <= 90 { return str.from_utf8([c.to_u8()]) ?? or.clone() }
+    match c { 0x2715 => "\u{2715}", 0x25cb => "\u{25cb}", 0x25a1 => "\u{25a1}", 0x25b3 => "\u{25b3}", _ => or.clone() }
+}
+
+test "a stick that nobody holds moves nobody, and one at its edge is all the way in every direction" {
+    assert calm(0.1, -0.1) == (0.0, 0.0) && calm(0.96, 0.0) == (1.0, 0.0)
+    let (x, y) = calm(-0.7, 0.7)
+    assert (std.f32.sqrt(x * x + y * y) - 1.0).abs() < 0.001 && x < 0.0
+    let (slow, _) = calm(0.4, 0.0)
+    assert slow > 0.2 && slow < 0.4
+    let h = Held { left: true }.with(Gamepad { there: true, y: 1.0, right_pull: 1.0, buttons: X }).with(Gamepad {})
+    assert h.left && h.up && h.pull && h.go_y == 1.0 && !h.shoot && !h.jump
+}

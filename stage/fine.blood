@@ -1,0 +1,126 @@
+/// The built-in forms with many corners, for shaders that move corners: a plane has four, too few for a flag. And their edges are a little
+/// round, so that snow on a cube has no slit where its top was lifted off its sides.
+namespace stage
+
+/// The forms that need it. The sphere has enough corners.
+const FINE_FORMS: [str; 3] = ["cube", "plane", "cylinder"]
+
+fn fine_at(model: str) -> Option<u64> {
+    for k in 0..FINE_FORMS.len() { if FINE_FORMS[k] == model { return .Some(k) } }
+    .None
+}
+
+/// How round the edges are, and in how many steps. Squares on each side.
+const FINE_ROUND: f32 = 0.018
+const FINE_STEPS: u32 = 4
+const FINE_ACROSS: u32 = 32
+const FINE_SHEET: u32 = 72
+const FINE_AROUND: u32 = 96
+
+fn fine_form(k: u64) -> asset.Model {
+    let m = asset.Model { materials: [asset.Material {}] }
+    if k == 0 { fine_cube(mut m) } else if k == 1 { fine_plane(mut m) } else { fine_cylinder(mut m) }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+fn fine_corner(mut m: asset.Model, p: math.Vec3, n: math.Vec3, u: f32, v: f32, t: math.Vec3) {
+    m.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, u, v, t.x, t.y, t.z, 1.0])
+}
+
+/// Squares between `rows` and `columns` of corners that begin at `first`, facing as the built-in ones.
+fn fine_squares(mut m: asset.Model, first: u32, rows: u32, columns: u32) {
+    for y in 0..rows - 1 { for x in 0..columns - 1 {
+        let a = first + y * columns + x
+        let b = a + columns
+        m.indices.append_copy([a, b, b + 1, a, b + 1, a + 1])
+    } }
+}
+
+/// From one end to the other, with small steps where it is round. The second half is the first one with the sign turned, or two sides that
+/// meet would differ in the last bit, and there would be a slit.
+fn fine_stops() -> Vec<f32> {
+    let half: Vec<f32> = []
+    for k in 0..=FINE_STEPS { half.push(0.5 - FINE_ROUND * k.to_f32() / FINE_STEPS.to_f32()) }
+    for k in 1..FINE_ACROSS / 2 { half.push((0.5 - FINE_ROUND) * (1.0 - 2.0 * k.to_f32() / FINE_ACROSS.to_f32())) }
+    let out: Vec<f32> = []
+    for h in half { out.push(-h) }
+    out.push(0.0)
+    for k in 0..half.len() { out.push(half[half.len() - 1 - k]) }
+    out
+}
+
+/// How long it is. Added up from the smallest on, so that two sides that share a corner get the same number to the bit, and no slit.
+fn fine_long(d: math.Vec3) -> f32 {
+    let (a, b, c) = (d.x * d.x, d.y * d.y, d.z * d.z)
+    let most = std.f32.max(a, std.f32.max(b, c))
+    let least = std.f32.min(a, std.f32.min(b, c))
+    let middle = std.f32.max(std.f32.min(a, b), std.f32.min(std.f32.max(a, b), c))
+    std.f32.sqrt(least + middle + most)
+}
+
+fn fine_cube(mut m: asset.Model) {
+    let (x, y, z) = (math.Vec3.X, math.Vec3.Y, math.Vec3.Z)
+    let sides: [(math.Vec3, math.Vec3); 6] = [(x, y), (x.neg(), y), (z.neg(), y), (z, y), (x, z.neg()), (x, z)]
+    let all = fine_stops()
+    let n = all.len().to_u32()
+    let inner = 0.5 - FINE_ROUND
+    for (right, up) in sides {
+        let first = (m.vertices.len() / 12).to_u32()
+        let out = right.cross(up)
+        for j in 0..all.len() { for i in 0..all.len() {
+            let (s, t) = (all[i], -all[j])
+            let p = out.scale(0.5).add(right.scale(s)).add(up.scale(t))
+            let q = math.Vec3.new(std.f32.clamp(p.x, -inner, inner), std.f32.clamp(p.y, -inner, inner), std.f32.clamp(p.z, -inner, inner))
+            let d = p.sub(q)
+            let l = fine_long(d)
+            let way = math.Vec3.new(d.x / l, d.y / l, d.z / l)
+            let along = right.sub(way.scale(right.dot(way)))
+            fine_corner(mut m, q.add(way.scale(FINE_ROUND)), way, s + 0.5, 0.5 - t, along.scale(1.0 / fine_long(along)))
+        } }
+        fine_squares(mut m, first, n, n)
+    }
+}
+
+fn fine_plane(mut m: asset.Model) {
+    for j in 0..=FINE_SHEET { for i in 0..=FINE_SHEET {
+        let (u, v) = (i.to_f32() / FINE_SHEET.to_f32(), j.to_f32() / FINE_SHEET.to_f32())
+        fine_corner(mut m, math.Vec3.new(u - 0.5, 0.0, v - 0.5), math.Vec3.Y, u, v, math.Vec3.X)
+    } }
+    fine_squares(mut m, 0, FINE_SHEET + 1, FINE_SHEET + 1)
+}
+
+/// Three bands from the middle of the top to the middle of the bottom. Each corner of a band: how far out, how high, and the way it faces.
+fn fine_cylinder(mut m: asset.Model) {
+    let inner = 0.5 - FINE_ROUND
+    for band in 0..3u32 {
+        let line: Vec<(f32, f32, f32, f32)> = []
+        let half = std.f32.PI / 4.0
+        if band == 1 {
+            for k in 0..=FINE_STEPS { line.push(fine_bow(inner, half + half * k.to_f32() / FINE_STEPS.to_f32())) }
+            for k in 1..FINE_ACROSS { line.push((0.5, inner - 2.0 * inner * k.to_f32() / FINE_ACROSS.to_f32(), 1.0, 0.0)) }
+            for k in 0..=FINE_STEPS { line.push(fine_bow(-inner, 2.0 * half + half * k.to_f32() / FINE_STEPS.to_f32())) }
+        } else {
+            let high: f32 = if band == 0 { 1.0 } else { -1.0 }
+            for k in 0..16u32 { line.push((inner * k.to_f32() / 16.0, 0.5 * high, 0.0, high)) }
+            for k in 0..=FINE_STEPS { let a = half * k.to_f32() / FINE_STEPS.to_f32(); line.push(fine_bow(inner * high, if band == 0 { a } else { 4.0 * half - a })) }
+            if band == 2 { line.reverse() }
+        }
+        let first = (m.vertices.len() / 12).to_u32()
+        for (r, y, side, up) in line { for i in 0..=FINE_AROUND {
+            // The last one is the first one again, to the bit.
+            let (s, c) = std.f32.sin_cos((i % FINE_AROUND).to_f32() * std.f32.TAU / FINE_AROUND.to_f32())
+            let n = math.Vec3.new(s * side, up, c * side)
+            let (u, v) = if band == 1 { (i.to_f32() / FINE_AROUND.to_f32(), 0.5 - y) } else { (0.5 + s * r, 0.5 + c * r * if band == 0 { 1.0 } else { -1.0 }) }
+            fine_corner(mut m, math.Vec3.new(s * r, y, c * r), n, u, v, if band == 1 { math.Vec3.new(c, 0.0, -s) } else { math.Vec3.X })
+        } }
+        fine_squares(mut m, first, line.len().to_u32(), FINE_AROUND + 1)
+    }
+}
+
+/// A corner of the round edge at the height `y`, `a` turned away from straight up.
+fn fine_bow(y: f32, a: f32) -> (f32, f32, f32, f32) {
+    let (s, c) = std.f32.sin_cos(a)
+    (0.5 - FINE_ROUND + FINE_ROUND * s, y + FINE_ROUND * c, s, c)
+}

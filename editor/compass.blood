@@ -1,0 +1,87 @@
+/// The small compass in the corner of the view: it shows where the axes point, a press on one looks along it, dragging turns the view.
+namespace editor
+
+const COMPASS: f32 = 82.0
+const ARM: f32 = 29.0
+const TIP: f32 = 8.5
+
+/// One end of an axis on the compass: which view it gives, its letter (none on the far ends), where it is, and how near.
+struct End { how: str, letter: str, axis: u8, x: f32, y: f32, near: f32 }
+
+fn Editor.ends(e: Editor) -> Vec<End> {
+    let v = e.eye.view(100.0, 100.0)
+    let out: Vec<End> = []
+    for (how, letter, axis, way) in [("side", "X", 0u8, math.Vec3.X), ("left", "", 0, math.Vec3.X.neg()), ("top", "Y", 1, math.Vec3.Y), ("bottom", "", 1, math.Vec3.Y.neg()), ("front", "Z", 2, math.Vec3.Z), ("back", "", 2, math.Vec3.Z.neg())] {
+        out.push(End { how: how.clone(), letter: letter.clone(), axis, x: COMPASS * 0.5 + way.dot(v.right) * ARM, y: COMPASS * 0.5 - way.dot(v.up) * ARM, near: -way.dot(v.forward) })
+    }
+    // The nearest last, so that it is drawn over the others.
+    out.sort_by { a, b => if a.near < b.near { .Less } else { .Greater } }
+    out
+}
+
+/// The view that belongs to a press on the compass.
+fn Editor.axis_at(e: Editor, x: f32, y: f32) -> Option<str> {
+    let all = e.ends()
+    for i in 0..all.len() {
+        let n = all[all.len() - 1 - i]
+        if (n.x - x) * (n.x - x) + (n.y - y) * (n.y - y) <= 121.0 { return .Some(n.how.clone()) }
+    }
+    .None
+}
+
+fn color(k: Ink, axis: u8) -> ui.Color { match axis { 0 => k.red, 1 => k.green, _ => k.blue } }
+
+fn compass(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let all = e.ends()
+    let round = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.panel.with_alpha(0.55)) })
+    v.stack("compass", ui.Box { w: .Fixed(COMPASS), h: .Fixed(COMPASS), style: round }) { mut v =>
+        v.canvas("arms", ui.Size { w: COMPASS, h: COMPASS }, |mut c, _t| {
+            for n in all { if n.letter.len() > 0 { c.line(ui.canvas.Pt.new(COMPASS * 0.5, COMPASS * 0.5), ui.canvas.Pt.new(n.x, n.y), ui.canvas.StrokeStyle { width: 2.0, ink: color(k, n.axis).with_alpha(if n.near < -0.2 { 0.55 } else { 1.0 }) }) } }
+        })
+        for i in 0..all.len() {
+            let n = all[i]
+            let named = n.letter.len() > 0
+            let r = if named { TIP } else { 5.0 }
+            v.col_ix(i, ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: n.x - r, top: n.y - r, right: 0.0, bottom: 0.0 } }) { mut v =>
+                let far = if n.near < -0.2 { 0.55 } else { 1.0 }
+                let st = v.style(ui.Style { corners: .Circle, bg: .Some(if named { color(k, n.axis).with_alpha(far) } else { ui.Color.over_srgb(k.panel, color(k, n.axis), 0.45) }) })
+                v.col("e", ui.Box { w: .Fixed(r * 2.0), h: .Fixed(r * 2.0), align: .Center, justify: .Center, style: st }) { mut v =>
+                    if named { let t = v.style(ui.Style { font: ui.Font.aligned(10.0, ui.FACE_SEMIBOLD, .Center), color: .Some(rgb(0x17181A)) }); v.text("l", n.letter, t) }
+                }
+            }
+        }
+    }
+    v.on_input(|move i| match i.kind {
+        .Down { .. } => .Send(Msg.CompassDown { x: i.x, y: i.y })
+        .Move => if e.compass is .Some(_) { .Send(Msg.CompassMove { x: i.x, y: i.y }) } else { .Pass }
+        .Up { .. } => .Send(Msg.CompassUp { x: i.x, y: i.y })
+        .Cancel => .Send(Msg.CompassUp { x: -99.0, y: -99.0 })
+        _ => .Pass
+    })
+    v.describe(0, "Press an axis to look along it, drag to turn the view")
+}
+
+/// What the hands can do right now.
+fn Editor.now_hints(e: Editor) -> Vec<(str, str)> {
+    // A message comes up in the same place.
+    if e.view_w < 560.0 || e.bare || e.tile.len() > 0 || e.toast.len() > 0 { return [] }
+    let all: Vec<(str, str)> = match e.grab {
+        .Front => []
+        .Fly => [(e.walk_keys.clone(), "Fly"), (e.lift_keys.clone(), "Down and up"), ("Drag", "Look around")]
+        .Gizmo => [("Cmd", if e.snap { "Without steps" } else { "In steps" })]
+        .Box => if e.moved { [("Shift", "Add to the selection")] } else { [] }
+        .Orbit | .Pan => []
+        .None => if e.picked.len() == 0 { [("Click", "Select"), ("Alt drag", "Turn"), ("Shift scroll", "Slide"), ("Right drag", "Look around")] }
+            else { [("W", "Move"), ("E", "Turn"), ("R", "Scale"), ("F", "Look at it"), ("Cmd D", "Duplicate")] }
+    }
+    if e.view_w < 700.0 && all.len() > 3 { return all[0..3].to_vec() }
+    all
+}
+
+test "the compass answers a press on an axis" {
+    let e = blank("", "test")
+    e.eye = stage.Eye { yaw: 0.0, pitch: 0.0 }
+    assert e.axis_at(COMPASS * 0.5 + ARM, COMPASS * 0.5) == Option.Some("side") && e.axis_at(COMPASS * 0.5, COMPASS * 0.5 - ARM) == Option.Some("top")
+    assert e.axis_at(COMPASS * 0.5, COMPASS * 0.5) == Option.Some("front") && e.axis_at(2.0, 2.0) is .None
+}

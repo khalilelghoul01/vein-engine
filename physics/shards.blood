@@ -1,0 +1,447 @@
+/// Cutting a model into pieces without hollows, long before it breaks. Where it was cut it gets new sides, and the pieces know their neighbours.
+namespace physics
+
+/// How something falls apart. `Planks` is a box of boards with nothing in it, the others are full.
+@derive(Copy)
+pub enum Grain {
+    /// Lumps of all sizes.
+    Lumps
+    /// Long along the longest side.
+    Along
+    /// Boards on the six sides, for a crate.
+    Planks
+    /// Long ones that all point to one place, for a pane that was hit there.
+    Splinters { from: math.Vec3 }
+}
+
+/// A piece. Its places are seen from `hull.middle`.
+pub struct Shard {
+    /// As many numbers per corner as the model has.
+    pub vertices: Vec<f32> = []
+    pub corners: Vec<u32> = []
+    /// Where each part of the model begins in `corners`, and how many it has. One more at the end is what was inside.
+    pub parts: Vec<(u32, u32)> = []
+    pub hull: Hull = Hull {}
+    /// The pieces it hangs together with, and on how many square metres.
+    pub next: Vec<(u32, f32)> = []
+    /// The box around it, among the points of the model.
+    pub low: math.Vec3 = math.Vec3.ZERO
+    pub high: math.Vec3 = math.Vec3.ZERO
+}
+
+/// One wall of a cell: what is above it belongs to the neighbour `to`.
+@derive(Copy)
+priv struct Slice { way: math.Vec3, level: f32, to: u32 }
+
+priv struct Chamber { walls: Vec<Slice> = [], empty: bool = false }
+
+/// Flat pieces of skin with any number of corners, `each` numbers per corner.
+priv struct Hide { points: Vec<f32> = [], sides: Vec<(u32, u32, u32)> = [] }
+
+/// `vertices` has `each` numbers per corner, at least 12: place, normal, picture, way to the right. `many` is about how many pieces it gives, and
+/// `seed` makes it another cut of the same model. Pieces that are too thin to be anything are left out.
+pub fn shards_of(vertices: Vec<f32>, each: u64, corners: Vec<u32>, parts: Vec<(u32, u32)>, grain: Grain, many: u64, seed: u64) -> Vec<Shard> {
+    if each < 12 || corners.len() < 3 { return [] }
+    let box = Span { lo: math.Vec3.splat(1.0e30), hi: math.Vec3.splat(-1.0e30) }
+    for c in corners {
+        let p = corner_at(vertices, c.to_u64() * each)
+        if !p.is_finite() { return [] }
+        box = both(box, Span { lo: p, hi: p })
+    }
+    let dice = seed
+    let wide = minus(box.hi, box.lo)
+    let cells = match grain {
+        .Lumps => lumps(box, strewn(box, many, math.Vec3.ONE, mut dice), math.Vec3.ONE)
+        .Along => {
+            let most = high(high(wide.x, wide.y), wide.z)
+            let by = if wide.x == most { math.Vec3 { x: 0.2, y: 1.0, z: 1.0 } } else if wide.y == most { math.Vec3 { x: 1.0, y: 0.2, z: 1.0 } } else { math.Vec3 { x: 1.0, y: 1.0, z: 0.2 } }
+            lumps(box, strewn(box, many, by, mut dice), by)
+        }
+        .Planks => planks(box, many, seed)
+        .Splinters { from } => lumps(box, around_hit(box, many, from, mut dice), math.Vec3.ONE)
+    }
+    let whole = Hide {}
+    for k in 0..parts.len() { for t in parts[k].0.to_u64() / 3..(parts[k].0 + parts[k].1).to_u64() / 3 {
+        whole.sides.push(((whole.points.len() / each).to_u32(), 3, k.to_u32()))
+        for n in 0..3u64 { let at = corners[t * 3 + n].to_u64() * each; for x in 0..each { whole.points.push(vertices[at + x]) } }
+    } }
+    let out: Vec<Shard> = []
+    // Which piece each cell became.
+    let now: Vec<u32> = Vec.filled<u32>(cells.len(), NOBODY)
+    for c in 0..cells.len() {
+        if cells[c].empty { continue }
+        let hide = Hide {}
+        // All of the skin, also what is far from the cell: a new side can only be closed when its whole edge is there.
+        for k in 0..cells[c].walls.len() { hide = cut_hide(if k == 0 { whole } else { hide }, each, cells[c].walls[k], (parts.len() + k).to_u32()) }
+        if cells[c].walls.len() == 0 { hide = whole.clone() }
+        if shard_from(hide, each, parts.len(), cells[c].walls) is .Some(s) {
+            now[c] = out.len().to_u32()
+            out.push(move s)
+        }
+    }
+    for s in mut out {
+        for n in mut s.next { n = (if n.0 == NOBODY { NOBODY } else { now[n.0.to_u64()] }, n.1) }
+        s.next.retain { n => n.0 != NOBODY }
+    }
+    if grain is .Planks { touching(mut out); return out }
+    // A sliver may count for one of two only.
+    for i in 0..out.len() { for (k, area) in out[i].next.clone() { if !out[k.to_u64()].next.any({ n => n.0 == i.to_u32() }) { out[k.to_u64()].next.push((i.to_u32(), area)) } } }
+    out
+}
+
+@inline
+priv fn corner_at(v: Vec<f32>, at: u64) -> math.Vec3 { math.Vec3 { x: v[at], y: v[at + 1], z: v[at + 2] } }
+
+priv fn copy_side(from: Hide, n: u64, each: u64, mut to: Hide) {
+    let (first, many, part) = from.sides[n]
+    to.sides.push(((to.points.len() / each).to_u32(), many, part))
+    for x in first.to_u64() * each..(first + many).to_u64() * each { to.points.push(from.points[x]) }
+}
+
+/// What is left below a wall, closed where it was cut: the new side is of the part `part`.
+priv fn cut_hide(s: Hide, each: u64, w: Slice, part: u32) -> Hide {
+    let out = Hide {}
+    let lines: Vec<(math.Vec3, math.Vec3)> = []
+    let far: Vec<f32> = []
+    for n in 0..s.sides.len() {
+        let (first, many, of) = s.sides[n]
+        let m = many.to_u64()
+        far.clear()
+        let (above, below) = (false, false)
+        for k in 0..m {
+            let d = dot(w.way, corner_at(s.points, (first.to_u64() + k) * each)) - w.level
+            if d > 0.0 { above = true } else { below = true }
+            far.push(d)
+        }
+        if !below { continue }
+        if !above { copy_side(s, n, each, mut out); continue }
+        let start = out.points.len() / each
+        let (from, to) = (math.Vec3.ZERO, math.Vec3.ZERO)
+        for k in 0..m {
+            let j = (k + 1) % m
+            let (a, b) = ((first.to_u64() + k) * each, (first.to_u64() + j) * each)
+            if far[k] <= 0.0 { for x in 0..each { out.points.push(s.points[a + x]) } }
+            if (far[k] <= 0.0) == (far[j] <= 0.0) { continue }
+            // From below, so that two sides that share an edge are cut at the same point.
+            let (a, b, t) = if far[k] <= 0.0 { (a, b, far[k] / (far[k] - far[j])) } else { (b, a, far[j] / (far[j] - far[k])) }
+            for x in 0..each { out.points.push(s.points[a + x] + (s.points[b + x] - s.points[a + x]) * t) }
+            let p = corner_at(out.points, out.points.len() - each)
+            if far[k] <= 0.0 { from = p } else { to = p }
+        }
+        let got = out.points.len() / each - start
+        out.sides.push((start.to_u32(), got.to_u32(), of))
+        lines.push((from, to))
+    }
+    if lines.len() > 1 { close_hide(mut out, each, w, lines, part) }
+    out
+}
+
+/// Fills the hole that a cut left. `lines` are its edges in no order: strips between their ends are inside where a line across them has crossed
+/// an odd number of edges, which is right for holes and for several parts as well.
+priv fn close_hide(mut s: Hide, each: u64, w: Slice, lines: Vec<(math.Vec3, math.Vec3)>, part: u32) {
+    let u = across(w.way)
+    let v = cross(w.way, u)
+    let flat: Vec<(f32, f32, f32, f32)> = Vec.with_capacity(lines.len())
+    let ends: Vec<f32> = Vec.with_capacity(lines.len() * 2)
+    let wide: f32 = 0.0
+    for (p, q) in lines {
+        let (a, b) = ((dot(u, p), dot(v, p)), (dot(u, q), dot(v, q)))
+        flat.push(if a.1 <= b.1 { (a.0, a.1, b.0, b.1) } else { (b.0, b.1, a.0, a.1) })
+        ends.push(a.1); ends.push(b.1)
+        wide = high(wide, high((a.0 - b.0).abs(), (a.1 - b.1).abs()))
+    }
+    ends.sort_by { a, b => if a < b { Ordering.Less } else if a > b { Ordering.Greater } else { Ordering.Equal } }
+    let near = wide * 1.0e-4
+    // Left and right edge of a hole in one piece, from its lower end up. When it turns out to have no dents it becomes one side.
+    let left: Vec<(f32, f32)> = []
+    let right: Vec<(f32, f32)> = []
+    let strips: Vec<[(f32, f32); 4]> = []
+    let one = true
+    let low_end = ends[0]
+    let here: Vec<(f32, f32, f32)> = []
+    for n in 1..ends.len() {
+        let top = ends[n]
+        if top - low_end <= near { continue }
+        let mid = (low_end + top) * 0.5
+        here.clear()
+        for l in flat {
+            if l.1 > mid || l.3 <= mid { continue }
+            let k = (l.2 - l.0) / (l.3 - l.1)
+            here.push((l.0 + (mid - l.1) * k, l.0 + (within(low_end, l.1, l.3) - l.1) * k, l.0 + (within(top, l.1, l.3) - l.1) * k))
+        }
+        here.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { Ordering.Equal } }
+        if here.len() != 2 { one = false }
+        for k in 0..here.len() / 2 {
+            let (a, b) = (here[k * 2], here[k * 2 + 1])
+            strips.push([(a.1, low_end), (b.1, low_end), (b.2, top), (a.2, top)])
+        }
+        if one {
+            if left.len() == 0 { left.push((here[0].1, low_end)); right.push((here[1].1, low_end)) }
+            left.push((here[0].2, top)); right.push((here[1].2, top))
+        }
+        low_end = top
+    }
+    if one && left.len() > 1 {
+        let round: Vec<(f32, f32)> = []
+        for p in right { round_on(mut round, p, near) }
+        for k in 0..left.len() { round_on(mut round, left[left.len() - 1 - k], near) }
+        while round.len() > 1 && (round[0].0 - round[round.len() - 1].0).abs() + (round[0].1 - round[round.len() - 1].1).abs() <= near { round.truncate(round.len() - 1) }
+        if round.len() < 3 { return }
+        if bulges(mut round, near * near) { side_on(mut s, each, w, u, v, round, part); return }
+    }
+    for q in strips {
+        let round: Vec<(f32, f32)> = []
+        for p in q { round_on(mut round, p, near) }
+        if round.len() > 2 { side_on(mut s, each, w, u, v, round, part) }
+    }
+}
+
+/// Adds a corner, unless it is where the last one is.
+priv fn round_on(mut round: Vec<(f32, f32)>, p: (f32, f32), near: f32) {
+    if round.len() > 0 { let q = round[round.len() - 1]; if (p.0 - q.0).abs() + (p.1 - q.1).abs() <= near { return } }
+    round.push(p)
+}
+
+/// Whether a round never turns back. Takes out the corners where it goes straight on.
+priv fn bulges(mut round: Vec<(f32, f32)>, little: f32) -> bool {
+    let k: u64 = 0
+    while k < round.len() && round.len() > 3 {
+        let n = round.len()
+        let (a, b, c) = (round[(k + n - 1) % n], round[k], round[(k + 1) % n])
+        let turn = (b.0 - a.0) * (c.1 - b.1) - (b.1 - a.1) * (c.0 - b.0)
+        let long = (b.0 - a.0).abs() + (b.1 - a.1).abs() + (c.0 - b.0).abs() + (c.1 - b.1).abs()
+        if turn < -0.002 * long * long - little { return false }
+        if turn <= 0.0004 * long * long { let _ = (try round.remove(k)).ok() } else { k += 1 }
+    }
+    true
+}
+
+priv fn side_on(mut s: Hide, each: u64, w: Slice, u: math.Vec3, v: math.Vec3, round: Vec<(f32, f32)>, part: u32) {
+    s.sides.push(((s.points.len() / each).to_u32(), round.len().to_u32(), part))
+    for (x, y) in round {
+        let p = along(along(times(w.way, w.level), u, x), v, y)
+        s.points.append_copy([p.x, p.y, p.z])
+        if each >= 12 { s.points.append_copy([w.way.x, w.way.y, w.way.z, x, y, u.x, u.y, u.z, 1.0]); for _ in 12..each { s.points.push(0.0) } }
+    }
+}
+
+/// The piece that some skin encloses.
+priv fn shard_from(s: Hide, each: u64, parts: u64, walls: Vec<Slice>) -> Option<Shard> {
+    if s.sides.len() == 0 { return .None }
+    let out = Shard { low: math.Vec3.splat(1.0e30), high: math.Vec3.splat(-1.0e30) }
+    let points: Vec<f32> = Vec.with_capacity(s.points.len() / each * 3)
+    for k in 0..s.points.len() / each {
+        let p = corner_at(s.points, k * each)
+        points.append_copy([p.x, p.y, p.z])
+        out.low = lows(out.low, p); out.high = highs(out.high, p)
+    }
+    let hull = match hull_of(points) {
+        .Some(h) => h
+        // A sheet: it needs some thickness to be anything.
+        .None => {
+            let long = minus(out.high, out.low)
+            let by = high(high(long.x, long.y), long.z) * 0.01
+            let n = math.Vec3.ZERO
+            for (first, many, _part) in s.sides { for k in 1..many - 1 {
+                let o = corner_at(s.points, first.to_u64() * each)
+                n = plus(n, cross(minus(corner_at(s.points, (first + k).to_u64() * each), o), minus(corner_at(s.points, (first + k + 1).to_u64() * each), o)))
+            } }
+            let off = times(unit(n, math.Vec3.Y), by)
+            let thick: Vec<f32> = []
+            for k in 0..points.len() / 3 { let p = point_at(points, k.to_u32()); thick.append_copy([p.x + off.x, p.y + off.y, p.z + off.z, p.x - off.x, p.y - off.y, p.z - off.z]) }
+            hull_of(thick)?
+        }
+    }
+    for part in 0..parts + 1 {
+        let start = out.corners.len()
+        for (first, many, of) in s.sides {
+            if std.num.min(of.to_u64(), parts) != part { continue }
+            let from = (out.vertices.len() / each).to_u32()
+            for k in first.to_u64()..(first + many).to_u64() {
+                let p = minus(corner_at(s.points, k * each), hull.middle)
+                out.vertices.append_copy([p.x, p.y, p.z])
+                for x in 3..each { out.vertices.push(s.points[k * each + x]) }
+            }
+            let area: f32 = 0.0
+            for k in 1..many - 1 {
+                out.corners.append_copy([from, from + k, from + k + 1])
+                let o = corner_at(s.points, first.to_u64() * each)
+                area += 0.5 * size(cross(minus(corner_at(s.points, (first + k).to_u64() * each), o), minus(corner_at(s.points, (first + k + 1).to_u64() * each), o)))
+            }
+            if part < parts { continue }
+            let to = walls[of.to_u64() - parts].to
+            if to == NOBODY { continue }
+            if out.next.find_index({ n => n.0 == to }) is .Some(k) { out.next[k] = (to, out.next[k].1 + area) } else { out.next.push((to, area)) }
+        }
+        out.parts.push((start.to_u32(), (out.corners.len() - start).to_u32()))
+    }
+    // A little smaller than what is seen, or pieces that lie next to each other in the whole would jam when one of them leaves.
+    hull.shrink(0.985)
+    out.hull = move hull
+    .Some(move out)
+}
+
+/// A number from 0 to 1, always the same row for the same start.
+priv fn chance(mut n: u64) -> f32 {
+    n = n.wrapping_add(0x9e37_79b9_7f4a_7c15u64)
+    let z = (n ^ (n >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9u64)
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11ebu64)
+    ((z ^ (z >> 31)) >> 40).to_f32() / 16777216.0
+}
+
+/// Places all over a box, none very near another: pieces of all sizes, but no crumbs. `by` says which way they may be nearer.
+priv fn strewn(box: Span, many: u64, by: math.Vec3, mut n: u64) -> Vec<math.Vec3> {
+    let wide = minus(box.hi, box.lo)
+    let seeds: Vec<math.Vec3> = []
+    for _ in 0..std.num.clamp(many, 2, 400) {
+        // The one of four that is farthest from the others.
+        let best = math.Vec3.ZERO
+        let far: f32 = -1.0
+        for _ in 0..4 {
+            let p = plus(box.lo, wide.mul(math.Vec3 { x: chance(mut n), y: chance(mut n), z: chance(mut n) }))
+            let d: f32 = 1.0e30
+            for q in seeds { let v = minus(p, q).mul(by); d = low(d, dot(v, v)) }
+            if d > far { far = d; best = p }
+        }
+        seeds.push(best)
+    }
+    seeds
+}
+
+/// Places in rings around a hit on a pane, each ring much wider than the one before.
+priv fn around_hit(box: Span, many: u64, from: math.Vec3, mut n: u64) -> Vec<math.Vec3> {
+    let wide = minus(box.hi, box.lo)
+    let mid = middle(box.lo, box.hi)
+    let least = low(low(wide.x, wide.y), wide.z)
+    let (u, v, thin) = if wide.x == least { (math.Vec3.Y, math.Vec3.Z, math.Vec3.X) } else if wide.y == least { (math.Vec3.Z, math.Vec3.X, math.Vec3.Y) } else { (math.Vec3.X, math.Vec3.Y, math.Vec3.Z) }
+    let o = along(lows(highs(from, box.lo), box.hi), thin, dot(thin, minus(mid, from)))
+    let o = along(o, thin, dot(thin, minus(mid, o)))
+    // To the farthest corner.
+    let far = size(plus(minus(o, mid).abs(), times(wide, 0.5)))
+    let rings = std.num.clamp(many / 11, 2, 12)
+    let turns = std.num.clamp(many / rings, 5, 24)
+    let seeds: Vec<math.Vec3> = []
+    let r = 0.05 * far
+    let grows = std.f32.pow(0.75 * far / r, 1.0 / (rings - 1).to_f32())
+    for k in 0..rings {
+        for i in 0..turns {
+            let (s, c) = std.f32.sin_cos((i.to_f32() + 0.5 * (k % 2).to_f32() + 0.5 * (chance(mut n) - 0.5)) * 6.2831853 / turns.to_f32())
+            let l = r * (0.85 + 0.3 * chance(mut n))
+            seeds.push(along(along(o, u, l * c), v, l * s))
+        }
+        r *= grows
+    }
+    seeds
+}
+
+/// Everything that is nearer to one place than to all others. `by` makes the ways of some direction count less, so that they get long there.
+priv fn lumps(box: Span, seeds: Vec<math.Vec3>, by: math.Vec3) -> Vec<Chamber> {
+    let wide = minus(box.hi, box.lo)
+    let most = high(high(wide.x, wide.y), wide.z)
+    let more = most * 0.01
+    let room = Span { lo: minus(box.lo, math.Vec3.splat(more)), hi: plus(box.hi, math.Vec3.splat(more)) }
+    let out: Vec<Chamber> = []
+    let order: Vec<(f32, u32)> = []
+    for i in 0..seeds.len() {
+        order.clear()
+        for j in 0..seeds.len() { if j != i { let v = minus(seeds[j], seeds[i]).mul(by); order.push((dot(v, v), j.to_u32())) } }
+        order.sort_by { a, b => if a.0 < b.0 { Ordering.Less } else if a.0 > b.0 { Ordering.Greater } else { a.1.cmp(b.1) } }
+        let hide = box_hide(room)
+        let walls: Vec<Slice> = []
+        for (d, j) in order {
+            // Nothing that is twice as far as the farthest corner can take anything away.
+            let reach: f32 = 0.0
+            for k in 0..hide.points.len() / 3 { let v = minus(corner_at(hide.points, k * 3), seeds[i]).mul(by); reach = high(reach, dot(v, v)) }
+            if d > 4.0 * reach { break }
+            let (p, q) = (seeds[i], seeds[j.to_u64()])
+            let n = minus(q, p).mul(by.mul(by))
+            let l = size(n)
+            if l < 1.0e-9 { continue }
+            let w = Slice { way: times(n, 1.0 / l), level: dot(times(n, 1.0 / l), middle(p, q)), to: j }
+            let cuts = false
+            for k in 0..hide.points.len() / 3 { if dot(w.way, corner_at(hide.points, k * 3)) > w.level { cuts = true } }
+            if !cuts { continue }
+            hide = cut_hide(hide, 3, w, j + 1)
+            walls.push(w)
+        }
+        // Its place may be so far outside that nothing in the box is nearest to it.
+        let c = Chamber { empty: hide.sides.len() == 0 }
+        // Those that later ones took away again are no walls.
+        for w in walls { if hide.sides.any({ s => s.2 == w.to + 1 }) { c.walls.push(w) } }
+        out.push(move c)
+    }
+    out
+}
+
+/// A box as skin with three numbers per corner. Its sides are of the part 0.
+priv fn box_hide(b: Span) -> Hide {
+    let out = Hide {}
+    let c: [math.Vec3; 8] = [math.Vec3.ZERO; 8]
+    for i in 0..8u64 { c[i] = math.Vec3 { x: if i & 1 == 0 { b.lo.x } else { b.hi.x }, y: if i & 2 == 0 { b.lo.y } else { b.hi.y }, z: if i & 4 == 0 { b.lo.z } else { b.hi.z } } }
+    for q in [[0u64, 4, 6, 2], [1, 3, 7, 5], [0, 1, 5, 4], [2, 6, 7, 3], [0, 2, 3, 1], [4, 5, 7, 6]] {
+        out.sides.push(((out.points.len() / 3).to_u32(), 4, 0))
+        for k in q { out.points.append_copy([c[k].x, c[k].y, c[k].z]) }
+    }
+    out
+}
+
+/// Boards on the six sides of a box, some of them broken across. What is between them is gone.
+priv fn planks(box: Span, many: u64, seed: u64) -> Vec<Chamber> {
+    let out: Vec<Chamber> = []
+    let wide = minus(box.hi, box.lo)
+    let thick = within(0.07 * low(low(wide.x, wide.y), wide.z), 0.004, 0.05)
+    let n = seed
+    let rows = within(std.f32.floor(many.to_f32() / 8.0 + 0.5), 2.0, 6.0).to_u64()
+    for side in 0..6u64 {
+        let axis = side / 2
+        // The boards of the top and the bottom lie across those of the walls.
+        let (over, on) = if axis == 0 { (1u64, 2u64) } else if axis == 1 { (0u64, 2u64) } else { (1u64, 0u64) }
+        let lo = as_row(box.lo); let hi = as_row(box.hi)
+        // Each side ends where the ones before it begin.
+        for a in 0..axis { lo[a] += thick; hi[a] -= thick }
+        if side % 2 == 0 { hi[axis] = lo[axis] + thick } else { lo[axis] = hi[axis] - thick }
+        let (from, step) = (lo[over], (hi[over] - lo[over]) / rows.to_f32())
+        for r in 0..rows {
+            let (l, h) = (lo, hi)
+            l[over] = from + step * r.to_f32()
+            h[over] = from + step * (r + 1).to_f32()
+            let cut = chance(mut n)
+            let at = l[on] + (h[on] - l[on]) * (0.25 + 0.5 * chance(mut n))
+            if cut < 0.5 { out.push(cell_of(l, h, box)); continue }
+            let (h1, l2) = (h, l)
+            h1[on] = at; l2[on] = at
+            out.push(cell_of(l, h1, box)); out.push(cell_of(l2, h, box))
+        }
+    }
+    out
+}
+
+@inline
+priv fn as_row(v: math.Vec3) -> [f32; 3] { [v.x, v.y, v.z] }
+
+/// The cell between two corners. Where it ends with the whole box it needs no wall.
+priv fn cell_of(lo: [f32; 3], hi: [f32; 3], box: Span) -> Chamber {
+    let (a, b) = (as_row(box.lo), as_row(box.hi))
+    let c = Chamber {}
+    let ways: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    for k in 0..3u64 {
+        let little = (b[k] - a[k]) * 1.0e-4
+        if lo[k] > a[k] + little { c.walls.push(Slice { way: ways[k].neg(), level: -lo[k], to: NOBODY }) }
+        if hi[k] < b[k] - little { c.walls.push(Slice { way: ways[k], level: hi[k], to: NOBODY }) }
+    }
+    c
+}
+
+/// Finds the neighbours of boards: their boxes meet.
+priv fn touching(mut all: Vec<Shard>) {
+    for i in 0..all.len() { for j in i + 1..all.len() {
+        let lo = highs(all[i].low, all[j].low); let hi = lows(all[i].high, all[j].high)
+        let d = minus(hi, lo)
+        let little = 0.0005
+        if d.x < -little || d.y < -little || d.z < -little { continue }
+        let area = high(high(d.x, 0.0) * high(d.y, 0.0), high(high(d.y, 0.0) * high(d.z, 0.0), high(d.z, 0.0) * high(d.x, 0.0)))
+        if area < 1.0e-6 { continue }
+        all[i].next.push((j.to_u32(), area))
+        all[j].next.push((i.to_u32(), area))
+    } }
+}

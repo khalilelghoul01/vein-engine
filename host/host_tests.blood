@@ -1,0 +1,165 @@
+/// What a crash may leave behind, state by state, and what the next start makes of it.
+namespace host
+
+const FILE: str = "scenes/a.scene.json"
+
+fn lamp(id: str, n: u64) -> str { "    \"${id}\": {\n      \"name\": \"${id}\",\n      \"components\": {\n        \"Light\": {\n          \"intensity\": ${n}\n        }\n      }\n    }" }
+
+fn scene(one: u64, two: u64) -> str { "{\n  \"format\": 1,\n  \"entities\": {\n${lamp("one", one)},\n${lamp("two", two)}\n  }\n}\n" }
+
+fn read(text: str) -> str {
+    match replay(std.bytes.of_str(text), mut command.Project.new(1)) { .Good(keep) => "keep ${keep}", .Damaged { .. } => "damaged" }
+}
+
+fn put(root: str, path: str, text: str) needs { std.sys.Fs } fails { std.sys.IoError } { make_room("${root}/${path}")?; put_file("${root}/${path}", text, 0)? }
+
+fn light(h: Host, id: str) -> str { h.project.tree.get("scenes/a#${id}:Light/intensity") ?? "gone" }
+
+fn leave(move h: Host) needs { std.sys.Fs } { if h.journal.fd >= 0 { std.sys.close_quiet(std.os.from_raw(h.journal.fd)) } }
+
+/// A project whose file and base say one = 1, two = 1, while the journal already has one = 2. Then the crash.
+fn crashed(root: str) needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, core.Refused } {
+    std.sys.Fs.make_dir_all("${root}/.engine")?
+    put(root, "project.json", "{\"format\": 1, \"name\": \"T\"}")?
+    put(root, FILE, scene(1, 1))?
+    let h = open(root)
+    assert h.failed.len() == 0 && h.project.revision() == 1
+    change(mut h, "one", 2)?
+    leave(move h)
+}
+
+fn change(mut h: Host, id: str, n: u64) needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    let set = std.json.Value.parse("{\"do\":\"component.set\",\"entity\":\"${id}\",\"type\":\"Light\",\"set\":{\"intensity\":${n}}}") ?? .Null
+    let c = h.project.plan([set], command.Who { name: "ann", kind: "human" }, "", h.project.revision())?
+    h.commit(move c)?
+}
+
+const SWAP: str = "scenes/.a.scene.json.engine-tmp"
+const NOTE: str = ".engine/base/scenes/a.scene.json.next"
+
+/// Opens after a crash, writes everything, and says what came out: `one two revision problems`.
+/// The file has to agree with the project, and nothing may be left over.
+fn outcome(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError } {
+    let h = open(root)
+    h.finish()
+    let left = std.sys.Fs.exists("${root}/${SWAP}")? || std.sys.Fs.exists("${root}/${NOTE}")?
+    let i = h.file(FILE)
+    // While a file has a mistake in it, the host's own change to it waits.
+    let same = h.files[i].problems.len() > 0 || (!h.differs(i) && h.files[i].base == text_at("${root}/${FILE}"))
+    let said = "${light(h, "one")} ${light(h, "two")} r${h.project.revision()} p${h.file_problems().len()}${if left { " LEFTOVERS" } else { "" }}${if same { "" } else { " FILE DIFFERS" }}"
+    leave(move h)
+    // Whatever was made of it, a second start finds nothing more to do.
+    let again = open(root)
+    let twice = "${light(again, "one")} ${light(again, "two")} r${again.project.revision()}"
+    leave(move again)
+    if std.text.starts_with(said, twice) { said } else { "${said}, then ${twice}" }
+}
+
+fn torn_write(root: str, temporary: str, note: str, file: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, core.Refused } {
+    crashed(root)?
+    if temporary.len() > 0 { put(root, SWAP, temporary)? }
+    if note.len() > 0 { put(root, NOTE, note)? }
+    put(root, FILE, file)?
+    let said = outcome(root)?
+    let kept = (text_at("${root}/${FILE}") ?? "") == "{ oops"
+    if kept { "${said}, mistake kept" } else { said }
+}
+
+/// The host moved the file away, and did not live to remove it.
+fn torn_delete(root: str, moved: str, based: bool, twice: bool) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, core.Refused } {
+    crashed(root)?
+    let h = open(root)
+    h.finish()
+    let c = h.project.plan([std.json.Value.parse("{\"do\":\"scene.delete\",\"scene\":\"a\"}") ?? .Null], command.Who { name: "ann", kind: "human" }, "", 2)?
+    h.commit(move c)?
+    leave(move h)
+    if twice { link("${root}/${FILE}", "${root}/${SWAP}")? }
+    else {
+        std.sys.Fs.remove("${root}/${FILE}")?
+        if moved.len() > 0 { put(root, SWAP, moved)? }
+        if !based { std.sys.Fs.remove("${root}/.engine/base/${FILE}")? }
+        put(root, NOTE, DELETED)?
+    }
+    let said = outcome(root)?
+    if std.sys.Fs.exists("${root}/${FILE}")? { "${said}, file there" } else { "${said}, no file" }
+}
+
+fn journal_of(root: str) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Random } fails { std.sys.IoError, core.Refused } {
+    crashed(root)?
+    text_at("${root}/.engine/journal.jsonl") ?? ""
+}
+
+test "a crash at every step of a write" {
+    provide { std.sys.Host } {
+        // Each case: temporary file, note, file, and what has to come out. One = 2 is confirmed, two = 7 is a person's edit.
+        let cases: Vec<(str, str, str, str)> = [
+            ("", "", scene(1, 1), "2 1 r2 p0"),
+            ("{\"form", "", scene(1, 1), "2 1 r2 p0"),
+            (scene(2, 1), "", scene(1, 1), "2 1 r2 p0"),
+            (scene(2, 1), scene(2, 1), scene(1, 1), "2 1 r2 p0"),
+            (scene(1, 1), scene(2, 1), scene(2, 1), "2 1 r2 p0"),
+            ("", "", scene(2, 1), "2 1 r2 p0"),
+            (scene(2, 1), "", scene(2, 1), "2 1 r2 p0"),
+            // Edited while the host was dead, before and after the swap.
+            ("", "", scene(1, 7), "2 7 r3 p0"),
+            (scene(2, 1), scene(2, 1), scene(1, 7), "2 7 r3 p0"),
+            (scene(1, 1), scene(2, 1), scene(2, 7), "2 7 r3 p0"),
+            (scene(1, 1), scene(2, 1), scene(1, 1), "1 1 r3 p0"),
+            // Edited in the instant of the swap.
+            (scene(1, 7), scene(2, 1), scene(2, 1), "2 7 r3 p0"),
+            (scene(1, 7), scene(2, 1), scene(3, 1), "3 7 r4 p0"),
+            // The same, but with a mistake in it: the person gets the text back, and it is not written over.
+            ("{ oops", scene(2, 1), scene(2, 1), "2 1 r2 p1, mistake kept"),
+        ]
+        for c in cases {
+            let dir = std.test.TempDir.with_prefix("host")?
+            let path = dir.path().clone()
+            let got = try { torn_write(std.sys.Fs.resolve(path)?, c.0, c.1, c.2)? } catch { std.sys.IoError { .. } => "io error", core.Refused { .. } => "refused" }
+            std.test.TempDir.close_quiet(move dir)
+            if got != c.3 { let _ = dbg((c.3.clone(), got.clone())) }
+            assert got == c.3
+        }
+    }
+}
+
+test "a crash while a file is deleted" {
+    provide { std.sys.Host } {
+        // What was moved away, whether the base is still there, and whether the file has a second name from an older crash instead.
+        let cases: Vec<(str, bool, bool, str)> = [
+            (scene(2, 1), true, false, "gone gone r3 p0, no file"),
+            ("", true, false, "gone gone r3 p0, no file"),
+            ("", false, false, "gone gone r3 p0, no file"),
+            (scene(2, 1), false, false, "gone gone r3 p0, no file"),
+            ("", true, true, "gone gone r3 p0, no file"),
+            (scene(2, 7), true, false, "2 7 r4 p0, file there"),
+        ]
+        for (moved, based, twice, want) in cases {
+            let dir = std.test.TempDir.with_prefix("host")?
+            let path = dir.path().clone()
+            let got = try { torn_delete(std.sys.Fs.resolve(path)?, moved, based, twice)? } catch { std.sys.IoError { .. } => "io error", core.Refused { .. } => "refused" }
+            std.test.TempDir.close_quiet(move dir)
+            if got != want { let _ = dbg((want.clone(), got.clone())) }
+            assert got == want
+        }
+    }
+}
+
+test "only the last line of a journal may be bad" {
+    provide { std.sys.Host } {
+        let dir = std.test.TempDir.with_prefix("host")?
+        let path = dir.path().clone()
+        let good = try { journal_of(std.sys.Fs.resolve(path)?)? } catch { std.sys.IoError { .. } => "", core.Refused { .. } => "" }
+        std.test.TempDir.close_quiet(move dir)
+        let lines = good.lines()
+        assert lines.len() == 2
+        let one = lines[0].len() + 1
+        assert read(good) == "keep ${good.len()}"
+        assert read("${good}{\"revision\":3,\"by\"") == "keep ${good.len()}"
+        assert read("${good}{\"revision\":3,\"by\"\n") == "keep ${good.len()}"
+        // Without its line end a line was never confirmed, even when it can be read.
+        assert read(good[0..good.len() - 1].clone()) == "keep ${one}"
+        assert read("${lines[0]}\nx\n${lines[1]}\n") == "damaged"
+        assert read("${lines[1]}\n${lines[1]}\n") == "damaged"
+        assert read("${good}${lines[1]}\n") == "damaged"
+    }
+}

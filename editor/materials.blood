@@ -1,0 +1,256 @@
+/// Shared materials in the window: a ball for each file in Files, making one from a thing, putting one on by dropping it, and changing what everything made of it wears.
+/// The files are plain JSON, so agents and people with a text editor change them in the same way. docs/SHADERS.md is about them.
+namespace editor
+
+/// A material or a shader file.
+fn is_surface(what: str) -> bool { std.text.starts_with(what, "materials/") || std.text.starts_with(what, "shaders/") }
+
+/// A ball that wears it, for its tile.
+fn ball_of(what: str) -> stage.Scene {
+    let s = stage.Scene.single("sphere")
+    let m = core.Mesh { model: "sphere" }
+    if std.text.starts_with(what, "materials/") { m.material = what.clone() } else { m.shader = what.clone() }
+    s.things[0].parts.mesh = .Some(m)
+    s
+}
+
+/// Puts it on what is selected.
+fn Editor.wear(mut e: Editor, what: str) {
+    let on = e.picked.filter { id => e.copy.tree.has(e.scene, id, "Mesh") }
+    if on.len() == 0 { e.say("Select a thing first, or drop ${surface_name(what)} on one", false); return }
+    e.put_on(what, on)
+}
+
+/// Puts it on the thing at a place of the window.
+fn Editor.wear_at(mut e: Editor, what: str, x: f32, y: f32) {
+    let (vx, vy) = (x - e.left_w, y - TOP_H)
+    if vx < 0.0 || vy < 0.0 || vx > e.view_w || vy > e.view_h { return }
+    let .Some(hit) = stage.touch(e.scenery, e.forms, e.shown, e.lens().ray(vx * e.scale, vy * e.scale), []) else { e.say("There is nothing at that place", false); return }
+    if e.copy.tree.has(e.scene, hit.id, "Mesh") { e.put_on(what, [hit.id.clone()]) }
+}
+
+fn Editor.put_on(mut e: Editor, what: str, ids: Vec<str>) {
+    let is_material = std.text.starts_with(what, "materials/")
+    let set = if is_material { "\"material\":${core.quoted(what)}" } else { "\"material\":\"\",${member("shader", core.quoted(what))}" }
+    let list: Vec<str> = []
+    for id in ids { list.push("{\"do\":\"component.set\",\"entity\":${core.quoted(e.full(id))},\"type\":\"Mesh\",\"set\":{${set}}}") }
+    e.apply("[${std.text.join(list, ",")}]", "${surface_name(what)} on ${if ids.len() == 1 { e.copy.tree.name(e.scene, ids[0]) } else { "${ids.len()} things" }}")
+}
+
+/// The look of the selected thing becomes a file of its own name, and the thing wears it.
+fn Editor.make_material(mut e: Editor) {
+    let id = e.last_picked()
+    let .Some(i) = e.place_of(id) else { return }
+    let .Some(m) = e.mesh_of(id) else { return }
+    let base = file_name(e.items[i].short())
+    if base.len() == 0 { base = "material" }
+    let what = "materials/${base}.material.json"
+    let n: u64 = 2
+    while e.surfaces.contains(what) { what = "materials/${base}-${n}.material.json"; n += 1 }
+    let made = shade.Material { color: m.color, metallic: m.metallic, roughness: m.roughness, glow: m.glow, picture: m.picture.clone(), tiles: m.tiles, opacity: m.opacity, shader: m.shader.clone(), settings: m.settings.clone() }
+    e.brush.push(.Make { file: what, text: made.text(), on: id })
+}
+
+fn Editor.mesh_of(e: Editor, id: str) -> Option<core.Mesh> {
+    let .Some(i) = e.scenery.find(id) else { return .None }
+    if e.scenery.things[i].parts.mesh is .Some(m) { .Some(m.clone()) } else { .None }
+}
+
+/// The material file that a thing wears, when it can be read.
+fn Editor.material_of(e: Editor, id: str) -> str {
+    let name = core.unquoted(e.value(id, "Mesh", "material")) ?? ""
+    if name.len() > 0 && e.forms.material(name) is .Some(_) { name } else { "" }
+}
+
+/// Fields of a Mesh that a material stands in for.
+fn is_shared(field: str) -> bool { std.text.starts_with(field, SETTING) || ["color", "metallic", "roughness", "glow", "picture", "tiles", "opacity", "shader"].any { f => f == field } }
+
+/// In the rows of a Mesh, what the material says instead of the thing.
+fn Editor.show_shared(e: Editor, id: str, mut fields: Vec<Field>) {
+    let name = e.material_of(id)
+    if name.len() == 0 { return }
+    let .Some(m) = e.forms.material(name) else { return }
+    let all = m.value()
+    let usual = (shade.Material {}).value()
+    let note = "Of the material ${surface_name(name)}, so it changes everything made of it. "
+    let (out, first, rest): (Vec<Field>, Vec<Field>, Vec<Field>) = ([], [], [])
+    for f in fields {
+        if std.text.starts_with(f.name, SETTING) { continue }
+        let new = f.clone()
+        if is_shared(f.name) {
+            if all.get_view(f.name) is .Some(v) {
+                new.value = std.json.Value.encode(v)
+                new.numbers = numbers(v)
+                new.own = if usual.get_view(f.name) is .Some(u) { std.json.Value.encode(u) != new.value } else { true }
+            }
+            new.note = "${note}${f.note}"
+        }
+        // It stands before what it says.
+        if f.name == "material" { first.push(new) } else if out.len() == 0 { out.push(new) } else { rest.push(new) }
+    }
+    out.append_move(first)
+    out.append_move(rest)
+    if m.shader.len() > 0 { e.rows_for(m.shader, std.json.Value.parse(m.settings) ?? .Null, mut out) }
+    fields = move out
+}
+
+/// Whether a field of what is selected is said by a material.
+fn Editor.goes_to_material(e: Editor, kind: str, field: str) -> bool { kind == "Mesh" && is_shared(field) && e.picked.any { id => e.material_of(id).len() > 0 } }
+
+/// Changes the materials of what is selected. `value`: JSON, `null` for how it usually is. `keep`: write the files too, and not only show it, as while a number is being dragged.
+fn Editor.set_material(mut e: Editor, field: str, value: str, keep: bool) {
+    let names: Vec<str> = []
+    for id in e.picked { let n = e.material_of(id); if n.len() > 0 && !names.contains(n) { names.push(n) } }
+    let v = std.json.Value.parse(value) ?? .Null
+    for name in names {
+        let new = shade.Material {}
+        if e.forms.material(name) is .Some(old) {
+            new = try { old.with(field, v)? } catch { core.Refused { problems } => { e.say("${surface_name(name)}: ${problems[0].reason}", true); return } }
+        }
+        if keep {
+            e.brush.push(.Write { file: name.clone(), text: new.text() })
+            let many = e.worn_by(name)
+            if many > 1 { e.say("${many} things here are made of ${surface_name(name)}", false) }
+        }
+        e.forms.try_material(name, move new)
+    }
+    e.new_look = true
+    e.stale = true
+    if keep { e.reread_sections() }
+}
+
+/// One number of a field, while it is being dragged.
+fn Editor.try_material(mut e: Editor, field: str, i: u64, n: f64) {
+    let all: Vec<f64> = []
+    for s in e.sections { if s.kind == "Mesh" { for f in s.fields { if f.name == field { all = f.numbers.clone() } } } }
+    if i < all.len() { all[i] = n }
+    e.set_material(field, if all.len() == 1 { number(n) } else { vector(all) }, false)
+}
+
+fn Editor.worn_by(e: Editor, name: str) -> u64 { e.scenery.things.filter({ t => match t.parts.mesh { .Some(m) => m.material == name, .None => false } }).len() }
+
+/// Work on material files for the loop, since `on` cannot reach the outside.
+pub enum Brush { Make { file: str, text: str, on: str }, Write { file: str, text: str }, Back { painted: Painted, again: bool } }
+
+/// A change of a material file from this window. Files are not in the history of the project.
+@derive(Eq)
+pub struct Painted { pub file: str, pub before: str, pub after: str }
+
+/// One thing that was done here.
+@derive(Eq)
+pub enum Step { Scene { revision: u64 }, File { painted: Painted } }
+
+/// What this window did, in order, so that Undo takes back the newest first, whether that is in the history of the project or in a file of its own.
+pub struct Trail { steps: Vec<Step> = [], undone: Vec<Step> = [] }
+
+fn Trail.wrote(mut t: Trail, p: Painted) { t.steps.push(.File { painted: p.clone() }); t.undone = [] }
+
+/// The host's answer to a change: what it did stands in it.
+fn Trail.heard(mut t: Trail, answer: str) {
+    let v = std.json.Value.parse(answer) ?? .Null
+    // Nothing became different, so there is nothing to take back.
+    if !(v.get_view("changed") is .Some(l) && l.len() > 0) { return }
+    match text_in(v, "what") {
+        "edit" => { t.steps.push(.Scene { revision: whole_in(v, "revision") }); t.undone = [] }
+        // Usually it is there already, see `back`. Not when somebody typed it, or took back many at once.
+        "undo" => { let s = Step.Scene { revision: whole_in(v, "target") }; t.steps.retain { x => x != s }; if !t.undone.contains(s) { t.undone.push(s) } }
+        "redo" => { let s = Step.Scene { revision: whole_in(v, "target") }; t.undone.retain { x => x != s }; if !t.steps.contains(s) { t.steps.push(s) } }
+        _ => ()
+    }
+}
+
+/// Takes the newest step to the other side at once, since the next press may come before the answer.
+fn Trail.back(mut t: Trail, again: bool) -> Option<Step> {
+    let s = (if again { try t.undone.pop() } else { try t.steps.pop() }).ok() ?? return .None
+    if again { t.steps.push(s.clone()) } else { t.undone.push(s.clone()) }
+    .Some(s)
+}
+
+/// It did not go through after all. `say` tells which one it was.
+fn Trail.refused(mut t: Trail, say: str) { if say == "Undone" || say == "Done again" { let _ = t.back(say == "Undone") } }
+
+/// It can never be taken back any more, so the next Undo is about what was before it.
+fn Trail.forget(mut t: Trail, p: Painted) { let s = Step.File { painted: p.clone() }; t.steps.retain { x => x != s }; t.undone.retain { x => x != s } }
+
+fn Editor.go_back(mut e: Editor, again: bool) {
+    match e.trail.back(again) {
+        .Some(.File { painted }) => e.brush.push(.Back { painted: painted.clone(), again })
+        // Also when nothing is known here: the project remembers what was done before this window was opened.
+        _ => e.asks.push(.History { action: if again { "redo" } else { "undo" }, revision: .None })
+    }
+}
+
+/// Puts a file back as it was, or as it became. Refuses when somebody else wrote it since: that is not thrown away.
+fn put_back(root: str, p: Painted, again: bool) needs { std.sys.Host } fails { core.Refused } {
+    let now = std.sys.Fs.read_text("${root}/${p.file}") catch { _ => "" }
+    if now != (if again { p.before.clone() } else { p.after.clone() }) { fail core.Refused.one(p.file, "was changed by somebody else since", "") }
+    std.sys.write_text("${root}/${p.file}", if again { p.after.clone() } else { p.before.clone() }) catch { _ => fail core.Refused.one(p.file, "cannot be written", "") }
+}
+
+fn Editor.do_brush(mut e: Editor) needs { std.sys.Host } {
+    for b in std.mem.take(mut e.brush) {
+        match b {
+            // The thing wears it only when the file is there.
+            .Make { file, text, on } => {
+                std.sys.Fs.make_dir_all("${e.root}/materials") catch { _ => () }
+                if !e.write_surface(file, text) { continue }
+                e.surfaces.push(file.clone())
+                e.put_on(file, [on.clone()])
+                e.dock = .Files
+                e.sizes.folded = false
+                e.say("${surface_name(file)} is a material now. Drop it on other things from Files", false)
+            }
+            .Write { file, text } => {
+                let before = std.sys.Fs.read_text("${e.root}/${file}") catch { _ => "" }
+                // A slider that ends where it began changed nothing.
+                if before == text { continue }
+                if e.write_surface(file, text) && before.len() > 0 { e.trail.wrote(Painted { file: file.clone(), before, after: text.clone() }) }
+            }
+            .Back { painted, again } => match try put_back(e.root, painted, again) {
+                .Ok(_) => e.say("${surface_name(painted.file)} is ${if again { "changed again" } else { "as before" }}", false)
+                .Err(why) => { e.trail.refused(if again { "Done again" } else { "Undone" }); e.trail.forget(painted); e.say("${surface_name(painted.file)} ${why.problems[0].reason}", true) }
+            }
+        }
+    }
+}
+
+fn Editor.write_surface(mut e: Editor, what: str, text: str) -> bool needs { std.sys.Host } {
+    match try std.sys.write_text("${e.root}/${what}", text) { .Ok(_) => true, .Err(_) => { e.say("${what} cannot be written", true); false } }
+}
+
+fn told(what: str, revision: u64, target: u64) -> str { "{\"what\":\"${what}\",\"revision\":${revision},\"target\":${target},\"changed\":[{}]}" }
+
+test "undo goes through scenes and material files in the order they were changed, and never over somebody else's file" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.with_prefix("paint")?
+        let root = place.path().clone()
+        defer { std.test.TempDir.close_quiet(move place) }
+        let file = "gold.json"
+        let t = Trail {}
+        t.heard(told("edit", 4, 0))
+        std.sys.write_text("${root}/${file}", "two")?
+        t.wrote(Painted { file: file.clone(), before: "one", after: "two" })
+        t.heard(told("edit", 5, 0))
+        t.heard("{\"what\":\"edit\",\"revision\":5,\"changed\":[]}")
+        // The scene, then the file, then the scene before it. The host's answer changes nothing more.
+        assert t.back(false) == .Some(.Scene { revision: 5 })
+        t.heard(told("undo", 6, 5))
+        let .Some(.File { painted }) = t.back(false) else { assert false; return }
+        put_back(root, painted, false)?
+        assert std.sys.Fs.read_text("${root}/${file}")? == "one"
+        assert t.back(false) == .Some(.Scene { revision: 4 })
+        t.heard(told("undo", 7, 4))
+        assert t.back(false) is .None
+        // And all of it again, in the same order.
+        assert t.back(true) == .Some(.Scene { revision: 4 }) && t.back(true) == .Some(.File { painted: painted.clone() })
+        put_back(root, painted, true)?
+        assert std.sys.Fs.read_text("${root}/${file}")? == "two" && t.back(true) == .Some(.Scene { revision: 5 }) && t.back(true) is .None
+        // Somebody else wrote it.
+        std.sys.write_text("${root}/${file}", "three")?
+        assert (try put_back(root, painted, false)) is .Err(_) && std.sys.Fs.read_text("${root}/${file}")? == "three"
+        // A refused undo stays where it was.
+        assert t.back(false) == .Some(.Scene { revision: 5 })
+        t.refused("Undone")
+        assert t.back(false) == .Some(.Scene { revision: 5 })
+    }
+}

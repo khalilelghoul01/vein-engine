@@ -1,0 +1,148 @@
+namespace sound
+
+/// A scene of things with a Sound each, and where they stand.
+priv fn scene(all: Vec<(str, math.Vec3, core.Sound)>) -> (stage.Scene, Vec<math.Mat4>) {
+    let s = stage.Scene.new("scenes/s")
+    let places: Vec<math.Mat4> = []
+    for (name, at, k) in all {
+        let place = math.Mat4.from_translation(at)
+        s.things.push(stage.Thing { id: name.clone(), name: name.clone(), parts: stage.Parts { sound: .Some(k.clone()) }, local: place, parent: 0xffff_ffff, end: s.things.len().to_u32() + 1 })
+        places.push(place)
+    }
+    (s, places)
+}
+priv fn at(x: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, 0.0, z) }
+priv fn count(p: Player, sound: str) -> u64 { let n: u64 = 0; for h in p.heard { if h.sound == sound { n += 1 } }; n }
+priv fn wait(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, steps: u64, ears: math.Vec3) needs { Native } { for _i in 0..steps { p.step(s, places, Moment { ears: Ears { at: ears } }) } }
+priv fn tell(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, move e: Event) needs { Native } { p.step(s, places, Moment { news: [e] }) }
+
+test "each Sound begins when it should, and the usual ones stay away from it" {
+    let (s, places) = scene([
+        ("wind", at(0.0, -5.0), core.Sound { sound: "wind", repeat: true })
+        ("bell", at(9.0, 0.0), core.Sound { sound: "coin", when: .Signal, signal: "ring" })
+        ("hum", at(0.0, -40.0), core.Sound { sound: "hum", when: .Near, reach: 10.0 })
+        ("gem", at(0.0, -1.0), core.Sound { sound: "chime", when: .Gone })
+        ("music", at(0.0, 0.0), core.Sound { sound: "sea", when: .Signal, signal: "party", repeat: true, reach: 0.0 })
+    ])
+    provide { Native } {
+        let p = Player.open("", .Nowhere)
+        p.start(s)
+        wait(mut p, s, places, 10, math.Vec3.ZERO)
+        assert p.heard.len() == 1 && p.heard[0].name == "wind"
+        tell(mut p, s, places, Event { what: "signal", word: "ring" })
+        assert count(p, "coin") == 1 && p.heard[1].side == "right"
+        tell(mut p, s, places, Event { what: "signal", word: "other" })
+        tell(mut p, s, places, Event { what: "collected", of: .Some(3), place: at(0.0, -1.0) })
+        assert count(p, "chime") == 1 && count(p, "coin") == 1
+        tell(mut p, s, places, Event { what: "collected", place: at(0.0, -1.0) })
+        assert count(p, "coin") == 2
+        // Near, then away again: it begins and ends.
+        wait(mut p, s, places, 5, at(0.0, -35.0))
+        assert count(p, "hum") == 1
+        wait(mut p, s, places, 5, at(0.0, 0.0))
+        assert p.heard[p.heard.len() - 1].until is .Some
+        // The same signal ends what it began.
+        tell(mut p, s, places, Event { what: "signal", word: "party" })
+        assert p.acts.any { a => a.sound == "sea" }
+        tell(mut p, s, places, Event { what: "signal", word: "party" })
+        assert !(p.acts.any { a => a.sound == "sea" })
+        p.close()
+    }
+}
+
+test "the scene is changed while it plays" {
+    let (s, places) = scene([("a", at(0.0, -2.0), core.Sound { sound: "wind", repeat: true }), ("b", at(1.0, -2.0), core.Sound { sound: "rain", repeat: true })])
+    provide { Native } {
+        let p = Player.open("", .Nowhere)
+        p.start(s)
+        wait(mut p, s, places, 3, math.Vec3.ZERO)
+        assert p.heard.len() == 2 && p.acts.len() == 2
+        // The first is gone: the second moved up and goes on.
+        let (s, places) = scene([("b", at(1.0, -2.0), core.Sound { sound: "rain", repeat: true })])
+        p.step(s, places, Moment { anew: true })
+        assert p.heard.len() == 2 && p.acts.len() == 1 && p.heard[0].until is .Some && p.heard[1].until is .None
+        // Another sound begins from new.
+        let (s, places) = scene([("b", at(1.0, -2.0), core.Sound { sound: "fire", repeat: true })])
+        p.step(s, places, Moment { anew: true })
+        assert p.heard.len() == 3 && p.acts.len() == 1 && p.heard[2].sound == "fire"
+        p.close()
+    }
+}
+
+test "a file is played as it is, comes round without a gap, and a missing one is a problem" {
+    provide { std.sys.Host, Native } {
+        let dir = std.test.TempDir.with_prefix("sound")?
+        defer std.test.TempDir.close_quiet(move dir)
+        // A ramp, so that every frame says which one it is.
+        let k = Player.open("", .Kept)
+        for i in 0..960 { let v = i.to_f32() / 2000.0; k.kept.push(v); k.kept.push(v) }
+        std.sys.Fs.write_atomic("${dir.path()}/ramp.wav", k.wav())?
+        k.close()
+        let (s, places) = scene([("ramp", at(0.0, 0.0), core.Sound { sound: "ramp.wav", repeat: true, reach: 0.0 }), ("no", at(0.0, 0.0), core.Sound { sound: "assets/no.wav" }), ("odd", at(0.0, 0.0), core.Sound { sound: "cion" })])
+        let p = Player.open(dir.path(), .Kept)
+        p.start(s)
+        let wrong = p.problems(s)
+        assert wrong.len() == 2 && wrong[1].fix == "Did you mean `coin`?"
+        wait(mut p, s, places, 6, math.Vec3.ZERO)
+        // The mixer holds one piece back, and two frames for places between two frames.
+        let off: f32 = 0.0
+        for i in 300..4000 { let want = ((i - 66) % 960).to_f32() / 2000.0; let e = (p.kept[2 * i] - want).abs(); if e > off { off = e } }
+        assert off < 0.0005
+        p.close()
+    }
+}
+
+test "two hundred at once are the 64 loudest, and never louder than full" {
+    let all: Vec<(str, math.Vec3, core.Sound)> = []
+    for i in 0..200 { all.push(("t${i}", at((i % 20).to_f32() - 10.0, -(i / 10).to_f32()), core.Sound { sound: if i % 3 == 0 { "fire" } else if i % 3 == 1 { "hum" } else { "coin" }, repeat: true })) }
+    let (s, places) = scene(all)
+    provide { Native } {
+        let p = Player.open("", .Kept)
+        p.start(s)
+        wait(mut p, s, places, 60, math.Vec3.ZERO)
+        let n: u64 = 0
+        for a in p.acts { if a.voice is .Some { n += 1 } }
+        assert n == 64
+        let top: f32 = 0.0
+        for x in p.kept { if x.abs() > top { top = x.abs() } }
+        assert top > 0.5 && top <= 0.971
+        p.close()
+    }
+}
+
+test "what is on the right is louder on the right, also for somebody who turned round" {
+    let (s, places) = scene([("it", at(6.0, 0.0), core.Sound { sound: "hum", repeat: true })])
+    provide { Native } {
+        for turned in [false, true] {
+            let p = Player.open("", .Kept)
+            p.start(s)
+            let ears = if turned { Ears { ahead: at(0.0, 1.0), right: at(-1.0, 0.0) } } else { Ears {} }
+            for _i in 0u64..60 { p.step(s, places, Moment { ears }) }
+            assert p.heard[0].side == (if turned { "left" } else { "right" })
+            let l: f32 = 0.0
+            let r: f32 = 0.0
+            for i in 24000u64..48000 { l += p.kept[2 * i] * p.kept[2 * i]; r += p.kept[2 * i + 1] * p.kept[2 * i + 1] }
+            assert (if turned { l } else { r }) > 4.0 * (if turned { r } else { l })
+            assert l > 0.0 && r > 0.0
+            p.close()
+        }
+    }
+}
+
+test "what is made while it plays sounds, and what is taken away ends" {
+    let (s, places) = scene([("a", at(0.0, -2.0), core.Sound { sound: "fire", repeat: true })])
+    provide { Native } {
+        let p = Player.open("", .Nowhere)
+        p.start(s)
+        wait(mut p, s, places, 2, math.Vec3.ZERO)
+        let (s, places) = scene([("a", at(0.0, -2.0), core.Sound { sound: "fire", repeat: true }), ("b", at(1.0, -2.0), core.Sound { sound: "rain", repeat: true })])
+        p.step(s, places, Moment { came: [1] })
+        assert p.heard.len() == 2 && p.heard[1].name == "b"
+        p.step(s, places, Moment { went: [0, 1] })
+        assert p.acts.len() == 0 && p.heard[1].until is .Some
+        // The same number again, for another one.
+        p.step(s, places, Moment { came: [1] })
+        assert p.heard.len() == 3 && p.acts.len() == 1
+        p.close()
+    }
+}

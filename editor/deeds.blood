@@ -1,0 +1,119 @@
+/// What the palette offers: shortcuts to what the window does, every object, and every command of the registry.
+namespace editor
+
+pub fn deed_name(command: str) -> str {
+    match command {
+        "project.set" => "Change project settings"
+        "scene.create" => "New scene"
+        "scene.delete" => "Delete a scene"
+        "entity.create" => "Create an object"
+        "entity.delete" => "Delete an object"
+        "entity.duplicate" => "Duplicate an object"
+        "entity.rename" => "Rename an object"
+        "entity.reparent" => "Move under another object"
+        "component.add" => "Add a component"
+        "component.set" => "Set component values"
+        "component.remove" => "Remove a component"
+        "component.reset" => "Reset component values"
+        "prefab.create" => "Make a prefab"
+        "prefab.apply" => "Update the prefab from this copy"
+        "prefab.detach" => "Detach from the prefab"
+        "prefab.delete" => "Delete a prefab"
+        // A command added later still shows up under its own name, and the parity test asks for a better one.
+        _ => command.clone()
+    }
+}
+
+pub fn Editor.deeds(e: Editor) -> Vec<Deed> {
+    let all: Vec<Deed> = []
+    let runs = e.run is .Some(_)
+    all.push(Deed { name: if runs { "Stop playing" } else { "Play the scene" }, note: e.lettered("Walk with W A S D, Space jumps, Escape stops"), msg: .Play, symbol: if runs { "stop.fill" } else { "play.fill" }, key: "Cmd P" })
+    for o in offers() { all.push(Deed { name: "Add ${std.text.lower(o.name)}", note: e.lettered(o.note), msg: .Create { what: o.what.clone() }, symbol: o.symbol.clone() }) }
+    all.push(Deed { name: "Import a model", note: "A .glb or .gltf file from this computer", msg: .Import, symbol: "square.and.arrow.down" })
+    for s in e.copy.scenes() { all.push(Deed { name: "Open ${plain(s)}", note: "Scene", msg: .OpenScene { scene: s.clone() }, symbol: "mountain.2" }) }
+    for (name, how, symbol, key) in [("Look from the top", "top", "square.3.layers.3d.top.filled", ""), ("Look from the front", "front", "rectangle", ""), ("Look from the side", "side", "rectangle.portrait", ""), ("Look with or without perspective", "flat", "perspective", ""), ("Show the selection", "picked", "viewfinder", "F"), ("Show everything", "all", "arrow.up.left.and.down.right.magnifyingglass", "")] {
+        all.push(Deed { name: name.clone(), note: "View", msg: .Look { how: how.clone() }, symbol: symbol.clone(), key: key.clone() })
+    }
+    all.push(Deed { name: if e.bare { "Bring the panels back" } else { "Hide the panels" }, note: "View", msg: .Bare, symbol: "rectangle.split.3x1", key: "Shift Space" })
+    all.push(Deed { name: "Open the console", note: "Type commands, and see what the game says", msg: .Console { act: .Open }, symbol: "terminal", key: "Cmd J" })
+    for w in debug_words() { all.push(Deed { name: "${if e.debug_on(w.0) { "Hide" } else { "Show" }} ${if w.0 == "pointer" { "what is under the pointer" } else { w.0.clone() }}", note: w.1.clone(), msg: .Debug { act: .Turn { what: w.0.clone() } }, symbol: w.2.clone() }) }
+    all.push(Deed { name: "Undo", note: "", msg: .Undo, symbol: "arrow.uturn.backward", key: "Cmd Z" })
+    all.push(Deed { name: "Redo", note: "", msg: .Redo, symbol: "arrow.uturn.forward", key: "Shift Cmd Z" })
+    for h in command.all() { all.push(Deed { name: deed_name(h.name), note: without_ticks(first_line(text_in(h.schema, "description"))), msg: .PaletteOpenOn { command: h.name.clone() } }) }
+    for m in e.models { all.push(Deed { name: "Place ${stem(model_name(m))}", note: "Model", msg: .Place { prefab: m.clone() }, symbol: "cube" }) }
+    for p in e.copy.prefabs() { all.push(Deed { name: "Place ${plain(p)}", note: "Prefab", msg: .Place { prefab: p.clone() }, symbol: PREFAB }) }
+    if e.palette.text.trim().len() > 0 {
+        for i in e.items { all.push(Deed { name: i.name.clone(), note: "Select this object", msg: .Pick { id: i.id.clone(), more: false }, symbol: i.symbol.clone() }) }
+    }
+    let words = std.text.split(std.text.lower(e.palette.text.trim()), " ")
+    all.filter { d =>
+        let low = std.text.lower(d.name)
+        let ok = true
+        for w in words { if !std.text.contains(low, w) { ok = false } }
+        ok
+    }
+}
+
+fn first_line(s: str) -> str { for i in 0..s.len() { if s.byte(i) == '.' { return s[0..i].clone() } }; s.clone() }
+
+/// A form made from the command's schema, with the selection filled in.
+pub fn Editor.form_for(e: Editor, name: str) -> Option<Form> {
+    let known = command.all()
+    let .Some(i) = known.find_index { h => h.name == name } else { return .None }
+    let schema = known[i].schema
+    let needed: Vec<str> = []
+    if schema.get_view("required") is .Some(r) { for n in 0..r.len() { if r.at_view(n) is .Some(one) { needed.push(one.as_str() ?? "") } } }
+    let fields: Vec<FormField> = []
+    let .Some(props) = schema.get_view("properties") else { return .None }
+    for (field, about) in core.members(props) ?? [] {
+        if field == "do" || field == "as" { continue }
+        let text = about.get_view("type")
+        let json = if text is .Some(t) { t.as_str() != Option.Some("string") } else { true }
+        let filled = match field {
+            "entity" => if e.picked.len() > 0 { e.full(e.last_picked()) } else { "" }
+            "scene" => if name == "scene.create" { "scenes/" } else { e.scene.clone() }
+            "prefab" => if name == "prefab.create" && e.picked.len() > 0 { "prefabs/${file_name(e.copy.tree.name(e.scene, e.last_picked()))}" } else { "" }
+            _ => ""
+        }
+        fields.push(FormField { name: field.clone(), note: first_line(text_in(about, "description")), needed: needed.contains(field), json, text: filled })
+    }
+    .Some(Form { command: name.clone(), about: text_in(schema, "description"), fields })
+}
+
+fn file_name(name: str) -> str {
+    let out = ""
+    let low = std.text.lower(name)
+    for i in 0..low.len() {
+        let b = low.byte(i)
+        if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { out.push(low[i..i + 1]) } else if out.len() > 0 && !std.text.ends_with(out, "-") { out.push("-") }
+    }
+    if std.text.ends_with(out, "-") { out[0..out.len() - 1].clone() } else { out }
+}
+
+/// The selected thing becomes a prefab with its name, at once, and stays where it is as the first copy.
+fn Editor.make_prefab(mut e: Editor) {
+    let .Some(i) = e.place_of(e.last_picked()) else { return }
+    let name = file_name(e.items[i].short())
+    if name.len() == 0 { name = "prefab" }
+    let all = e.copy.prefabs()
+    let what = "prefabs/${name}"
+    let n: u64 = 2
+    while all.contains(what) { what = "prefabs/${name}-${n}"; n += 1 }
+    e.apply("[{\"do\":\"prefab.create\",\"entity\":${core.quoted(e.full(e.items[i].id))},\"prefab\":${core.quoted(what)}}]", "Make the prefab ${plain(what)}")
+    e.dock = .Files
+    e.sizes.folded = false
+    e.say("${plain(what)} is a prefab now. Place more of them from Files", false)
+}
+
+fn Editor.send_form(mut e: Editor) {
+    let .Some(f) = e.palette.form else { return }
+    let parts: Vec<str> = ["\"do\":${core.quoted(f.command)}"]
+    for one in f.fields {
+        if one.text.trim().len() == 0 { continue }
+        // Something that is not JSON is sent as text, and the project says what it expected.
+        let json = one.json && (match try std.json.Value.parse(one.text) { .Ok(_) => true, .Err(_) => false })
+        parts.push("${core.quoted(one.name)}:${if json { one.text.clone() } else { core.quoted(one.text) }}")
+    }
+    e.form_sent = true
+    e.apply("[{${std.text.join(parts, ",")}}]", "")
+}

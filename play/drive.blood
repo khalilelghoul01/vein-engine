@@ -1,0 +1,117 @@
+/// How `go_to` drives: it finds a way that is wide enough, and follows it as somebody who knows the car.
+namespace play
+
+/// More squares than this are not looked at in one go.
+const MANY_ROADS: u64 = 40000
+
+/// The way for something as wide as this Vehicle, over ground that wheels can roll on. It stays on its road where it can: a kerb costs more than a
+/// detour of some metres, and every other ground more than the one it starts on.
+fn Game.road_to(g: Game, w: Wagon, t: Trip) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    let own: Vec<u32> = [w.of.to_u32() + 1, PLAYER]
+    let side = std.num.clamp(w.half.x * 1.6, 0.6, 3.0)
+    let (thin, high) = (w.half.x + 0.12, w.half.x + 0.45)
+    let start = g.walker.feet
+    let all: Vec<Square> = [Square { x: 0, z: 0, y: start.y, from: 0, cost: 0.0, hop: false, done: false }]
+    let known: std.Map<u64, u64> = std.Map.new()
+    known.insert(square_key(0, 0, 0.0), 0)
+    let queue: Vec<(f32, u64)> = [(0.0, 0)]
+    let looked: u64 = 0
+    let road = if g.world.cast(start.add(math.Vec3.Y.scale(1.2)), math.Vec3.NEG_Y, 2.6, own) is .Some(hit) { hit.tag } else { GROUND }
+    // The place it came nearest to counts when the last metres are not for cars.
+    let best = (1.0e9f32, 0u64)
+    while queue.len() > 0 && looked < MANY_ROADS {
+        let (_, n) = pull(mut queue)
+        if all[n].done { continue }
+        all[n].done = true
+        looked += 1
+        let a = all[n]
+        let at = math.Vec3.new(start.x + a.x.to_f32() * side, a.y, start.z + a.z.to_f32() * side)
+        let left = flat(t.point.sub(at)).length()
+        if left < best.0 { best = (left, n) }
+        if left < side { break }
+        for (dx, dz) in EIGHT {
+            let long = std.f32.sqrt((dx * dx + dz * dz).to_f32()) * side
+            let way = math.Vec3.new(dx.to_f32() * side, 0.0, dz.to_f32() * side).scale(1.0 / long)
+            let to = at.add(way.scale(long))
+            let .Some(floor) = g.world.cast(to.add(math.Vec3.Y.scale(1.2)), math.Vec3.NEG_Y, 2.6, own) else { continue }
+            if floor.normal.y < 0.7 { continue }
+            let y = floor.point.y
+            let (from, along) = (math.Vec3.new(at.x, at.y + high, at.z), math.Vec3.new(to.x - at.x, y - at.y, to.z - at.z).normalize_or_zero())
+            if g.world.sweep_ball(from, along, long, thin, own) is .Some { continue }
+            let kerb = if (y - at.y).abs() > long * 0.035 { 6.0 } else { 0.0 }
+            if floor.tag != road { kerb += long * 1.5 }
+            // Right beside a wall there is no room to steer.
+            if g.world.sweep_ball(from.add(math.Vec3.Y.scale(1.2)), along, long, thin + 1.5, own) is .Some { kerb += long * 1.5 }
+            note(mut all, mut queue, mut known, side, t, start, n, a.x + dx, a.z + dz, y, a.cost + long + kerb, false)
+        }
+    }
+    let n = best.1
+    while n != 0 {
+        let q = all[n]
+        out.push(Spot { at: math.Vec3.new(start.x + q.x.to_f32() * side, q.y, start.z + q.z.to_f32() * side) })
+        n = q.from
+    }
+    out.push(Spot { at: start })
+    out.reverse()
+    // The corners of the squares are rounded off: nobody steers like that.
+    for _k in 0..3 { for i in 1..std.num.max(out.len(), 2) - 1 { out[i].at = out[i - 1].at.add(out[i + 1].at).scale(0.25).add(out[i].at.scale(0.5)) } }
+    out
+}
+
+/// The point of the way that lies so many metres ahead.
+priv fn ahead_on(t: Trip, me: math.Vec3, far: f32) -> math.Vec3 {
+    let (at, left) = (me, far)
+    for i in t.next..t.spots.len() {
+        let to = flat(t.spots[i].at.sub(at))
+        let long = to.length()
+        if long >= left { return at.add(to.scale(left / long)) }
+        left -= long
+        at = t.spots[i].at
+    }
+    t.point
+}
+
+/// For `go_to` in the seat: which keys to hold now.
+fn Game.drive_to(g: Game, s: stage.Scene, mut t: Trip) -> Input {
+    let .Some(k) = g.seat else { return Input {} }
+    let w = g.wagons[k.wagon]
+    let me = g.walker.feet
+    let speed = g.world.car_speed(w.car)
+    let yaw = yaw_of(g.now[w.of])
+    if t.spots.len() == 0 || t.age > 1200 { t.spots = g.road_to(w, t); t.next = 1; t.age = 0 }
+    t.age += 1
+    // What it has passed does not count any more.
+    while t.next + 1 < t.spots.len() && flat(t.spots[t.next + 1].at.sub(me)).length() < flat(t.spots[t.next].at.sub(me)).length() + 0.5 { t.next += 1 }
+    let far = 0.0f32
+    let last = me
+    for i in t.next..t.spots.len() { far += flat(t.spots[i].at.sub(last)).length(); last = t.spots[i].at }
+    far += flat(t.point.sub(last)).length()
+    // Out of a corner the other way for a second, after it stood in front of something.
+    if t.keep > 0 {
+        t.keep -= 1
+        if t.keep == 0 { t.spots.clear() }
+        // First straight, or its side only rubs along the wall.
+        return Input { forward: if t.back { -0.8 } else { 0.8 }, right: if t.keep > 45 { 0.0 } else { t.aside } }
+    }
+    t.stuck = if speed.abs() < 0.4 { t.stuck + 1 } else { 0 }
+    let aim = rest_of(yaw_to(flat(ahead_on(t, me, std.num.clamp(speed.abs() * 0.38, 0.0, 9.0) + w.half.z + 1.0).sub(me))) - yaw)
+    if t.stuck > 70 {
+        t.stuck = 0
+        t.keep = 70
+        t.back = !t.back
+        t.aside = if (aim > 0.0) == t.back { 1.0 } else { -1.0 }
+        t.why = "it does not get through with ${g.label(s, w.of.to_u32() + 1)}"
+        return Input { jump: true }
+    }
+    // What lies behind it is reached in three moves.
+    if aim.abs() > (if speed < -0.5 { 60.0 } else { 100.0 }) {
+        t.back = true
+        return Input { forward: if speed > 1.0 { -1.0 } else { -0.7 }, right: if aim > 0.0 { 1.0 } else { -1.0 } }
+    }
+    t.back = false
+    // Slow enough for the bend that comes, and for the end.
+    let bend = rest_of(yaw_to(flat(ahead_on(t, me, speed.abs() * 1.5 + 8.0).sub(me))) - yaw).abs()
+    let most = std.num.min(std.f32.sqrt(5.0 * std.num.max(far - w.half.z - 1.0, 0.0)) + 1.5, 5.0 + 20.0 * std.num.max(1.0 - bend / 45.0, 0.0))
+    Input { forward: std.num.clamp((most - speed) * 0.4, -1.0, 1.0), right: std.num.clamp(-aim / 22.0, -1.0, 1.0) }
+}

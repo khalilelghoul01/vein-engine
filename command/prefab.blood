@@ -1,0 +1,116 @@
+/// Making, updating and leaving prefabs.
+namespace command
+
+/// Fields of the top entity that say where a copy stands. They belong to the copy, not to the prefab.
+fn is_placement(component: str, field: str) -> bool { component == "Transform" && (field == "position" || field == "rotation") }
+
+fn Project.prefab_create(mut p: Project, mut plan: Plan, entity: str, prefab: str) fails { core.Refused } {
+    let r = p.find(plan, entity)?
+    if doc.split_id(r.id) is .Some { fail refuse(entity, "is part of a prefab copy", "Detach the copy first") }
+    if doc.is_prefab(r.doc) && p.tree.root(r.doc) == Option.Some(r.id.clone()) { fail refuse(entity, "already is the top of ${r.doc}", "") }
+    let d = p.new_doc(prefab, "prefabs/")?
+    p.put(mut plan, d, .Some("true"))?
+    // New ids in the prefab, so that an id never names two things.
+    let fresh = p.fresh_ids(mut plan, r, d)
+    let renamed = map_of(fresh)
+    for (id, new) in fresh {
+        let top = id == r.id
+        let from = doc.entity_key(r.doc, id)
+        for kv in p.stored(r.doc, id) {
+            let rest = kv.0[from.len()..kv.0.len()].clone()
+            let k = doc.Key.parse(kv.0)
+            if top && rest == "@parent" { continue }
+            let stays = top && k.id == id && is_placement(k.component, k.field)
+            let value = if rest == "@parent" { core.quoted(moved(core.unquoted(kv.1) ?? "", renamed)) } else { kv.1.clone() }
+            if !stays { p.put(mut plan, "${doc.entity_key(d, new)}${rest}", .Some(value))? }
+            let keep = top && (rest == "" || rest == "@name" || stays || (k.id == id && k.component == "Transform" && k.field == ""))
+            if !keep { p.put(mut plan, kv.0, .None)? }
+        }
+    }
+    p.put(mut plan, doc.attr_key(r.doc, r.id, "prefab"), .Some(core.quoted(d)))?
+}
+
+/// The prefab copy `entity` names, and its prefab.
+fn Project.copy_of(p: Project, plan: Plan, entity: str) -> (Ref, str) fails { core.Refused } {
+    let r = p.find(plan, entity)?
+    let prefab: Option<str> = if doc.split_id(r.id) is .Some { .None } else { p.tree.own_text(r.doc, r.id, "prefab") }
+    let .Some(prefab) = move prefab else { fail refuse(entity, "is not a prefab copy", if doc.split_id(r.id) is .Some(s) { "It is inside one: use ${s.0}" } else { "" }) }
+    if !p.tree.live(prefab) { fail refuse(prefab, "is gone", "") }
+    (r, prefab)
+}
+
+fn Project.prefab_apply(mut p: Project, mut plan: Plan, entity: str) fails { core.Refused } {
+    let (r, prefab) = p.copy_of(plan, entity)?
+    let .Some(root) = p.tree.root(prefab) else { fail refuse(prefab, "has no top entity", "") }
+    let stored = p.stored(r.doc, r.id)
+    for kv in stored {
+        let k = doc.Key.parse(kv.0)
+        if k.id == r.id {
+            if k.component.len() == 0 || is_placement(k.component, k.field) { continue }
+            let to = Ref { doc: prefab.clone(), id: root.clone() }
+            p.give(mut plan, to, k, kv.1)?
+            if k.component != "Transform" || k.field.len() > 0 { p.put(mut plan, kv.0, .None)? }
+            continue
+        }
+        let inner = k.id[r.id.len() + 1..k.id.len()].clone()
+        let to = Ref { doc: prefab.clone(), id: inner }
+        if k.component.len() == 0 && k.attr.len() == 0 {
+            if kv.1 == "false" { if p.tree.exists(prefab, to.id) { p.drop_entity(mut plan, to)? } } else { p.own(mut plan, to)? }
+        } else if k.attr.len() > 0 { p.put(mut plan, doc.attr_key(prefab, to.id, k.attr), .Some(kv.1.clone()))? }
+        else { p.give(mut plan, to, k, kv.1)? }
+        p.put(mut plan, kv.0, .None)?
+    }
+}
+
+/// Stores one component key of a copy on the entity of the prefab it came from.
+fn Project.give(mut p: Project, mut plan: Plan, to: Ref, k: doc.Key, value: str) fails { core.Refused } {
+    p.own(mut plan, to)?
+    if k.field.len() > 0 {
+        p.put(mut plan, doc.component_key(to.doc, to.id, k.component), .Some("true"))?
+        p.put(mut plan, doc.field_key(to.doc, to.id, k.component, k.field), .Some(value.clone()))?
+        return
+    }
+    if value == "false" {
+        for f in p.tree.own_fields(to.doc, to.id, k.component) { p.put(mut plan, doc.field_key(to.doc, to.id, k.component, f.0), .None)? }
+        let mark: Option<str> = if p.tree.inherits(to.doc, to.id, k.component) { .Some("false") } else { .None }
+        p.put(mut plan, doc.component_key(to.doc, to.id, k.component), mark)?
+    } else { p.put(mut plan, doc.component_key(to.doc, to.id, k.component), .Some("true"))? }
+}
+
+struct Baked { id: str, new: str, name: str, parent: Option<str>, components: Vec<(str, Vec<(str, str)>)> }
+
+fn Project.prefab_detach(mut p: Project, mut plan: Plan, entity: str) fails { core.Refused } {
+    let (r, _prefab) = p.copy_of(plan, entity)?
+    let fresh: std.Map<str, str> = std.Map.new()
+    let baked: Vec<Baked> = []
+    let inside = "${r.id}."
+    let ids = p.tree.ids(r.doc)
+    for id in ids {
+        if id != r.id && !std.text.starts_with(id, inside) { continue }
+        let new = if id == r.id { id.clone() } else { p.new_id(r.doc) }
+        if id != r.id { fresh.insert(id.clone(), new.clone()) }
+        let components = p.tree.components(r.doc, id).map { c => (c.clone(), p.tree.fields(r.doc, id, c)) }
+        baked.push(Baked { id: id.clone(), new, name: p.tree.name(r.doc, id), parent: p.tree.parent(r.doc, id), components })
+    }
+    for id in ids {
+        if std.text.starts_with(id, inside) || id == r.id { continue }
+        if p.tree.own_text(r.doc, id, "parent") is .Some(up) {
+            if std.text.starts_with(up, inside) { p.put(mut plan, doc.attr_key(r.doc, id, "parent"), .Some(core.quoted(moved(up, fresh))))? }
+        }
+    }
+    for kv in p.stored(r.doc, r.id) {
+        let k = doc.Key.parse(kv.0)
+        if k.id != r.id || k.attr == "prefab" { p.put(mut plan, kv.0, .None)? }
+    }
+    for b in baked {
+        p.put(mut plan, doc.entity_key(r.doc, b.new), .Some("true"))?
+        p.put(mut plan, doc.attr_key(r.doc, b.new, "name"), .Some(core.quoted(b.name)))?
+        if b.id != r.id { if b.parent is .Some(up) { p.put(mut plan, doc.attr_key(r.doc, b.new, "parent"), .Some(core.quoted(moved(up, fresh))))? } }
+        for (c, fields) in b.components {
+            p.put(mut plan, doc.component_key(r.doc, b.new, c), .Some("true"))?
+            for f in fields { p.put(mut plan, doc.field_key(r.doc, b.new, c, f.0), .Some(f.1.clone()))? }
+        }
+        // Components the copy had taken off.
+        for c in p.tree.stored_components(r.doc, b.new) { if b.components.find_index({ x => x.0 == c }) is .None { p.put(mut plan, doc.component_key(r.doc, b.new, c), .None)? } }
+    }
+}

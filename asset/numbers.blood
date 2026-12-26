@@ -1,0 +1,154 @@
+/// Reading the lists of numbers in a model. Every place is checked once when a list is opened, so reading is safe after it.
+namespace asset
+
+/// Numbers read out of tables that only say what differs from a rule. More than this is refused.
+priv const MAX_FILLED: u64 = 100_000_000
+
+/// Where a list of numbers is: `count` groups of `width` numbers, one group every `step` bytes from `from`.
+priv struct Numbers {
+    /// Which of `Tables.data`. Past the end when every number is 0.
+    block: u64
+    from: u64
+    step: u64
+    count: u64
+    width: u64
+    kind: u64
+    normal: bool
+    /// Numbers that had to be put together first.
+    filled: Vec<f32> = []
+}
+
+/// `near` is the number of a neighbour. Without one the bytes are in `own`, or, when that is empty, in the file itself.
+priv struct Block { near: Option<u64> = .None, own: Vec<u8> = [], from: u64 = 0, len: u64 }
+
+/// The buffers of a file. Block 0 is for buffer 0, and so on.
+priv struct Tables { blocks: Vec<Block>, filled: u64 = 0 }
+
+priv fn open_tables(s: Source) -> Tables fails { core.Refused } {
+    let t = Tables { blocks: [] }
+    for i in 0..how_many(s, "buffers") {
+        let b = entry(s, "buffers", i)?
+        let size = whole(b, "byteLength", 0, s.at)?
+        let uri = text_of(b, "uri")
+        if uri.len() > 0 {
+            let near = s.near.find_index { n => n.uri == uri }
+            let own: Vec<u8> = if near is .None { linked(s, uri)? } else { [] }
+            let room = if near is .Some(k) { s.near[k].bytes.len() } else { own.len() }
+            if room < size { fail wrong(s.at, "is cut off: buffer ${i} should have ${size} bytes and has ${room}") }
+            t.blocks.push(Block { near, own, len: size })
+            continue
+        }
+        // Without an address it is the binary part of the file, or, with a compression that is not supported, nothing.
+        let (from, to): (u64, u64) = if i == 0 { s.binary ?? (0, 0) } else { (0, 0) }
+        if i == 0 && to - from < size && b.get_view("extensions") is .None { fail wrong(s.at, "is cut off: its data should have ${size} bytes and has ${to - from}") }
+        t.blocks.push(Block { from, len: std.num.min(size, to - from) })
+    }
+    t
+}
+
+/// The bytes a block is a part of.
+priv fn bytes_in(s: Source, t: Tables, block: u64) -> [u8] from { s, t } {
+    if t.blocks[block].near is .Some(i) { return s.near[i].bytes }
+    if t.blocks[block].own.len() > 0 { t.blocks[block].own } else { s.bytes }
+}
+
+/// Checks that `len` bytes from `offset` are inside buffer view `i`, and answers its block, the place in it, and its step.
+priv fn open_view(s: Source, t: Tables, i: u64, offset: u64) -> (u64, u64, u64, u64) fails { core.Refused } {
+    let v = entry(s, "bufferViews", i)?
+    if v.get_view("extensions") is .Some(e) {
+        if e.get_view("EXT_meshopt_compression") is .Some || e.get_view("KHR_meshopt_compression") is .Some { fail core.Refused.one(s.at, "is compressed with meshopt, which cannot be read", "Export it without mesh compression") }
+    }
+    let block = whole(v, "buffer", 0, s.at)?
+    if block >= t.blocks.len() { fail wrong(s.at, "is damaged: it points to buffer ${block}, and has ${t.blocks.len()}") }
+    let from = whole(v, "byteOffset", 0, s.at)?
+    let len = whole(v, "byteLength", 0, s.at)?
+    if from + len > t.blocks[block].len { fail wrong(s.at, "is damaged: a part of its data ends at byte ${from + len} of ${t.blocks[block].len}") }
+    if offset > len { fail wrong(s.at, "is damaged: a list of numbers begins after the end of its data") }
+    (block, t.blocks[block].from + from + offset, len - offset, whole(v, "byteStride", 0, s.at)?)
+}
+
+priv fn size_of_kind(kind: u64) -> u64 {
+    match kind { 5120 | 5121 => 1, 5122 | 5123 => 2, 5125 | 5126 => 4, _ => 0 }
+}
+
+/// Opens accessor `i`, which should hold groups of one of the `widths`, for at most `most` groups.
+priv fn open_numbers(s: Source, mut t: Tables, i: u64, widths: Vec<u64>, what: str) -> Numbers fails { core.Refused } {
+    let a = entry(s, "accessors", i)?
+    let width: u64 = match text_of(a, "type") { "SCALAR" => 1, "VEC2" => 2, "VEC3" => 3, "VEC4" => 4, "MAT4" => 16, _ => 0 }
+    let kind = whole(a, "componentType", 0, s.at)?
+    let one = size_of_kind(kind)
+    if one == 0 || !widths.contains(width) { fail wrong(s.at, "is damaged: its ${what} are not the kind of numbers they should be") }
+    let count = whole(a, "count", 0, s.at)?
+    if count > MAX_FILLED { fail wrong(s.at, "is damaged or too large: it says it has ${count} ${what}") }
+    let normal = if a.get_view("normalized") is .Some(n) { n.as_bool() ?? false } else { false }
+    let out = Numbers { block: std.u64.MAX, from: 0, step: 0, count, width, kind, normal }
+    if a.get_view("bufferView") is .Some(_) {
+        out = place(s, t, a, count, width * one, what)?
+        out.width = width
+        out.kind = kind
+        out.normal = normal
+    }
+    let .Some(few) = a.get_view("sparse") else { return out }
+    // Only some groups are given, and the others keep their value.
+    t.filled += count * width
+    if t.filled > MAX_FILLED { fail wrong(s.at, "is too large: more than ${MAX_FILLED} numbers in sparse lists") }
+    let filled: Vec<f32> = Vec.filled(count * width, 0.0)
+    for g in 0..count { for c in 0..width { filled[g * width + c] = number_at(s, t, out, g, c) } }
+    let changed = whole(few, "count", 0, s.at)?
+    if changed > count { fail wrong(s.at, "is damaged: it changes ${changed} of ${count} ${what}") }
+    let (.Some(where_), .Some(values)) = (few.get_view("indices"), few.get_view("values")) else { fail wrong(s.at, "is damaged: a sparse list is not complete") }
+    let kind_of_index = whole(where_, "componentType", 0, s.at)?
+    if kind_of_index != 5121 && kind_of_index != 5123 && kind_of_index != 5125 { fail wrong(s.at, "is damaged: a sparse list has no whole numbers for its places") }
+    let places = place(s, t, where_, changed, size_of_kind(kind_of_index), what)?
+    places.kind = kind_of_index
+    let news = place(s, t, values, changed, width * one, what)?
+    news.width = width
+    news.kind = kind
+    news.normal = normal
+    for n in 0..changed {
+        let g = whole_at(s, t, places, n, 0).to_u64()
+        if g >= count { fail wrong(s.at, "is damaged: it changes number ${g} of ${count} ${what}") }
+        for c in 0..width { filled[g * width + c] = number_at(s, t, news, n, c) }
+    }
+    out.filled = move filled
+    out
+}
+
+/// Checks that `count` groups of `size` bytes are there.
+priv fn place(s: Source, t: Tables, a: std.json.Value, count: u64, size: u64, what: str) -> Numbers fails { core.Refused } {
+    let (block, from, room, given) = open_view(s, t, whole(a, "bufferView", 0, s.at)?, whole(a, "byteOffset", 0, s.at)?)?
+    let step = if given == 0 { size } else { given }
+    if step < size || step > 4096 { fail wrong(s.at, "is damaged: its ${what} are ${step} bytes apart and ${size} bytes large") }
+    if count > 0 && (count - 1) * step + size > room { fail wrong(s.at, "is damaged: it says it has ${count} ${what}, and there is only room for ${if room < size { 0 } else { (room - size) / step + 1 }}") }
+    Numbers { block, from, step, count, width: 1, kind: 0, normal: false }
+}
+
+/// Number `c` of group `g`. Both have to be inside.
+priv fn number_at(s: Source, t: Tables, n: Numbers, g: u64, c: u64) -> f32 {
+    if n.filled.len() > 0 { return n.filled[g * n.width + c] }
+    if n.block >= t.blocks.len() { return 0.0 }
+    let bytes = bytes_in(s, t, n.block)
+    let at = n.from + g * n.step + c * size_of_kind(n.kind)
+    match n.kind {
+        5126 => std.f32.from_bits(std.bytes.load_u32_le(bytes, at))
+        5120 => { let x = bytes[at].to_i8().to_f32(); if n.normal { std.num.max(x / 127.0, -1.0) } else { x } }
+        5121 => { let x = bytes[at].to_f32(); if n.normal { x / 255.0 } else { x } }
+        5122 => { let x = std.bytes.load_u16_le(bytes, at).to_i16().to_f32(); if n.normal { std.num.max(x / 32767.0, -1.0) } else { x } }
+        5123 => { let x = std.bytes.load_u16_le(bytes, at).to_f32(); if n.normal { x / 65535.0 } else { x } }
+        _ => std.bytes.load_u32_le(bytes, at).to_f32()
+    }
+}
+
+/// The same for whole numbers, such as places of vertices.
+priv fn whole_at(s: Source, t: Tables, n: Numbers, g: u64, c: u64) -> u32 {
+    if n.filled.len() > 0 { return n.filled[g * n.width + c].to_u32() }
+    if n.block >= t.blocks.len() { return 0 }
+    let bytes = bytes_in(s, t, n.block)
+    let at = n.from + g * n.step + c * size_of_kind(n.kind)
+    match n.kind {
+        5121 => bytes[at].to_u32()
+        5123 => std.bytes.load_u16_le(bytes, at).to_u32()
+        5125 => std.bytes.load_u32_le(bytes, at)
+        _ => std.u32.MAX
+    }
+}

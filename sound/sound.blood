@@ -1,0 +1,248 @@
+/// What is heard while a scene plays: the Sounds of its entities, and by itself what happens in a game, from a step to a win.
+///
+/// A `Player` belongs to one game. After every step of it `Player.step` gets to know where the ears are and what is new, and decides what
+/// is heard, how loud and from which side. mix.c does the rest in a thread of its own, so a step never waits for sound.
+/// Without a loudspeaker, for agents and tests, everything is the same except that nothing is heard: `Player.heard` lists what would be.
+namespace sound
+
+/// The mixer and the files, in mix.c, and the built-in sounds, in made.c and music.c.
+pub extern service Native {
+    fn open(what: u32) -> u64 = "sound_open"
+    fn find(m: u64, name: [u8]) -> u32 = "sound_find"
+    fn about(m: u64, id: u32, mut out: [u32]) -> f32 = "sound_about"
+    fn busy(m: u64, voice: u32) -> u32 = "sound_busy"
+    fn set(m: u64, voice: u32, left: f32, right: f32, cut: f32, wide: f32, pitch: f32) = "sound_set"
+    fn play(m: u64, voice: u32, id: u32, form: u32, repeat: u32, from: f32, rise: f32) = "sound_play"
+    fn stop(m: u64, voice: u32, seconds: f32) = "sound_stop"
+    fn master(m: u64, loud: f32, runs: u32) = "sound_master"
+    fn alive(m: u64) -> u32 = "sound_alive"
+    fn render(m: u64, mut out: [f32]) = "sound_render"
+    fn strain(m: u64, mut gaps: [u32]) -> f32 = "sound_strain"
+    fn close(m: u64) = "sound_close"
+}
+
+/// Where the sound goes.
+@derive(Copy, Eq, Show)
+pub enum Out {
+    /// Nowhere. It costs next to nothing.
+    Nowhere
+    /// Into memory, for `Player.wav`.
+    Kept
+    Speaker
+}
+
+/// Where somebody listens from.
+@derive(Copy)
+pub struct Ears {
+    pub at: math.Vec3 = math.Vec3.ZERO
+    /// Where the eyes look, and what is to the right of them, length 1.
+    pub ahead: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: -1.0 }
+    pub right: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+}
+
+/// Something that happened in a step.
+pub struct Event {
+    /// The words of `play.News.what`, and `touched` when the player comes to an entity.
+    pub what: str
+    /// The signal, or the key.
+    pub word: str = ""
+    /// The number of the entity in the scene.
+    pub of: Option<u32> = .None
+    pub place: math.Vec3 = math.Vec3.ZERO
+    /// How hard, in metres per second, for what bumps, lands and steps.
+    pub strength: f32 = 1.0
+}
+
+/// A motor that runs in this step.
+@derive(Copy)
+pub struct Motor {
+    /// What it sounds from, by its number.
+    pub of: u32
+    /// From 0, it only idles, to 1, as fast as it can.
+    pub turns: f32
+    /// How far the pedal is down, from 0 to 1.
+    pub work: f32
+    /// 1 is that of a car. A larger one is lower.
+    pub large: f32 = 1.0
+}
+
+/// One step of a game, as far as ears are concerned.
+pub struct Moment {
+    pub ears: Ears = Ears {}
+    pub news: Vec<Event> = []
+    /// Things that were made in this step, each with everything under it, and things that are gone, by their numbers.
+    pub came: Vec<u32> = []
+    pub went: Vec<u32> = []
+    /// The numbers stand for other things now: somebody changed the scene.
+    pub anew: bool = false
+    pub motors: Vec<Motor> = []
+}
+
+/// Something that was heard, or would have been.
+@derive(Eq, Show, std.Json)
+pub struct Heard {
+    /// Seconds after the start.
+    pub at: f32
+    /// A built-in sound or a file.
+    pub sound: str
+    /// The entity it comes from. Empty is the game itself.
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub id: str = ""
+    /// `left`, `right`, `behind`, or nothing when it is in front or all around.
+    @std.Json(omit_empty: true) pub side: str = ""
+    /// From 0 to 1, or more for a volume over 1: the loudest it has been so far.
+    pub loud: f32
+    /// When it was over, for what goes on until something ends it.
+    @std.Json(omit_empty: true) pub until: Option<f32> = .None
+}
+
+/// A file or built-in sound that was asked for.
+@derive(Copy)
+struct Known { id: u32, state: u32 = 0, seconds: f32 = 0.0, forms: u32 = 1, last: u32 = 0 }
+
+/// An entity with a Sound.
+struct Source {
+    of: u32
+    id: str
+    /// As it was when it was read, to see a change.
+    sound: str
+    when: core.SoundWhen
+    /// The player was near it in the step before.
+    near: bool = false
+    begun: bool = false
+}
+
+/// Something that sounds, whether or not it can be heard from here.
+struct Act {
+    sound: str
+    /// The entity with the Sound, whose volume, pitch and reach count at once when they are changed.
+    of: Option<u32> = .None
+    id: str = ""
+    place: math.Vec3 = math.Vec3.ZERO
+    /// Not in the scene, but in the ears: the game itself, and music.
+    inside: bool = false
+    volume: f32 = 1.0
+    pitch: f32 = 1.0
+    reach: f32 = 0.0
+    repeat: bool = false
+    form: u32 = 0
+    /// Seconds so far.
+    age: f32 = 0.0
+    /// Steps in which it was still being read.
+    waits: u32 = 0
+    /// The mixer's voice, while it can be heard.
+    voice: Option<u32> = .None
+    /// How loud it is at the ears.
+    loud: f32 = 0.0
+    /// Its place in `Player.heard`.
+    entry: Option<u64> = .None
+    /// It has been without a voice, so it comes back softly.
+    away: bool = false
+    /// The thing whose motor it is.
+    motor: Option<u32> = .None
+}
+
+pub struct Player {
+    /// Everything together, from 0 to 1.
+    pub volume: f32 = 1.0
+    pub muted: bool = false
+    /// How loud the sounds are that come by themselves, a step, a jump, a coin. 0 leaves them out.
+    pub own: f32 = 1.0
+    /// What was heard so far.
+    pub heard: Vec<Heard> = []
+    out: Out
+    root: str
+    mixer: u64
+    steps: u64 = 0
+    paused: bool = false
+    known: Map<str, Known>
+    sources: Vec<Source> = []
+    acts: Vec<Act> = []
+    luck: std.rand.Rng
+    /// The last coin, and how many came quickly one after the other.
+    coin: u64 = 0
+    coins: u32 = 0
+    kept: Vec<f32> = []
+}
+
+/// Steps per second, as in `play.RATE`.
+const RATE: u64 = 60
+/// So many at once. The mixer has some more voices for those that are just fading out.
+const MOST: u64 = 64
+const VOICES: u32 = 96
+/// Nobody hears less than this.
+const FAINT: f32 = 0.0008
+/// Something that is longer goes on when it can be heard again. What is shorter is over.
+const LONG: f32 = 3.0
+const MOST_HEARD: u64 = 2000
+
+/// `root` is the project's folder. Give it back with `close`.
+pub fn Player.open(root: str, out: Out) -> Player needs { Native } {
+    Player { out, root: root.clone(), mixer: Native.open(match out { .Nowhere => 0, .Kept => 1, .Speaker => 2 }), known: Map.new(), luck: std.rand.seeded(7) }
+}
+
+/// Fades out quickly. Does not wait for that.
+pub fn Player.close(move p: Player) needs { Native } { Native.close(p.mixer) }
+
+/// Before the first step: reads everything that the scene needs, elsewhere, so that nothing comes late.
+pub fn Player.start(mut p: Player, s: stage.Scene) needs { Native } {
+    for name in OWN { let _ = p.ask(name) }
+    p.read(s)
+    p.tell_mixer()
+}
+
+/// Everything holds its breath, and goes on where it was.
+pub fn Player.pause(mut p: Player, on: bool) needs { Native } { p.paused = on; p.tell_mixer() }
+
+fn Player.tell_mixer(p: Player) needs { Native } { Native.master(p.mixer, if p.muted { 0.0 } else { std.num.clamp(p.volume, 0.0, 4.0) }, if p.paused { 0 } else { 1 }) }
+
+pub fn Player.seconds(p: Player) -> f32 { p.steps.to_f32() / RATE.to_f32() }
+
+/// Sounds of the scene that cannot be read.
+pub fn Player.problems(mut p: Player, s: stage.Scene) -> Vec<core.Problem> needs { Native } {
+    let out: Vec<core.Problem> = []
+    for t in s.things {
+        let .Some(k) = t.parts.sound else { continue }
+        if p.ask(k.sound).state != 2 { continue }
+        let at = "${if t.name == t.id { t.name } else { "${t.name} (${t.id})" }} Sound.sound in ${s.doc}"
+        out.push(core.Problem { at, reason: if k.sound.contains(".") { "`${k.sound}` is not there, or is no sound file" } else { "there is no built-in sound `${k.sound}`" }, fix: if k.sound.contains(".") { "Put a wav, m4a, mp3 or aiff file into assets, or use a built-in sound: ${std.text.join(names(), ", ")}" } else { core.suggest(k.sound, names()) } })
+    }
+    out
+}
+
+/// What was heard, as a wav file, for a Player that was opened with `Kept`.
+pub fn Player.wav(p: Player) -> Vec<u8> {
+    let bytes = p.kept.len().to_u32() * 2
+    let out: Vec<u8> = Vec.with_capacity(bytes.to_u64() + 44)
+    out.append_copy(b"RIFF")
+    out.push_u32_le(bytes + 36)
+    out.append_copy(b"WAVEfmt ")
+    for n in [16u32, 0x0002_0001, 48000, 192000, 0x0010_0004] { out.push_u32_le(n) }
+    out.append_copy(b"data")
+    out.push_u32_le(bytes)
+    for x in p.kept {
+        let v = std.f32.round(std.num.clamp(x, -1.0, 1.0) * 32767.0).to_i32().to_u32()
+        out.push((v & 255).to_u8())
+        out.push((v >> 8 & 255).to_u8())
+    }
+    out
+}
+
+/// What the mixer knows about a sound now. It begins to read it the first time.
+fn Player.ask(mut p: Player, name: str) -> Known needs { Native } {
+    let k = p.known.get_cloned(name) ?? Known { id: 0 }
+    if k.state != 0 { return k }
+    if k.id == 0 {
+        let whole = if names().contains(name) { name.clone() } else if name.starts_with("/") || !name.contains(".") || std.text.split(name, "/").contains("..") { "" } else { "${p.root}/${name}" }
+        if whole.len() > 0 { k.id = Native.find(p.mixer, std.bytes.of_str(whole)) }
+        if k.id == 0 { k.state = 2 }
+    }
+    if k.state == 0 {
+        let about: Vec<u32> = [0, 1]
+        k.seconds = Native.about(p.mixer, k.id, mut about)
+        k.state = about[0]
+        k.forms = about[1]
+    }
+    p.known.insert(name.clone(), k)
+    k
+}

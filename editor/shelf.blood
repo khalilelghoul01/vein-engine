@@ -1,0 +1,208 @@
+/// Files: a small picture of every model and prefab, and dragging them into the scene.
+namespace editor
+
+/// One model or prefab with its picture.
+pub struct Good {
+    pub what: str
+    /// The slot of its picture, 0 while there is none.
+    pub slot: u32 = 0
+    pub box: math.Aabb = math.Aabb.EMPTY
+    /// When the file changed, to notice newer ones. Prefabs are told by the project.
+    pub stamp: i64 = 0
+    /// A built-in shape: offered as a model, but not a file.
+    pub shape: bool = false
+    /// The picture is of an older state.
+    pub old: bool = false
+    /// Not before this moment, as something in it is still being made, or never when there is nothing to see.
+    pub due: u64 = 0
+}
+
+/// Ready things of the Add menu stand among the files as `make:coin`, while a project has no files of its own.
+const MAKE: str = "make:"
+/// A lamp has nothing to see. Its tile shows a sign instead of a picture.
+const LAMP: str = "make:point"
+
+fn ready() -> Vec<str> { ["player", "coin", "goal", "danger", "chaser", "lift", "door", "chest", "crate", "ball", "floor", "cube", "sphere", "cylinder", "plane", "point"].to_vec().map { w => w.clone() } }
+
+/// What a tile is called.
+fn good_name(what: str) -> str {
+    if is_code(what) { return name_of_file(what) }
+    if is_surface(what) { return surface_name(what) }
+    if !std.text.starts_with(what, MAKE) { return stem(model_name(what)) }
+    let all = offers()
+    if all.find_index({ o => what[MAKE.len()..what.len()] == o.what }) is .Some(i) { all[i].name.clone() } else { what.clone() }
+}
+
+const PIC_W: u32 = 176
+const PIC_H: u32 = 116
+/// Slot 1 is the scene, the last of the 64 the wide picture behind it.
+const PICS: u64 = 62
+
+/// Keeps the list the same as the project. Pictures are made one at a time, by `take_picture`.
+fn Editor.stock(mut e: Editor) needs { std.sys.Host } {
+    let old = std.mem.take(mut e.goods)
+    let files = try { asset.list(e.root)? } catch { core.Refused { .. } => [] }
+    let now: Vec<Good> = []
+    for s in asset.shape_names() { now.push(Good { what: s.clone(), shape: true }) }
+    for s in e.copy.scenes() { now.push(Good { what: s.clone() }) }
+    for p in e.copy.prefabs() { now.push(Good { what: p.clone() }) }
+    if files.len() == 0 && e.copy.prefabs().len() == 0 && !e.surfaces.any({ f => !stage.is_effect(f) }) { for w in ready() { now.push(Good { what: "${MAKE}${w}" }) } }
+    for f in files { now.push(Good { what: f.model.clone(), stamp: f.changed }) }
+    for f in e.surfaces { if !stage.is_effect(f) { now.push(Good { what: f.clone(), stamp: stage.changed(e.root, f) }) } }
+    for i in 0..now.len() {
+        for g in old { if g.what == now[i].what && g.stamp == now[i].stamp { now[i].slot = g.slot; now[i].box = g.box; now[i].old = g.old; now[i].due = g.due } }
+    }
+    e.models = files.map { f => f.model.clone() }
+    e.goods = move now
+}
+
+/// What a picture is for that the graphics card makes beside those of the window.
+enum Aside {
+    /// The view with more around it.
+    Wide { w: u64, h: u64 }
+    /// For the start window.
+    Cover
+    /// For a tile. With `frame` its outline is asked for next, as everything around the thing is see-through.
+    Tile { what: str, slot: u32, frame: Option<render.Frame> }
+    Outline { what: str, slot: u32, pixels: Vec<u8> }
+}
+
+/// While something in a tile is still being made, it is looked at again after so many nanoseconds.
+const LATER: u64 = 300_000_000
+
+/// Fetches the picture that was asked for, when it is there, or else asks for one that a tile still needs. Never waits. `true` when there was something to do.
+fn Editor.take_picture(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer) -> bool needs { std.sys.Host, ui.WindowHost, render.Native } {
+    let .Some(a) = move e.aside.take() else { return e.ask_tile(mut r) }
+    let pixels: Vec<u8> = []
+    match try r.answer(mut pixels) {
+        .Ok(there) => if !there { e.aside = .Some(move a); return false }
+        .Err(_) => return true
+    }
+    match move a {
+        .Wide { w, h } => { if ui.ExternalSlot.new(WIDE_SLOT) is .Some(slot) { let _ = sh.upload_external(slot, pixels, w, h, .Bgra8) } }
+        .Cover => e.write_cover(pixels)
+        .Tile { what, slot, frame } => match move frame {
+            .Some(f) => { if (try r.ask(f, PIC_W * 2, PIC_H * 2, .Tags)) is .Ok(true) { e.aside = .Some(.Outline { what, slot, pixels: move pixels }) } }
+            .None => e.fill_tile(what, slot, halved(pixels, [], PIC_W.to_u64(), PIC_H.to_u64()), mut sh)
+        }
+        .Outline { what, slot, pixels: colors } => e.fill_tile(what, slot, halved(colors, pixels, PIC_W.to_u64(), PIC_H.to_u64()), mut sh)
+    }
+    true
+}
+
+fn Editor.fill_tile(mut e: Editor, what: str, slot: u32, picture: Vec<u8>, mut sh: ui.Window) needs { ui.WindowHost } {
+    // Gone meanwhile.
+    let .Some(i) = e.goods.find_index({ g => g.what == what }) else { return }
+    if ui.ExternalSlot.new(slot) is .Some(at) { let _ = sh.upload_external(at, picture, PIC_W.to_u64(), PIC_H.to_u64(), .Bgra8) }
+    e.goods[i].slot = slot
+    if e.goods[i].due == std.u64.MAX { e.goods[i].due = 0 }
+}
+
+fn Editor.ask_tile(mut e: Editor, mut r: render.Renderer) -> bool needs { std.sys.Host, render.Native } {
+    if !r.ready() { return false }
+    // Pictures of scenes cost more, so they are only made where they are seen.
+    let seen = e.dock is .Scenes && e.dock_h > TABS_H && e.grab is .None && !e.sliding && e.run is .None
+    let .Some(i) = e.goods.find_index { g => g.due <= e.now && (if doc.is_scene(g.what) { seen && (g.slot == 0 || g.old) } else { g.slot == 0 || (g.old && is_surface(g.what)) }) } else { return false }
+    if i >= PICS { return false }
+    let free = if e.goods[i].slot > 0 { e.goods[i].slot } else { 2 }
+    while e.goods[i].slot == 0 && e.goods.find_index({ g => g.slot == free }) is .Some { free += 1 }
+    let what = e.goods[i].what.clone()
+    // Asked for once, even if the picture fails, so that a broken file is not tried for ever.
+    let had = e.goods[i].old
+    e.goods[i].old = false
+    e.goods[i].due = std.u64.MAX
+    let whole = doc.is_scene(what)
+    let made = std.text.starts_with(what, MAKE)
+    if what == LAMP { return false }
+    let s = if is_surface(what) { ball_of(what) } else if made { portrait(what[MAKE.len()..what.len()]) } else if whole || doc.is_prefab(what) { stage.Scene.of(e.copy, what) } else { stage.Scene.single(what) }
+    if (try e.forms.prepare(s, mut r)) is .Err(_) { return true }
+    // Something in it is still being made, or its shader is being compiled: the others go first.
+    if e.forms.lacks(s) || (is_surface(what) && e.forms.compiling()) { e.goods[i].old = had; e.goods[i].due = e.now + LATER; return false }
+    let marks = stage.Marks {}
+    let first = stage.build(s, e.forms, stage.Eye {}.view(1.0, 1.0), [], marks)
+    let .Some(box) = stage.bounds(s, e.forms, first, []) else { return true }
+    e.goods[i].box = box
+    let eye = stage.Eye { yaw: 32.0, pitch: -20.0, fov: 28.0 }
+    eye.frame(box, PIC_W.to_f32(), PIC_H.to_f32())
+    eye.distance = eye.distance * 0.86
+    let w = PIC_W * 2
+    let h = PIC_H * 2
+    let shown = stage.build(s, e.forms, eye.view(w.to_f32(), h.to_f32()), [], marks)
+    // Plain colours show their form only by shade, so they get less light than models with a surface of their own.
+    let plain = made || e.goods[i].shape
+    if !whole {
+        shown.frame.lamps = [render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.4963, -0.7444, -0.4467), color: if plain { [0.95, 0.92, 0.86] } else { [1.5, 1.45, 1.35] } }]
+        shown.frame.around = if plain { render.Surroundings { top: [0.3, 0.33, 0.4], horizon: [0.2, 0.22, 0.26], ground: [0.08, 0.08, 0.08] } } else { render.Surroundings { top: [0.6, 0.65, 0.75], horizon: [0.5, 0.52, 0.55], ground: [0.25, 0.24, 0.22] } }
+    }
+    match try r.ask(shown.frame, w, h, .Draft) {
+        .Ok(true) => e.aside = .Some(.Tile { what, slot: free, frame: if whole { .None } else { .Some(shown.frame.clone()) } })
+        .Ok(false) => { e.goods[i].old = had; e.goods[i].due = e.now + LATER }
+        .Err(_) => ()
+    }
+    true
+}
+
+/// A ready thing in a scene of its own. People are seen from the front.
+fn portrait(what: str) -> stage.Scene {
+    let m = mirror.Mirror.new()
+    let count: u64 = 0
+    let p = recipe(what)
+    if what == "player" { p.turn = "[0,180,0]" }
+    // A whole floor would only be a thin line.
+    if what == "floor" { p.scale = "[4,0.1,4]" }
+    // Not the name of a scene that somebody has.
+    p.keep(mut m, "scenes/-tile-", "", mut count)
+    stage.Scene.of(m, "scenes/-tile-")
+}
+
+/// Half the size, so that edges are smooth. With `tags`, it is see-through where there is no object.
+fn halved(pixels: Vec<u8>, tags: Vec<u8>, w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    for y in 0..h {
+        for x in 0..w {
+            let sum: [u32; 3] = [0, 0, 0]
+            let n: u32 = 0
+            for k in 0..4u64 {
+                let at = (y * 2 + k / 2) * w * 2 + x * 2 + k % 2
+                if tags.len() > 0 { if tags[at * 4] == 0 && tags[at * 4 + 1] == 0 && tags[at * 4 + 2] == 0 && tags[at * 4 + 3] == 0 { continue } }
+                n += 1
+                for c in 0..3u64 { sum[c] += pixels[at * 4 + c].to_u32() }
+            }
+            for c in 0..3u64 { out.push(if n == 0 { 0u8 } else { (sum[c] / n).to_u8() }) }
+            out.push((n * 255 / 4).to_u8())
+        }
+    }
+    out
+}
+
+/// Prefabs and scenes that changed need a new picture.
+fn Editor.repaint_prefabs(mut e: Editor, keys: Vec<str>) {
+    for text in keys {
+        let k = doc.Key.parse(text)
+        for i in 0..e.goods.len() { if e.goods[i].what == k.doc { e.goods[i].due = 0; if doc.is_scene(k.doc) { e.goods[i].old = true } else { e.goods[i].slot = 0 } } }
+    }
+}
+
+/// Where a file that is dragged over the viewport would stand, or nothing outside of it.
+fn Editor.landing(e: Editor, what: str, x: f32, y: f32) -> Option<math.Vec3> {
+    let (vx, vy) = (x - e.left_w, y - TOP_H)
+    if vx < 0.0 || vy < 0.0 || vx > e.view_w || vy > e.view_h { return .None }
+    let box = if e.goods.find_index({ g => g.what == what }) is .Some(i) { e.goods[i].box } else { math.Aabb.EMPTY }
+    .Some(stage.land(e.scenery, e.forms, e.shown, e.lens(), vx * e.scale, vy * e.scale, box, [], e.eye.target))
+}
+
+/// What is being dragged out of Files, at the pointer.
+fn carried(e: Editor, mut v: ui.View<Msg>) {
+    if e.tile.len() == 0 || !e.tile_moved { return }
+    let holder = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tile", ui.Box { w: .Fill, h: .Fill, style: holder, pad: ui.Insets { left: std.f32.max(0.0, e.tile_x - 54.0), top: std.f32.max(0.0, e.tile_y - 62.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.col("t", ui.Box { w: .Fixed(108.0), h: .Hug, align: .Center }) { mut v =>
+            if e.tile == LAMP { mark(mut v, "m", "lightbulb", 26.0, e.ink().text) }
+            else if e.goods.find_index({ g => g.what == e.tile }) is .Some(i) { picture(mut v, e.goods[i].slot, 108.0, 71.0) }
+        }
+    }
+}
+
+fn picture(mut v: ui.View<Msg>, slot: u32, w: f32, h: f32) {
+    if ui.ExternalSlot.new(slot) is .Some(s) { v.image("pic", ui.Size { w, h }, ui.ImageId.external(s)) } else { v.rect("pic", ui.Box { w: .Fixed(w), h: .Fixed(h) }) }
+}

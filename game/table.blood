@@ -1,0 +1,263 @@
+namespace game
+
+fn Table.row(t: Table, who: u32) -> Option<u64> {
+    if who.to_u64() >= t.at.len() { return .None }
+    let k = t.at[who.to_u64()].to_u64()
+    if k == 0 { .None } else { .Some(k - 1) }
+}
+
+fn Table.add(mut t: Table, who: u32, move bytes: Vec<u8>, started: bool, raw: bool) -> u64 {
+    if t.row(who) is .Some(r) { t.rows[r].bytes = bytes; t.rows[r].raw = raw; return r }
+    while t.at.len() <= who.to_u64() { t.at.push(0) }
+    t.rows.push(Row { who, started, raw, bytes })
+    t.at[who.to_u64()] = t.rows.len().to_u32()
+    t.rows.len() - 1
+}
+
+fn Table.lose(mut t: Table, who: u32) {
+    let .Some(r) = t.row(who) else { return }
+    t.at[who.to_u64()] = 0
+    let last = t.rows.len() - 1
+    if r < last {
+        let w = t.rows[last].who
+        t.at[w.to_u64()] = (r + 1).to_u32()
+        let moved = Row { who: w, started: t.rows[last].started, raw: t.rows[last].raw, bytes: t.rows[last].bytes.clone() }
+        t.rows[r] = moved
+    }
+    t.rows.truncate(last)
+}
+
+/// The place of a component's table. The first one who asks makes it, from what the scene says.
+fn Scene.table<T: Component>(mut s: Scene) -> u64 {
+    let name = T.title()
+    for i in 0..s.tables.len() { if s.tables[i].name == name { return i } }
+    s.learn<T>(false)
+}
+
+fn Scene.learn<T: Component>(mut s: Scene, own: bool) -> u64 {
+    let fresh: Vec<u8> = []
+    let first = T.fresh()
+    T.write(first, mut fresh)
+    let t = Table { name: T.title(), fields: T.fields(), own, fresh }
+    let k: u64 = 0
+    while k < s.before.len() {
+        if s.before[k].name == t.name {
+            for r in s.before[k].rows { let _ = t.add(r.who, adapt(s.before[k].fields, r.bytes, t.fields, t.fresh), r.started, true) }
+        }
+        k += 1
+    }
+    for i in 0..s.things.len() { s.fill(mut t, i) }
+    s.tables.push(t)
+    s.tables.len() - 1
+}
+
+/// Takes what the scene says about one thing, unless there is something newer.
+fn Scene.fill(s: Scene, mut t: Table, i: u64) {
+    if t.row(i.to_u32()) is .Some { return }
+    for p in s.things[i].parts { if p.0 == t.name { let _ = t.add(i.to_u32(), from_scene(p.1, t.fields, t.fresh), false, true) } }
+}
+
+/// What a scene says about a component. What it leaves out, or what does not fit, has the value it starts with.
+fn from_scene(text: str, fields: Vec<str>, fresh: Vec<u8>) -> Vec<u8> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let names: Vec<str> = []
+    let bytes: Vec<u8> = []
+    for f in fields { if v.get_view(f) is .Some(x) { names.push(f.clone()); plain(x, mut bytes) } }
+    adapt(names, bytes, fields, fresh)
+}
+
+/// The values of an older form of a component in its new form. New fields get the value they start with.
+pub fn adapt(old: Vec<str>, bytes: Vec<u8>, new: Vec<str>, fresh: Vec<u8>) -> Vec<u8> {
+    if same(old, new) { return bytes.clone() }
+    let (a, b) = (spans(bytes), spans(fresh))
+    let out: Vec<u8> = []
+    for i in 0..new.len() {
+        if i >= b.len() { break }
+        let from = b[i]
+        let use = false
+        for k in 0..old.len() { if old[k] == new[i] && k < a.len() && alike(bytes[a[k].0], fresh[b[i].0]) { from = a[k]; use = true } }
+        if use { out.push_bytes(bytes[from.0..from.1]) } else { out.push_bytes(fresh[from.0..from.1]) }
+    }
+    out
+}
+fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+fn alike(a: u8, b: u8) -> bool {
+    a == b || a == NOTHING || b == NOTHING || (a == NAMED && b == SPOT) || (a <= WHOLE && b <= WHOLE) || ((a == NO || a == YES) && (b == NO || b == YES))
+}
+/// Where each value begins and ends.
+pub fn spans(bytes: Vec<u8>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        pass(bytes[0..bytes.len()], mut at)
+        if at > bytes.len() { break }
+        out.push((from, at))
+    }
+    out
+}
+
+/// Writes a value down, tells the engine when something changed, and nothing else.
+fn Scene.hold<T: Component>(mut s: Scene, t: u64, who: u32, value: T) {
+    let of = s.things[who.to_u64()].of
+    if s.tables[t].row(who) is .Some(r) { s.settle<T>(t, r) }
+    s.scratch.clear()
+    T.write(value, mut s.scratch)
+    let n = s.scratch.len()
+    match s.tables[t].row(who) {
+        .Some(r) => {
+            if std.bytes.eq(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], s.scratch[0..n]) { return }
+            s.remember(t, who)
+            if !s.tables[t].own { s.differ(t, r, who); return }
+            s.tables[t].rows[r].bytes.clear()
+            s.tables[t].rows[r].bytes.push_bytes(s.scratch[0..n])
+        }
+        .None => {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(s.scratch[0..n])
+            s.remember(t, who)
+            let _ = s.tables[t].add(who, bytes, false, false)
+            if !s.tables[t].own {
+                let all: Vec<u8> = []
+                named(s.tables[t].fields, s.scratch, mut all)
+                s.tell(GIVE, who, s.tables[t].name.clone(), "", all)
+                return
+            }
+        }
+    }
+    if of != NONE { s.report(t, who) }
+}
+
+/// Puts a row from a file into the words of its type, so that a comparison shows only real changes.
+fn Scene.settle<T: Component>(mut s: Scene, t: u64, r: u64) {
+    if !s.tables[t].rows[r].raw { return }
+    let at: u64 = 0
+    let v = T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)
+    let out: Vec<u8> = []
+    T.write(v, mut out)
+    s.tables[t].rows[r].bytes = out
+    s.tables[t].rows[r].raw = false
+}
+
+/// Before a row changes.
+fn Scene.remember(mut s: Scene, t: u64, who: u32) {
+    let old: Option<Row> = match s.tables[t].row(who) {
+        .Some(r) => { let x = s.tables[t].rows[r]; Option.Some(Row { who, started: x.started, raw: x.raw, bytes: x.bytes.clone() }) }
+        .None => .None
+    }
+    s.turn.undo.push(.Row { table: t, who, old })
+}
+
+/// The new values of a component of the engine: one wish for each field that changed.
+fn Scene.differ(mut s: Scene, t: u64, r: u64, who: u32) {
+    let new: Vec<u8> = []
+    new.push_bytes(s.scratch[0..s.scratch.len()])
+    let old = std.mem.replace(mut s.tables[t].rows[r].bytes, new.clone())
+    let (a, b) = (spans(old), spans(new))
+    for i in 0..b.len() {
+        if i < a.len() && std.bytes.eq(old[a[i].0..a[i].1], new[b[i].0..b[i].1]) { continue }
+        let one: Vec<u8> = []
+        one.push_bytes(new[b[i].0..b[i].1])
+        s.tell(SET, who, s.tables[t].name.clone(), s.tables[t].fields[i].clone(), one)
+    }
+}
+
+fn Scene.tell(mut s: Scene, kind: u8, who: u32, name: str, field: str, value: Vec<u8>) {
+    let e = Entity { number: who }
+    if !s.wish(kind, e) { return }
+    words(mut s.scratch, name)
+    if kind == SET { words(mut s.scratch, field) }
+    s.scratch.push_bytes(value[0..value.len()])
+    s.wished(e)
+}
+
+/// All fields with their names in front, as one value.
+pub fn named(fields: Vec<str>, bytes: Vec<u8>, mut to: Vec<u8>) {
+    let all = spans(bytes)
+    to.push(NAMED)
+    word32(mut to, all.len().to_u32())
+    for i in 0..all.len() {
+        to.push(TEXT); words(mut to, fields[i])
+        to.push_bytes(bytes[all[i].0..all[i].1])
+    }
+}
+
+/// Tells the engine the values of a component of the game's own.
+fn Scene.report(mut s: Scene, t: u64, who: u32) {
+    let .Some(r) = s.tables[t].row(who) else { return }
+    s.out.push(KEEP)
+    word32(mut s.out, t.to_u32())
+    word32(mut s.out, s.things[who.to_u64()].of)
+    let bytes = s.tables[t].rows[r].bytes.clone()
+    // It may remember other entities. The engine keeps those by its own numbers, and what it has not made yet is told once more later.
+    let early = false
+    renumber(mut bytes) { n => if n.to_u64() >= s.things.len() { NONE } else { if s.things[n.to_u64()].of == NONE { early = true }; s.things[n.to_u64()].of } }
+    if early { s.early.push((t.to_u32(), who)) }
+    put_some(mut s.out, bytes)
+}
+
+/// Puts another number for each entity in some values.
+pub fn renumber(mut bytes: Vec<u8>, new: |u32| -> u32) { let at: u64 = 0; while at < bytes.len() { renumber_one(mut bytes, mut at, new) } }
+fn renumber_one(mut bytes: Vec<u8>, mut at: u64, new: |u32| -> u32) {
+    match bytes[at] {
+        WHO => {
+            let from = at + 1
+            at = from
+            let n = new(take32(bytes[0..bytes.len()], mut at))
+            for i in 0..4 { bytes[from + i] = ((n >> (i.to_u32() * 8)) & 255).to_u8() }
+        }
+        LIST | NAMED => {
+            let pairs: u32 = if bytes[at] == NAMED { 2 } else { 1 }
+            at += 1
+            let n = take32(bytes[0..bytes.len()], mut at) * pairs
+            for _ in 0..n { if at < bytes.len() { renumber_one(mut bytes, mut at, new) } }
+        }
+        _ => pass(bytes[0..bytes.len()], mut at)
+    }
+}
+
+/// One value as JSON, for a file, the inspector or an agent.
+pub fn to_json(bytes: [u8], mut at: u64) -> str {
+    if at >= bytes.len() { return "null" }
+    let kind = bytes[at]
+    match kind {
+        NUMBER => round_number(number(bytes, mut at) ?? 0.0)
+        WIDE => { let n = number(bytes, mut at) ?? 0.0; if n.is_finite() { std.json.encode(n) } else { "0" } }
+        WHOLE => { let n = whole_at(bytes, mut at); "${n}" }
+        NO => { at += 1; "false" }
+        YES => { at += 1; "true" }
+        TEXT => { at += 1; std.json.Value.encode(.Str { value: words_at(bytes, mut at) }) }
+        SPOT => {
+            at += 1
+            let v = spot_at(bytes, mut at)
+            "{\"x\":${round_number(v.x.to_f64())},\"y\":${round_number(v.y.to_f64())},\"z\":${round_number(v.z.to_f64())}}"
+        }
+        WHO => { at += 1; let n = take32(bytes, mut at); "${n}" }
+        LIST => {
+            at += 1
+            let n = take32(bytes, mut at)
+            let all: Vec<str> = []
+            for _ in 0..n { all.push(to_json(bytes, mut at)) }
+            "[${std.text.join(all, ",")}]"
+        }
+        NAMED => {
+            at += 1
+            let n = take32(bytes, mut at)
+            let all: Vec<str> = []
+            for _ in 0..n { let name = to_json(bytes, mut at); let value = to_json(bytes, mut at); all.push("${name}:${value}") }
+            "{${std.text.join(all, ",")}}"
+        }
+        _ => { at += 1; "null" }
+    }
+}
+
+/// `0.1` and not `0.10000000149`: these are 32 bit numbers.
+fn round_number(n: f64) -> str {
+    if !(n > -1.0e30 && n < 1.0e30) { return "0" }
+    let short = n.to_f32()
+    std.json.encode(short)
+}

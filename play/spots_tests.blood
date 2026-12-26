@@ -1,0 +1,139 @@
+namespace play
+
+const ME_BEHIND: str = r#"{"Player":{"view":"behind"}}"#
+
+test "a launcher throws from above and not from the side, and a crate too" {
+    let pad = ",\"Launcher\":{\"speed\":[0,10,-4]}"
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,1.2,0]},"Player":{}}"#), ("pad", box_at(0.0, 0.5, 0.0, pad))
+        ("pad2", box_at(9.0, 0.5, 0.0, pad)), ("crate", box_at(9.0, 1.6, 0.0, ",\"Body\":{}"))]) }
+    let top: f32 = 0.0
+    let high: f32 = 0.0
+    for _n in 0..60 { g.step(Input {}); top = std.num.max(top, g.walker.feet.y); high = std.num.max(high, where_is(g, "crate").y) }
+    // 10 metres a second is about 5 metres high. The player falls faster than it rises, but it rises as anything else.
+    assert top > 5.0 && top < 6.6 && high > 5.0 && count(g, "launched") >= 2
+    go(mut g, 2.0, Input {})
+    // Its speed to the side stays until it lands.
+    assert g.walker.on_ground && g.walker.feet.z < -4.5 && g.walker.feet.y < 0.01
+    let w = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,3]},"Player":{}}"#), ("pad", box_at(0.0, 0.5, 0.0, pad))]) }
+    go(mut w, 2.0, Input { forward: 1.0 })
+    assert count(w, "launched") == 0 && w.walker.feet.y < 0.01
+}
+
+test "a portal brings the player and a crate to the other end, once, looking its way" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,4]},"Player":{}}"#)
+        ("in", r#"{"Transform":{"position":[0,1,0],"rotation":[0,180,0],"scale":[2,2,0.2]},"Mesh":{},"Portal":{"to":"out"}}"#), ("out", r#"{"Transform":{"position":[12,1,0],"rotation":[0,-90,0],"scale":[2,2,0.2]},"Mesh":{},"Portal":{"to":"in"}}"#)
+        ("in2", r#"{"Transform":{"position":[-20,1,0],"scale":[2,2,0.4]},"Mesh":{},"Portal":{"to":"out2"}}"#), ("out2", r#"{"Transform":{"position":[-20,1,12],"scale":[2,2,0.4]},"Mesh":{},"Portal":{}}"#)
+        ("crate", box_at(-20.0, 5.0, 0.0, ",\"Body\":{}"))]) }
+    go(mut g, 1.4, Input {})
+    // The crate fell into the one and out of the other.
+    assert where_is(g, "crate").z > 10.0 && count(g, "ported") == 1
+    go(mut g, 1.3, Input { forward: 1.0 })
+    assert g.news.filter({ n => n.what == "ported" && n.word == "me" }).len() == 1
+    // It walks on the way the other end looks, which is to positive x.
+    assert g.walker.feet.x > 12.0 && (g.look.yaw + 90.0).abs() < 0.01
+    go(mut g, 0.5, Input { forward: 1.0 })
+    assert g.walker.feet.x > 13.5 && g.walker.feet.z.abs() < 0.3
+}
+
+test "zones: wind lifts and pushes, the moon lets jump high, and in water one swims and does not fall" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[-10,0,0]},"Player":{}}"#)
+        ("fan", r#"{"Transform":{"position":[-10,3,0],"scale":[2,6,2]},"Zone":{"push":[0,14,0]}}"#), ("leaf", box_at(-10.4, 2.0, 0.4, ",\"Body\":{}"))]) }
+    go(mut g, 1.5, Input {})
+    assert g.walker.feet.y > 2.0 && where_is(g, "leaf").y > 3.0
+    let moon = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME), ("air", r#"{"Transform":{"position":[0,10,0],"scale":[20,20,20]},"Zone":{"gravity":0.17}}"#)]) }
+    go(mut moon, 0.3, Input {})
+    let top: f32 = 0.0
+    for _n in 0..240 { moon.step(Input { jump: true }); top = std.num.max(top, moon.walker.feet.y) }
+    assert top > 4.0 && top < 8.0
+    // A pool of 4 metres.
+    let pool = r#"{"Transform":{"position":[0,2,0],"scale":[10,4,10]},"Mesh":{"model":"cube","opacity":0.4},"Zone":{"swim":true,"slows":0.3,"gravity":0.1}}"#
+    let w = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,1.5,0]},"Player":{}}"#), ("pool", pool), ("shore", r#"{"Transform":{"position":[0,1.9,-7],"scale":[10,3.8,4]},"Mesh":{}}"#)]) }
+    go(mut w, 2.0, Input {})
+    assert (w.walker.feet.y - 1.5).abs() < 0.05 && count(w, "splashed") == 1
+    // Up to the surface, and on to the shore, out of the water.
+    go(mut w, 2.5, Input { jump: true })
+    assert w.walker.feet.y > 2.2 && w.walker.feet.y < 4.0
+    for _n in 0..360 { if w.walker.feet.z > -6.5 { w.step(Input { jump: w.walker.feet.z > -5.0, forward: 1.0 }) } }
+    go(mut w, 0.5, Input {})
+    assert w.walker.feet.z < -5.0 && w.walker.feet.y > 3.75
+}
+
+test "a ladder is climbed by walking against it, over its top, and down again" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,2]},"Player":{}}"#)
+        ("ladder", r#"{"Transform":{"position":[0,2,0.05],"scale":[0.6,4,0.1]},"Mesh":{},"Ladder":{"speed":2}}"#), ("house", r#"{"Transform":{"position":[0,2,-3],"scale":[6,4,6]},"Mesh":{}}"#)]) }
+    go(mut g, 1.6, Input { forward: 1.0 })
+    let y = g.walker.feet.y
+    assert y > 0.8 && y < 3.0
+    // It hangs on where it is, and goes down backwards.
+    go(mut g, 1.0, Input {})
+    assert (g.walker.feet.y - y).abs() < 0.01
+    go(mut g, 0.3, Input { forward: -1.0 })
+    assert (y - g.walker.feet.y - 0.6).abs() < 0.05
+    go(mut g, 1.8, Input { forward: 1.0 })
+    assert g.walker.on_ground && g.walker.feet.y > 3.99 && g.walker.feet.z < -0.3 && count(g, "died") == 0
+}
+
+test "a sign shows its pages while the player is near, and code goes first" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,6]},"Player":{}}"#), ("sign", box_at(0.0, 0.5, 0.0, ",\"Sign\":{\"text\":\"Hello\\nGood luck\",\"who\":\"Ada\",\"near\":2}"))]) }
+    go(mut g, 0.2, Input {})
+    assert g.says is .None
+    while g.walker.feet.z > 2.0 { g.step(Input { forward: 1.0 }) }
+    go(mut g, 0.5, Input {})
+    let w = g.says.clone() ?? Words { text: "", until: 0 }
+    assert w.text == "Hello" && w.who == "Ada" && w.page == 1 && w.pages == 2 && g.news.any({ n => n.what == "said" && n.text == "Hello" })
+    go(mut g, 0.1, Input { use: true })
+    assert (g.says.clone() ?? Words { text: "", until: 0 }).text == "Good luck"
+    g.ask([.Say { text: "Listen", who: "", seconds: 0.5 }])
+    go(mut g, 0.2, Input {})
+    assert (g.says.clone() ?? Words { text: "", until: 0 }).text == "Listen"
+    go(mut g, 0.6, Input {})
+    assert (g.says.clone() ?? Words { text: "", until: 0 }).text == "Good luck"
+    go(mut g, 0.1, Input { use: true })
+    assert g.says is .None
+}
+
+test "something is picked up, carried without pushing the player, and thrown" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME), ("ball", r#"{"Transform":{"position":[0,0.25,-1.2],"scale":[0.5,0.5,0.5]},"Mesh":{"model":"sphere"},"Body":{},"Holdable":{"throw":8}}"#)]) }
+    go(mut g, 0.3, Input {})
+    let start = g.walker.feet
+    go(mut g, 0.1, Input { use: true })
+    go(mut g, 1.0, Input {})
+    // In front of the eyes, and the player stands where it stood.
+    assert count(g, "held") == 1 && where_is(g, "ball").y > 1.0 && g.walker.feet.distance(start) < 0.05
+    go(mut g, 1.0, Input { turn: 1.5 })
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert where_is(g, "ball").distance(g.head(g.look)) < 1.2
+    let from = where_is(g, "ball")
+    go(mut g, 0.1, Input { use: true })
+    go(mut g, 0.5, Input {})
+    assert count(g, "thrown") == 1 && flat(where_is(g, "ball").sub(from)).length() > 2.5
+    // The two know each other again.
+    go(mut g, 1.0, Input {})
+    assert g.leaving.len() == 0 && g.carries is .None
+}
+
+test "what code puts far away leaves behind what stood on it, and does not fling it" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", ME), ("plate", box_at(8.0, 0.5, 0.0, "")), ("crate", box_at(8.0, 1.5, 0.0, ",\"Body\":{}"))]) }
+    go(mut g, 0.5, Input {})
+    // A little way is a movement: the crate rides along.
+    let id = of(g, "plate")
+    for n in 1..61 { g.ask([.Put { of: id, place: math.Vec3.new(8.0, 0.5, n.to_f32() * 0.02), turn: math.Quat.IDENTITY }]); g.step(Input {}) }
+    assert where_is(g, "crate").z > 0.9
+    g.ask([.Put { of: id, place: math.Vec3.new(-12.0, 0.5, 0.0), turn: math.Quat.IDENTITY }])
+    let was = where_is(g, "crate")
+    go(mut g, 1.0, Input {})
+    assert where_is(g, "plate").x < -11.0 && (where_is(g, "crate").x - was.x).abs() < 0.5 && where_is(g, "crate").y < 0.6
+}
+
+/// One pine in the middle.
+priv fn wood(solid: str) -> str { "{\"Transform\":{\"position\":[0,0,0]},\"Scatter\":{\"model\":\"pine\",\"count\":1,\"around\":0,\"differs\":0,\"solid\":${solid}}}" }
+
+test "nobody walks through the trunk of a tree, only through one that is not solid" {
+    let me = r#"{"Transform":{"position":[0,0,4]},"Player":{}}"#
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", me.clone()), ("wood", wood("true"))]) }
+    go(mut g, 3.0, Input { forward: 1.0 })
+    assert g.walker.feet.z > 0.2 && g.walker.feet.z < 1.0 && count(g, "bumped") <= 1
+    let open = provide { std.sys.Host } { start([("floor", FLOOR), ("me", me), ("wood", wood("false"))]) }
+    go(mut open, 3.0, Input { forward: 1.0 })
+    assert open.walker.feet.z < -4.0
+}

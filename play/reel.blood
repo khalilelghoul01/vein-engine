@@ -1,0 +1,256 @@
+/// Animations: values that change over time, by keys on a time line.
+///
+/// The tracks are read once, when the game begins or when somebody changes them: names become things, and every field gets the form that it has
+/// in its component. After that a step costs only what really changes in it.
+namespace play
+
+/// What a track changes. The first three are the parts of a Transform.
+@derive(Copy, Eq)
+enum Dial { Place, Turn, Size, Number, Truth, Several }
+
+/// One key.
+@derive(Copy)
+struct Tick { at: f32, value: math.Vec3, ease: core.Ease }
+
+/// One track.
+struct Strip {
+    /// How many things after the one with the Animation this is about.
+    of: u64
+    dial: Dial
+    part: str = ""
+    field: str = ""
+    /// How many numbers the field has.
+    wide: u64 = 3
+    ticks: Vec<Tick>
+}
+
+/// The whole time line of an Animation. Copies of a prefab share one.
+struct Tape { strips: Vec<Strip> = [], long: f32 = 0.0 }
+
+/// An Animation and how far it is.
+@derive(Copy)
+struct Reel {
+    of: u64
+    /// Which of `tapes`.
+    tape: u64
+    /// Seconds from the beginning of its time line.
+    at: f32 = 0.0
+    back: bool = false
+    begun: bool = false
+    /// It stands still until its signal comes again.
+    ended: bool = false
+    /// Every value is set once, also those that do not change now.
+    anew: bool = true
+}
+
+/// Slower than this is as good as standing still, and a size of nothing cannot be turned back into a place.
+const LEAST_SIZE: f32 = 0.0001
+
+/// From 0 to 1, for a way from one key to the next.
+priv fn eased(e: core.Ease, f: f32) -> f32 {
+    match e {
+        .Smooth => f * f * (3.0 - 2.0 * f)
+        .Even => f
+        .Jump => 0.0
+        .Bounce => {
+            // Falls, and jumps up again three times, each time lower.
+            let (k, d) = (7.5625f32, 2.75f32)
+            if f < 1.0 / d { k * f * f }
+            else if f < 2.0 / d { let x = f - 1.5 / d; k * x * x + 0.75 }
+            else if f < 2.5 / d { let x = f - 2.25 / d; k * x * x + 0.9375 }
+            else { let x = f - 2.625 / d; k * x * x + 0.984375 }
+        }
+        // Goes past it and swings to rest.
+        .Elastic => std.f32.pow(2.0, -10.0 * f) * std.f32.sin((f * 10.0 - 0.75) * 2.0943951) + 1.0
+    }
+}
+
+fn Strip.value(k: Strip, t: f32) -> math.Vec3 {
+    let last = k.ticks.len() - 1
+    if last == 0 || t >= k.ticks[last].at { return k.ticks[last].value }
+    let (low, high) = (0u64, last)
+    while low < high { let m = (low + high + 1) / 2; if k.ticks[m].at <= t { low = m } else { high = m - 1 } }
+    let (a, b) = (k.ticks[low], k.ticks[low + 1])
+    if t <= a.at { return a.value }
+    a.value.lerp(b.value, eased(a.ease, (t - a.at) / (b.at - a.at)))
+}
+
+/// A value of this track as JSON, for its field.
+fn Strip.text_of(k: Strip, v: math.Vec3) -> str {
+    match k.dial {
+        .Truth => if v.x >= 0.5 { "true" } else { "false" }
+        .Several => if k.wide == 1 { "[${v.x}]" } else if k.wide == 2 { "[${v.x},${v.y}]" } else { std.json.encode(core.Vec3 { x: v.x, y: v.y, z: v.z }) }
+        _ => "${v.x}"
+    }
+}
+
+/// The thing called so under `i`, or `i` itself.
+priv fn under(s: stage.Scene, i: u64, name: str) -> Option<u64> {
+    if name.len() == 0 { return .Some(i) }
+    for n in i + 1..s.end(i) { if s.things[n].name == name { return .Some(n) } }
+    if s.things[i].name == name { .Some(i) } else { .None }
+}
+
+priv fn sound_time(t: f32) -> f32 { std.num.clamp(sound_number(t), 0.0, 36000.0) }
+
+priv fn no(why: str) -> core.Refused { core.Refused.one("Animation", why, "") }
+
+/// The form of a field as it stands in the scene now, or why it cannot change over time.
+priv fn form_of(s: stage.Scene, of: u64, field: str) -> Strip fails { core.Refused } {
+    let at = std.text.split(field, ".")
+    if at.len() != 2 { fail no("`${field}` is no field. Write component and field, such as Transform.position") }
+    let one = Strip { of, dial: .Number, part: at[0].clone(), field: at[1].clone(), wide: 1, ticks: [] }
+    if at[0] == "Transform" {
+        one.dial = match at[1] { "position" => .Place, "rotation" => .Turn, "scale" => .Size, _ => fail no("Transform has no ${at[1]}, only position, rotation and scale") }
+        one.wide = 3
+        return one
+    }
+    for (name, text) in s.things[of].parts.list() {
+        if name != at[0] { continue }
+        let v = std.json.Value.parse(text) ?? .Null
+        let .Some(x) = v.get_view(at[1]) else { fail no("${at[0]} has no ${at[1]}") }
+        if x.as_f64() is .Some { return one }
+        if x.as_bool() is .Some { one.dial = .Truth; return one }
+        let all: Vec<f32> = std.json.decode<Vec<f32>>(std.json.Value.encode(x)) ?? []
+        if all.len() >= 1 && all.len() <= 3 { one.dial = .Several; one.wide = all.len(); return one }
+        fail no("${field} is neither a number, a colour nor yes or no, so it cannot change over time")
+    }
+    fail no("${s.things[of].name} has no ${at[0]}")
+}
+
+/// Reads the tracks of the Animation at `i`. The second is what was wrong with some of them, for a person.
+priv fn read_tape(s: stage.Scene, i: u64) -> (Tape, Vec<str>) {
+    let out = Tape {}
+    let wrong: Vec<str> = []
+    let .Some(a) = s.things[i].parts.animation else { return (move out, move wrong) }
+    for t in a.tracks {
+        let ticks: Vec<Tick> = []
+        for k in t.keys {
+            if k.value.len() == 0 { continue }
+            let v = k.value.map { x => sound_number(x) }
+            let value = if v.len() == 1 { math.Vec3.splat(v[0]) } else { math.Vec3.new(v[0], v[1], if v.len() > 2 { v[2] } else { 0.0 }) }
+            ticks.push(Tick { at: sound_time(k.at), value, ease: k.ease })
+        }
+        if ticks.len() == 0 { continue }
+        let .Some(of) = under(s, i, t.of) else { wrong.push("There is no ${t.of} under ${s.things[i].name}"); continue }
+        match try form_of(s, of, t.field) {
+            .Ok(one) => {
+                ticks.sort_by { (x: Tick, y: Tick) -> Ordering => if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal } }
+                out.long = std.num.max(out.long, ticks[ticks.len() - 1].at)
+                let new = move one
+                new.of = of - i
+                new.ticks = move ticks
+                out.strips.push(move new)
+            }
+            .Err(e) => for x in e.problems { wrong.push(x.reason.clone()) }
+        }
+    }
+    (move out, move wrong)
+}
+
+/// Which things an Animation moves, so that their bodies push and carry from the first step on.
+fn moved_by_time(s: stage.Scene) -> Vec<bool> {
+    let out: Vec<bool> = Vec.filled(s.things.len(), false)
+    for i in 0..s.things.len() {
+        let .Some(a) = s.things[i].parts.animation else { continue }
+        for t in a.tracks { if t.keys.len() > 0 && std.text.starts_with(t.field, "Transform.") { if under(s, i, t.of) is .Some(n) { out[n] = true } } }
+    }
+    out
+}
+
+/// The Animation at `i` is there now, or its tracks are others.
+fn Game.load_reel(mut g: Game, s: stage.Scene, i: u64, over: bool) {
+    let (tape, wrong) = read_tape(s, i)
+    for w in wrong { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "The Animation of ${s.things[i].name} leaves something out: ${w}" }) }
+    let long = tape.long
+    let old = g.reels.find_index { r => r.of == i }
+    let .Some(n) = old else { g.reels.push(Reel { of: i, tape: g.tapes.len() }); g.tapes.push(move tape); return }
+    // A time line that only this one has is written over, so that code can change it as often as it likes.
+    let mine = g.reels[n].tape
+    if g.reels.count({ r => r.tape == mine }) == 1 && !g.moulds.any({ m => m.one.any({ o => o.reels.any({ r => r.tape == mine }) }) }) { g.tapes[mine] = move tape }
+    else { g.reels[n].tape = g.tapes.len(); g.tapes.push(move tape) }
+    if over { g.reels[n] = Reel { of: i, tape: g.reels[n].tape } }
+    else { g.reels[n].at = std.num.min(g.reels[n].at, long); g.reels[n].anew = true }
+}
+
+/// One step of every Animation.
+fn Game.animate(mut g: Game, mut s: stage.Scene) {
+    for n in 0..g.reels.len() {
+        let r = g.reels[n]
+        if g.gone[r.of] { continue }
+        let (called, waits, speed, repeat) = if s.things[r.of].parts.animation is .Some(a) { (g.hears(a.signal), a.signal.len() > 0, std.num.clamp(sound_number(a.speed), 0.0, 1000.0), a.repeat) } else { continue }
+        let first = false
+        // As with a Mover: the next signal sends it back again. What plays once begins again from its beginning.
+        if called && r.begun && repeat == .Back { r.back = !r.back; r.ended = false }
+        else if (called && (!r.begun || repeat == .Once)) || (!waits && !r.begun) { r = Reel { of: r.of, tape: r.tape, begun: true }; first = true }
+        if !r.begun || (r.ended && !r.anew) { continue }
+        let (was, long, arrived) = (r.at, g.tapes[r.tape].long, false)
+        if !first && !r.ended {
+            if r.back {
+                r.at = std.num.max(r.at - DT * speed, 0.0)
+                if r.at <= 0.0001 { r.at = 0.0; if waits { r.ended = true } else { r.back = false } }
+            } else {
+                r.at += DT * speed
+                if r.at >= long - 0.0001 && speed > 0.0 {
+                    arrived = true
+                    if repeat == .Again && long > 0.0 { r.at = std.num.max(r.at - long, 0.0); if r.at >= long { r.at = 0.0 } }
+                    else { r.at = long; if repeat == .Back && !waits && long > 0.0 { r.back = true } else { r.ended = true } }
+                }
+            }
+        }
+        g.set_values(mut s, r, was)
+        r.anew = false
+        g.reels[n] = r
+        if arrived {
+            let word = if s.things[r.of].parts.animation is .Some(a) { a.sends.clone() } else { "" }
+            g.call(s, word, .Some(r.of))
+        }
+    }
+    if g.placed.len() > 0 || g.grown { g.catch_up(s) }
+}
+
+/// Sets what is different now from `was`, or everything.
+priv fn Game.set_values(mut g: Game, mut s: stage.Scene, r: Reel, was: f32) {
+    for k in 0..g.tapes[r.tape].strips.len() {
+        let one: view Strip = g.tapes[r.tape].strips[k]
+        let v = one.value(r.at)
+        if !r.anew && v == one.value(was) { continue }
+        let of = r.of + one.of
+        if g.gone[of] { continue }
+        let to = core.Vec3 { x: v.x, y: v.y, z: v.z }
+        let dial = one.dial
+        if dial == .Place || dial == .Turn || dial == .Size {
+            let t = s.things[of].parts.transform ?? core.Transform {}
+            match dial { .Place => { t.position = to }, .Turn => { t.rotation = to }, _ => { t.scale = core.Vec3 { x: sized(to.x), y: sized(to.y), z: sized(to.z) } } }
+            s.put_as(of, t)
+            g.touched(of)
+            g.replace(s, of)
+            // Nobody sees a jump as a quick flight through everything in between.
+            if far_off(stage.origin(g.before[of]), stage.origin(g.now[of])) { g.before[of] = g.now[of] }
+            continue
+        }
+        let text = one.text_of(v)
+        let (part, field) = (one.part.clone(), one.field.clone())
+        if s.set(of, part, field, text) { g.touched(of) }
+    }
+}
+
+priv fn sized(x: f32) -> f32 { if x.abs() < LEAST_SIZE { LEAST_SIZE } else { x } }
+
+/// After the scene was built again: every Animation goes on where it was, and what it has set stands there at once.
+fn Game.reels_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    if n.reels.len() == 0 { return }
+    let mine: Map<u64, u64> = Map.new()
+    for k in 0..n.reels.len() { mine.insert(n.reels[k].of, k) }
+    let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
+    for r in g.reels {
+        let .Some(of) = now_at[r.of] else { continue }
+        let .Some(k) = mine.get_cloned(of) else { continue }
+        if !r.begun || n.gone[of] { continue }
+        n.reels[k] = Reel { at: std.num.min(r.at, n.tapes[n.reels[k].tape].long), back: r.back, begun: true, ended: r.ended, anew: false, ..n.reels[k] }
+        n.set_values(mut s, Reel { anew: true, ..n.reels[k] }, 0.0)
+    }
+    if n.placed.len() > 0 || n.grown { n.catch_up(s) }
+    for i in n.moving { n.before[i] = n.now[i]; n.stirred[i] = false }
+    n.copy = move s
+}

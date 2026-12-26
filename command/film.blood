@@ -1,0 +1,54 @@
+/// Names inside an Animation or a Cutscene that lead nowhere. In the game such a track or shot is left out, which is hard to see from outside.
+namespace command
+
+fn Project.lost_names(p: Project, d: str, id: str, c: str, at: str, mut out: Vec<core.Problem>) {
+    if c != "Animation" && c != "Cutscene" { return }
+    let text = std.json.Value.encode(p.tree.full(p.types, d, id, c))
+    if c == "Animation" {
+        let .Ok(a) = try std.json.decode<core.Animation>(text) else { return }
+        for i in 0..a.tracks.len() {
+            let t: view core.Track = a.tracks[i]
+            let here = "${at} Animation.tracks[${i}]"
+            let .Some(of) = p.under(d, id, t.of) else {
+                out.push(core.Problem { at: here, reason: "there is no `${t.of}` under ${p.tree.name(d, id)}, so nothing changes", fix: "Name something under it, or leave `of` empty for itself" })
+                continue
+            }
+            let parts = std.text.split(t.field, ".")
+            let name = p.tree.name(d, of)
+            if parts.len() != 2 { out.push(core.Problem { at: here, reason: "`${t.field}` is no field", fix: "Write component and field, such as Transform.position" }); continue }
+            if parts[0] != "Transform" && !p.tree.has(d, of, parts[0]) { out.push(core.Problem { at: here, reason: "${name} has no ${parts[0]}, so nothing changes", fix: "Add ${parts[0]} to it" }); continue }
+            if p.types.find(parts[0]) is .None { continue }
+            let all = (core.members(p.tree.full(p.types, d, of, parts[0])) ?? []).map { m => m.0.clone() }
+            if !all.contains(parts[1]) { out.push(core.Problem { at: here, reason: "${parts[0]} has no ${parts[1]}, so nothing changes", fix: core.suggest(parts[1], all) }) }
+        }
+        return
+    }
+    // A film in a prefab may show cameras of the scene it is placed in.
+    if doc.is_prefab(d) { return }
+    let .Ok(f) = try std.json.decode<core.Cutscene>(text) else { return }
+    for i in 0..f.shots.len() {
+        let k: view core.Shot = f.shots[i]
+        let here = "${at} Cutscene.shots[${i}]"
+        if k.camera.len() > 0 {
+            let all = p.tree.named(d, k.camera)
+            if all.len() == 0 { out.push(core.Problem { at: here.clone(), reason: "there is no `${k.camera}`, so this shot shows what the one before shows" }) }
+            else if !(all.any({ x => p.tree.has(d, x, "Camera") })) { out.push(core.Problem { at: here.clone(), reason: "${k.camera} has no Camera", fix: "Add a Camera to it, with active false" }) }
+        }
+        if k.looks.len() > 0 && p.tree.named(d, k.looks).len() == 0 { out.push(core.Problem { at: here, reason: "there is no `${k.looks}` to look at" }) }
+    }
+}
+
+/// The one called so under `id`, or `id` itself.
+fn Project.under(p: Project, d: str, id: str, name: str) -> Option<str> {
+    if name.len() == 0 { return .Some(id.clone()) }
+    for one in p.tree.named(d, name) {
+        let (at, deep) = (one.clone(), 0u64)
+        while deep < 256 {
+            if at == id { return .Some(one.clone()) }
+            let .Some(up) = p.tree.parent(d, at) else { break }
+            at = up
+            deep += 1
+        }
+    }
+    .None
+}

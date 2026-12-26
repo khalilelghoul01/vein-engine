@@ -1,0 +1,151 @@
+namespace render_demo
+
+/// Everything that must not crash, stall or grow. Prints one line per step.
+fn check() needs { render.Native, std.sys.Stdio, std.sys.Clock } fails { render.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let out: Vec<u8> = []
+    let ids: Vec<u32> = []
+    let bad: u32 = 0
+
+    let nothing = render.Frame { view_from: math.Mat4.IDENTITY, projection: math.Mat4.IDENTITY, eye: math.Vec3.ZERO }
+    r.draw(nothing, 64, 64, mut out)?
+    r.tags(nothing, 64, 64, mut ids)?
+    if out.len() != 16384 || ids.len() != 4096 { bad += 1 }
+    for t in ids { if t != 0 { bad += 1; break } }
+    std.sys.Stdio.write_out("empty frame: wrong ${bad}\n")?
+
+    for (w, h) in [(0u32, 0u32), (0, 50), (50, 0), (1, 1), (1, 700), (3, 2), (8192, 4)] {
+        let f = build("night", kit, 1.5)
+        r.draw(f, w, h, mut out)?
+        r.tags(f, w, h, mut ids)?
+        if out.len() != w.to_u64() * h.to_u64() * 4 || ids.len() != w.to_u64() * h.to_u64() { bad += 1 }
+    }
+    let refused = false
+    try { r.draw(nothing, 9000, 10, mut out)? } catch { _ => { refused = true } }
+    if !refused { bad += 1 }
+    std.sys.Stdio.write_out("odd sizes: wrong ${bad}\n")?
+
+    // A still scene gives the same picture, whatever was drawn before it.
+    let first: Vec<u8> = []
+    for scene in ["room", "night", "materials", "garden", "many"] {
+        r.draw(build(scene, kit, 1.5), 600, 400, mut first)?
+        r.draw(build("day", kit, 1.5), 640, 300, mut out)?
+        r.draw(build(scene, kit, 1.5), 600, 400, mut out)?
+        let off: u64 = 0
+        for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
+        if off > 0 { bad += 1 }
+        r.draft(build(scene, kit, 1.5), 600, 400, mut first)?
+        r.draw(build("day", kit, 1.5), 640, 300, mut out)?
+        r.draft(build(scene, kit, 1.5), 600, 400, mut out)?
+        let rough: u64 = 0
+        for k in 0..out.len() { if out[k] != first[k] { rough += 1 } }
+        if rough > 0 { bad += 1 }
+        std.sys.Stdio.write_out("${scene} drawn again: ${off} numbers differ, as a draft ${rough}\n")?
+    }
+
+    // The same from another place: the grids of light go with the camera, and must not keep what they held before.
+    let there = build("many", kit, 1.5)
+    there.view_from = there.view_from.mul(math.Mat4.from_translation(math.Vec3.new(-30.0, 0.0, -25.0)))
+    there.eye = there.eye.add(math.Vec3.new(30.0, 0.0, 25.0))
+    r.draw(there, 600, 400, mut first)?
+    r.draw(build("day", kit, 1.5), 600, 400, mut out)?
+    r.draw(build("many", kit, 1.5), 600, 400, mut out)?
+    r.draw(there, 600, 400, mut out)?
+    let off: u64 = 0
+    for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
+    if off > 0 { bad += 1 }
+    std.sys.Stdio.write_out("another place, drawn again: ${off} numbers differ\n")?
+
+    // Pictures for a window: a panel that is pulled about always has one to show, and `draw` knows nothing of it.
+    let room = build("room", kit, 1.5)
+    r.draw(room, 600, 400, mut first)?
+    let empty = false
+    for n in 0u32..60 {
+        let got = r.live(room, 300 + n / 3 * 17, 500 - n / 3 * 11)?
+        if got.texture == 0 || got.w == 0 || got.h == 0 { empty = true }
+        if n % 20 == 7 { r.draw(build("night", kit, 1.5), 500, 300, mut out)? }
+    }
+    if empty { bad += 1 }
+    r.draw(room, 600, 400, mut out)?
+    off = 0
+    for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
+    if off > 0 { bad += 1 }
+    let turns: u32 = 0
+    let got = r.live(room, 600, 400)?
+    while !got.settled && turns < 400 { got = r.live(room, 600, 400)?; turns += 1; std.time.sleep(std.time.millis(4)) }
+    if !got.settled { bad += 1 }
+    let (lw, lh) = r.live_picture(mut out)?
+    let worst: u32 = 0
+    for k in 0..out.len() { worst = std.num.max(worst, std.num.max(out[k], first[k]).to_u32() - std.num.min(out[k], first[k]).to_u32()) }
+    if lw != 600 || lh != 400 || worst > 90 { bad += 1 }
+    std.sys.Stdio.write_out("live: settled after ${turns} pictures, at most ${worst} of 255 from draw; ${off} numbers of draw differ\n")?
+
+    // Not seen, but it throws a shadow: gone from the id picture, and still not the picture without it.
+    let hidden = build("room", kit, 1.5)
+    let without = build("room", kit, 1.5)
+    let which = 7u64
+    let own = hidden.items[which].tag
+    hidden.items[which].unseen = true
+    without.items[which].world = math.Mat4.from_translation(math.Vec3.new(0.0, -500.0, 0.0))
+    r.draw(hidden, 600, 400, mut out)?
+    r.draw(without, 600, 400, mut first)?
+    off = 0
+    for k in 0..out.len() { if out[k].to_i32() - first[k].to_i32() < -12 { off += 1 } }
+    let ids: Vec<u32> = Vec.filled(600 * 400, 0)
+    r.tags(hidden, 600, 400, mut ids)?
+    let found = ids.count { x => x == own }
+    if found > 0 || off == 0 { bad += 1 }
+    std.sys.Stdio.write_out("unseen: ${found} pixels answer to it, ${off} numbers darker by its shadow\n")?
+
+    // Models with missing or wrong contents.
+    let hollow = asset.Model {}
+    let broken = shape("cube")
+    broken.materials = [asset.Material { color_map: .Some(7) }]
+    broken.pictures = [asset.Picture { w: 4, h: 4, rgba: [1, 2, 3] }]
+    let lost = shape("cube")
+    lost.indices = [0, 1, 99999]
+    for m in [hollow, broken, lost] {
+        let said = "drawn"
+        try {
+            let id = r.put(m)?
+            r.draw(render.Frame { view_from: math.Mat4.IDENTITY, projection: math.Mat4.IDENTITY, eye: math.Vec3.ZERO,
+                items: [render.Item { model: id, world: math.Mat4.IDENTITY }] }, 64, 64, mut out)?
+        } catch { render.Error { reason } => { said = "error: ${reason}" } }
+        std.sys.Stdio.write_out("odd model: ${said}\n")?
+    }
+
+    // Numbers that are not numbers, and a model that is gone.
+    let f = build("night", kit, 1.5)
+    r.drop(kit.sphere)
+    r.drop(kit.sphere)
+    let nan = 0.0f32 / 0.0f32
+    f.items.push(render.Item { model: kit.cube, world: math.Mat4.from_translation(math.Vec3.new(nan, nan, nan)) })
+    f.items.push(render.Item { model: render.ModelId { n: 4000000000 }, world: math.Mat4.IDENTITY })
+    f.lamps.push(render.Lamp { kind: .Spot, range: 0.0, angle: 0.0, direction: math.Vec3.ZERO, shadows: true })
+    f.lamps.push(render.Lamp { kind: .Point, range: nan, shadows: true })
+    f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.ZERO, shadows: true })
+    for _ in 0..100 { f.lamps.push(render.Lamp { kind: .Point, position: math.Vec3.new(0.0, 2.0, 0.0), shadows: true }) }
+    f.lines.push(render.Line { a: math.Vec3.ZERO, b: math.Vec3.ZERO, color: [1.0, 1.0, 1.0, 1.0] })
+    r.draw(f, 320, 200, mut out)?
+    r.tags(f, 320, 200, mut ids)?
+    std.sys.Stdio.write_out("odd numbers: drawn\n")?
+
+    // A window that is pulled about, and models that come and go.
+    let slow: u64 = 0
+    for n in 0u32..200 {
+        let t = std.perf.now_ns()
+        let id = r.put(crate())?
+        let g = build("day", kit, 1.5)
+        g.items.push(render.Item { model: id, world: math.Mat4.IDENTITY })
+        r.draw(g, 400 + n * 5, 900 - n * 3, mut out)?
+        r.drop(id)
+        let took = std.perf.now_ns() - t
+        if took > slow { slow = took }
+    }
+    std.sys.Stdio.write_out("200 sizes: slowest ${slow / 1000000} ms\n")?
+    r.close()
+
+    for _ in 0..5 { let again = render.Renderer.open()?; again.close() }
+    std.sys.Stdio.write_out("opened again 5 times\nwrong in all: ${bad}\n")?
+}

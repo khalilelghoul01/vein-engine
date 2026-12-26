@@ -1,0 +1,289 @@
+/// The wood of trees and bushes: a skeleton of knots that grows towards the light.
+///
+/// Every tree has a cloud of places where light is to be had. Each step, every place calls the knot of the wood that is nearest to it, and a
+/// knot that is called grows a little towards all who call it. A place that has been reached is used up. So boughs spread, fork and
+/// keep out of each other's way as they do in nature, and nobody has to say where. (After Runions, Lane and Prusinkiewicz, 2007.)
+namespace grow
+
+const NONE: u32 = 0xffffffff
+/// Turned by this from one to the next, things around a stem never stand above each other.
+const GOLDEN: f32 = 2.3999632
+
+@derive(Copy)
+struct Knot {
+    at: math.Vec3
+    from: u32
+    /// The thickest of those that grow out of it.
+    on: u32
+    r: f32
+    /// How far it gives way to the wind, from 0 to 1, and when: boughs do not swing together.
+    bough: f32
+    phase: f32
+    /// Ends that hang on it, and how far the farthest one is.
+    ends: u32
+    reach: f32
+    /// Dead: nothing grows on it, and its end is broken off.
+    bare: bool
+}
+
+struct Wood { knots: Vec<Knot> = [] }
+
+fn Wood.add(mut w: Wood, at: math.Vec3, from: u32) -> u32 {
+    w.knots.push(Knot { at, from, on: NONE, r: 0.0, bough: 0.0, phase: 0.5, ends: 0, reach: 0.0, bare: false })
+    (w.knots.len() - 1).to_u32()
+}
+
+struct Growth {
+    /// Metres that a knot is away from the one before.
+    stride: f32
+    /// From how far away a place calls, and at which distance it is used up.
+    far: f32
+    near: f32
+    /// Added to every step: up for trees that strive, down for those that hang.
+    lift: f32
+    /// How much chance there is in every step.
+    stray: f32
+    most: u64 = 1500
+}
+
+/// Grows from the knots that are there into all of `places`.
+fn Wood.grow(mut w: Wood, places: Vec<math.Vec3>, g: Growth, mut c: Chance) {
+    let left: Vec<math.Vec3> = Vec.with_capacity(places.len())
+    let nearest: Vec<u32> = Vec.with_capacity(places.len())
+    let far: Vec<f32> = Vec.with_capacity(places.len())
+    for p in places {
+        let best: f32 = 1.0e9
+        let who: u32 = 0
+        for k in 0..w.knots.len() {
+            let d = p.sub(w.knots[k].at)
+            let l = d.dot(d)
+            if l < best { best = l; who = k.to_u32() }
+        }
+        left.push(p)
+        nearest.push(who)
+        far.push(best)
+    }
+    let pull: Vec<math.Vec3> = Vec.filled(w.knots.len(), math.Vec3.ZERO)
+    let grown: Vec<u32> = Vec.filled(w.knots.len(), 0u32)
+    let called: Vec<u32> = []
+    let reach = g.far * g.far
+    let used = g.near * g.near
+    for _ in 0u32..140 {
+        called.clear()
+        for k in 0..left.len() {
+            if far[k] > reach { continue }
+            let n = nearest[k].to_u64()
+            let p = pull[n]
+            if p.x == 0.0 && p.y == 0.0 && p.z == 0.0 { called.push(nearest[k]) }
+            pull[n] = p.add(left[k].sub(w.knots[n].at).scale(1.0 / std.f32.sqrt(far[k].max(0.000001))))
+        }
+        if called.len() == 0 { break }
+        let first = w.knots.len()
+        for n in called {
+            let i = n.to_u64()
+            let way = unit(pull[i], math.Vec3.Y)
+            pull[i] = math.Vec3.ZERO
+            // Those that are called from two sides at once would grow the same twig again and again.
+            if grown[i] >= 3 { continue }
+            grown[i] += 1
+            // It goes on a little in the way it came.
+            let before = w.knots[i].from
+            let on = if before == NONE { math.Vec3.ZERO } else { unit(w.knots[i].at.sub(w.knots[before.to_u64()].at), math.Vec3.ZERO) }
+            let go = unit(way.add(on.scale(0.35)).add(math.Vec3.Y.scale(g.lift)).add(c.way().scale(g.stray)), way)
+            let _ = w.add(w.knots[i].at.add(go.scale(g.stride)), n)
+            pull.push(math.Vec3.ZERO)
+            grown.push(0)
+        }
+        if w.knots.len() == first || w.knots.len() >= g.most { break }
+        let k: u64 = 0
+        while k < left.len() {
+            let p = left[k]
+            let best = far[k]
+            let who = nearest[k]
+            for n in first..w.knots.len() {
+                let d = p.sub(w.knots[n].at)
+                let l = d.dot(d)
+                if l < best { best = l; who = n.to_u32() }
+            }
+            if best < used {
+                let last = left.len() - 1
+                left[k] = left[last]
+                far[k] = far[last]
+                nearest[k] = nearest[last]
+                left.truncate(last)
+                far.truncate(last)
+                nearest.truncate(last)
+                continue
+            }
+            far[k] = best
+            nearest[k] = who
+            k += 1
+        }
+    }
+}
+
+/// How thick everything is: what a bough carries flows through it, so its cross-section is the sum of those that grow out of it, as Leonardo
+/// saw. `thick`: radius of the foot. `thin`: of the finest ends. `even`: 2 is Leonardo's rule, trees are at 2.2 to 2.6.
+fn Wood.thicken(mut w: Wood, thick: f32, thin: f32, even: f32) {
+    let n = w.knots.len()
+    if n == 0 { return }
+    let sum: Vec<f32> = Vec.filled(n, 0.0)
+    let best: Vec<f32> = Vec.filled(n, 0.0)
+    let k = n
+    while k > 0 {
+        k -= 1
+        if w.knots[k].on == NONE { sum[k] = 1.0; w.knots[k].ends = 1 }
+        // Leaves and twigs hang everywhere.
+        sum[k] += 0.12
+        let from = w.knots[k].from
+        if from == NONE { continue }
+        let f = from.to_u64()
+        let way = w.knots[k].at.sub(w.knots[f].at)
+        sum[f] += sum[k]
+        w.knots[f].ends += w.knots[k].ends
+        w.knots[f].reach = w.knots[f].reach.max(w.knots[k].reach + long(way))
+        // It goes on where most hangs, and there where it is straightest.
+        let straight = if w.knots[f].from == NONE { 1.0 } else {
+            unit(way, math.Vec3.Y).dot(unit(w.knots[f].at.sub(w.knots[w.knots[f].from.to_u64()].at), math.Vec3.Y))
+        }
+        let worth = sum[k] * (1.3 + straight)
+        if worth > best[f] { best[f] = worth; w.knots[f].on = k.to_u32() }
+    }
+    let power = 1.0 / even
+    let whole = std.f32.pow(sum[0], power)
+    let share = std.f32.pow(1.12, power)
+    let scale = (thick - thin) / (whole - share).max(0.001)
+    for i in 0..n { w.knots[i].r = thin + (std.f32.pow(sum[i], power) - share).max(0.0) * scale }
+}
+
+/// Every knot goes a little to the middle of its neighbours: wood has no corners. The foot stays.
+fn Wood.smooth(mut w: Wood, times: u32) {
+    for _ in 0..times {
+        for k in 1..w.knots.len() {
+            let on = w.knots[k].on
+            if on == NONE { continue }
+            let a = w.knots[w.knots[k].from.to_u64()].at
+            let b = w.knots[on.to_u64()].at
+            w.knots[k].at = w.knots[k].at.scale(0.5).add(a.add(b).scale(0.25))
+        }
+    }
+}
+
+/// Long boughs hang by their weight, and what is young turns up to the light again. `size`: how high the tree is.
+fn Wood.hang(mut w: Wood, sag: f32, rise: f32, size: f32) {
+    let was: Vec<math.Vec3> = Vec.with_capacity(w.knots.len())
+    for q in w.knots { was.push(q.at) }
+    for k in 1..w.knots.len() {
+        let f = w.knots[k].from.to_u64()
+        let d = was[k].sub(was[f])
+        let l = long(d).max(0.00001)
+        let level = std.f32.sqrt(d.x * d.x + d.z * d.z) / l
+        let far = w.knots[k].reach / size
+        let turn = rise * (1.0 - step(0.0, 0.16, far)) - sag * step(0.05, 0.35, far)
+        w.knots[k].at = w.knots[f].at.add(unit(d.scale(1.0 / l).add(math.Vec3.Y.scale(turn * level)), d).scale(l))
+    }
+}
+
+/// Boughs that died because no light reaches them any more, broken off: only stubs are left.
+fn Wood.stubs(mut w: Wood, count: u32, size: f32, mut c: Chance) {
+    let n = w.knots.len()
+    let made: u32 = 0
+    for _ in 0..count * 8 {
+        if made == count { break }
+        let k = (c.one() * n.to_f32()).to_u64()
+        let q = w.knots[k]
+        if q.from == NONE || q.on == NONE || q.r < size * 0.0045 || q.at.y < size * 0.13 { continue }
+        let along = unit(q.at.sub(w.knots[q.from.to_u64()].at), math.Vec3.Y)
+        let side = aside(along)
+        let (sn, cs) = std.f32.sin_cos(c.one() * std.f32.TAU)
+        let way = unit(side.scale(cs).add(along.cross(side).scale(sn)).add(along.scale(0.4)), side)
+        w.stub(k.to_u32(), way, (q.r * c.between(0.18, 0.4)).min(size * 0.004), q.r + size * c.between(0.008, 0.035))
+        made += 1
+    }
+}
+
+fn Wood.stub(mut w: Wood, k: u32, way: math.Vec3, r: f32, l: f32) {
+    let at = w.knots[k.to_u64()].at
+    let a = w.add(at.add(way.scale(l * 0.55)), k)
+    let b = w.add(at.add(way.scale(l)).sub(math.Vec3.Y.scale(l * 0.12)), a)
+    w.knots[a.to_u64()].r = r
+    w.knots[a.to_u64()].on = b
+    w.knots[a.to_u64()].bare = true
+    w.knots[b.to_u64()].r = r * 0.8
+    w.knots[b.to_u64()].bare = true
+}
+
+/// How much each gives way to the wind: the thinner and the farther out the more, and never less than what it grows out of. A bough goes over
+/// from the swing of what carries it into its own within its first metre, so that nothing tears.
+fn Wood.loosen(mut w: Wood, mut c: Chance) {
+    let most: f32 = 0.0
+    let foot = w.knots[0].r
+    let own: Vec<f32> = Vec.filled(w.knots.len(), 0.5)
+    for k in 1..w.knots.len() {
+        let f = w.knots[k].from.to_u64()
+        let l = long(w.knots[k].at.sub(w.knots[f].at))
+        let much = w.knots[f].bough + l * (foot / w.knots[k].r.max(0.001) - 1.6).max(0.0)
+        w.knots[k].bough = much
+        most = most.max(much)
+        own[k] = if w.knots[f].on == k.to_u32() || w.knots[k].ends < 6 { own[f] } else { std.f32.clamp(own[f] + c.about() * 0.45, 0.02, 0.98) }
+        w.knots[k].phase = blend(w.knots[f].phase, own[k], (l * 1.2).min(1.0))
+    }
+    // What is left to 1 goes to the twigs.
+    for k in 0..w.knots.len() { w.knots[k].bough = 0.8 * std.f32.sqrt(w.knots[k].bough / most.max(0.0001)) }
+}
+
+/// Pieces that a straight trunk is made of.
+const PIECES: u32 = 48
+
+/// A trunk that goes up to the top, a little bent. Returns its knots.
+fn Wood.stem(mut w: Wood, h: f32, bent: f32, mut c: Chance) -> Vec<u32> {
+    let turn = c.one() * 6.28
+    let last = w.add(math.Vec3.new(0.0, -0.3, 0.0), NONE)
+    let trunk: Vec<u32> = []
+    for i in 0..=PIECES {
+        let t = i.to_f32() / PIECES.to_f32()
+        let sway = bent * h * 0.045 * t
+        last = w.add(math.Vec3.new((std.f32.sin(t * 4.0 + turn) - std.f32.sin(turn)) * sway, h * 0.965 * t, (std.f32.sin(t * 3.3 + turn * 2.0) - std.f32.sin(turn * 2.0)) * sway), last)
+        trunk.push(last)
+    }
+    trunk
+}
+
+/// A bough of the length `l` that leaves the knot `from` to the side `a` and climbs by `up` for every metre out. By `bow` it turns down with every
+/// piece. `more`: it carries smaller ones to both sides.
+fn Wood.limb(mut w: Wood, from: u32, a: f32, l: f32, up: f32, bow: f32, stride: f32, more: bool, mut c: Chance) {
+    let (s, k) = std.f32.sin_cos(a)
+    let way = unit(math.Vec3.new(k, up, s), math.Vec3.X)
+    let n = (l / stride).to_u32() + 1
+    let at = w.knots[from.to_u64()].at
+    let last = from
+    let side: f32 = if c.one() < 0.5 { 1.0 } else { -1.0 }
+    for i in 1..=n {
+        let u = i.to_f32() / n.to_f32()
+        way = unit(way.add(c.way().scale(0.15)).sub(math.Vec3.Y.scale(bow * (0.4 + u))), way)
+        at = at.add(way.scale(l / n.to_f32()))
+        last = w.add(at, last)
+        if !more || u < 0.2 || u > 0.95 { continue }
+        side = 0.0 - side
+        let turn = std.f32.atan2(way.z, way.x) + side * c.between(0.5, 1.0)
+        w.limb(last, turn, l * (1.05 - u) * c.between(0.35, 0.65), way.y / std.f32.sqrt(way.x * way.x + way.z * way.z).max(0.3) + c.about() * 0.2, bow, stride, false, mut c)
+    }
+}
+
+/// Takes away what hangs on wood that has no end any more.
+fn Wood.drop_loose(mut w: Wood) {
+    let place: Vec<u32> = Vec.filled(w.knots.len(), NONE)
+    let left: Vec<Knot> = Vec.with_capacity(w.knots.len())
+    for k in 0..w.knots.len() {
+        let q = w.knots[k]
+        if q.from != NONE {
+            let f = q.from.to_u64()
+            if place[f] == NONE || w.knots[f].bare { continue }
+            q.from = place[f]
+        }
+        place[k] = left.len().to_u32()
+        left.push(q)
+    }
+    for k in 0..left.len() { if left[k].on != NONE { left[k].on = place[left[k].on.to_u64()] } }
+    w.knots = left
+}

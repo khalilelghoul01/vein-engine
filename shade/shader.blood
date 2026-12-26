@@ -1,0 +1,277 @@
+/// Reads shader files, `shaders/NAME.shader`: what one is about, its settings, and a function in Metal's language that changes a surface.
+namespace shade
+
+@derive(Copy, Eq, Show)
+pub enum Sort { Number, Color, Vector, Switch }
+
+pub struct Setting {
+    pub name: str
+    pub note: str
+    pub sort: Sort
+    /// What it is when nobody sets it, as it stands in a scene: a number, three numbers, or true and false.
+    pub value: std.json.Value
+    /// From "From 0 to 5." in its line. Both 0: there are none.
+    pub low: f64 = 0.0
+    pub high: f64 = 0.0
+    line: u64
+}
+
+pub struct Shader {
+    /// Its file, such as `shaders/lava.shader`.
+    pub name: str
+    pub about: str = ""
+    pub settings: Vec<Setting> = []
+    /// For the renderer: the settings and the person's functions, each line under its own number.
+    pub code: str = ""
+    /// It has a function `shape` that moves the surface.
+    pub bends: bool = false
+    /// It uses the time.
+    pub moves: bool = false
+    /// It says `see-through`.
+    pub through: bool = false
+    /// It uses `opacity` without being see-through, so it makes holes.
+    pub holes: bool = false
+    /// See-through, and it asks for what is behind it: to bend, colour or blur that, or to know how far it is.
+    pub behind: bool = false
+    /// Not see-through, and light spreads in it.
+    pub inside: bool = false
+}
+
+/// So many fit beside the time in what the renderer gives a look.
+const MOST: u64 = 31
+
+/// The text of a shader that comes with the engine. A file with the same name in the project is used in its place.
+pub fn ready(name: str) -> Option<str> { for r in READY { if r.0 == name { return .Some(r.1.clone()) } }; .None }
+
+pub fn ready_names() -> Vec<str> { READY.map { r => r.0.clone() } }
+
+pub fn is_name(name: str) -> bool { name.starts_with("shaders/") && name.ends_with(".shader") && !name.contains("..") }
+
+/// `text`: what is in the file.
+pub fn read(name: str, text: str) -> Shader fails { core.Refused } {
+    let s = Shader { name: name.clone() }
+    let problems: Vec<core.Problem> = []
+    let lines = std.text.split(std.text.replace(text, "\r", ""), "\n")
+    let note = ""
+    let first = true
+    let at: u64 = 0
+    while at < lines.len() {
+        let line = std.text.trim(lines[at])
+        let n = at + 1
+        if line.starts_with("///") {
+            let more = std.text.trim(line[3..line.len()])
+            note = if note.len() > 0 { "${note} ${more}" } else { more.clone() }
+        } else if line.len() == 0 {
+            // The first words that stand alone are about the whole shader.
+            if first && note.len() > 0 { s.about = note.clone(); first = false }
+            note = ""
+        } else if line.starts_with("//") {
+            ()
+        } else if line == "see-through" {
+            s.through = true
+            note = ""
+        } else {
+            let .Some((word, value)) = setting_line(line) else { break }
+            match setting(word, value, note, n) {
+                .Ok(one) => {
+                    if s.settings.any({ q => q.name == word }) { problems.push(core.Problem { at: "${name}:${n}", reason: "`${word}` is there twice" }) }
+                    s.settings.push(move one)
+                }
+                .Err(why) => problems.push(core.Problem { at: "${name}:${n}", reason: why, fix: "Write a number, true or false, a colour such as #ff8800, or three numbers such as [0, 1, 0]" })
+            }
+            note = ""
+            first = false
+        }
+        at += 1
+    }
+    if s.settings.len() > MOST { problems.push(core.Problem { at: name.clone(), reason: "has ${s.settings.len()} settings, and at most ${MOST} are possible" }) }
+    let body = std.text.join(lines.slice(at, lines.len()), "\n")
+    let words = words_of(body)
+    let paints = words.contains("surface(")
+    s.bends = words.contains("shape(")
+    if !paints && !s.bends { problems.push(core.Problem { at: name.clone(), reason: "has no function `surface`", fix: "It begins with: Look surface(Look s, Place p, Settings my) {" }) }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    s.moves = words.contains("time")
+    s.holes = !s.through && words.contains("opacity")
+    s.behind = s.through && ["bend", "clear", "blur", "behind"].any { w => words.contains(w) }
+    s.inside = !s.through && words.contains("reach")
+    s.code = whole(s, body, at + 1, paints)
+    s
+}
+
+/// `speed: 0.4` as its two halves.
+priv fn setting_line(line: str) -> Option<(str, str)> {
+    let parts = std.text.splitn(line, ":", 2)
+    if parts.len() != 2 || parts[1].starts_with(":") { return .None }
+    let word = std.text.trim(parts[0])
+    if word.len() == 0 || !is_word(word) { return .None }
+    // What stands behind the value is a remark.
+    let value = std.text.trim(std.text.splitn(parts[1], "//", 2)[0])
+    .Some((word.clone(), value.clone()))
+}
+
+priv fn is_word(s: str) -> bool {
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if !((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (i > 0 && c >= '0' && c <= '9')) { return false }
+    }
+    s.len() > 0
+}
+
+/// Words that the language keeps for itself, which would give a mistake that nobody understands.
+const KEPT: Vec<str> = ["float", "int", "bool", "half", "uint", "color", "struct", "return", "if", "else", "for", "while", "do", "switch", "case", "default", "break", "continue", "const", "constant", "static",
+    "thread", "device", "using", "namespace", "template", "class", "new", "delete", "this", "true", "false", "vertex", "fragment", "kernel", "void", "auto", "char", "short", "long", "double", "signed", "unsigned",
+    "public", "private", "operator", "sampler", "texture", "union", "enum", "goto", "typedef", "inline", "sizeof", "volatile", "register", "extern", "friend", "virtual", "explicit", "and", "or", "not", "xor"]
+
+priv fn setting(word: str, value: str, note: str, line: u64) -> Result<Setting, str> {
+    if KEPT.contains(word) && word != "color" { return .Err("`${word}` cannot be the name of a setting, as the language uses it") }
+    if value.len() == 0 { return .Err("`${word}` has no value") }
+    let (low, high) = range_of(note)
+    let one = Setting { name: word.clone(), note: note.clone(), sort: .Number, value: .Null, low, high, line }
+    if color_of(value) is .Some(c) { one.sort = .Color; one.value = three(c); return .Ok(one) }
+    let .Some(v) = (try std.json.Value.parse(value)).ok() else { return .Err("`${value}` is not a value") }
+    if v.is_bool() { one.sort = .Switch } else if triple(v) is .Some(_) { one.sort = if note.contains("Red, green and blue") { .Color } else { .Vector } } else if !v.is_number() { return .Err("`${value}` is not a value") }
+    one.value = v
+    .Ok(one)
+}
+
+/// `#ff8800` as three numbers from 0 to 1.
+fn color_of(s: str) -> Option<[f64; 3]> {
+    if s.len() != 7 || s.byte(0) != '#' { return .None }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3 {
+        let n: u32 = 0
+        for i in 1 + k * 2..3 + k * 2 {
+            let c = s.byte(i)
+            let digit = if c >= '0' && c <= '9' { c - '0' } else if c >= 'a' && c <= 'f' { c - 'a' + 10 } else if c >= 'A' && c <= 'F' { c - 'A' + 10 } else { return .None }
+            n = n * 16 + digit.to_u32()
+        }
+        out[k] = std.f64.floor(n.to_f64() / 255.0 * 1000.0 + 0.5) / 1000.0
+    }
+    .Some(out)
+}
+
+fn three(c: [f64; 3]) -> std.json.Value { std.json.Value.parse("[${c[0]},${c[1]},${c[2]}]") ?? .Null }
+
+fn triple(v: std.json.Value) -> Option<[f64; 3]> {
+    if v.as_str() is .Some(s) { return color_of(s) }
+    if !v.is_array() || v.len() != 3 { return .None }
+    let out: [f64; 3] = [0.0, 0.0, 0.0]
+    for k in 0u64..3 { let .Some(n) = v.at_view(k) else { return .None }; let .Some(x) = n.as_f64() else { return .None }; out[k] = x }
+    .Some(out)
+}
+
+/// "From 0 to 5." in a note.
+priv fn range_of(note: str) -> (f64, f64) {
+    let parts = std.text.splitn(note, "From ", 2)
+    if parts.len() != 2 { return (0.0, 0.0) }
+    let words = std.text.split(parts[1], " ")
+    if words.len() < 3 || words[1] != "to" { return (0.0, 0.0) }
+    let end = words[2].clone()
+    while end.ends_with(".") || end.ends_with(",") { end = end[0..end.len() - 1].clone() }
+    let (a, b) = (std.num.parse_f64(words[0]) ?? 0.0, std.num.parse_f64(end) ?? 0.0)
+    if b > a { (a, b) } else { (0.0, 0.0) }
+}
+
+/// The words in some code, without its remarks. One that is called or made ends with its bracket.
+priv fn words_of(code: str) -> std.Set<str> {
+    let out: std.Set<str> = std.Set.new()
+    let i: u64 = 0
+    let n = code.len()
+    while i < n {
+        let c = code.byte(i)
+        if c == '/' && i + 1 < n && code.byte(i + 1) == '/' { while i < n && code.byte(i) != '\n' { i += 1 }; continue }
+        if c == '/' && i + 1 < n && code.byte(i + 1) == '*' { i += 2; while i + 1 < n && !(code.byte(i) == '*' && code.byte(i + 1) == '/') { i += 1 }; i += 2; continue }
+        let from = i
+        while i < n && is_letter(code.byte(i)) { i += 1 }
+        if i == from { i += 1; continue }
+        out.insert(code[from..i].clone())
+        let next = i
+        while next < n && code.byte(next) == ' ' { next += 1 }
+        if next < n && code.byte(next) == '(' { out.insert("${code[from..i]}(") }
+    }
+    out
+}
+
+priv fn is_letter(c: u8) -> bool { (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || (c >= '0' && c <= '9') }
+
+/// What the renderer compiles. Mistakes then come with the line in the person's own file.
+priv fn whole(s: Shader, body: str, line: u64, paints: bool) -> str {
+    let out = "namespace own {\nstruct Settings {\n"
+    for q in s.settings {
+        let kind = match q.sort { .Number => "float", .Switch => "bool", _ => "float3" }
+        out.push("#line ${q.line} \"${s.name}\"\n${kind} ${q.name};\n")
+    }
+    out.push("};\n#line 1 \"settings\"\nstatic Settings own_settings(constant float4 *v) {\nSettings s;\n")
+    for i in 0..s.settings.len() {
+        let q = s.settings[i]
+        out.push("s.${q.name} = v[${i + 1}]${match q.sort { .Number => ".x", .Switch => ".x > 0.5", _ => ".xyz" }};\n")
+    }
+    out.push("return s;\n}\n")
+    if !paints { out.push("static Look surface(Look s, Place p, Settings my) { return s; }\n") }
+    out.push("#line ${line} \"${s.name}\"\n${body}\n}\n")
+    out
+}
+
+/// What the renderer gets for these settings, four numbers for each. `set`: an object, of which only what differs has to be there.
+pub fn Shader.numbers(s: Shader, set: std.json.Value) -> Vec<f32> {
+    let out: Vec<f32> = []
+    for q in s.settings {
+        let v: view std.json.Value = if set.get_view(q.name) is .Some(x) { if fits(q.sort, x) { x } else { q.value } } else { q.value }
+        match q.sort {
+            .Number => out.append_copy([(v.as_f64() ?? 0.0).to_f32(), 0.0, 0.0, 0.0])
+            .Switch => out.append_copy([if v.as_bool() ?? false { 1.0 } else { 0.0 }, 0.0, 0.0, 0.0])
+            .Vector => { let c = triple(v) ?? [0.0, 0.0, 0.0]; out.append_copy([c[0].to_f32(), c[1].to_f32(), c[2].to_f32(), 0.0]) }
+            .Color => { let c = triple(v) ?? [0.0, 0.0, 0.0]; out.append_copy([light(c[0]), light(c[1]), light(c[2]), 0.0]) }
+        }
+    }
+    out
+}
+
+/// What this setting is in `set`: as set there, or its own value. A colour is always three numbers.
+pub fn Setting.now(q: Setting, set: std.json.Value) -> std.json.Value {
+    if set.get_view(q.name) is .Some(x) {
+        if x.is_str() { if q.sort is .Color { if triple(x) is .Some(c) { return three(c) } } } else if fits(q.sort, x) { return x.to_owned() }
+    }
+    q.value.clone()
+}
+
+priv fn fits(sort: Sort, v: std.json.Value) -> bool { match sort { .Number => v.is_number(), .Switch => v.is_bool(), _ => triple(v) is .Some } }
+
+/// A colour as people pick it, as an amount of light.
+priv fn light(c: f64) -> f32 {
+    let x = std.f64.max(c, 0.0).to_f32()
+    if x <= 0.04045 { x / 12.92 } else { std.f32.pow((x + 0.055) / 1.055, 2.4) }
+}
+
+/// What is wrong with settings for this shader. `at`: where they are, such as `Mesh.settings`.
+pub fn Shader.check(s: Shader, set: std.json.Value, at: str) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    let known = s.settings.map { q => q.name.clone() }
+    for (name, v) in core.members(set) ?? [] {
+        match s.settings.find_index({ q => q.name == name }) {
+            .None => out.push(core.Problem { at: "${at}.${name}", reason: "${s.name} has no such setting", fix: core.suggest(name, known) })
+            .Some(i) => if !fits(s.settings[i].sort, v) {
+                out.push(core.Problem { at: "${at}.${name}", reason: match s.settings[i].sort { .Number => "should be a number", .Switch => "should be true or false", .Color => "should be a colour, such as [1, 0.5, 0]", .Vector => "should be three numbers" } })
+            }
+        }
+    }
+    out
+}
+
+/// What the compiler said, as mistakes in the person's file. It says the same thing twice and talks about parts that nobody here wrote.
+pub fn Shader.wrong(s: Shader, said: str) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    if said.len() == 0 { return out }
+    for line in std.text.split(said, "\n") {
+        let parts = std.text.splitn(line, ": error: ", 2)
+        if parts.len() != 2 || out.len() >= 5 { continue }
+        let reason = std.text.replace(parts[1], "'", "`")
+        let where_is = std.text.trim(parts[0])
+        if (try std.text.find(where_is, s.name)).ok() is .Some(i) { out.push(core.Problem { at: where_is[i..where_is.len()].clone(), reason }) }
+        else if reason.contains("expected `}`") { out.push(core.Problem { at: s.name.clone(), reason: "a bracket { is opened and never closed" }) }
+        else if out.len() == 0 { out.push(core.Problem { at: s.name.clone(), reason }) }
+    }
+    if out.len() == 0 { out.push(core.Problem { at: s.name.clone(), reason: std.text.trim(said).clone() }) }
+    out
+}

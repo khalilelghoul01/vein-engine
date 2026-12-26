@@ -1,0 +1,73 @@
+/// A few words about whatever the pointer rests on. Every control already says what it is, for screen readers; this shows the same words.
+namespace editor
+
+const PATIENCE: u64 = 480_000_000
+/// Going from one icon to the next, the second one answers at once.
+const WARM: u64 = 400_000_000
+
+/// What the pointer rests on.
+pub struct Rest { pub id: ui.Id = ui.Id.none(), pub since: u64 = 0, pub at: ui.Rect = ui.Rect.zero(), pub shown: u64 = 0 }
+
+fn Editor.rest_on(mut e: Editor, id: ui.Id, at: Option<ui.Rect>) {
+    let r = e.rest
+    if id != r.id {
+        let warm = r.shown > 0 && e.now < r.shown + WARM
+        e.rest = Rest { id, since: if warm { e.now - PATIENCE } else { e.now }, at: at ?? ui.Rect.zero(), shown: r.shown }
+        return
+    }
+    if at is .Some(box) { e.rest.at = box }
+    if !id.is_none() && e.now >= r.since + PATIENCE { e.rest.shown = e.now }
+}
+
+/// Splits `Move (W)` into the words and the key.
+fn key_of(text: str) -> (str, str) {
+    if !text.ends_with(")") { return (text.clone(), "") }
+    let i = text.len()
+    while i > 0 { i -= 1; if text.byte(i) == '(' { return (std.text.trim(text[0..i]), text[i + 1..text.len() - 1].clone()) } }
+    (text.clone(), "")
+}
+
+fn tip(e: Editor, mut v: ui.View<Msg>) {
+    let r = e.rest
+    if r.id.is_none() || e.now < r.since + PATIENCE || !(e.menu is .None) || e.palette.open || !(e.grab is .None) || !(e.edge is .None) || e.typing is .Some(_) || e.sliding || e.tile.len() > 0 || e.carried.len() > 0 { return }
+    let said = ""
+    for m in v.decl.marks {
+        if m.value_len == 0 || m.field_label is .Some(_) || v.decl.id[m.node.to_u64()] != r.id { continue }
+        said = std.text.from_utf8(v.decl.bytes[m.value_at.to_u64()..(m.value_at + m.value_len).to_u64()].to_vec()) ?? ""
+        break
+    }
+    if said.len() == 0 { return }
+    let k = e.ink()
+    let (words_of, key) = key_of(said)
+    let font = size(12.0, ui.FACE_REGULAR)
+    let long = v.measure_text(words_of, font)
+    let inner = std.f32.min(long.ceil() + 1.0, 250.0)
+    let lines = (long / 236.0).ceil()
+    let w = inner + 20.0 + (if key.len() > 0 { v.measure_text(key, size(11.0, ui.FACE_MEDIUM)) + 20.0 } else { 0.0 })
+    let h = std.f32.max(1.0, lines) * 16.0 + 12.0
+    let left = std.f32.clamp(r.at.x + r.at.w * 0.5 - w * 0.5, 6.0, std.f32.max(6.0, e.win_w - w - 6.0))
+    let below = r.at.y + r.at.h + 7.0
+    let top = if below + h > e.win_h - 6.0 { std.f32.max(6.0, r.at.y - h - 7.0) } else { below }
+    let holder = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("tip", ui.Box { w: .Fill, h: .Fill, style: holder, pad: ui.Insets { left, top, right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 7.0, bg: .Some(k.top), pad: ui.Insets.xy(10.0, 6.0), shadow_blur: 14.0, shadow_dy: 4.0, shadow_alpha: 0.4, fade_enter: true })
+        v.row("t", ui.Box { w: .Hug, h: .Hug, gap: 8.0, align: .Center, style: st }) { mut v =>
+            let t = v.style(ui.Style { font: ui.Font { line_height: 16.0, ..font }, color: .Some(k.text) })
+            v.text_box("w", words_of, .Fixed(inner), .Hug, t)
+            if key.len() > 0 { keycap(k, mut v, "k", key) }
+        }
+    }
+}
+
+/// A key as it looks on a keyboard, small.
+fn keycap(k: Ink, mut v: ui.View<Msg>, name: str, key: str) {
+    let cap = v.style(ui.Style { radius: 4.0, bg: .Some(k.text.with_alpha(0.13)), pad: ui.Insets.xy(5.0, 0.0) })
+    v.row(name, ui.Box { w: .Hug, h: .Fixed(17.0), min_w: 17.0, align: .Center, justify: .Center, style: cap }) { mut v =>
+        let t = words(mut v, 11.0, ui.FACE_MEDIUM, k.text)
+        v.text("k", key, t)
+    }
+}
+
+test "a tip knows its key" {
+    assert key_of("Move (W)") == ("Move", "W") && key_of("Undo") == ("Undo", "")
+}

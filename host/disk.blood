@@ -1,0 +1,68 @@
+/// Small file operations that say what happened instead of failing.
+namespace host
+
+/// What stands at a path.
+pub enum Got {
+    Missing
+    Text { text: str }
+    Bad { reason: str }
+}
+
+pub fn read_file(path: str) -> Got needs { std.sys.Fs } {
+    try {
+        let st = std.sys.Fs.stat(path)?
+        if st.kind is .File { } else { return .Bad("is not a plain file") }
+        .Text(std.sys.Fs.read_text(path)?)
+    } catch {
+        std.sys.IoError { kind, .. } => if kind is .NotFound | .NotDir { .Missing } else { .Bad("cannot be read: ${kind}") }
+        std.Malformed { .. } => .Bad("is not UTF-8 text")
+    }
+}
+
+pub fn text_at(path: str) -> Option<str> needs { std.sys.Fs } {
+    match read_file(path) { .Text(t) => .Some(t), _ => .None }
+}
+
+/// Writes a whole file so that its bytes reach the disk before anything done after it.
+pub fn put_file(path: str, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.sys.Fs.open(path, .ReadWriteCreateTrunc)?
+    let done = try fill(fd, text, mode)
+    std.sys.close_quiet(move fd)
+    done?
+}
+
+fn fill(fd: std.os.Fd, text: str, mode: u32) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, std.bytes.of_str(text))?
+    if mode != 0 { std.sys.set_file_mode(fd, mode)? }
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+pub fn remove_quiet(path: str) needs { std.sys.Fs } { let _ = try std.sys.Fs.remove(path) }
+
+pub fn link(from: str, to: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.link_os(std.path.OsPath.from_str(from), std.path.OsPath.from_str(to))?
+}
+
+/// The folder part of a path, and the name in it.
+pub fn split_path(path: str) -> (str, str) {
+    let cut: u64 = 0
+    for i in 0..path.len() { if path.byte(i) == '/' { cut = i } }
+    if cut == 0 { return ("", path.clone()) }
+    (path[0..cut].clone(), path[cut + 1..path.len()].clone())
+}
+
+pub fn make_room(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let dir = split_path(path).0
+    if dir.len() > 0 { std.sys.Fs.make_dir_all(dir)? }
+}
+
+/// Everything under `dir` that is not a folder, with paths relative to `root`. Links to folders are not followed.
+pub fn walk(root: str, dir: str, mut out: Vec<str>) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let entries = try { std.sys.Fs.list("${root}/${dir}")? } catch {
+        std.sys.IoError { kind, path } => { if kind is .NotFound { return }; fail std.sys.IoError { kind, path } }
+    }
+    for e in entries {
+        let path = "${dir}/${e.name}"
+        if e.kind is .Dir { walk(root, path, mut out)? } else { out.push(path) }
+    }
+}

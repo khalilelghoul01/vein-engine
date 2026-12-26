@@ -1,0 +1,184 @@
+/// Panels that stand in the scene as a surface of their own: a screen, the buttons of a lift, a sign. The package `face` paints what is on them, see
+/// boards.blood there. Here is where they stand, and how they get into a picture.
+namespace stage
+
+/// Such a surface. `right`, `up` and `out` have length 1, and `out` points at whoever reads it. `w` and `h` are in metres.
+@derive(Copy)
+pub struct Board { pub middle: math.Vec3, pub right: math.Vec3, pub up: math.Vec3, pub out: math.Vec3, pub w: f32, pub h: f32 }
+
+/// What one of them is made of now.
+@derive(Copy)
+struct Raised {
+    plate: render.ModelId = render.ModelId {}
+    /// The form that the plate was made for.
+    rx: u32 = 0
+    ry: u32 = 0
+    page: render.Page = render.Page {}
+    /// Pixels of the picture that was asked for last.
+    w: u32 = 0
+    h: u32 = 0
+    /// From 0 to 1, while it is switched on.
+    on: f32 = 1.0
+    idle: u32 = 0
+}
+
+/// The Panels that stand in the scene. What lies in another Panel belongs to that one.
+pub fn Scene.boards(s: Scene) -> Vec<u64> {
+    let out: Vec<u64> = []
+    for i in 0..s.things.len() { if s.is_board(i) { out.push(i) } }
+    out
+}
+
+pub fn Scene.is_board(s: Scene, i: u64) -> bool {
+    if s.things[i].parts.panel is .Some(k) { if k.place != .World { return false } } else { return false }
+    let at = s.parent(i)
+    while at is .Some(u) { if s.things[u].parts.panel is .Some { return false }; at = s.parent(u) }
+    true
+}
+
+/// Where it stands. On a thing with a Mesh it lies on the front of that, and on top of one that is flat. Otherwise it is as wide and high as the scale of its Transform says.
+pub fn Models.board(m: Models, s: Scene, i: u64, place: math.Mat4) -> Option<Board> {
+    let own = s.things[i].parts.mesh is .Some
+    let b = if s.things[i].parts.mesh is .Some(k) { m.box(k.model) } else { math.Aabb { min: math.Vec3 { x: -0.5, y: -0.5, z: 0.0 }, max: math.Vec3 { x: 0.5, y: 0.5, z: 0.0 } } }
+    let size = b.max.sub(b.min)
+    let c = b.min.add(b.max).scale(0.5)
+    let lies = size.y < 0.001 && size.z > 0.001
+    let across = place.transform_vector3(math.Vec3.X.scale(size.x))
+    let high = place.transform_vector3(if lies { math.Vec3.Z.scale(-size.z) } else { math.Vec3.Y.scale(size.y) })
+    let (w, h) = (across.length(), high.length())
+    if w < 0.005 || h < 0.005 { return .None }
+    let (right, up) = (across.scale(1.0 / w), high.scale(1.0 / h))
+    let .Some(out) = right.cross(up).try_normalize() else { return .None }
+    let front = if lies { math.Vec3.new(c.x, b.max.y, c.z) } else { math.Vec3.new(c.x, c.y, b.max.z) }
+    let middle = origin(place).add(place.transform_vector3(front))
+    // A little before it, or the two would show through each other.
+    .Some(Board { middle: if own { middle.add(out.scale(0.004)) } else { middle }, right, up, out, w, h })
+}
+
+/// From the plate to the world. The other side is turned around, and lies a little behind.
+fn Board.matrix(b: Board, back: bool) -> math.Mat4 {
+    let (x, z) = if back { (b.right.neg(), b.out.neg()) } else { (b.right, b.out) }
+    let at = if back { b.middle.sub(b.out.scale(0.002)) } else { b.middle }
+    math.Mat4.from_cols(x.scale(b.w).extend(0.0), b.up.scale(b.h).extend(0.0), z.extend(0.0), at.extend(1.0))
+}
+
+/// Where a line meets it: from the left and from the top, from 0 to 1, and how far that is. None beside it and behind it.
+pub fn Board.meets(b: Board, from: math.Vec3, way: math.Vec3) -> Option<(f32, f32, f32)> {
+    let toward = way.dot(b.out)
+    if toward > -0.02 { return .None }
+    let far = b.middle.sub(from).dot(b.out) / toward
+    if far <= 0.0 { return .None }
+    let d = from.add(way.scale(far)).sub(b.middle)
+    let (x, y) = (d.dot(b.right) / b.w + 0.5, 0.5 - d.dot(b.up) / b.h)
+    if x < 0.0 || x > 1.0 || y < 0.0 || y > 1.0 { return .None }
+    .Some((x, y, far))
+}
+
+/// The point of it that is nearest to another one.
+pub fn Board.nearest(b: Board, p: math.Vec3) -> math.Vec3 {
+    let d = p.sub(b.middle)
+    b.middle.add(b.right.scale(std.num.clamp(d.dot(b.right), -b.w * 0.5, b.w * 0.5))).add(b.up.scale(std.num.clamp(d.dot(b.up), -b.h * 0.5, b.h * 0.5)))
+}
+
+/// Whether the front of it can be in the picture.
+pub fn Board.shows(b: Board, v: View) -> bool { v.eye.sub(b.middle).dot(b.out) > 0.0 && v.may_see(PLATE, b.matrix(false)) }
+
+const PLATE: math.Aabb = math.Aabb { min: math.Vec3 { x: -0.5, y: -0.5, z: -0.01 }, max: math.Vec3 { x: 0.5, y: 0.5, z: 0.01 } }
+/// How wide its picture can be, in pixels. Letters stay sharp with the nose at the glass, and far away it costs little.
+const WIDES: [u32; 11] = [64, 128, 192, 256, 384, 512, 768, 1024, 1536, 2048, 3072]
+
+/// How many pixels its picture should have, as it is seen now. It keeps its size until that is clearly wrong.
+pub fn Models.board_size(m: Models, id: str, b: Board, v: View) -> (u32, u32) {
+    let far = std.num.max(b.nearest(v.eye).distance(v.eye), 0.12)
+    let need = b.w / v.metres(v.eye.add(v.forward.scale(far)))
+    let tall = b.h / b.w
+    let w = WIDES[0]
+    for n in WIDES { if n.to_f32() * tall > 4096.0 { break }; w = n; if n.to_f32() >= need { break } }
+    if m.raised.get_cloned(id) is .Some(o) { if o.w > w && need > o.w.to_f32() * 0.4 { w = o.w } }
+    (w, std.num.clamp((w.to_f32() * tall).round(), 8.0, 4096.0).to_u32())
+}
+
+/// Shows it from the next picture on. `round` is how round its corners are, in metres, `page` what was painted for it, None when nothing new was. `on` goes from 0 to 1 while it is
+/// switched on.
+pub fn Models.raise(mut m: Models, id: str, b: Board, round: f32, on: f32, w: u32, h: u32, page: Option<render.Page>, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    let o = m.raised.get_cloned(id) ?? Raised {}
+    o.idle = 0
+    o.w = w
+    o.h = h
+    o.on = on
+    if page is .Some(p) { o.page = p }
+    // Corners are as round as they should be on a plate that is one metre wide and high and gets stretched.
+    let r0 = std.num.clamp(round, 0.0, std.num.min(b.w, b.h) * 0.5)
+    let form = ((r0 / b.w * 400.0).round().to_u32() + 1, (r0 / b.h * 400.0).round().to_u32() + 1)
+    if o.rx != form.0 || o.ry != form.1 {
+        if o.plate.n != 0 { m.old.push(o.plate) }
+        o.plate = r.put(plate((form.0 - 1).to_f32() / 400.0, (form.1 - 1).to_f32() / 400.0))?
+        o.rx = form.0
+        o.ry = form.1
+    }
+    m.raised.insert(id.clone(), o)
+}
+
+/// It is not there any more, or switched off.
+pub fn Models.fold(mut m: Models, id: str) {
+    let o = m.raised.get_cloned(id) ?? Raised { on: 0.0 }
+    if o.on > 0.0 { o.on = 0.0; m.raised.insert(id.clone(), o) }
+}
+
+/// Gives back what nobody needed for long. Once for every picture.
+pub fn Models.tidy_boards(mut m: Models, mut r: render.Renderer) needs { render.Native } {
+    let old: Vec<str> = []
+    for id in m.raised.keys() {
+        let o = m.raised.get_cloned(id) ?? Raised {}
+        o.idle += 1
+        if o.idle > IDLE { old.push(id.clone()) } else { m.raised.insert(id.clone(), o) }
+    }
+    for id in old { if m.raised.remove(id) is .Some(o) { if o.plate.n != 0 { m.old.push(o.plate) } }; r.drop_sheet(id) }
+}
+
+/// A screen is a little brighter than white paper.
+const GLOWS: f32 = 1.6
+
+fn Models.show_board(m: Models, s: Scene, i: u64, k: core.Panel, place: math.Mat4, mark: u32, mut frame: render.Frame) {
+    let .Some(o) = m.raised.get_cloned(s.things[i].id) else { return }
+    if o.plate.n == 0 || o.on <= 0.0 { return }
+    let .Some(b) = m.board(s, i, place) else { return }
+    let c = linear(k.color)
+    let dark: [f32; 3] = [c[0] * 0.6, c[1] * 0.6, c[2] * 0.6]
+    let tag = i.to_u32() + 1
+    frame.items.push(render.Item { model: o.plate, world: b.matrix(true), color: dark, roughness: 0.6, tag, mark })
+    let front = render.Item { model: o.plate, world: b.matrix(false), color: dark, roughness: if k.lit { 0.75 } else { 0.35 }, tag, mark }
+    if o.page.picture != 0 {
+        front.picture = o.page.picture
+        front.color = [1.0, 1.0, 1.0]
+        if !k.lit {
+            front.shines = true
+            // In a few steps, as each of them is a material of its own.
+            front.glow = GLOWS * std.num.max((o.on * 5.0).ceil() * 0.2, 0.2)
+            front.sheds = [o.page.sheds[0] * front.glow, o.page.sheds[1] * front.glow, o.page.sheds[2] * front.glow]
+        }
+    }
+    frame.items.push(front)
+}
+
+/// One metre wide and high, with round corners, seen from +Z.
+fn plate(rx: f32, ry: f32) -> asset.Model {
+    let m = asset.Model { materials: [asset.Material {}] }
+    m.vertices.append_copy([0.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.5, 0.5, 1.0, 0.0, 0.0, 1.0])
+    let each: u32 = if rx > 0.0 { 10 } else { 0 }
+    let corners: [(f32, f32); 4] = [(1.0, 1.0), (-1.0, 1.0), (-1.0, -1.0), (1.0, -1.0)]
+    let n: u32 = 0
+    for c in 0..4u64 {
+        let (sx, sy) = corners[c]
+        for k in 0..=each {
+            let (sin, cos) = std.f32.sin_cos((c.to_f32() + if each > 0 { k.to_f32() / each.to_f32() } else { 0.0 }) * std.f32.PI * 0.5)
+            let (x, y) = if each > 0 { (sx * (0.5 - rx) + cos * rx, sy * (0.5 - ry) + sin * ry) } else { (sx * 0.5, sy * 0.5) }
+            m.vertices.append_copy([x, y, 0.0, 0.0, 0.0, 1.0, x + 0.5, 0.5 - y, 1.0, 0.0, 0.0, 1.0])
+            n += 1
+        }
+    }
+    for k in 0..n { m.indices.append_copy([0, 1 + k, 1 + (k + 1) % n]) }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}

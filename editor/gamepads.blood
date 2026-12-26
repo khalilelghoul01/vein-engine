@@ -1,0 +1,112 @@
+/// Gamepads in the window: everything that keys and mouse do in a game, they do too. Whoever takes one in the hands sees its buttons on the
+/// screen from then on, and the keys again after the next key.
+namespace editor
+
+/// Degrees a second with the right stick at its edge.
+const PAD_TURNS: f32 = 210.0
+const PAD_TILTS: f32 = 130.0
+/// Behind the 26 letters.
+const NO_LETTER: u32 = 0x8000_0000
+/// What stands for letters: the first of them for the first thing that is asked, and so on.
+const FOR_LETTERS: [u32; 4] = [pad.X, pad.Y, pad.RIGHT_SHOULDER, pad.LEFT_SHOULDER]
+
+/// Keys, mouse and both gamepads together, as one pair of hands.
+fn Editor.hands_now(mut e: Editor) -> pad.Held needs { pad.Native } {
+    let h = if e.script_pad is .Some(s) { s } else { pad.read() }
+    if e.script_pad is .Some(s) { e.script_pad = .Some(pad.Held { x: 0.0, y: 0.0, ..s }) }
+    if h.letters != 0 || h.forward || h.back || h.left || h.right || h.jump || h.shoot || h.x.abs() + h.y.abs() > 3.0 { e.gamepad = .None }
+    for n in 0..2u32 {
+        // A script never listens to a real one.
+        let g = if e.script_on { if n.to_u64() < e.script_gamepads.len() { e.script_gamepads[n.to_u64()] } else { pad.Gamepad {} } } else { pad.gamepad(n) }
+        if !g.there { continue }
+        if g.used() { e.gamepad = .Some(g) }
+        h = h.with(g)
+    }
+    h
+}
+
+/// The letters that the buttons stand for now. A button that is down keeps the one it was pressed for: when that is answered, the next thing
+/// that asks would get the same press otherwise.
+fn Playing.letters_for(mut r: Playing, wanted: Vec<u32>, buttons: u32) -> u32 {
+    let out: u32 = 0
+    for n in 0..4u64 {
+        if buttons & FOR_LETTERS[n] == 0 { r.meant[n] = 0; continue }
+        if r.meant[n] == 0 { r.meant[n] = if n < wanted.len() { wanted[n] } else { NO_LETTER } }
+        out |= r.meant[n]
+    }
+    out & ~NO_LETTER
+}
+
+/// The menu button opens and closes the menu of the game, and where there is none it stops the time. B goes back in a menu. Neither ends the game.
+fn Playing.menu_button(mut r: Playing, h: pad.Held, menu: bool, mut deeds: Vec<face.Deed>) {
+    let (go, back) = (h.menu && !r.menued, h.no && !r.backed)
+    r.menued = h.menu
+    r.backed = h.no
+    if go && r.paused { r.paused = false }
+    else if go { if !r.face.back(r.game.scene(), mut deeds) && r.game.state == play.State.Playing { r.paused = true } }
+    else if back && menu && !r.paused { let _ = r.face.back(r.game.scene(), mut deeds) }
+}
+
+/// Writes on the screen what is printed on the buttons in the person's hands.
+fn Editor.name_buttons(mut e: Editor, mut r: Playing, wanted: Vec<u32>) {
+    let .Some(g) = e.gamepad else {
+        if r.named.len() > 0 { r.named = []; r.face.use_key = "E"; r.face.letters = e.letters.clone(); r.face.hint(e.key_hints(r.game), 4.0) }
+        return
+    }
+    let drives = r.game.drives()
+    if r.named.len() == 0 || drives != r.driven { r.face.hint(stick_hints(g, r.game, turned_by_mouse(r.game.scene())), 6.0) }
+    r.driven = drives
+    if r.named == wanted { return }
+    let all: Vec<str> = []
+    for n in 0..26u32 {
+        let at = wanted.find_index { b => b == 1u32 << n }
+        all.push(if at is .Some(i) { g.sign(FOR_LETTERS[std.num.min(i, 3)]) } else { str.from_utf8([65u8 + n.to_u8()]) ?? "" })
+    }
+    r.face.letters = all
+    r.face.use_key = g.sign(pad.X)
+    r.named = wanted.clone()
+}
+
+/// What is shown for a while at the beginning.
+fn Editor.key_hints(e: Editor, g: play.Game) -> Vec<(str, str)> {
+    if g.visitor { return [] }
+    let mouse = turned_by_mouse(g.scene())
+    let keys: Vec<(str, str)> = [(e.walk_keys.clone(), "Walk")]
+    if mouse { keys.push(("Mouse", "Look around")) }
+    keys.push(("Space", "Jump"))
+    if g.armed() { keys.push((if mouse { "Click" } else { "F" }, "Shoot")) }
+    keys
+}
+
+fn stick_hints(g: pad.Gamepad, game: play.Game, looks: bool) -> Vec<(str, str)> {
+    if game.drives() { return [("Right trigger", "Gas"), ("Left trigger", "Back"), (g.sign(pad.A), "Brake")] }
+    let keys: Vec<(str, str)> = [("Left stick", "Walk")]
+    if looks { keys.push(("Right stick", "Look around")) }
+    keys.push((g.sign(pad.A), "Jump"))
+    if game.armed() { keys.push(("Right trigger", "Shoot")) }
+    keys
+}
+
+/// For scripts, `pad left=0,1 look=0.5,0 gas=1 brake=0 a x menu`: how the first gamepad is held from now on. `second` means the other one,
+/// `signs` one with a cross and a square, and `pad off` puts them away.
+fn Editor.hold_gamepad(mut e: Editor, p: Vec<str>) {
+    if p.contains("off") { e.script_gamepads = []; return }
+    let g = pad.Gamepad { there: true }
+    if p.contains("signs") { g.a = 0x2715; g.b = 0x25cb; g.c = 0x25a1; g.d = 0x25b3 }
+    for w in p {
+        let parts = std.text.split(w, "=")
+        let n = std.text.split(if parts.len() > 1 { parts[1] } else { "0" }, ",").map { x => (std.num.parse_f64(x) ?? 0.0).to_f32() }
+        let second = if n.len() > 1 { n[1] } else { 0.0 }
+        match parts[0] {
+            "left" => { g.x = n[0]; g.y = second }
+            "look" => { g.look_x = n[0]; g.look_y = second }
+            "gas" => g.right_pull = n[0]
+            "brake" => g.left_pull = n[0]
+            "a" => g.buttons |= pad.A, "b" => g.buttons |= pad.B, "x" => g.buttons |= pad.X, "y" => g.buttons |= pad.Y
+            "up" => g.buttons |= pad.UP, "down" => g.buttons |= pad.DOWN, "menu" => g.buttons |= pad.MENU
+            _ => ()
+        }
+    }
+    while e.script_gamepads.len() < 2 { e.script_gamepads.push(pad.Gamepad {}) }
+    e.script_gamepads[if p.contains("second") { 1u64 } else { 0 }] = g
+}

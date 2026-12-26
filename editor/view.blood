@@ -1,0 +1,302 @@
+/// The viewport: what the pointer does in the scene. The maths is in `stage`, the pixels are in `render`.
+///
+/// Left: select, drag a handle, or draw a box around things. Right: look around, and fly with W A S D Q E.
+/// Middle, or shift and scroll: slide. Alt and left, or two fingers: turn around. Wheel, or pinch: closer.
+namespace editor
+
+/// A click on something that only the id picture can tell. The loop answers it.
+pub struct Click { pub x: f32, pub y: f32, pub more: bool = false, pub deep: bool = false, pub menu: bool = false }
+
+/// The camera on its way somewhere.
+pub struct Glide { from: stage.Eye, to: stage.Eye, start: u64 }
+
+const GLIDE: u64 = 220_000_000
+/// A press becomes a drag after this many points.
+const STILL: f32 = 4.0
+
+/// The camera on a picture of the viewport's size, in pixels.
+pub fn Editor.lens(e: Editor) -> stage.View {
+    let v = e.film_view(e.view_w * e.scale, e.view_h * e.scale) ?? e.eye.view(e.view_w * e.scale, e.view_h * e.scale)
+    v.unit = e.scale
+    v.flow = e.flow
+    v
+}
+
+/// Where new things go: in front of the camera, on the floor.
+fn Editor.spot(e: Editor) -> math.Vec3 {
+    let v = e.lens()
+    let y = e.view_h * e.scale * 0.55
+    let p = v.on_plane(e.view_w * e.scale * 0.5, y, math.Vec3.ZERO, math.Vec3.Y) ?? e.eye.target
+    if p.sub(e.eye.position()).length() > e.eye.distance * 3.0 { p = math.Vec3.new(e.eye.target.x, 0.0, e.eye.target.z) }
+    math.Vec3.new((p.x * 4.0).round() / 4.0, 0.0, (p.z * 4.0).round() / 4.0)
+}
+
+/// The spot, or the nearest place around it where nothing stands yet, on whatever is below: things added one after another lie side
+/// by side, on an island as on a floor.
+fn Editor.free_spot(e: Editor) -> math.Vec3 {
+    let taken: Vec<math.Vec3> = []
+    let small: Vec<str> = []
+    for i in 0..e.scenery.things.len() {
+        let t = e.scenery.things[i]
+        if e.scenery.parent(i) is .Some(_) || !(t.parts.mesh is .Some(_) || t.parts.player is .Some(_)) { continue }
+        let place = t.parts.transform ?? core.Transform {}
+        // A floor is there to put things on.
+        if place.scale.x >= 4.0 || place.scale.z >= 4.0 { continue }
+        taken.push(math.Vec3.new(place.position.x, 0.0, place.position.z))
+        small.push(t.id.clone())
+    }
+    let at = e.spot()
+    // The ground in the middle of the view, unless that is far away or nothing.
+    let known = e.shown.places.len() == e.scenery.things.len()
+    let ray = e.lens().ray(e.view_w * e.scale * 0.5, e.view_h * e.scale * 0.55)
+    let seen: Option<stage.Touched> = if known { stage.touch(e.scenery, e.forms, e.shown, ray, small) } else { .None }
+    let .Some(hit) = seen else { return beside(at, taken, { _p => .Some(0.0) }) }
+    if hit.point.sub(e.eye.position()).length() > e.eye.distance * 3.0 { return beside(at, taken, { _p => .Some(0.0) }) }
+    at = hit.point
+    // Every place needs ground, not too far above or below the middle.
+    beside(at, taken, { p =>
+        let down = stage.touch(e.scenery, e.forms, e.shown, math.Ray.new(math.Vec3.new(p.x, at.y + 1.0, p.z), math.Vec3.NEG_Y), small)
+        if down is .Some(g) { if g.point.y > at.y - 3.0 { return .Some(g.point.y) } }
+        .None
+    })
+}
+
+/// Round the wanted place in rings, 2 metres between them. `ground` says how high the ground is at a place, if there is any.
+fn beside(at: math.Vec3, taken: Vec<math.Vec3>, ground: |math.Vec3| -> Option<f32>) -> math.Vec3 {
+    for ring in 0..5u64 {
+        for n in 0..std.num.max(1, ring * 8) {
+            let turn = n.to_f32() / std.num.max(1, ring * 8).to_f32() * 6.2831855
+            let far = ring.to_f32() * 2.0
+            let p = math.Vec3.new(((at.x + std.f32.cos(turn) * far) * 4.0).round() / 4.0, 0.0, ((at.z + std.f32.sin(turn) * far) * 4.0).round() / 4.0)
+            if taken.any({ q => q.sub(p).length() < 1.9 }) { continue }
+            if ground(p) is .Some(y) { return math.Vec3.new(p.x, y, p.z) }
+        }
+    }
+    at
+}
+
+test "things added one after another do not lie in each other" {
+    let taken: Vec<math.Vec3> = []
+    for _i in 0..20 {
+        let p = beside(math.Vec3.ZERO, taken, { _p => .Some(0.0) })
+        for q in taken { assert q.sub(p).length() >= 1.9 }
+        taken.push(p)
+    }
+}
+
+/// Shows a value that is being dragged in the inspector, before the project has it.
+fn Editor.preview(mut e: Editor, kind: str, field: str, i: u64, n: f64) {
+    let f = n.to_f32()
+    e.stale = true
+    if kind == KEY || kind == SHOT { if e.field_at("${kind}|${field}") is .Some(f) { let all = f.numbers.clone(); all[i] = n; e.set_mark(field, if all.len() == 1 { number(n) } else { vector(all) }, false) }; return }
+    if e.goes_to_material(kind, field) { e.try_material(field, i, n); return }
+    for id in e.picked {
+        let .Some(at) = e.scenery.find(id) else { continue }
+        match kind {
+            "Transform" => {
+                let t = e.scenery.things[at].parts.transform ?? core.Transform {}
+                match field {
+                    "position" => t.position = with(t.position, i, n)
+                    "rotation" => t.rotation = with(t.rotation, i, n)
+                    "scale" => t.scale = with(t.scale, i, n)
+                    _ => return
+                }
+                e.scenery.things[at].local = stage.matrix(t)
+            }
+            "Light" => if e.scenery.things[at].parts.light is .Some(l) {
+                let new = l.clone()
+                match field { "intensity" => new.intensity = f, "range" => new.range = f, "size" => new.size = f, "angle" => new.angle = f, "color" => new.color = with(new.color, i, n), _ => return }
+                e.scenery.things[at].parts.light = .Some(new)
+            }
+            "Mesh" => if e.scenery.things[at].parts.mesh is .Some(m) {
+                let new = m.clone()
+                if std.text.starts_with(field, SETTING) { new.settings = e.tried(m, field, i, n); e.scenery.things[at].parts.mesh = .Some(new); e.new_look = true; continue }
+                match field { "metallic" => new.metallic = f, "roughness" => new.roughness = f, "glow" => new.glow = f, "color" => new.color = with(new.color, i, n), _ => return }
+                e.scenery.things[at].parts.mesh = .Some(new)
+            }
+            "Sky" => if e.scenery.things[at].parts.sky is .Some(k) {
+                let new = k.clone()
+                match field { "top" => new.top = with(new.top, i, n), "horizon" => new.horizon = with(new.horizon, i, n), "ground" => new.ground = with(new.ground, i, n), "strength" => new.strength = f, "fog" => new.fog = f, _ => return }
+                e.scenery.things[at].parts.sky = .Some(new)
+            }
+            _ => ()
+        }
+        e.previewed = true
+    }
+}
+
+fn with(v: core.Vec3, i: u64, n: f64) -> core.Vec3 {
+    let f = n.to_f32()
+    match i { 0 => core.Vec3 { x: f, y: v.y, z: v.z }, 1 => core.Vec3 { x: v.x, y: f, z: v.z }, _ => core.Vec3 { x: v.x, y: v.y, z: f } }
+}
+
+fn Editor.look(mut e: Editor, how: str) {
+    let to = e.eye
+    match how {
+        "top" => to.side(.Top)
+        "front" => to.side(.Front)
+        "side" => to.side(.Side)
+        "bottom" => { to.side(.Top); to.pitch = 90.0 }
+        "back" => { to.side(.Front); to.yaw = 180.0 }
+        "left" => { to.side(.Side); to.yaw = -90.0 }
+        "flat" => to.flat = !to.flat
+        "free" => if to.flat { let far = to.distance; to = stage.Eye { target: to.target }; to.distance = far }
+        _ => {
+            let ids: Vec<str> = if how == "picked" { e.picked.clone() } else { [] }
+            let .Some(b) = stage.worth_seeing(e.scenery, e.forms, e.shown, ids) else { return }
+            to.frame(b, e.view_w, e.view_h)
+        }
+    }
+    e.glide = .Some(Glide { from: e.eye, to, start: e.now })
+    e.stale = true
+}
+
+fn Editor.down(mut e: Editor, button: u32, x: f32, y: f32, clicks: u32, mods: ui.Mods) {
+    e.glide = .None
+    e.px = x
+    e.py = y
+    e.from_x = x
+    e.from_y = y
+    e.moved = false
+    e.pressed = button
+    let s = e.scale
+    // While playing, a press in the view belongs to the game.
+    if move e.run.take() is .Some(r) { e.press_in_game(move r, button); return }
+    if button != 0 || mods.opt { e.look_away() }
+    if button == 1 { e.grab = .Fly; return }
+    if button == 2 || (button == 0 && mods.opt && mods.shift) { e.hold(x, y); e.grab = .Pan; return }
+    if mods.opt { e.grab = .Orbit; return }
+    if e.grab_front(x, y) { e.grab = .Front; return }
+    if e.gizmo is .Some(g) {
+        let v = e.lens()
+        let handle = g.hit(v, x * s, y * s)
+        if handle != 0 {
+            e.drag = .Some(g.grab(handle, v, x * s, y * s))
+            e.hot = handle
+            e.grab = .Gizmo
+            return
+        }
+    }
+    e.deep = clicks > 1
+    e.grab = .Box
+}
+
+/// Remembers the point under the pointer, for sliding and for coming closer.
+fn Editor.hold(mut e: Editor, x: f32, y: f32) {
+    let hit = stage.touch(e.scenery, e.forms, e.shown, e.lens().ray(x * e.scale, y * e.scale), [])
+    e.held_at = e.eye.hold(if hit is .Some(t) { .Some(t.point) } else { .None }, x, y, e.view_w, e.view_h)
+}
+
+fn Editor.pull(mut e: Editor, x: f32, y: f32, mods: ui.Mods) {
+    let dx = x - e.px
+    let dy = y - e.py
+    e.px = x
+    e.py = y
+    if (x - e.from_x).abs() + (y - e.from_y).abs() > STILL { e.moved = true }
+    match e.grab {
+        .None => {
+            let s = e.scale
+            let hot = if e.gizmo is .Some(g) { g.hit(e.lens(), x * s, y * s) } else { 0 }
+            if hot != e.hot { e.hot = hot; e.stale = true }
+        }
+        .Orbit => { e.eye.orbit(dx, dy); e.stale = true }
+        .Fly => if e.moved { e.eye.look(dx, dy); e.stale = true }
+        .Pan => { e.eye.pan(e.held_at, x, y, e.view_w, e.view_h); e.stale = true }
+        .Gizmo => {
+            let v = e.lens()
+            let s = e.scale
+            if move e.drag.take() is .Some(d) {
+                d.to(v, x * s, y * s, e.snap != mods.cmd)
+                e.over = d.over()
+                e.note = d.note()
+                let one = e.last_picked()
+                for (id, t) in d.result() { if id == one { e.live = .Some(t) } }
+                e.drag = .Some(d)
+            }
+            e.stale = true
+        }
+        .Box => e.boxed = mods.shift
+        .Front => if e.moved { e.pull_front(x, y) }
+    }
+}
+
+/// The command that gives an object its place: only what is new, so that a copy of a prefab keeps following it in the rest.
+fn Editor.put_place(e: Editor, id: str, t: core.Transform) -> str {
+    let has = e.copy.tree.has(e.scene, id, "Transform")
+    let list: Vec<str> = []
+    for (name, new) in [("position", t.position), ("rotation", t.rotation), ("scale", t.scale)] {
+        let text = vector([new.x.to_f64(), new.y.to_f64(), new.z.to_f64()])
+        if !has || e.value(id, "Transform", name) != text { list.push("\"${name}\":${text}") }
+    }
+    "{\"do\":\"component.${if has { "set" } else { "add" }}\",\"entity\":${core.quoted(e.full(id))},\"type\":\"Transform\",\"set\":{${std.text.join(list, ",")}}}"
+}
+
+fn Editor.up(mut e: Editor, x: f32, y: f32) {
+    if move e.run.take() is .Some(r) { r.lift = true; e.run = .Some(r) }
+    let was = e.grab
+    let s = e.scale
+    e.grab = .None
+    e.note = ""
+    e.live = .None
+    match was {
+        .Gizmo => {
+            let .Some(d) = move e.drag.take() else { return }
+            let list: Vec<str> = []
+            for (id, t) in d.result() {
+                list.push(e.put_place(id, t))
+            }
+            // The moved places stay on show until the project has them, so that nothing jumps back for a moment.
+            if list.len() > 0 { e.apply("[${std.text.join(list, ",")}]", "") } else { e.over = [] }
+        }
+        .Front => e.drop_front(x, y)
+        .Fly => if !e.moved { e.click = .Some(Click { x, y, menu: true }) }
+        .Box => if e.moved {
+            let ids = stage.inside_box(e.scenery, e.shown, e.lens(), std.f32.min(e.from_x, x) * s, std.f32.min(e.from_y, y) * s, std.f32.max(e.from_x, x) * s, std.f32.max(e.from_y, y) * s)
+            if !e.boxed { e.picked = [] }
+            let had = set_of(e.picked)
+            for id in ids { if !had.contains(id) && !e.is_locked(id) { e.picked.push(id.clone()) } }
+            e.reread_sections()
+        } else { e.click = .Some(Click { x, y, more: e.boxed, deep: e.deep }) }
+        _ => ()
+    }
+    e.moved = false
+    e.stale = true
+}
+
+fn Editor.wheel(mut e: Editor, x: f32, y: f32, dx: f32, dy: f32, precise: bool, mods: ui.Mods) {
+    if move e.run.take() is .Some(r) { r.wheel -= dy / if precise { 40.0 } else { 20.0 }; e.run = .Some(r); return }
+    e.look_away()
+    e.glide = .None
+    if precise && !mods.cmd && !mods.ctrl {
+        if mods.shift { e.hold(x, y); e.eye.pan(e.held_at, x - dx, y - dy, e.view_w, e.view_h) } else { e.eye.orbit(0.0 - dx, 0.0 - dy) }
+    } else {
+        e.hold(x, y)
+        e.eye.zoom(0.0 - dy / (if precise { 60.0 } else { 20.0 }), e.held_at)
+    }
+    e.stale = true
+}
+
+/// A click goes past what is locked, to what is behind it.
+fn Editor.behind_locked(e: Editor, c: Click) -> Option<str> {
+    let shut: Vec<str> = []
+    for i in 0..e.items.len() { if e.locks.off(i) && !(e.items[i].up != NOTHING && e.locks.off(e.items[i].up.to_u64())) { shut.push(e.items[i].id.clone()) } }
+    if stage.touch(e.scenery, e.forms, e.shown, e.lens().ray(c.x * e.scale, c.y * e.scale), shut) is .Some(t) { .Some(t.id) } else { .None }
+}
+
+/// What the id picture says about a click.
+fn Editor.clicked(mut e: Editor, c: Click, id: Option<str>) {
+    let hit = id.clone()
+    if hit is .Some(one) { if e.is_locked(one) || e.is_locked(stage.whole(one)) { hit = e.behind_locked(c) } }
+    match hit {
+        .None => if !c.more { e.picked = []; e.reread_sections() }
+        .Some(one) => {
+            // The whole copy of a prefab first, and what is inside it with a second click.
+            let whole = stage.whole(one)
+            let field = e.scenery.is_field(one)
+            let wanted = if field { whole } else if c.deep || (e.picked.contains(whole) && !c.more && !c.menu && e.picked.len() == 1 && c.deep) { one.clone() } else { whole }
+            if !(c.menu && e.picked.contains(wanted)) { e.pick(wanted, c.more) }
+            if c.menu { e.menu = .Object { x: c.x + e.left_w, y: c.y + TOP_H } }
+        }
+    }
+    e.stale = true
+}

@@ -1,0 +1,301 @@
+/// What a field of a component can hold, and how it goes to the engine and back: each value says itself what it is, so the engine can show
+/// it, and keep it when the code changes, without knowing the struct it came from.
+namespace game
+
+const NUMBER: u8 = 1
+const WIDE: u8 = 2
+const WHOLE: u8 = 3
+const NO: u8 = 4
+const YES: u8 = 5
+const TEXT: u8 = 6
+const LIST: u8 = 7
+const NAMED: u8 = 8
+const NOTHING: u8 = 9
+const SPOT: u8 = 10
+const WHO: u8 = 11
+
+/// Something a field can hold. Numbers, texts, `bool`, `game.Vec3`, `game.Entity`, `Vec` and `Option` of them can already. An enum without
+/// fields and a struct of your own can with `@derive(game.Value)`.
+@deriver(game.derive_value, uses: [game.shape_record, game.shape_choice, game.word, game.read_word, game.open_named, game.name, game.take, game.pass])
+pub trait Value {
+    /// Its JSON Schema.
+    fn shape() -> str
+    fn fresh() -> Self
+    fn write(v: Self, mut to: Vec<u8>)
+    /// Reads what `write` wrote. What does not fit any more, because the type changed, becomes the fresh value.
+    fn read(from: [u8], mut at: u64) -> Self
+}
+
+fn word32(mut to: Vec<u8>, v: u32) {
+    to.push((v & 255).to_u8()); to.push(((v >> 8) & 255).to_u8()); to.push(((v >> 16) & 255).to_u8()); to.push((v >> 24).to_u8())
+}
+
+fn take32(from: [u8], mut at: u64) -> u32 {
+    if at + 4 > from.len() { at = from.len(); return 0 }
+    let v = std.bytes.load_u32_le(from, at)
+    at += 4
+    v
+}
+
+/// The number at `at`, whatever kind of number it is.
+fn number(from: [u8], mut at: u64) -> Option<f64> {
+    if at >= from.len() { return .None }
+    match from[at] {
+        NUMBER => { at += 1; .Some(f32.from_bits(take32(from, mut at)).to_f64()) }
+        WIDE => { at += 1; let v = f64.from_bits(std.bytes.load_u64_le(from, at)); at += 8; .Some(v) }
+        WHOLE => { at += 1; let v = std.bytes.load_i64_le(from, at); at += 8; .Some(v.to_f64()) }
+        _ => { pass(from, mut at); .None }
+    }
+}
+
+/// Goes over one value without reading it.
+pub fn pass(from: [u8], mut at: u64) {
+    if at >= from.len() { return }
+    let kind = from[at]
+    at += 1
+    match kind {
+        NUMBER | WHO => at += 4
+        WIDE | WHOLE => at += 8
+        SPOT => at += 12
+        TEXT => { let n = take32(from, mut at); at += n.to_u64() }
+        LIST => { let n = take32(from, mut at); for _ in 0..n { pass(from, mut at) } }
+        NAMED => { let n = take32(from, mut at); for _ in 0..n { pass(from, mut at); pass(from, mut at) } }
+        _ => {}
+    }
+}
+
+impl Value for f32 {
+    fn shape() -> str { "{\"type\":\"number\"}" }
+    fn fresh() -> f32 { 0.0 }
+    fn write(v: f32, mut to: Vec<u8>) { to.push(NUMBER); word32(mut to, f32.to_bits(v)) }
+    fn read(from: [u8], mut at: u64) -> f32 { (number(from, mut at) ?? 0.0).to_f32() }
+}
+impl Value for f64 {
+    fn shape() -> str { "{\"type\":\"number\"}" }
+    fn fresh() -> f64 { 0.0 }
+    fn write(v: f64, mut to: Vec<u8>) { to.push(WIDE); wide(mut to, f64.to_bits(v)) }
+    fn read(from: [u8], mut at: u64) -> f64 { number(from, mut at) ?? 0.0 }
+}
+impl Value for i32 {
+    fn shape() -> str { "{\"type\":\"integer\"}" }
+    fn fresh() -> i32 { 0 }
+    fn write(v: i32, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> i32 { let n = whole_at(from, mut at); fit_i32(n) }
+}
+fn fit_i32(n: i64) -> i32 { (if n < -2147483648 { -2147483648 } else if n > 2147483647 { 2147483647 } else { n }).to_i32() }
+impl Value for i64 {
+    fn shape() -> str { "{\"type\":\"integer\"}" }
+    fn fresh() -> i64 { 0 }
+    fn write(v: i64, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v) }
+    fn read(from: [u8], mut at: u64) -> i64 { let n = whole_at(from, mut at); fit_i64(n) }
+}
+fn fit_i64(n: i64) -> i64 { n }
+impl Value for u32 {
+    fn shape() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn fresh() -> u32 { 0 }
+    fn write(v: u32, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> u32 { let n = whole_at(from, mut at); fit_u32(n) }
+}
+fn fit_u32(n: i64) -> u32 { (if n < 0 { 0 } else if n > 4294967295 { 4294967295 } else { n }).to_u32() }
+impl Value for u64 {
+    fn shape() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn fresh() -> u64 { 0 }
+    fn write(v: u64, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> u64 { let n = whole_at(from, mut at); fit_u64(n) }
+}
+fn fit_u64(n: i64) -> u64 { (if n < 0 { 0 } else { n }).to_u64() }
+impl Value for bool {
+    fn shape() -> str { "{\"type\":\"boolean\"}" }
+    fn fresh() -> bool { false }
+    fn write(v: bool, mut to: Vec<u8>) { to.push(if v { YES } else { NO }) }
+    fn read(from: [u8], mut at: u64) -> bool {
+        let yes = at < from.len() && from[at] == YES
+        pass(from, mut at)
+        yes
+    }
+}
+impl Value for str {
+    fn shape() -> str { "{\"type\":\"string\"}" }
+    fn fresh() -> str { "" }
+    fn write(v: str, mut to: Vec<u8>) { to.push(TEXT); words(mut to, v) }
+    fn read(from: [u8], mut at: u64) -> str {
+        if at >= from.len() || from[at] != TEXT { pass(from, mut at); return "" }
+        at += 1
+        words_at(from, mut at)
+    }
+}
+impl<T: Value> Value for Vec<T> {
+    fn shape() -> str { "{\"type\":\"array\",\"items\":${T.shape()}}" }
+    fn fresh() -> Vec<T> { [] }
+    fn write(v: Vec<T>, mut to: Vec<u8>) { to.push(LIST); word32(mut to, v.len().to_u32()); for x in v { T.write(x, mut to) } }
+    fn read(from: [u8], mut at: u64) -> Vec<T> {
+        if at >= from.len() || from[at] != LIST { pass(from, mut at); return [] }
+        at += 1
+        let n = take32(from, mut at)
+        let out: Vec<T> = []
+        for _ in 0..n { out.push(T.read(from, mut at)) }
+        out
+    }
+}
+impl<T: Value> Value for Option<T> {
+    fn shape() -> str { T.shape() }
+    fn fresh() -> Option<T> { .None }
+    fn write(v: Option<T>, mut to: Vec<u8>) { match v { .Some(x) => T.write(x, mut to), .None => to.push(NOTHING) } }
+    fn read(from: [u8], mut at: u64) -> Option<T> {
+        if at >= from.len() || from[at] == NOTHING { pass(from, mut at); return .None }
+        .Some(T.read(from, mut at))
+    }
+}
+
+fn wide(mut to: Vec<u8>, v: u64) { word32(mut to, (v & 0xffffffff).to_u32()); word32(mut to, (v >> 32).to_u32()) }
+fn push_whole(mut to: Vec<u8>, v: i64) { wide(mut to, v.to_u64()) }
+fn whole_at(from: [u8], mut at: u64) -> i64 {
+    if at < from.len() && from[at] == WHOLE { at += 1; let v = std.bytes.load_i64_le(from, at); at += 8; return v }
+    let n = number(from, mut at) ?? 0.0
+    if n > -9.0e15 && n < 9.0e15 { n.to_i64() } else { 0 }
+}
+fn words(mut to: Vec<u8>, v: str) {
+    word32(mut to, v.len().to_u32())
+    let all: [u8] = v
+    to.push_bytes(all)
+}
+fn words_at(from: [u8], mut at: u64) -> str {
+    let n = take32(from, mut at).to_u64()
+    let start = at
+    at = if start + n < from.len() { start + n } else { from.len() }
+    std.bytes.to_str(from[start..at]) catch { std.Malformed => "" }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_value(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    match info.shape {
+        .Struct { fields, .. } => emit_inner(b, s, fields, info.doc)?
+        .Enum { variants, .. } => {
+            let names: Vec<std.meta.Expr> = []
+            for v in variants {
+                if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "a game.Value enum has names only, no fields" } }
+                names.push(std.meta.str_lit(mut b, word_of(v.name)))
+            }
+            if variants.len() == 0 { fail std.meta.Refused { field: "", reason: "needs at least one name" } }
+            let target = s.target
+            let me = std.meta.param(mut b, 0)
+            let at = std.meta.param(mut b, 1)
+            let first = std.meta.enum_unit(mut b, target, variants[0].name)
+            let known: Vec<std.meta.MatchArm> = []
+            for k in 1..variants.len() {
+                let pat = std.meta.str_pat(mut b, word_of(variants[k].name))
+                let one = std.meta.enum_unit(mut b, target, variants[k].name)
+                known.push(std.meta.arm(mut b, pat, one))
+            }
+            let any = std.meta.wild_pat(mut b)
+            known.push(std.meta.arm(mut b, any, first))
+            let arms: Vec<std.meta.MatchArm> = []
+            for k in 0..variants.len() {
+                let pat = std.meta.variant_bind_pat(mut b, target, variants[k].name, "x", [])
+                arms.push(std.meta.arm(mut b, pat, names[k]))
+            }
+            let name = std.meta.match_expr(mut b, me, arms)
+            let choice = std.meta.declared_use(s, "game.shape_choice")?
+            let word = std.meta.declared_use(s, "game.word")?
+            let read_word = std.meta.declared_use(s, "game.read_word")?
+            let doc = std.meta.str_lit(mut b, info.doc)
+            let fns: Vec<std.meta.ImplFn> = []
+            let from = std.meta.match_expr(mut b, quote { $read_word($me, mut $at) }, known)
+            let all: Vec<(str, std.meta.Expr)> = [
+                ("shape", quote { $choice([..$names], $doc) }), ("fresh", first), ("write", quote { $word($name, mut $at) }),
+                ("read", from),
+            ]
+            for f in all { fns.push(std.meta.ImplFn { name: f.0.clone(), overflow: std.meta.OverflowMode.Default, body: f.1 }) }
+            std.meta.emit(b, fns)
+        }
+        _ => fail std.meta.Refused { field: "", reason: "a game.Value is a struct or an enum" }
+    }
+}
+
+/// `TopLeft` is `top-left`, as in the scene files.
+fn word_of(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name[i..i + 1]
+        let small = std.text.lower(c)
+        out = "${out}${if i > 0 && small != c { "-" } else { "" }}${small}"
+    }
+    out
+}
+
+pub fn shape_choice(names: Vec<str>, doc: str) -> str {
+    let all = std.text.join(names.map { n => "\"${n}\"" }, ",")
+    if doc.len() > 0 { "{\"description\":${line(doc)},\"type\":\"string\",\"enum\":[${all}]}" } else { "{\"type\":\"string\",\"enum\":[${all}]}" }
+}
+pub fn word(v: str, mut to: Vec<u8>) { Value.write<str>(v, mut to) }
+pub fn read_word(from: [u8], mut at: u64) -> str { Value.read<str>(from, mut at) }
+
+/// A struct inside of a component. It names its fields, so that the engine can show them.
+fn emit_inner(move b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, doc: str) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let me = std.meta.param(mut b, 0)
+    let to = std.meta.param(mut b, 1)
+    let named = std.meta.declared_use(s, "game.name")?
+    let take = std.meta.declared_use(s, "game.take")?
+    let begin = std.meta.declared_use(s, "game.open_named")?
+    let count = std.meta.uint_lit(mut b, fields.len())
+    let writes: Vec<std.meta.Expr> = [quote { $begin($count, mut $to) }]
+    let takes: Vec<std.meta.Expr> = []
+    for f in fields {
+        let key = std.meta.str_lit(mut b, f.name)
+        let own = std.meta.field_expr(mut b, me, f.name)
+        writes.push(quote { $named($key, mut $to) })
+        writes.push(std.meta.trait_call_typed(mut b, s.trait_def, "write", [f.ty], [std.meta.read_arg(own), std.meta.inout_arg(to)]))
+        let out = std.meta.local(mut b, "out")
+        let slot = std.meta.field_expr(mut b, out, f.name)
+        takes.push(quote { $take($me, $to, $key, mut $slot) })
+    }
+    let fresh = fresh_of(mut b, s, s.trait_def, fields)
+    let ty = std.meta.named_ty(mut b, s.target)
+    let out = std.meta.local(mut b, "out")
+    let over = std.meta.declared_use(s, "game.pass")?
+    let read = std.meta.let_expr(mut b, "out", ty, fresh, quote { ..$takes; $over($me, mut $to); $out })
+    let shape = shape_of(mut b, s, s.trait_def, fields, doc)?
+    all_fns(b, [("shape", shape), ("fresh", fresh), ("write", quote { ..$writes; () }), ("read", read)])
+}
+
+pub fn open_named(count: u64, mut to: Vec<u8>) { to.push(NAMED); word32(mut to, count.to_u32()) }
+pub fn name(key: str, mut to: Vec<u8>) { to.push(TEXT); words(mut to, key) }
+
+/// Reads one named field of the record that begins at `at`, if it is there and is still of the same kind.
+pub fn take<T: Value>(from: [u8], at: u64, key: str, mut into: T) {
+    if at >= from.len() || from[at] != NAMED { return }
+    let k = at + 1
+    let n = take32(from, mut k)
+    for _ in 0..n {
+        if k >= from.len() || from[k] != TEXT { return }
+        k += 1
+        let found = words_at(from, mut k) == key
+        if found {
+            let mine: Vec<u8> = []
+            T.write(into, mut mine)
+            if k < from.len() && alike(from[k], mine[0]) { into = T.read(from, mut k) }
+            return
+        }
+        pass(from, mut k)
+    }
+}
+
+/// A value from a file, written so that `read` of the type that belongs there understands it.
+pub fn plain(v: std.json.Value, mut to: Vec<u8>) {
+    match v {
+        .Null => to.push(NOTHING)
+        .Bool { value } => to.push(if value { YES } else { NO })
+        .Str { value } => name(value, mut to)
+        .List { .. } => {
+            to.push(LIST); word32(mut to, v.len().to_u32())
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { plain(x, mut to) } }
+        }
+        .Object { keys, values } => {
+            open_named(keys.len(), mut to)
+            for i in 0..keys.len() { name(keys[i], mut to); plain(values[i], mut to) }
+        }
+        _ => Value.write<f64>(v.as_f64() ?? 0.0, mut to)
+    }
+}

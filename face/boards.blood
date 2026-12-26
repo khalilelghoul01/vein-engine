@@ -1,0 +1,218 @@
+/// Panels that stand in the scene: a terminal, a cash machine, the buttons of a lift, a scoreboard. They hold what every Panel can hold. Each is painted as a picture of its own,
+/// which its surface wears, and only when something on it changed. Whoever stands near and looks at one has the pointer on it, and the use key or the mouse presses.
+namespace face
+
+/// One of them.
+struct Slate {
+    part: u64
+    of: u32
+    /// Where it stands in this picture. None while it is not there.
+    at: Option<stage.Board> = .None
+    /// How large its picture is, and what is on it.
+    w: u32 = 0
+    h: u32 = 0
+    list: List = List { w: 0.0, h: 0.0 }
+    /// It is on its way with something new, or has nothing to show yet.
+    due: bool = true
+}
+
+/// Where the pointer is on one of them, in pixels of its picture, and the line from the eye to there.
+@derive(Copy)
+struct Aim { n: u64, x: f32, y: f32, from: math.Vec3, to: math.Vec3 }
+
+/// There are such Panels in this scene.
+pub fn Face.has_boards(f: Face) -> bool { f.slates.len() > 0 || f.had_slates }
+
+/// So many hundredths lie across one that does not say how wide it is.
+const ACROSS: f32 = 60.0
+/// So near one has to be, in metres from the head to the button.
+const REACH: f32 = 2.6
+/// So much of its own height around it a button on a screen in the scene catches the point.
+const CATCHES: f32 = 0.35
+
+fn Face.is_board(f: Face, part: u64) -> bool { f.slates.any { x => x.part == part } }
+
+fn Face.on_board(f: Face, of: u32) -> bool { f.slates.any { x => x.of == of } }
+
+/// Lays them out for the next picture, and finds what the pointer is on. `v` is what the window sees.
+pub fn Face.lay_boards(mut f: Face, s: stage.Scene, v: stage.View, places: Vec<math.Mat4>, gone: Vec<bool>, m: stage.Models) needs { Native } {
+    f.aim = .None
+    if f.slates.len() == 0 { return }
+    let h = f.before
+    let line = if h.mouse { v.ray(h.x, h.y) } else { v.ray(v.w * 0.5, v.h * 0.5) }
+    let head = f.m.feet.add(math.Vec3.Y.scale(f.m.tall * 0.92))
+    let best: f32 = 1.0e9
+    let hit: Option<(u64, f32, f32)> = .None
+    for n in 0..f.slates.len() {
+        let part = f.slates[n].part
+        let of = f.slates[n].of.to_u64()
+        f.slates[n].at = .None
+        if !f.there(part, gone) || f.open_part(part) <= 0.0 { f.slates[n].list = empty(); continue }
+        let .Some(b) = m.board(s, of, places[of]) else { continue }
+        f.slates[n].at = .Some(b)
+        if f.bare { continue }
+        if b.meets(line.origin, line.dir) is .Some((x, y, far)) {
+            if far >= best { continue }
+            let to = line.origin.add(line.dir.scale(far))
+            if f.has_player && to.distance(head) > REACH { continue }
+            best = far
+            hit = .Some((n, x, y))
+            f.aim = .Some(Aim { n, x, y, from: line.origin, to })
+        }
+    }
+    for n in 0..f.slates.len() {
+        let .Some(b) = f.slates[n].at else { continue }
+        // One that cannot be seen keeps what is on it: a mirror may still show it.
+        if !b.shows(v) && f.slates[n].list.pieces.len() > 0 { continue }
+        let id = s.things[f.slates[n].of.to_u64()].id.clone()
+        let (w, h) = m.board_size(id, b, v)
+        f.slates[n].w = w
+        f.slates[n].h = h
+        if f.aim is .Some(a) { if a.n == n { if hit is .Some((_, x, y)) { f.aim = .Some(Aim { x: x * w.to_f32(), y: y * h.to_f32(), ..a }) } } }
+        let l = f.board_list(s, n, gone)
+        f.slates[n].list = move l
+    }
+}
+
+/// What is on one of them.
+fn Face.board_list(f: Face, s: stage.Scene, n: u64, gone: Vec<bool>) -> List needs { Native } {
+    let part = f.slates[n].part
+    let of = f.slates[n].of
+    let (w, h) = (f.slates[n].w.to_f32(), f.slates[n].h.to_f32())
+    let l = List.new(w, h)
+    let .Some(k) = s.things[of.to_u64()].parts.panel else { return l }
+    let u = w / (if k.width > 0.0 { k.width } else { ACROSS })
+    let q = Plan { u, tall: h, least: 1.0, size: Vec.filled(f.parts.len(), (0.0, 0.0)), line: Vec.filled(f.parts.len(), Line {}), text: Vec.filled(f.parts.len(), "") }
+    let (_, high) = f.measure(s, mut q, part, w, gone)
+    // Everything gets smaller together until it fits.
+    if k.height <= 0.0 && high > h * 1.002 {
+        q.u = u * h / high
+        let _ = f.measure(s, mut q, part, w, gone)
+    }
+    q.size[part] = (w, h)
+    // No light comes through it.
+    l.box(Area { w, h }, k.color, 1.0, 0.0, 0.0)
+    f.place(s, q, part, 0.0, 0.0, 0.0, of, gone, mut l)
+    if f.aim is .Some(a) { if a.n == n && !f.blocked && l.spots.len() > 0 {
+        let r = q.u * 0.62
+        l.box(Area { x: a.x - r, y: a.y - r, w: r * 2.0, h: r * 2.0 }.grown(r * 0.35), NIGHT, 0.55, r * 1.35, r * 0.7)
+        l.box(Area { x: a.x - r, y: a.y - r, w: r * 2.0, h: r * 2.0 }, WHITE, 1.0, r, 0.0)
+    } }
+    l
+}
+
+/// Paints what is new on them, for the pictures that come. Before the scene is drawn. `wait` returns only when all of it is there, for a picture that is taken once. `true` when nothing is on its way.
+pub fn Face.paint_boards(mut f: Face, s: stage.Scene, mut m: stage.Models, mut p: Painter, mut r: render.Renderer, wait: bool) -> bool needs { Native, render.Native } fails { render.Error } {
+    let done = true
+    for n in 0..f.slates.len() {
+        let of = f.slates[n].of.to_u64()
+        let id = s.things[of].id.clone()
+        let .Some(b) = f.slates[n].at else { m.fold(id); continue }
+        let (w, h) = (f.slates[n].w, f.slates[n].h)
+        let (page, rests) = p.board(f.slates[n].list, m, id, w, h, mut r, wait)?
+        if !rests && !wait { done = false }
+        let k = s.things[of].parts.panel.clone() ?? core.Panel {}
+        m.raise(id, b, k.round * b.w / (if k.width > 0.0 { k.width } else { ACROSS }), f.open_part(f.slates[n].part), w, h, page, mut r)?
+    }
+    if f.slates.len() > 0 || f.had_slates { m.tidy_boards(mut r) }
+    f.had_slates = f.had_slates || f.slates.len() > 0
+    done
+}
+
+/// Those of a scene that is not being played. `true` when everything is there.
+pub fn still_boards(s: stage.Scene, v: stage.View, places: Vec<math.Mat4>, picked: Vec<str>, mut m: stage.Models, mut p: Painter, mut r: render.Renderer, wait: bool) -> bool needs { Native, render.Native } fails { render.Error } {
+    if !(s.things.any { t => if t.parts.panel is .Some(k) { k.place == .World } else { false } }) { return true }
+    let f = Face { bare: true }
+    f.start(s)
+    f.open_picked(s, picked)
+    f.settle(s)
+    f.lay_boards(s, v, places, [], m)
+    f.paint_boards(s, mut m, mut p, mut r, wait)?
+}
+
+/// `stage.observe` with what is on them.
+pub fn observe(m: mirror.Mirror, root: str, a: stage.ObserveArgs, still: |mut stage.Scene, stage.Models, f32, f32| -> stage.Still) -> (stage.Observed, Vec<u8>) needs { std.sys.Host, render.Native, Native } fails { core.Refused } {
+    let l = stage.looking(m, root, a, still)?
+    match try render.Renderer.open() {
+        .Err(render.Error { reason }) => l.without(m, reason)
+        .Ok(r) => {
+            let wrong = ""
+            if l.s.boards().len() > 0 { match try paint_for(mut l, root, mut r) { .Err(render.Error { reason }) => { wrong = reason }, .Ok(_) => () } }
+            let out = if wrong.len() > 0 { l.without(m, wrong) } else { l.finish(m, mut r) }
+            r.close()
+            out
+        }
+    }
+}
+
+fn paint_for(mut l: stage.Looking, root: str, mut r: render.Renderer) needs { std.sys.Host, render.Native, Native } fails { render.Error } {
+    l.models.settle(l.s, mut r)?
+    let p = Painter.open(root) catch { Error { reason } => fail render.Error { reason } }
+    let places = l.s.places([])
+    let also = screens_of(l.s)
+    if also.len() > 0 { let _ = l.models.paint(l.s, l.v, places, [], stage.Painting { middle: l.s.player_stands(places), also }, mut r)? }
+    let done = try still_boards(l.s, l.v, places, [], mut l.models, mut p, mut r, true)
+    p.close()
+    let _ = done?
+}
+
+/// From the eye to what the pointer is on, and the Panel's entity: the game says with the next step whether something is in the way.
+pub fn Face.aims(f: Face) -> Option<(math.Vec3, math.Vec3, u32)> { if f.aim is .Some(a) { .Some((a.from, a.to, f.slates[a.n].of)) } else { .None } }
+
+/// The pointer is on a screen in the scene that can be used, so the use key and the mouse belong to it.
+pub fn Face.at_board(f: Face) -> bool { if f.aim is .Some(a) { !f.blocked && f.slates[a.n].list.spots.len() > 0 } else { false } }
+
+/// The pointer is on a button of one.
+pub fn Face.on_board_button(f: Face) -> bool { f.under != NONE }
+
+/// Presses what the pointer is on.
+fn Face.touch(mut f: Face, s: stage.Scene, h: Hands, was: Hands, menu: bool, mut deeds: Vec<Deed>) {
+    f.under = NONE
+    if menu || f.blocked || f.m.state != .Playing { return }
+    let .Some(a) = f.aim else { return }
+    // The point does not have to be inside to a hair: a button catches it from a little way off, and the nearest one wins.
+    let found: Option<Spot> = .None
+    let least = 0.0
+    for x in f.slates[a.n].list.spots {
+        if x.key == NONE { continue }
+        let off = beside(x.area, a.x, a.y)
+        if off <= x.area.h * CATCHES && (found is .None || off < least) { found = .Some(x.clone()); least = off }
+    }
+    let .Some(x) = found else { return }
+    f.under = x.key
+    // It lights up: that also says that one stands near enough.
+    if !(f.lit.any { y => y.0 == x.key }) { f.lit.push((x.key, 0.0)) }
+    if (h.press && !was.press) || (h.take && !was.take) {
+        f.pushed = x.key
+        f.push_t = 1.0
+        f.press_spot(s, x, mut deeds)
+    }
+}
+
+/// How far a point is outside of an area. 0 is inside.
+fn beside(a: Area, x: f32, y: f32) -> f32 {
+    let dx = std.num.max(std.num.max(a.x - x, x - a.x - a.w), 0.0)
+    let dy = std.num.max(std.num.max(a.y - y, y - a.y - a.h), 0.0)
+    std.f32.sqrt(dx * dx + dy * dy)
+}
+
+/// Whether the player can use it from where they stand.
+fn Face.in_reach(f: Face, x: Slate) -> bool {
+    let .Some(b) = x.at else { return false }
+    let head = f.m.feet.add(math.Vec3.Y.scale(f.m.tall * 0.92))
+    !f.has_player || (b.nearest(head).distance(head) <= REACH && head.sub(b.middle).dot(b.out) > 0.0)
+}
+
+/// Buttons on the screens that are near enough, for whoever presses by the words on them.
+fn Face.near_spots(f: Face) -> Vec<Spot> {
+    let out: Vec<Spot> = []
+    for x in f.slates { if f.in_reach(x) { for q in x.list.spots { if q.key != NONE { out.push(q.clone()) } } } }
+    out
+}
+
+/// What can be read on those in reach, for agents: `Terminal: Harbour control, [Open the gate]`.
+pub fn Face.board_words(f: Face, s: stage.Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for x in f.slates { if f.in_reach(x) && x.list.words.len() > 0 { out.push("${s.things[x.of.to_u64()].name}: ${std.text.join(x.list.words, ", ")}") } }
+    out
+}

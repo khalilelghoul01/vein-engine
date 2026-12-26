@@ -1,0 +1,279 @@
+/// Shoots, twigs and leaves on the thin ends of the wood, one by one, in the order that the kind has.
+///
+/// They are not triangles but places: the graphics card puts one small shape at each. That is a tenth of the memory, and from far away it
+/// draws fewer and larger ones. So the order matters: every beginning of the list is spread evenly over the whole crown.
+namespace grow
+
+/// How the ends of a kind are dressed. All lengths in metres, all angles in radians.
+@derive(Copy)
+struct Dress {
+    /// Shoots grow where not more ends than this hang on the wood, this far apart.
+    ends: u32
+    every: f32
+    shoot: f32
+    /// How far a shoot stands off, how much it turns down on its way, and how much up it wants at its start.
+    off: f32
+    fall: f32
+    lift: f32
+    /// Twigs on a shoot, how long, and how far they stand off.
+    twigs: u32
+    twig: f32
+    twig_off: f32
+    /// Leaves on a twig, how long, and how far the lowest and the last stand off.
+    leaves: u32
+    leaf: f32
+    low: f32
+    top: f32
+    /// Below 1 the leaves crowd at the end of the twig.
+    crowd: f32
+    /// Two and two at the same height, or one after the other.
+    pairs: bool = false
+    /// How much a leaf wants to look up, and how much it hangs.
+    flat: f32
+    droop: f32
+    /// The leaf's area as a share of its length squared.
+    area: f32
+    /// Where it is darker than this from 0 to 1, nothing grows.
+    dark: f32
+}
+
+/// How much light the leaves above and around take away, in a box of cells around the crown.
+struct Shade { low: math.Vec3, cell: f32, v: Vec<f32>, deep: Vec<f32> }
+
+const CELLS: u64 = 26
+
+fn shade_of(w: Wood, more: f32) -> Shade {
+    let low = math.Vec3.new(1.0e9, 1.0e9, 1.0e9)
+    let high = low.scale(-1.0)
+    for q in w.knots { low = low.min(q.at); high = high.max(q.at) }
+    let size = high.sub(low)
+    let wide = size.x.max(size.y).max(size.z) + more * 2.0
+    let middle = low.add(high).scale(0.5)
+    Shade { low: middle.sub(math.Vec3.new(wide, wide, wide).scale(0.5)), cell: wide / CELLS.to_f32(), v: Vec.filled(CELLS * CELLS * CELLS, 0.0), deep: [] }
+}
+
+/// Leaves of so many square metres hang there.
+fn Shade.add(mut s: Shade, p: math.Vec3, area: f32) {
+    let q = p.sub(s.low).scale(1.0 / s.cell)
+    let most = CELLS.to_f32() - 0.01
+    let x = std.f32.clamp(q.x, 0.0, most).to_u64()
+    let y = std.f32.clamp(q.y, 0.0, most).to_u64()
+    let z = std.f32.clamp(q.z, 0.0, most).to_u64()
+    s.v[(y * CELLS + z) * CELLS + x] += area
+}
+
+/// Works out for every cell how much of the sky is hidden: seen along nine ways, each leaf takes half of what falls on it.
+fn Shade.settle(mut s: Shade) {
+    let n = CELLS.to_i64()
+    let sum: Vec<f32> = Vec.filled(s.v.len(), 0.0)
+    let run: Vec<f32> = Vec.filled(s.v.len(), 0.0)
+    let per = 0.5 / (s.cell * s.cell)
+    let ways: [(i64, i64, i64, f32); 9] = [(0, 1, 0, 0.24), (1, 1, 0, 0.13), (-1, 1, 0, 0.13), (0, 1, 1, 0.13), (0, 1, -1, 0.13), (1, 0, 0, 0.06), (-1, 0, 0, 0.06), (0, 0, 1, 0.06), (0, 0, -1, 0.06)]
+    for (dx, dy, dz, share) in ways {
+        // The straight ways are swept from the far end, so that each cell needs only the one before it.
+        for a in 0..n {
+            for b in 0..n {
+                for e in 0..n {
+                    let y = if dy > 0 { n - 1 - a } else { a }
+                    let z = if dz > 0 { n - 1 - b } else { b }
+                    let x = if dx > 0 { n - 1 - e } else { e }
+                    let at = ((y * n + z) * n + x).to_u64()
+                    let (px, py, pz) = (x + dx, y + dy, z + dz)
+                    let before = if px < 0 || pz < 0 || px >= n || py >= n || pz >= n { 0.0 } else { let q = ((py * n + pz) * n + px).to_u64(); run[q] + s.v[q] }
+                    run[at] = before
+                    sum[at] += share * std.f32.exp(-per * (before + 0.5 * s.v[at]))
+                }
+            }
+        }
+    }
+    s.deep.clear()
+    for x in sum { s.deep.push(1.0 - x) }
+}
+
+/// From 0, in full light, to 1.
+fn Shade.at(s: Shade, p: math.Vec3) -> f32 {
+    let q = p.sub(s.low).scale(1.0 / s.cell)
+    let most = CELLS.to_f32() - 1.01
+    let x = std.f32.clamp(q.x - 0.5, 0.0, most)
+    let y = std.f32.clamp(q.y - 0.5, 0.0, most)
+    let z = std.f32.clamp(q.z - 0.5, 0.0, most)
+    let ix = x.to_u64()
+    let iy = y.to_u64()
+    let iz = z.to_u64()
+    let (fx, fy, fz) = (x - ix.to_f32(), y - iy.to_f32(), z - iz.to_f32())
+    let out: f32 = 0.0
+    for k in 0u64..4 {
+        let at = ((iy + k / 2) * CELLS + iz + k % 2) * CELLS + ix
+        let a = s.deep[at]
+        out += (a + (s.deep[at + 1] - a) * fx) * (if k / 2 == 0 { 1.0 - fy } else { fy }) * (if k % 2 == 0 { 1.0 - fz } else { fz })
+    }
+    out
+}
+
+/// The turn that takes y to `way` and z to `front`. Both are 1 long and square to each other.
+fn turned(way: math.Vec3, front: math.Vec3) -> math.Quat {
+    let x = way.cross(front)
+    let all = x.x + way.y + front.z
+    if all > 0.0 {
+        let s = std.f32.sqrt(all + 1.0) * 2.0
+        return math.Quat { x: (way.z - front.y) / s, y: (front.x - x.z) / s, z: (x.y - way.x) / s, w: 0.25 * s }
+    }
+    if x.x > way.y && x.x > front.z {
+        let s = std.f32.sqrt((1.0 + x.x - way.y - front.z).max(0.000001)) * 2.0
+        return math.Quat { x: 0.25 * s, y: (way.x + x.y) / s, z: (front.x + x.z) / s, w: (way.z - front.y) / s }
+    }
+    if way.y > front.z {
+        let s = std.f32.sqrt((1.0 + way.y - x.x - front.z).max(0.000001)) * 2.0
+        return math.Quat { x: (way.x + x.y) / s, y: 0.25 * s, z: (front.y + way.z) / s, w: (front.x - x.z) / s }
+    }
+    let s = std.f32.sqrt((1.0 + front.z - x.x - way.y).max(0.000001)) * 2.0
+    math.Quat { x: (front.x + x.z) / s, y: (front.y + way.z) / s, z: 0.25 * s, w: (x.y - way.x) / s }
+}
+
+/// A shoot before it has leaves.
+@derive(Copy)
+struct Shoot { at: math.Vec3, way: math.Vec3, long: f32, bough: f32, phase: f32, near: math.Vec3 }
+
+/// Dresses all thin wood. `full`: from 0, bare, to 1. `middle`: of the crown.
+fn Wood.dress(w: Wood, mut out: Cloth, q: Dress, full: f32, middle: math.Vec3, mut c: Chance) {
+    let shoots: Vec<Shoot> = []
+    let shade = shade_of(w, q.shoot)
+    let count = std.f32.clamp(full / 0.8, 0.0, 1.2)
+    let leaves = (q.leaves.to_f32() * count + 0.5).to_u32()
+    let covers = (q.twigs.to_f32() + 1.0) * q.leaves.to_f32() * q.leaf * q.leaf * q.area
+    let due: f32 = c.one()
+    let spin: f32 = 0.0
+    for k in 1..w.knots.len() {
+        let b = w.knots[k]
+        if b.ends > q.ends || b.bare { continue }
+        let a = w.knots[b.from.to_u64()]
+        let d = b.at.sub(a.at)
+        let l = long(d)
+        let along = unit(d, math.Vec3.Y)
+        let side = aside(along)
+        let up = along.cross(side)
+        let bough = k
+        for _ in 0u32..5 { let f = w.knots[bough].from; if f != NONE { bough = f.to_u64() } }
+        let near = w.knots[bough].at
+        due += l / q.every
+        // An end goes on as a shoot itself.
+        if b.on == NONE { shoots.push(Shoot { at: b.at, way: unit(along.add(math.Vec3.Y.scale(q.lift)), along), long: q.shoot * c.between(0.8, 1.2), bough: b.bough, phase: b.phase, near }) }
+        while due >= 1.0 {
+            due -= 1.0
+            let t = c.one()
+            spin += GOLDEN + c.about() * 0.4
+            let (sn, cs) = std.f32.sin_cos(spin)
+            let (so, co) = std.f32.sin_cos(q.off * c.between(0.75, 1.25))
+            let way = unit(along.scale(co).add(side.scale(cs * so)).add(up.scale(sn * so)).add(math.Vec3.Y.scale(q.lift)), along)
+            shoots.push(Shoot { at: a.at.lerp(b.at, t), way, long: q.shoot * c.between(0.6, 1.2), bough: blend(a.bough, b.bough, t), phase: blend(a.phase, b.phase, t), near })
+        }
+    }
+    for s in shoots { shade.add(s.at.add(s.way.scale(s.long * 0.6)), covers * s.long / q.shoot) }
+    shade.settle()
+    // What gets no light dies, and what is left has more of it.
+    let alive: Vec<Shoot> = Vec.with_capacity(shoots.len())
+    for s in shoots { if shade.at(s.at.add(s.way.scale(s.long * 0.6))) < q.dark + c.about() * 0.06 { alive.push(s) } }
+    let twigs: Vec<asset.Leaf> = Vec.with_capacity(alive.len() * (q.twigs.to_u64() + 3))
+    let list: Vec<asset.Leaf> = Vec.with_capacity(alive.len() * (q.twigs.to_u64() + 1) * leaves.to_u64())
+    let rows = rows_of(q, leaves)
+    for s in alive {
+        // Three pieces, each a little lower or higher than the one before.
+        let at = s.at
+        let way = s.way
+        let piece = s.long / 3.0
+        let far = unit(s.at.sub(middle), math.Vec3.Y)
+        let out_way = unit(far.scale(0.7).add(unit(s.at.add(s.way.scale(s.long)).sub(s.near), far)), far)
+        let done: u32 = 0
+        let turn = c.one() * std.f32.TAU
+        for i in 0u32..3 {
+            way = unit(way.sub(math.Vec3.Y.scale(q.fall * 0.33)).add(c.way().scale(0.13)), way)
+            let bough = (s.bough + 0.05 * i.to_f32()).min(1.0)
+            let side = aside(way)
+            twigs.push(asset.Leaf { place: at, turn: turned(way, side), long: piece * 1.06, bough, phase: s.phase, loose: 0.0, out: out_way, deep: 0.5, hue: c.one() })
+            let up = way.cross(side)
+            // Twigs up to here.
+            while done < q.twigs {
+                let t = 0.12 + 0.86 * (done.to_f32() + 0.7 * c.one()) / q.twigs.to_f32()
+                if t * 3.0 > (i + 1).to_f32() { break }
+                done += 1
+                let from = at.add(way.scale(piece * (t * 3.0 - i.to_f32())))
+                let (sn, cs) = std.f32.sin_cos(turn + done.to_f32() * GOLDEN)
+                let (so, co) = std.f32.sin_cos(q.twig_off * c.between(0.75, 1.2))
+                let go = unit(way.scale(co).add(side.scale(cs * so)).add(up.scale(sn * so)).add(math.Vec3.Y.scale(q.lift * 0.5 - q.fall * 0.3)), way)
+                leaf_twig(mut twigs, mut list, q, rows, shade, from, go, q.twig * c.between(0.65, 1.15) * (1.15 - 0.45 * t), bough + 0.05, s.phase, out_way, mut c)
+            }
+            at = at.add(way.scale(piece))
+        }
+        leaf_twig(mut twigs, mut list, q, rows, shade, at, way, q.twig, (s.bough + 0.15).min(1.0), s.phase, out_way, mut c)
+    }
+    out.leaves = evenly(list)
+    out.twigs = evenly(twigs)
+}
+
+/// For every leaf of a twig: how far along it sits, and the sine and cosine of how far it stands off.
+fn rows_of(q: Dress, leaves: u32) -> Vec<(f32, f32, f32)> {
+    let rows: Vec<(f32, f32, f32)> = []
+    for i in 0..leaves {
+        let k = if q.pairs { i / 2 * 2 } else { i }
+        let t = std.f32.pow((k.to_f32() + 0.8) / leaves.to_f32(), q.crowd).min(1.0)
+        let (s, o) = std.f32.sin_cos(blend(q.low, q.top, (i.to_f32() + 0.5) / leaves.to_f32()))
+        rows.push((t, s, o))
+    }
+    rows
+}
+
+fn leaf_twig(mut twigs: Vec<asset.Leaf>, mut list: Vec<asset.Leaf>, q: Dress, rows: Vec<(f32, f32, f32)>, shade: Shade, at: math.Vec3, way: math.Vec3, l: f32, bough: f32, phase: f32, out: math.Vec3, mut c: Chance) {
+    let side = aside(way)
+    let up = way.cross(side)
+    let much = bough.min(1.0)
+    twigs.push(asset.Leaf { place: at, turn: turned(way, side), long: l, bough: much, phase, loose: 0.0, out, deep: 0.5, hue: c.one() })
+    let deep = shade.at(at.add(way.scale(l)))
+    let (ts, tc) = std.f32.sin_cos(c.one() * std.f32.TAU)
+    for i in 0..rows.len() {
+        let (t, so, co) = rows[i]
+        // Around the twig by the golden angle, or in crossed pairs.
+        let (rs, rc) = if q.pairs { CROSSED[i % 4] } else { AROUND[i % 16] }
+        let cs = rc * tc - rs * ts
+        let sn = rs * tc + rc * ts
+        let radial = side.scale(cs).add(up.scale(sn))
+        let go = way.scale(co).add(radial.scale(so))
+        go = unit(math.Vec3.new(go.x + c.about() * 0.22, go.y - q.droop + c.about() * 0.22, go.z + c.about() * 0.22), way)
+        let look = math.Vec3.new(radial.x * 0.25 + out.x * 0.35 + c.about() * 0.45, q.flat + radial.y * 0.25 + out.y * 0.35, radial.z * 0.25 + out.z * 0.35 + c.about() * 0.45)
+        let front = unit(look.sub(go.scale(look.dot(go))), aside(go))
+        list.push(asset.Leaf { place: at.add(way.scale(l * t)), turn: turned(go, front), long: q.leaf * (0.72 + 0.42 * c.one()), bough: much, phase, loose: 0.6 + 0.4 * c.one(), out: unit(out.add(radial.scale(0.35)), out), deep: std.f32.clamp(deep + 0.12 * (0.7 - t), 0.0, 1.0), hue: c.one() })
+    }
+}
+
+/// Sine and cosine of every multiple of the golden angle, and of the four sides of a twig.
+const AROUND: [(f32, f32); 16] = [(0.0, 1.0), (0.675490, -0.737369), (-0.996171, 0.087426), (0.793600, 0.608439), (-0.174182, -0.984713), (-0.536728, 0.843755), (0.965715, -0.259604), (-0.887448, -0.460907), (0.343038, 0.939322), (0.381556, -0.924345),
+    (-0.905733, 0.423846), (0.954182, 0.299223), (-0.501446, -0.865189), (-0.214684, 0.976684), (0.818051, -0.575146), (-0.991728, -0.128483)]
+const CROSSED: [(f32, f32); 4] = [(0.0, 1.0), (0.0, -1.0), (1.0, 0.0), (-1.0, 0.0)]
+
+/// The same leaves in an order of which every beginning is spread over all of them.
+fn evenly(list: Vec<asset.Leaf>) -> Vec<asset.Leaf> {
+    let out: Vec<asset.Leaf> = Vec.with_capacity(list.len())
+    for i in mixed(list.len()) { out.push(list[i.to_u64()]) }
+    out
+}
+
+/// That order for `n` things.
+fn mixed(n: u64) -> Vec<u32> {
+    let out: Vec<u32> = Vec.with_capacity(n)
+    if n == 0 { return out }
+    // Steps of the golden section meet everyone once when they share no divisor with the number of leaves.
+    let step = (n.to_f64() * 0.6180339887).to_u64() | 1
+    while shared(step, n) != 1 { step += 2 }
+    let at: u64 = 0
+    for _ in 0..n {
+        out.push(at.to_u32())
+        at = (at + step) % n
+    }
+    out
+}
+
+fn shared(a: u64, b: u64) -> u64 {
+    let x = a
+    let y = b
+    while y != 0 { let r = x % y; x = y; y = r }
+    x
+}

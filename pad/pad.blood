@@ -1,0 +1,95 @@
+/// Which keys are down, by their place on the keyboard, and how far the mouse moved. For playing and flying.
+/// W A S D means those places, so on a French keyboard it is Z Q S D.
+namespace pad
+
+pub extern service Native {
+    fn open() = "pad_open"
+    fn mode(eat: u32, hold: u32) = "pad_mode"
+    fn read(mut out: [f32]) -> u32 = "pad_read"
+    fn letters() -> u32 = "pad_letters"
+    fn letter(code: u32) -> u32 = "pad_letter"
+    fn typing(on: u32) = "pad_typing"
+    fn typed(mut out: [u8]) -> u64 = "pad_typed"
+    fn sticks_open() = "pad_sticks_open"
+    fn stick(n: u32, mut out: [f32]) -> u32 = "pad_stick"
+    fn sign(n: u32, button: u32) -> u32 = "pad_sign"
+}
+
+/// What is held right now. The mouse is how far it moved since the last time, in points, to the right and down.
+@derive(Copy, Eq, Show)
+pub struct Held {
+    pub forward: bool = false
+    pub back: bool = false
+    pub left: bool = false
+    pub right: bool = false
+    pub jump: bool = false
+    pub run: bool = false
+    /// The keys right and left above A and D.
+    pub up: bool = false
+    pub down: bool = false
+    /// Return or Enter.
+    pub ok: bool = false
+    /// The left mouse button. The game makes F do the same, unless something on the screen asks for F.
+    pub shoot: bool = false
+    /// Every letter that is down, A is bit 0.
+    pub letters: u32 = 0
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    /// Another app is in front.
+    pub away: bool = false
+    /// Only a gamepad has these: the button for back, the one for the menu, the right trigger, and all its buttons.
+    pub no: bool = false
+    pub menu: bool = false
+    pub pull: bool = false
+    pub buttons: u32 = 0
+    /// Its sticks, to the right and up, from -1 to 1, and the triggers, where 1 is full gas and -1 is back.
+    pub go_x: f32 = 0.0
+    pub go_y: f32 = 0.0
+    pub see_x: f32 = 0.0
+    pub see_y: f32 = 0.0
+    pub gas: f32 = 0.0
+}
+
+/// Begins to watch. Once, after the window is open.
+pub fn open() needs { Native } { Native.open() }
+
+/// `eat`: letters are for the game, not for the window, except with Cmd, and Escape. `hold`: the pointer is hidden and stands still.
+pub fn mode(eat: bool, hold: bool) needs { Native } { Native.mode(if eat { 1 } else { 0 }, if hold { 1 } else { 0 }) }
+
+pub fn read() -> Held needs { Native } {
+    let m: Vec<f32> = [0.0, 0.0]
+    let k = Native.read(mut m)
+    Held { forward: k & 1 != 0, back: k & 2 != 0, left: k & 4 != 0, right: k & 8 != 0, jump: k & 16 != 0, run: k & 32 != 0, up: k & 64 != 0, down: k & 128 != 0, ok: k & 256 != 0, shoot: k & 512 != 0, letters: Native.letters(), x: m[0], y: m[1], away: k & 0x8000_0000 != 0 }
+}
+
+/// While `on`, keys write text for a field of the game and are down for nobody. Escape and Cmd stay what they are.
+pub fn typing(on: bool) needs { Native } { Native.typing(if on { 1 } else { 0 }) }
+
+/// What was typed since the last call. `\n` is Enter, and `\u{8}` takes the last letter away. It is kept nowhere.
+pub fn typed() -> str needs { Native } {
+    let out: Vec<u8> = Vec.filled(256, 0u8)
+    let n = Native.typed(mut out)
+    str.from_utf8(out[0..n].to_vec()) ?? ""
+}
+
+/// From -1 to 1, of two keys against each other.
+pub fn axis(more: bool, less: bool) -> f32 { if more == less { 0.0 } else if more { 1.0 } else { -1.0 } }
+
+/// The letters to show for walking: W A S D, or Z Q S D on a French keyboard. Ask when the window opens and when it comes to the front: the person may change the keyboard.
+pub fn walk_keys() -> str needs { Native } { "${letter(13, "W")} ${letter(0, "A")} ${letter(1, "S")} ${letter(2, "D")}" }
+
+/// The letters for down and up while flying: Q E, or A E on a French keyboard.
+pub fn lift_keys() -> str needs { Native } { "${letter(12, "Q")} ${letter(14, "E")}" }
+
+/// What is printed on the keys from A to Z, by their places: on a French keyboard the first one is Q.
+pub fn letters() -> Vec<str> needs { Native } {
+    let out: Vec<str> = []
+    for i in 0..26u32 { out.push(letter(1000 + i, str.from_utf8([65u8 + i.to_u8()]) ?? "")) }
+    out
+}
+
+fn letter(code: u32, or: str) -> str needs { Native } {
+    let c = Native.letter(code)
+    if c == 0 { return or.clone() }
+    str.from_utf8([c.to_u8()]) ?? or.clone()
+}

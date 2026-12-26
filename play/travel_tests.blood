@@ -1,0 +1,42 @@
+namespace play
+
+priv fn near_to(a: math.Vec3, x: f32, y: f32, z: f32, by: f32) -> bool { a.distance(math.Vec3.new(x, y, z)) < by }
+priv fn far(g: Game, id: str) -> f32 { flat(where_is(g, id).sub(g.walker.feet)).length() }
+priv fn front(g: Game, id: str) -> math.Vec3 { g.now[g.copy.find(id) ?? 0].transform_vector3(math.Vec3.NEG_Z).normalize_or_zero() }
+
+test "a path goes over its points in metres, back, again or once, and waits and turns" {
+    let way = ",\"Path\":{\"points\":[[4,0,0],[4,0,-3]],\"speed\":2"
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("there", box_at(0.0, 3.0, 0.0, "${way}}")), ("round", box_at(0.0, 6.0, 0.0, "${way},\"repeat\":\"again\",\"turns\":false}"))
+        ("once", box_at(0.0, 9.0, 0.0, "${way},\"repeat\":\"once\",\"pause\":1,\"signal\":\"go\"}"))
+        // Twice as large and turned a quarter: the metres stay metres, and go along the parent's directions.
+        ("big", r#"{"Transform":{"position":[0,20,0],"rotation":[0,90,0],"scale":[2,2,2]}}"#), ("big/child", box_at(0.0, 0.0, 0.0, "${way}}"))]) }
+    go(mut g, 1.0, Input {})
+    assert near_to(where_is(g, "there"), 2.0, 3.0, 0.0, 0.02) && near_to(where_is(g, "child"), 0.0, 20.0, -2.0, 0.02) && near_to(where_is(g, "once"), 0.0, 9.0, 0.0, 0.001)
+    // Its front looks where it goes, and only when it should.
+    assert near_to(front(g, "there"), 1.0, 0.0, 0.0, 0.02) && near_to(front(g, "round"), 0.0, 0.0, -1.0, 0.001) && near_to(front(g, "child"), 0.0, 0.0, -1.0, 0.02)
+    // The end is after 3.5 seconds. One goes back the same way, one straight to its first point.
+    go(mut g, 3.0, Input {})
+    assert near_to(where_is(g, "there"), 4.0, 3.0, -2.0, 0.05) && near_to(where_is(g, "round"), 4.0, 6.0, -2.0, 0.05)
+    g.send("go")
+    go(mut g, 2.5, Input {})
+    // Two seconds to the first point, and then it waits.
+    assert near_to(where_is(g, "once"), 4.0, 9.0, 0.0, 0.001)
+    go(mut g, 6.0, Input {})
+    assert near_to(where_is(g, "once"), 4.0, 9.0, -3.0, 0.001)
+}
+
+test "a turret turns at its speed to whom it looks at, and a pet keeps its distance" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,8]},"Player":{}}"#)
+        ("turret", box_at(0.0, 4.0, 0.0, ",\"LookAt\":{\"speed\":90}")), ("eye", box_at(0.0, 9.0, 0.0, ",\"LookAt\":{\"speed\":9999,\"level\":false,\"target\":\"pole\"}")), ("pole", box_at(9.0, 0.0, 0.0, ""))
+        ("dog", box_at(-6.0, 0.5, 8.0, ",\"Follow\":{\"distance\":2,\"speed\":6}")), ("drone", box_at(6.0, 3.0, 8.0, ",\"Follow\":{\"distance\":1.5,\"flies\":true,\"speed\":6}"))]) }
+    // It looks away at first and needs two seconds for half a turn.
+    go(mut g, 1.0, Input {})
+    assert front(g, "turret").z.abs() < 0.05 && front(g, "turret").y.abs() < 0.001
+    go(mut g, 1.2, Input {})
+    assert near_to(front(g, "turret"), 0.0, 0.0, 1.0, 0.01) && near_to(front(g, "eye"), 0.7071, -0.7071, 0.0, 0.01)
+    go(mut g, 2.0, Input {})
+    assert (far(g, "dog") - 2.0).abs() < 0.15 && (far(g, "drone") - 1.5).abs() < 0.15 && where_is(g, "drone").y > 2.9
+    go(mut g, 3.0, Input { forward: 1.0 })
+    go(mut g, 2.0, Input {})
+    assert g.walker.feet.z < 0.0 && (far(g, "dog") - 2.0).abs() < 0.2 && (far(g, "drone") - 1.5).abs() < 0.2
+}

@@ -1,0 +1,414 @@
+/// Joints: what holds bodies together. They are solved together with the touches, in the same small cuts of a step and with the same soft
+/// push, so that nothing gains speed from being pulled back into place.
+namespace physics
+
+/// How often motors and ends take turns with what holds, in each cut.
+priv const TURNS: u64 = 2
+/// Never quicker than this back into place, in metres per second.
+priv const BACK: f32 = 10.0
+
+/// A joint, kept from step to step.
+@derive(Copy)
+priv struct Link {
+    kind: JointKind
+    /// What it holds, which falls, and what that is held to, or `NOBODY` for the world.
+    a: u32
+    b: u32
+    alive: bool = true
+    age: u32 = 0
+    tag: u32 = 0
+    /// Where it holds, its axis and a direction at a right angle to that, seen from each of the two.
+    on_a: math.Vec3
+    on_b: math.Vec3
+    axis_a: math.Vec3
+    axis_b: math.Vec3
+    side_a: math.Vec3
+    side_b: math.Vec3
+    /// How `a` was turned in the beginning, seen from `b`.
+    turn: math.Quat
+    length: f32
+    ends: bool
+    from: f32
+    until: f32
+    motor: f32
+    power: f32
+    breaks: f32
+    swings: f32
+    calms: f32
+    bumps: bool
+    /// What it pushed in the last cut: at the point, as a turn, along or around the axis, and at both ends.
+    pull: math.Vec3 = math.Vec3.ZERO
+    twist: math.Vec3 = math.Vec3.ZERO
+    drive: f32 = 0.0
+    low: f32 = 0.0
+    up: f32 = 0.0
+    now: f32 = 0.0
+    speed: f32 = 0.0
+    force: f32 = 0.0
+}
+
+/// A joint while a step is worked out.
+@derive(Copy)
+priv struct Tie {
+    link: u32
+    ma: u32
+    mb: u32
+    fa: Heft
+    fb: Heft
+    /// At the start of the step: the arms from both middles to the point, how far that is apart, the axis on both, how far the two are
+    /// turned out of place, and where they are along or around the axis.
+    ra0: math.Vec3
+    rb0: math.Vec3
+    d0: math.Vec3
+    axis_a0: math.Vec3
+    axis_b0: math.Vec3
+    err0: math.Vec3
+    now0: f32
+    /// The same in this cut.
+    ra: math.Vec3 = math.Vec3.ZERO
+    rb: math.Vec3 = math.Vec3.ZERO
+    d: math.Vec3 = math.Vec3.ZERO
+    axis: math.Vec3 = math.Vec3.Y
+    err: math.Vec3 = math.Vec3.ZERO
+    now: f32 = 0.0
+    /// Its equations in the `Web`.
+    row: u32 = 0
+    rows: u32 = 0
+    /// All that it pulled in this step.
+    load: math.Vec3 = math.Vec3.ZERO
+}
+
+priv fn find_link(w: World, id: JointId) -> Option<u64> {
+    let n = (id.n & 0x3f_ffff).to_u64()
+    if n == 0 || n > w.links.len() || !w.links[n - 1].alive || (w.links[n - 1].age & 1023) != id.n >> 22 { return .None }
+    .Some(n - 1)
+}
+
+priv fn turned_back(q: math.Quat, v: math.Vec3) -> math.Vec3 { into(axes_of(q), v) }
+
+/// Holds two things together from now on, until one of them is removed. One of the two has to fall, otherwise it is 0.
+pub fn World.join(mut w: World, j: Joint) -> JointId {
+    let .Some(first) = find(w, j.body) else { return JointId {} }
+    let other: Option<u64> = if j.to.n == 0 { .None } else { find(w, j.to) }
+    if (j.to.n != 0 && other is .None) || !j.at.is_finite() || !j.end.is_finite() { return JointId {} }
+    let a = first
+    let b = other
+    let at = j.at
+    let end = j.end
+    let axis = unit(if j.axis.is_finite() { j.axis } else { math.Vec3.Y }, math.Vec3.Y)
+    if w.all[a].kind != .Falling {
+        // The other way round everything stays the same with the axis the other way round.
+        let .Some(o) = other else { return JointId {} }
+        if w.all[o].kind != .Falling { return JointId {} }
+        a = o
+        b = .Some(first)
+        axis = axis.neg()
+        at = j.end
+        end = j.at
+    }
+    if b is .Some(o) { if o == a { return JointId {} } }
+    let two = j.kind == .Rope || j.kind == .Spring
+    if !two { at = j.at; end = j.at }
+    let ta = w.all[a]
+    let tb = if b is .Some(o) { w.all[o] } else { Thing {} }
+    let side = across(axis)
+    let ma = 1.0 / ta.light
+    let mb = if tb.light > 0.0 { 1.0 / tb.light } else { 0.0 }
+    // Enough to lift both and somebody who stands on them, whatever way it is held.
+    let arm = if j.kind == .Slider { 1.0 } else { size(minus(ta.place, at)) + ta.big }
+    let power = if j.power > 0.0 { j.power } else { 4.0 * 9.81 * (ma + mb + 100.0) * arm }
+    let l = Link {
+        kind: j.kind, a: a.to_u32(), b: if b is .Some(o) { o.to_u32() } else { NOBODY }, tag: j.tag
+        on_a: into(ta.ax, minus(at, ta.place)), on_b: into(tb.ax, minus(end, tb.place))
+        axis_a: into(ta.ax, axis), axis_b: into(tb.ax, axis), side_a: into(ta.ax, side), side_b: into(tb.ax, side)
+        turn: tb.turn.conjugate().mul(ta.turn).normalize_or_identity(), length: if j.length > 0.0 { j.length } else { size(minus(at, end)) }
+        ends: (j.from != 0.0 || j.until != 0.0) && j.from <= j.until, from: j.from, until: j.until, motor: j.motor, power, breaks: high(j.breaks, 0.0)
+        swings: within(j.swings, 0.05, 30.0), calms: within(j.calms, 0.0, 10.0), bumps: j.bumps
+    }
+    if two { l.now = size(minus(at, end)) }
+    let i = w.links.len()
+    if w.empty_links.len() > 0 {
+        i = w.empty_links[w.empty_links.len() - 1].to_u64()
+        w.empty_links.truncate(w.empty_links.len() - 1)
+        l.age = w.links[i].age + 1
+        w.links[i] = l
+    } else { w.links.push(l) }
+    w.all[a].tied += 1
+    if b is .Some(o) { w.all[o].tied += 1 }
+    list_apart(mut w)
+    wake(mut w, a)
+    if b is .Some(o) { wake(mut w, o) }
+    JointId { n: (i.to_u32() + 1) | ((l.age & 1023) << 22) }
+}
+
+pub fn World.part(mut w: World, id: JointId) { if find_link(w, id) is .Some(i) { cut_link(mut w, i) } }
+
+priv fn cut_link(mut w: World, i: u64) {
+    let l = w.links[i]
+    w.links[i].alive = false
+    w.empty_links.push(i.to_u32())
+    for k in [l.a, l.b] {
+        if k == NOBODY { continue }
+        w.all[k.to_u64()].tied -= 1
+        wake(mut w, k.to_u64())
+    }
+    list_apart(mut w)
+}
+
+/// Writes down who does not bump into whom because they are held together.
+priv fn list_apart(mut w: World) {
+    w.apart.clear()
+    for l in w.links { if l.alive && !l.bumps && l.b != NOBODY { w.apart.push(if l.a < l.b { pair_key(l.a, l.b) } else { pair_key(l.b, l.a) }) } }
+    w.apart.sort()
+}
+
+priv fn held_apart(w: World, i: u64, j: u64) -> bool {
+    let key = if i < j { pair_key(i.to_u32(), j.to_u32()) } else { pair_key(j.to_u32(), i.to_u32()) }
+    let lo: u64 = 0
+    let hi = w.apart.len()
+    while lo < hi {
+        let m = (lo + hi) / 2
+        if w.apart[m] < key { lo = m + 1 } else { hi = m }
+    }
+    lo < w.apart.len() && w.apart[lo] == key
+}
+
+/// Wakes what is held to a thing that moves.
+priv fn wake_tied(mut w: World, i: u64) {
+    if w.all[i].tied == 0 { return }
+    for n in 0..w.links.len() {
+        if !w.links[n].alive { continue }
+        if w.links[n].a == i { if w.links[n].b != NOBODY { wake(mut w, w.links[n].b.to_u64()) } }
+        else if w.links[n].b == i { wake(mut w, w.links[n].a.to_u64()) }
+    }
+}
+
+/// Drives a hinge or a slider at another speed: a car that brakes, a lift that stops. 0 is loose. To hold it still, drive it at 0.0001.
+pub fn World.drive(mut w: World, id: JointId, speed: f32) {
+    let .Some(i) = find_link(w, id) else { return }
+    if !std.f32.is_finite(speed) || w.links[i].motor == speed { return }
+    w.links[i].motor = speed
+    if speed == 0.0 { w.links[i].drive = 0.0 }
+    wake(mut w, w.links[i].a.to_u64())
+    if w.links[i].b != NOBODY { wake(mut w, w.links[i].b.to_u64()) }
+}
+
+/// How it is now, or nothing when it broke or is gone.
+pub fn World.hold(w: World, id: JointId) -> Option<Hold> {
+    let .Some(i) = find_link(w, id) else { return .None }
+    .Some(Hold { now: w.links[i].now, speed: w.links[i].speed, force: w.links[i].force })
+}
+
+/// The tags of the joints that broke in the last step.
+pub fn World.broken(w: World) -> Vec<u32> { w.broke.clone() }
+
+/// A light link between a hook and a heavy ball would swing to and fro a hundred times a second, far quicker than a cut can follow, and
+/// that would tear the chain apart. So the harder something is pulled, the heavier it is to turn, just enough to be followed.
+priv fn strain(mut w: World, h: f32) {
+    for l in w.links { if l.alive { w.all[l.a.to_u64()].taut = 0.0; if l.b != NOBODY { w.all[l.b.to_u64()].taut = 0.0 } } }
+    for l in w.links {
+        if !l.alive { continue }
+        let k = h * (size(l.pull) + l.low.abs())
+        w.all[l.a.to_u64()].taut += k * size(l.on_a)
+        if l.b != NOBODY { w.all[l.b.to_u64()].taut += k * size(l.on_b) }
+    }
+}
+
+/// Prepares the joints of everything that is awake.
+priv fn ties_of(mut w: World) {
+    w.ties.clear()
+    if w.links.len() == w.empty_links.len() { return }
+    for n in 0..w.links.len() {
+        let l = w.links[n]
+        if !l.alive { continue }
+        let a = w.all[l.a.to_u64()]
+        let b = if l.b == NOBODY { Thing {} } else { w.all[l.b.to_u64()] }
+        if a.mover == 0 && b.mover == 0 { continue }
+        let ra = out_of(a.ax, l.on_a); let rb = out_of(b.ax, l.on_b)
+        let axis = out_of(b.ax, l.axis_b)
+        let d = plus(minus(a.place, b.place), minus(ra, rb))
+        let t = Tie {
+            link: n.to_u32(), ma: a.mover, mb: b.mover, fa: w.hefts[a.mover.to_u64()], fb: w.hefts[b.mover.to_u64()], ra0: ra, rb0: rb, d0: d
+            axis_a0: out_of(a.ax, l.axis_a), axis_b0: axis, err0: math.Vec3.ZERO, now0: 0.0
+        }
+        match l.kind {
+            .Fixed | .Slider => { t.err0 = turn_between(b.turn.mul(l.turn), a.turn) }
+            .Hinge => {
+                let x = out_of(a.ax, l.side_a); let y = out_of(b.ax, l.side_b)
+                let more = std.f32.atan2(dot(axis, cross(y, x)), dot(x, y)) - l.now
+                t.now0 = l.now + more - 6.2831853 * std.f32.round(more / 6.2831853)
+            }
+            _ => {}
+        }
+        if a.mover != 0 { w.airs[a.mover.to_u64()].tied = true }
+        if b.mover != 0 { w.airs[b.mover.to_u64()].tied = true }
+        w.ties.push(t)
+    }
+}
+
+/// Where everything of a joint is in this cut.
+priv fn aim(l: Link, mut t: Tie, a: Mover, b: Mover) {
+    t.ra = swung(a.turned, t.ra0)
+    t.rb = swung(b.turned, t.rb0)
+    t.d = plus(plus(t.d0, minus(a.gone, b.gone)), minus(minus(t.ra, t.ra0), minus(t.rb, t.rb0)))
+    match l.kind {
+        .Rope | .Spring => {
+            t.now = size(t.d)
+            t.axis = unit(t.d, math.Vec3.Y)
+            return
+        }
+        .Fixed => { t.err = plus(t.err0, minus(a.turned, b.turned)) }
+        .Slider => {
+            t.err = plus(t.err0, minus(a.turned, b.turned))
+            t.axis = swung(b.turned, t.axis_b0)
+            t.now = dot(t.d, t.axis)
+            // From here on the arm of the other reaches as far as the point has moved.
+            t.rb = plus(t.rb, t.d)
+        }
+        .Hinge => {
+            t.axis = swung(b.turned, t.axis_b0)
+            t.err = cross(t.axis, swung(a.turned, t.axis_a0))
+            t.now = t.now0 + dot(t.axis, minus(a.turned, b.turned))
+        }
+        .Ball => {}
+    }
+}
+
+@inline(always)
+priv fn pull_by(t: Tie, p: math.Vec3, mut a: Mover, mut b: Mover) {
+    a.linear = along(a.linear, p, t.fa.light)
+    a.turning = plus(a.turning, turned_by(t.fa, cross(t.ra, p)))
+    b.linear = along(b.linear, p, -t.fb.light)
+    b.turning = minus(b.turning, turned_by(t.fb, cross(t.rb, p)))
+}
+@inline(always)
+priv fn twist_by(t: Tie, p: math.Vec3, mut a: Mover, mut b: Mover) {
+    a.turning = plus(a.turning, turned_by(t.fa, p))
+    b.turning = minus(b.turning, turned_by(t.fb, p))
+}
+
+/// The start of a cut: where the joints are, and the pushes of the cut before.
+priv fn warm_ties(mut links: Vec<Link>, mut ties: Vec<Tie>, mut movers: Vec<Mover>) {
+    for t in mut ties {
+        let l = links[t.link.to_u64()]
+        let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+        aim(l, mut t, a, b)
+        let own = l.drive + l.low - l.up
+        match l.kind {
+            .Rope | .Spring => pull_by(t, times(t.axis, l.low), mut a, mut b)
+            .Slider => {
+                l.pull = along(l.pull, t.axis, -dot(l.pull, t.axis))
+                pull_by(t, along(l.pull, t.axis, own), mut a, mut b)
+                twist_by(t, l.twist, mut a, mut b)
+            }
+            .Hinge => {
+                l.twist = along(l.twist, t.axis, -dot(l.twist, t.axis))
+                pull_by(t, l.pull, mut a, mut b)
+                twist_by(t, along(l.twist, t.axis, own), mut a, mut b)
+            }
+            _ => { pull_by(t, l.pull, mut a, mut b); twist_by(t, l.twist, mut a, mut b) }
+        }
+        links[t.link.to_u64()] = l
+        if t.ma != 0 { movers[t.ma.to_u64()] = a }
+        if t.mb != 0 { movers[t.mb.to_u64()] = b }
+    }
+}
+
+/// All joints. With `push` they are also pulled into place.
+priv fn round_ties(mut g: Web, mut links: Vec<Link>, mut ties: Vec<Tie>, mut movers: Vec<Mover>, h: f32, push: bool) {
+    if ties.len() == 0 { return }
+    let s = if push { spring(low(0.25 / h, 120.0), 2.0, h) } else { Spring { rate: 0.0, hard: 1.0, soft: 0.0 } }
+    if !push { for t in mut ties { aim(links[t.link.to_u64()], mut t, movers[t.ma.to_u64()], movers[t.mb.to_u64()]) } }
+    for _ in 0..TURNS {
+        for t in ties {
+            let l = links[t.link.to_u64()]
+            if l.motor == 0.0 && !l.ends && t.rows > 0 { continue }
+            let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+            match l.kind {
+                .Rope => holds_back(mut l, t, mut a, mut b, h, s)
+                .Spring => springs(mut l, t, mut a, mut b, h)
+                .Hinge | .Slider => along_axis(mut l, t, mut a, mut b, h, s)
+                _ => {}
+            }
+            links[t.link.to_u64()] = l
+            if t.ma != 0 { movers[t.ma.to_u64()] = a }
+            if t.mb != 0 { movers[t.mb.to_u64()] = b }
+        }
+        solve_web(mut g, ties, mut links, mut movers, if push { 0.2 / h } else { 0.0 })
+    }
+    if push { return }
+    for t in mut ties {
+        let l = links[t.link.to_u64()]
+        t.load = plus(t.load, match l.kind { .Rope | .Spring => times(t.axis, l.low), .Slider => along(l.pull, t.axis, l.drive + l.low - l.up), _ => l.pull })
+    }
+}
+
+/// A rope. Like a touch, only that it holds back what goes away.
+priv fn holds_back(mut l: Link, t: Tie, mut a: Mover, mut b: Mover, h: f32, s: Spring) {
+    let row = push_of(t.axis.neg(), t.ra, t.rb, t.fa, t.fb)
+    let far = l.length - t.now
+    let sum = -l.low
+    let next = if far > 0.0 { sum - row.mass * (speed_at(row, a, b) + far / h) } else { sum - row.mass * s.hard * (speed_at(row, a, b) + high(far * s.rate, -BACK)) - s.soft * sum }
+    next = high(next, 0.0)
+    give(row, next - sum, mut a, mut b)
+    l.low = -next
+}
+
+priv fn springs(mut l: Link, t: Tie, mut a: Mover, mut b: Mover, h: f32) {
+    let own = spring(l.swings, l.calms, h)
+    let row = push_of(t.axis, t.ra, t.rb, t.fa, t.fb)
+    let by = -row.mass * own.hard * (speed_at(row, a, b) + own.rate * (t.now - l.length)) - own.soft * l.low
+    give(row, by, mut a, mut b)
+    l.low += by
+}
+
+/// The motor and the two ends, around the axis of a hinge or along the one of a slider.
+priv fn along_axis(mut l: Link, t: Tie, mut a: Mover, mut b: Mover, h: f32, s: Spring) {
+    let turns = l.kind == .Hinge
+    let none = math.Vec3.ZERO
+    let row = if turns {
+        let ia = turned_by(t.fa, t.axis); let ib = turned_by(t.fb, t.axis)
+        let k = dot(ia, t.axis) + dot(ib, t.axis)
+        Push { way: none, ta: t.axis, tb: t.axis, ia, ib, mass: if k > 0.0 { 1.0 / k } else { 0.0 }, sum: 0.0 }
+    } else { push_of(t.axis, t.ra, t.rb, t.fa, t.fb) }
+    if l.motor != 0.0 {
+        let most = l.power * h
+        let next = within(l.drive - row.mass * (speed_at(row, a, b) - l.motor), -most, most)
+        give(row, next - l.drive, mut a, mut b)
+        l.drive = next
+    }
+    if !l.ends { return }
+    for upper in [false, true] {
+        let way: f32 = if upper { -1.0 } else { 1.0 }
+        let far = if upper { l.until - t.now } else { t.now - l.from }
+        let sum = if upper { l.up } else { l.low }
+        let v = way * speed_at(row, a, b)
+        let next = if far > 0.0 { sum - row.mass * (v + far / h) } else { sum - row.mass * s.hard * (v + high(far * s.rate, -BACK)) - s.soft * sum }
+        next = high(next, 0.0)
+        give(row, way * (next - sum), mut a, mut b)
+        if upper { l.up = next } else { l.low = next }
+    }
+}
+
+/// After the step: how the joints are now, and which ones broke.
+priv fn rest_ties(mut w: World, dt: f32) {
+    let snapped: Vec<u64> = []
+    for t in w.ties {
+        let i = t.link.to_u64()
+        let l = w.links[i]
+        let a = w.movers[t.ma.to_u64()]; let b = w.movers[t.mb.to_u64()]
+        l.now = t.now
+        l.force = size(t.load) / dt
+        l.speed = match l.kind {
+            .Hinge => dot(t.axis, minus(a.turning, b.turning))
+            .Slider | .Rope | .Spring => dot(t.axis, minus(plus(a.linear, cross(a.turning, t.ra)), plus(b.linear, cross(b.turning, t.rb))))
+            _ => 0.0
+        }
+        w.links[i] = l
+        if l.breaks > 0.0 && l.force > l.breaks { snapped.push(i) }
+    }
+    for i in snapped {
+        w.broke.push(w.links[i].tag)
+        cut_link(mut w, i)
+    }
+}

@@ -1,0 +1,110 @@
+namespace crowd_demo
+
+/// Poses one after another: 32 of standing, 33 of walking and 25 of running, the first one of each again at its end.
+const STAND: f32 = 0.0
+const WALK: f32 = 33.0
+const RUN: f32 = 66.0
+
+struct People { model: render.ModelId, figure: bone.Figure, body: bone.Body, poses: Vec<f32>, holds: u64, skin: u32, parts: Vec<(u32, u32)>, land: render.ModelId, cube: render.ModelId }
+
+/// The doll with four parts: skin, hair, upper and lower clothes, by where a triangle is when it stands.
+fn dressed(doll: asset.Model) -> asset.Model {
+    let m = asset.Model { vertices: doll.vertices.clone(), materials: [], pictures: [], figure: doll.figure.clone(), low: doll.low, high: doll.high }
+    let sorted: Vec<Vec<u32>> = [[], [], [], []]
+    for t in 0..doll.indices.len() / 3 {
+        let y: f32 = 0.0
+        let x: f32 = 0.0
+        for k in 0..3u64 { let at = doll.indices[t * 3 + k].to_u64() * asset.STRIDE; y += doll.vertices[at + 1] / 3.0; x += doll.vertices[at] / 3.0 }
+        let of: u64 = if y > 1.66 { 1 } else if y > 1.48 || x.abs() > 0.5 { 0 } else if y > 0.95 || x.abs() > 0.24 { 2 } else { 3 }
+        for k in 0..3u64 { sorted[of].push(doll.indices[t * 3 + k]) }
+    }
+    for k in 0..4u64 {
+        m.materials.push(asset.Material { color: [1.0, 1.0, 1.0, 1.0], roughness: [0.55f32, 0.7, 0.9, 0.85][k] })
+        m.parts.push(asset.Part { first: m.indices.len().to_u32(), count: sorted[k].len().to_u32(), material: k.to_u32() })
+        m.indices.append_copy(sorted[k])
+    }
+    m
+}
+
+/// `coarser`: also with the forms for far away.
+fn People.load(mut r: render.Renderer, coarser: bool) -> People needs { render.Native, asset.Cook, std.sys.Stdio } fails { render.Error, std.sys.IoError } {
+    let m = dressed(asset.shape("person") ?? asset.Model {})
+    let f = m.figure.clone() ?? bone.Figure {}
+    let .Some(b) = f.body() else { fail render.Error { reason: "the doll has no body" } }
+    let poses: Vec<f32> = []
+    for k in 0u32..33 { poses.append_copy(f.rows(f.worlds(b.pose(f, b.going(bone.Doing { time: (k % 32).to_f32() / 32.0 * 4.0 }), (0.0, 0.0))))) }
+    for k in 0u32..33 { poses.append_copy(f.rows(f.worlds(b.pose(f, b.going(bone.Doing { speed: 1.4, step: (k % 32).to_f32() / 32.0 }), (0.0, 0.0))))) }
+    for k in 0u32..25 { poses.append_copy(f.rows(f.worlds(b.pose(f, b.going(bone.Doing { speed: 4.5, step: (k % 24).to_f32() / 24.0 }), (0.0, 0.0))))) }
+    let id = r.put(m)?
+    let parts = m.parts.map { p => (p.first, p.count) }
+    let from = if f.plain.len() > 0 { f.plain.clone() } else { m.vertices.clone() }
+    let forms: Vec<render.FolkForm> = [render.FolkForm { vertices: from.clone(), corners: m.indices.clone(), parts: parts.clone(), on: f.on.clone(), by: f.by.clone() }]
+    let said: Vec<str> = ["${m.indices.len() / 3}"]
+    for t in if coarser { asset.thin_forms(m.vertices, m.indices, parts, [false, false, false, false], f) } else { [] } {
+        said.push("${t.indices.len() / 3}")
+        forms.push(render.FolkForm { vertices: t.vertices.clone(), corners: t.indices.clone(), parts: t.parts.clone(), on: t.on.clone(), by: t.by.clone() })
+    }
+    let holds = f.holds.len()
+    let at = std.perf.now_ns()
+    r.folk(id, forms, holds.to_u32(), poses)?
+    let took = (std.perf.now_ns() - at) / 1000
+    std.sys.Stdio.write_out("${holds} holds, ${poses.len() / holds / 12} poses, triangles ${std.text.join(said, ", ")}, made in ${took} us\n")?
+    let skin = r.skin(from, m.indices, f.on, f.by)?
+    let cube = asset.shape("cube") ?? asset.Model {}
+    People { model: id, figure: move f, body: move b, poses: move poses, holds, skin, parts: move parts, land: r.put(cube)?, cube: r.put(cube)? }
+}
+
+fn chance(i: u32, n: u32) -> f32 {
+    let x = i.wrapping_mul(0x9e3779b9) ^ n.wrapping_mul(0x85ebca6b)
+    x ^= x >> 16; x = x.wrapping_mul(0x7feb352d); x ^= x >> 15; x = x.wrapping_mul(0x846ca68b); x ^= x >> 16
+    (x >> 8).to_f32() / 16777216.0
+}
+
+const SKINS: [u32; 4] = [0xe0b394, 0xc68e6a, 0x8d5a3b, 0xf0cdb2]
+const HAIRS: [u32; 4] = [0x2a1d16, 0x5a3a22, 0x111114, 0x9a7a4a]
+const UPPERS: [u32; 6] = [0xb8c4cc, 0x7a2e2a, 0x2f4a63, 0xd9cfb8, 0x4a5a3a, 0x8c8f94]
+const LOWERS: [u32; 5] = [0x2b303a, 0x4a4036, 0x6b6f76, 0x1d2430, 0x857a66]
+
+/// `count` people on a square of that many metres: most walk along it, some run, some stand and talk.
+fn crowd(k: People, count: u32, wide: f32, t: f32) -> render.Folk {
+    let members: Vec<render.Person> = Vec.with_capacity(count.to_u64())
+    let (walk, run) = (k.body.pace(1.4), k.body.pace(4.5))
+    for i in 0..count {
+        let own = chance(i, 1)
+        let (x, z) = ((chance(i, 2) - 0.5) * wide, (chance(i, 3) - 0.5) * wide)
+        let colors = [SKINS[(chance(i, 5) * 4.0).to_u64()], HAIRS[(chance(i, 6) * 4.0).to_u64()], UPPERS[(chance(i, 7) * 6.0).to_u64()], LOWERS[(chance(i, 8) * 5.0).to_u64()]]
+        let p = render.Person { key: i, place: math.Vec3.new(x, 0.0, z), turn: chance(i, 4) * std.f32.TAU, size: 0.92 + chance(i, 9) * 0.14, colors, tag: i + 1000 }
+        let since = t + chance(i, 10) * 40.0
+        if own < 0.25 {
+            p.a = STAND + (since / 4.0 % 1.0) * 32.0
+        } else {
+            let runs = own > 0.93
+            // Up and down the square, the way back on the other side of it.
+            let speed = if runs { 4.5 } else { 1.4 }
+            let long = (z + wide * 0.5 + t * speed * p.size) / wide
+            let back = long.floor().to_i64() % 2 != 0
+            let far = (long - long.floor() - 0.5) * wide
+            p.place = math.Vec3.new(if back { -x } else { x }, 0.0, if back { -far } else { far })
+            p.turn = if back { 0.0 } else { std.f32.PI }
+            p.a = if runs { RUN + (since * run % 1.0) * 24.0 } else { WALK + (since * walk % 1.0) * 32.0 }
+        }
+        members.push(p)
+    }
+    render.Folk { model: k.model, members: move members }
+}
+
+fn scene(k: People, eye: math.Vec3, to: math.Vec3, aspect: f32, t: f64) -> render.Frame {
+    let sun = math.Vec3.new(-0.55, -0.62, -0.45).normalize_or_zero()
+    let ground = math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(400.0, 1.0, 400.0)))
+    let items: Vec<render.Item> = [render.Item { model: k.land, world: ground, color: [0.36, 0.34, 0.31], roughness: 0.95, tag: 1 }]
+    for i in 0u32..14 {
+        let (x, high): (f32, f32) = (if i % 2 == 0 { -38.0 } else { 38.0 }, 7.0 + chance(i, 20) * 7.0)
+        let at = math.Vec3.new(x, high * 0.5, -60.0 + (i / 2).to_f32() * 18.0)
+        items.push(render.Item { model: k.cube, world: math.Mat4.from_translation(at).mul(math.Mat4.from_scale(math.Vec3.new(14.0, high, 16.0))), color: [0.55 + chance(i, 21) * 0.2, 0.5, 0.42], roughness: 0.9, tag: 2 })
+    }
+    render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.9, aspect, 0.1, 800.0), eye, items: move items, time: t
+        around: render.Surroundings { top: [0.12, 0.25, 0.55], horizon: [0.6, 0.7, 0.82], ground: [0.2, 0.19, 0.18] }
+        lamps: [render.Lamp { kind: .Sun, direction: sun, color: [5.0, 4.7, 4.2], shadows: true }]
+    }
+}

@@ -1,0 +1,145 @@
+/// A few whole forms of a model, for things of which a great many are seen at once: a swarm, a wood, a field of stones.
+///
+/// Cutting a small model into clusters is not worth it when each one covers a few pixels. So the whole model exists with about a quarter of
+/// the triangles, and a quarter of that, down to a dozen, and every copy is drawn in the coarsest form that looks the same where it is.
+namespace asset
+
+pub struct Forms {
+    /// Like `Model.vertices`, of all forms.
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    /// Two numbers for every form and part: the first index, and how many.
+    pub parts: Vec<u32> = []
+    /// For every form how far it is from the model at most, in metres. The first is the model.
+    pub errors: Vec<f32> = []
+    /// What is left of it from so far away that it is a dot: how much of the view it covers looked at along x, y and z, in square metres,
+    /// its colour, and how much of the light reaches what one sees. The leaves of a tree shade each other, so that is much less than 1.
+    pub area: [f32; 3] = [0.0, 0.0, 0.0]
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub open: f32 = 1.0
+    /// Made by `grass_forms`: it is drawn as blades that bend.
+    pub grass: bool = false
+    /// Every vertex says how far it follows the wind, hidden in the picture's corner where the picture does not notice: `fract(u * 1024)` how far it
+    /// goes with its bough, `fract(v * 1024)` the number that all of the bough share, as `Leaf.phase`: both as 1/64 + 62/64 of a number from 0 to 1.
+    pub sways: bool = false
+    /// Its first part is bark, which keeps its own colour where a tint changes the leaves.
+    pub bark: bool = false
+    /// Its leaves, when it has some: one small shape at many places. Every beginning of this list is an even sample of the whole crown, as far away
+    /// only the first ones are drawn, and larger, so that the crown stays as dense.
+    pub leaves: Vec<Leaf> = []
+    /// One leaf, from fine to coarse. At most 4.
+    pub leaf_shapes: Vec<LeafShape> = []
+    /// The twigs that carry them, in the same way, with the picture of the bark. Where fewer are drawn they are thicker, not longer.
+    pub twigs: Vec<Leaf> = []
+    pub twig_shapes: Vec<LeafShape> = []
+}
+
+/// One leaf of a plant, or a bunch of needles.
+@derive(Copy)
+pub struct Leaf {
+    /// Where its stalk begins.
+    pub place: math.Vec3
+    /// Its y runs along the middle vein to the tip, and z is its front.
+    pub turn: math.Quat
+    /// Metres from the stalk to the tip.
+    pub long: f32
+    /// Away from its part of the crown, 1 long.
+    pub out: math.Vec3
+    /// All from 0 to 1. How far it goes with its bough, a number that all leaves of the bough share, and how much it flutters by itself.
+    pub bough: f32 = 0.0
+    pub phase: f32 = 0.0
+    pub loose: f32 = 1.0
+    /// 0 at the edge of the crown, 1 deep inside.
+    pub deep: f32 = 0.0
+    /// By chance, for small differences in colour.
+    pub hue: f32 = 0.5
+}
+
+/// A leaf of length 1 that lies as `Leaf.turn` says, with its stalk at 0. The picture may hold two leaves side by side: then u goes from 0 to 0.5.
+pub struct LeafShape {
+    /// x, y, z and the place in the picture, u and v. At most 32 points and 32 triangles.
+    pub points: Vec<f32> = []
+    pub corners: Vec<u32> = []
+    /// Its outline is in the picture and not in the points.
+    pub cut: bool = false
+}
+
+/// Empty when the model has nothing that can be drawn. Takes a few milliseconds for a model of some thousand triangles, a second for one of
+/// a hundred thousand: a heavy model should come through `coarse` first.
+pub fn forms_of(m: Model) -> Forms needs { Cook } {
+    let parts: Vec<u32> = []
+    for p in m.parts { parts.append_copy([p.first, p.count]) }
+    let made = Cook.forms(m.vertices, m.indices, parts)
+    if made == 0 { return Forms {} }
+    let numbers = list_of(made, 0)
+    let far = list_of(made, 3)
+    let out = Forms { vertices: Vec.with_capacity(numbers.len()), indices: list_of(made, 1), parts: list_of(made, 2) }
+    Cook.free(made)
+    for n in numbers { out.vertices.push(std.f32.from_bits(n)) }
+    for n in far { out.errors.push(std.f32.from_bits(n)) }
+    let looks = looks_of(m)
+    let far: Vec<f32> = Vec.filled(7, 0.0)
+    if Cook.afar(m.vertices, m.indices, parts, looks, mut far) == 1 {
+        out.area = [far[0], far[1], far[2]]
+        out.color = [far[3], far[4], far[5]]
+        out.open = far[6]
+    }
+    out
+}
+
+/// Five numbers for every part, as `asset_afar` in detail.c wants them.
+pub fn looks_of(m: Model) -> Vec<f32> {
+    let looks: Vec<f32> = []
+    for p in m.parts { for x in look_of(m, p.material.to_u64()) { looks.push(x) } }
+    looks
+}
+
+/// The colour of a material as one, how much of it is not a hole, and 1 when both sides are seen.
+priv fn look_of(m: Model, material: u64) -> [f32; 5] {
+    let .Some(x) = m.materials.get_view(material) else { return [1.0, 1.0, 1.0, 1.0, 0.0] }
+    let c: [f32; 5] = [x.color[0], x.color[1], x.color[2], if x.see_through { x.color[3] } else { 1.0 }, if x.two_sided { 1.0 } else { 0.0 }]
+    let .Some(n) = x.color_map else { return c }
+    let .Some(q) = m.pictures.get_view(n.to_u64()) else { return c }
+    let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let holes = x.see_through || x.cutoff > 0.0
+    let all = q.w.to_u64() * q.h.to_u64()
+    let step = all / 4096 | 1
+    let k: u64 = 0
+    let seen: f32 = 0.0
+    while k < all && k * 4 + 3 < q.rgba.len() {
+        seen += 1.0
+        if !holes || q.rgba[k * 4 + 3] >= 128 {
+            for i in 0u64..3 { sum[i] += std.f32.pow(q.rgba[k * 4 + i].to_f32() / 255.0, 2.2) }
+            sum[3] += 1.0
+        }
+        k += step
+    }
+    for i in 0u64..3 { c[i] = c[i] * sum[i] / sum[3].max(1.0) }
+    if holes { c[3] = c[3] * sum[3] / seen.max(1.0) }
+    c
+}
+
+/// The coarsest leaf is a kite with a corner at the stalk, one at the tip and two between them. A triangle that covers as much looks the same when it is a
+/// few pixels large, and there are more of these than of anything else in a wood.
+pub fn one_corner_less(p: Vec<f32>) -> Vec<f32> {
+    let stalk: u64 = 0
+    let tip: u64 = 0
+    for i in 0u64..4 {
+        if p[i * 5 + 1] < p[stalk * 5 + 1] { stalk = i }
+        if p[i * 5 + 1] > p[tip * 5 + 1] { tip = i }
+    }
+    let out: Vec<f32> = []
+    let low: f32 = 0.0
+    // The two at the sides move out a little and halfway down to the stalk, and the tip as high as it takes to cover the same.
+    for i in 0u64..4 {
+        if i == stalk || i == tip { continue }
+        let part = (p[i * 5 + 1] - p[stalk * 5 + 1]) / (p[tip * 5 + 1] - p[stalk * 5 + 1]).max(0.001)
+        low += part * 0.25
+        for k in 0u64..5 {
+            let vein = p[stalk * 5 + k] + (p[tip * 5 + k] - p[stalk * 5 + k]) * part
+            out.push(vein + (p[i * 5 + k] - vein) * 1.15 - (p[tip * 5 + k] - p[stalk * 5 + k]) * part * 0.5)
+        }
+    }
+    for k in 0u64..5 { out.push(p[stalk * 5 + k] + (p[tip * 5 + k] - p[stalk * 5 + k]) * (low + 1.0 / 1.15)) }
+    out
+}

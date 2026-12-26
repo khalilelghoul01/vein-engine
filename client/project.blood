@@ -1,0 +1,118 @@
+/// Finding a project, and making a new one.
+namespace client
+
+/// The project in `given`, or, when that is empty, the one around the current folder.
+pub fn find(given: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    if given.len() > 0 {
+        let root = try { std.sys.Fs.resolve(given)? } catch { _ => fail core.Refused.one(given, "there is no such folder", "Check the path after --project") }
+        if !is_project(root) { fail core.Refused.one(root, "there is no project here: it has no project.json", "Create one with: engine new NAME FOLDER") }
+        return root
+    }
+    let here = current()?
+    let dir = here.clone()
+    loop {
+        if is_project(dir) { return dir }
+        let up = std.path.parent(dir) ?? ""
+        if up.len() == 0 || up == dir { break }
+        dir = up
+    }
+    fail core.Refused.one(here, "there is no project in this folder or above it", "Go into a project's folder, name it with --project DIR, or create one with: engine new NAME")
+}
+
+pub fn current() -> str needs { std.sys.Host } fails { core.Refused } {
+    try { std.sys.Fs.resolve(".")? } catch { std.sys.IoError { kind, .. } => fail core.Refused.one("", "cannot read the current folder: ${kind.message()}", "") }
+}
+
+/// The folder a new project would go to: `given`, or the current one. Refused when there is a project already.
+pub fn new_place(given: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    match try find(given) {
+        .Ok(root) => fail core.Refused.one(root, "there is already a project here", "Leave out `project.create`. `project.set` changes the project's name")
+        .Err(core.Refused { .. }) => ()
+    }
+    if given.len() > 0 { return given.clone() }
+    let here = current()?
+    if here == "/" || here == (std.sys.Env.var("HOME") ?? "") {
+        fail core.Refused.one(here, "this is not a folder for a project", "Start in the project's own folder, or name it with --project DIR")
+    }
+    here
+}
+
+pub fn is_project(dir: str) -> bool needs { std.sys.Host } { std.sys.Fs.exists("${dir}/project.json") ?? false }
+
+/// Creates a project called `name` in `folder`, which may exist already, and answers its root.
+pub fn create_project(folder: str, name: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    if std.text.trim(name).len() == 0 { fail core.Refused.one("name", "a project needs a name", "") }
+    if is_project(folder) { fail core.Refused.one(folder, "there is already a project here", "Choose another folder") }
+    try {
+        std.sys.Fs.make_dir_all("${folder}/scenes")?
+        std.sys.Fs.make_dir_all("${folder}/prefabs")?
+        ignore_engine_files("${folder}/.gitignore")?
+        // Last, because this file is what makes the folder a project.
+        std.sys.write_text("${folder}/project.json", "{\n  \"format\": 1,\n  \"name\": ${core.quoted(name)}\n}\n")?
+        std.sys.Fs.resolve(folder)?
+    } catch {
+        std.sys.IoError { kind, path } => fail core.Refused.one(path, "cannot create the project: ${kind.message()}", "")
+        std.Malformed { .. } => fail core.Refused.one("${folder}/.gitignore", "is not a text file", "")
+    }
+}
+
+fn ignore_engine_files(path: str) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let text = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    for line in std.text.lines(text) { if std.text.trim(line) == ".engine/" { return } }
+    if text.len() > 0 && !text.ends_with("\n") { text.push("\n") }
+    text.push(".engine/\n")
+    std.sys.write_text(path, text)?
+}
+
+/// What `apply` in a folder without a project starts with: {"do": "project.create", "name": "..."}.
+pub struct Creation { pub name: str, pub rest: Vec<std.json.Value> }
+
+/// The creation at the front of the commands, if there is one. The commands after it are read here already, so that
+/// a mistake in them is found before anything is created.
+pub fn creation(args: command.ApplyArgs) -> Option<Creation> fails { core.Refused } {
+    let commands = core.parse(args.commands, "commands")?
+    let .Some(first) = commands.at_view(0) else { return .None }
+    let what: Option<str> = if first.get_view("do") is .Some(d) { d.as_str() } else { .None }
+    if what != Option.Some("project.create") { return .None }
+    let problems: Vec<core.Problem> = []
+    let name = ""
+    for (field, v) in core.members(first) ?? [] {
+        if field == "name" { name = v.as_str() ?? "" }
+        else if field != "do" { problems.push(core.Problem { command: .Some(0), at: field.clone(), reason: "`project.create` has no such field", fix: "It only takes `name`" }) }
+    }
+    if name.len() == 0 { problems.push(core.Problem { command: .Some(0), at: "name", reason: "a project needs a name", fix: r#"Example: {"do":"project.create","name":"My game"}"# }) }
+    if args.dry_run { problems.push(core.Problem { command: .Some(0), reason: "`dry_run` cannot try out a new project", fix: "Create the project first, then try the other commands" }) }
+    let rest: Vec<std.json.Value> = []
+    for i in 1..commands.len() {
+        let .Some(one) = commands.at_view(i) else { continue }
+        match try command.read(one) {
+            .Ok(_) => rest.push(one.to_owned())
+            .Err(core.Refused { problems: found }) => { for q in found { problems.push(core.Problem { command: .Some(i), ..q.clone() }) } }
+        }
+    }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    .Some(Creation { name, rest })
+}
+
+/// Creates the project in `folder`, then sends the other commands to it.
+pub fn Connection.create(mut c: Connection, folder: str, made: Creation, args: command.ApplyArgs) -> wire.Reply needs { std.sys.Host } fails { core.Refused } {
+    c.root = create_project(folder, made.name)?
+    let created: Vec<(str, std.json.Value)> = [("created", core.text(c.root))]
+    if made.rest.len() == 0 {
+        let reply = c.ask("overview", "{}")
+        if reply.ok { reply.result = std.json.Value.encode(core.object(move created)) }
+        return reply
+    }
+    let commands = std.json.Value.encode(core.list(made.rest.clone()))
+    let reply = c.ask("apply", std.json.encode(command.ApplyArgs { commands, label: args.label.clone(), dry_run: false, base_revision: .None }))
+    if reply.ok {
+        for m in core.members(std.json.Value.parse(reply.result) ?? .Null) ?? [] { created.push((m.0.clone(), m.1.clone())) }
+        reply.result = std.json.Value.encode(core.object(move created))
+    } else {
+        // Counted as the caller counts them, with the creation as number 0.
+        let problems = reply.problems.map { q => match q.command { .Some(i) => core.Problem { command: .Some(i + 1), ..q.clone() }, .None => q.clone() } }
+        problems.push(core.Problem { reason: "The project itself was created in ${c.root}", fix: "Send the other commands again without `project.create`" })
+        reply.problems = move problems
+    }
+    reply
+}

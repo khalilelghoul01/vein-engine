@@ -1,0 +1,109 @@
+/// Where the members of a Scatter stand, from its own numbers alone. Nothing else in the scene has a say here: what is in the way only takes
+/// members out afterwards (land.blood), so nobody jumps when something else changes.
+///
+/// All of it is counted in whole numbers, so every computer comes to the same places.
+namespace stage
+
+/// Steps per metre in which places are counted.
+const FINE: f32 = 1024.0
+/// How often a member looks for another place when the first one is taken or lies in a clearing.
+const TRIES: u32 = 24
+/// Half the disc in the measure in which clumps are looked up: about twelve of them side by side, however wide it is.
+const HALF: i64 = 6144
+
+/// A place beside the middle of its Scatter, in steps, and the number it was given. All that is by chance about a member comes from that number.
+@derive(Copy, Eq)
+struct Strewn { x: i64, z: i64, n: u32 }
+
+/// As `many_mix` in many.metal.
+fn mixed(x: u32) -> u32 {
+    let a = (x ^ (x >> 16)).wrapping_mul(0x7feb352d)
+    let b = (a ^ (a >> 15)).wrapping_mul(0x846ca68b)
+    b ^ (b >> 16)
+}
+/// As `many_seed` there.
+fn own_of(n: u32, seed: u32) -> u32 { mixed(n ^ mixed(seed)) }
+/// Number `k` of the numbers that belong to a member, 24 bits. As `many_chance` there, which divides it by 2^24.
+fn draw_of(own: u32, k: u32) -> u32 { mixed(own.wrapping_add(k.wrapping_mul(0x9e3779b9))) >> 8 }
+
+/// A Scatter's seed as a whole number. 1 stays 1.
+fn seed_of(x: f32) -> u32 { if x >= 0.0 && x < 4000000.0 && x == x.floor() { x.to_u32() } else { x.to_bits() } }
+
+/// Everybody's place. Raising `count` adds members and moves none.
+fn strew(count: u32, around: f32, apart: f32, clumps: f32, seed: u32) -> Vec<Strewn> {
+    let wide = (std.num.clamp(around, 0.0, 20000.0) * FINE).round().to_i64()
+    let gap = (std.num.clamp(apart, 0.0, 20000.0) * FINE).round().to_i64()
+    let thick = (std.num.clamp(clumps, 0.0, 1.0) * 1024.0).round().to_i64()
+    let out: Vec<Strewn> = Vec.with_capacity(count.to_u64())
+    let near = Near.new(if gap > 0 { count } else { 0 }, gap)
+    for n in 0..count {
+        let own = own_of(n, seed)
+        for k in 0..TRIES {
+            let u = draw_of(own, 16 + k * 3).to_i64() - 8388608
+            let v = draw_of(own, 17 + k * 3).to_i64() - 8388608
+            if u * u + v * v > 70368744177664 { continue }
+            if thick > 0 { if draw_of(own, 18 + k * 3).to_i64() >= (1024 - thick + thick * grown((u * HALF) >> 23, (v * HALF) >> 23, seed) / 1024) * 16384 { continue } }
+            let at = Strewn { x: (u * wide) >> 23, z: (v * wide) >> 23, n }
+            if gap > 0 { if !near.free(out, at) { continue }; near.add(at, out.len().to_u32()) }
+            out.push(at)
+            break
+        }
+    }
+    out
+}
+
+/// How thickly it grows there, from 0 to 1024: waves of two widths, cut off so that clearings are empty and clumps are full.
+fn grown(u: i64, v: i64, seed: u32) -> i64 {
+    // The second one is turned, so that the clearings do not lie in rows.
+    let h = (wave(u, v, seed ^ 0x51ed270b) * 3 + wave(floored(u * 8 + v * 6, 5) + 517, floored(v * 8 - u * 6, 5) + 291, seed ^ 0x2545f491)) / 4
+    let t = std.num.clamp((h - 440) * 1024 / 170, 0, 1024)
+    (t * t * (3072 - 2 * t)) >> 20
+}
+
+/// From 0 to 1023, smooth, another number at every multiple of 1024.
+fn wave(u: i64, v: i64, seed: u32) -> i64 {
+    let (a, b) = (u >> 10, v >> 10)
+    let (x, y) = (ease(u & 1023), ease(v & 1023))
+    let top = peak(a, b, seed) * (1024 - x) + peak(a + 1, b, seed) * x
+    let low = peak(a, b + 1, seed) * (1024 - x) + peak(a + 1, b + 1, seed) * x
+    (top * (1024 - y) + low * y) >> 20
+}
+fn ease(t: i64) -> i64 { (t * t * (3072 - 2 * t)) >> 20 }
+fn peak(a: i64, b: i64, seed: u32) -> i64 {
+    (mixed(((a + 65536).to_u32().wrapping_mul(0x9e3779b1) ^ (b + 65536).to_u32().wrapping_mul(0x85ebca77)).wrapping_add(seed)) >> 22).to_i64()
+}
+
+/// Divided and rounded down, also below 0.
+fn floored(a: i64, b: i64) -> i64 { if a >= 0 { a / b } else { 0 - (b - 1 - a) / b } }
+
+/// Finds who stands near: squares as wide as the gap, so that only nine have to be looked at.
+struct Near { gap: i64, mask: u32, first: Vec<u32>, next: Vec<u32> }
+
+fn Near.new(count: u32, gap: i64) -> Near {
+    let size: u32 = 1
+    while size < count * 2 { size *= 2 }
+    Near { gap, mask: size - 1, first: Vec.filled(if count > 0 { size.to_u64() } else { 0 }, NONE), next: Vec.with_capacity(count.to_u64()) }
+}
+
+fn Near.slot(n: Near, a: i64, b: i64) -> u64 { (mixed((a + 0x40000000).to_u32().wrapping_mul(0x9e3779b1) ^ (b + 0x40000000).to_u32()) & n.mask).to_u64() }
+
+fn Near.free(n: Near, all: Vec<Strewn>, at: Strewn) -> bool {
+    let (a, b) = (floored(at.x, n.gap), floored(at.z, n.gap))
+    for i in a - 1..=a + 1 {
+        for j in b - 1..=b + 1 {
+            let k = n.first[n.slot(i, j)]
+            while k != NONE {
+                let (dx, dz) = (all[k.to_u64()].x - at.x, all[k.to_u64()].z - at.z)
+                if dx * dx + dz * dz < n.gap * n.gap { return false }
+                k = n.next[k.to_u64()]
+            }
+        }
+    }
+    true
+}
+
+fn Near.add(mut n: Near, at: Strewn, k: u32) {
+    let s = n.slot(floored(at.x, n.gap), floored(at.z, n.gap))
+    n.next.push(n.first[s])
+    n.first[s] = k
+}

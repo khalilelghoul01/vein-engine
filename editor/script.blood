@@ -1,0 +1,106 @@
+/// Drives the window from a file, for checks without a hand on the mouse: `VEIN_SCRIPT=file engine open`.
+/// One step per line: `click X Y`, `right X Y`, `double X Y`, `down|move|up X Y [left|right|middle]`, `scroll X Y DY`, `type TEXT`,
+/// `key NAME [cmd] [shift]` (both, and `opt`, also after a place), `size W H`, `stretch W H` (as while the edge is dragged), `wait FRAMES`, `pause MILLISECONDS`, `measure FRAMES [all]` (with `all` every pixel is drawn; without it a slow card draws fewer, as in a game), `glide FRAMES X Y DY` (measures while the wheel turns, without a new picture of the scene each time), `shot FILE`, `import FILE`, `hold KEYS` (as `hold forward run`, alone lets go), `turn X Y` (the mouse, in points), `meanwhile` (the next steps do not wait until the project has answered; `meanwhile off`), `say`, `console` (prints its lines), `trust` (allows the code of the project, as its button does), `quit`. Places are in points from the top left.
+namespace editor
+
+struct Script { steps: Vec<str> = [], at: u64 = 0, rest: u64 = 0, on: bool = false, shown: bool = false, until: u64 = 0, frames: u64 = 0, count: u64 = 0, since: u64 = 0, last: u64 = 0, meanwhile: bool = false, worst: u64 = 0, fresh: u64 = 0, card: u32 = 0, glide: Vec<str> = [], fronts: Vec<u32> = [], cards: Vec<u32> = [], seen: u64 = 0, full: u64 = 0, patience: u64 = 0 }
+
+/// So many microseconds for one picture that the window never draws fewer pixels to save time, and what it asks for otherwise, as `live.pace` in render/gpu.c.
+const NO_HURRY: u32 = 1_000_000
+const USUAL_PACE: u32 = 6000
+
+fn Script.read() -> Script needs { std.sys.Env, std.sys.Fs } {
+    let .Some(file) = std.sys.Env.var("VEIN_SCRIPT") else { return Script {} }
+    let text = try { std.sys.Fs.read_text(file)? } catch { _ => return Script {} }
+    Script { steps: std.text.split(text, "\n").filter { l => l.trim().len() > 0 }, on: true, shown: std.sys.Env.var("VEIN_SHOWN") is .Some(_), rest: 20 }
+}
+
+fn Script.running(s: Script, now: u64) -> bool { s.on && now >= s.until }
+
+/// Does the next step. `true` when the window should close.
+fn Script.play(mut s: Script, mut e: Editor, mut sh: ui.Window) -> bool needs { ui.WindowHost, std.sys.Stdio } {
+    if !s.on { return false }
+    // A script never listens to the real keyboard.
+    if e.script_pad is .None { e.script_pad = .Some(pad.Held {}) }
+    if s.frames > 0 {
+        // The number of pixels grows from picture to picture. It begins when all of them have been there for a while, and says so when they never come.
+        if e.pace == NO_HURRY && s.since == 0 && s.full < 8 && s.patience > 0 {
+            s.patience -= 1
+            s.full = if e.share >= 1000 { s.full + 1 } else { 0 }
+            e.stale = true
+            return false
+        }
+        if s.since == 0 { s.since = e.now; s.fresh = e.fresh; s.card = 0 } else { s.worst = std.num.max(s.worst, e.now - s.last); s.card = std.num.max(s.card, e.took) }
+        s.last = e.now
+        // The same picture may be there for several rounds of the window, and counts once.
+        if e.fresh != s.seen { s.seen = e.fresh; s.cards.push(e.took); s.cards.sort() }
+        s.fronts.push(e.front_took)
+        s.fronts.sort()
+        s.frames -= 1
+        if s.glide.len() == 0 { e.stale = true } else {
+            let _ = sh.post_event(ui.engine.EV_MOVE, 0, place(s.glide, 2), place(s.glide, 3))
+            let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, place(s.glide, 4))
+        }
+        if s.frames == 0 { if e.pace > 0 { e.pace = USUAL_PACE } }
+        if s.frames == 0 && s.cards.len() == 0 { s.cards.push(e.took) }
+        if s.frames == 0 { std.sys.Stdio.eprintln("a picture every ${(e.now - s.since) / 1000 / std.num.max(1, s.count - 1)} us, slowest ${s.worst / 1000} us, graphics card ${s.cards[s.cards.len() / 2]} us (middle of ${s.cards.len()} pictures, best tenth ${s.cards[s.cards.len() / 10]}, slowest ${s.card}), drawn with ${(e.share + 5) / 10} % of the pixels each way, interface least ${s.fronts[0]} middle ${s.fronts[s.fronts.len() / 2]} most ${s.fronts[s.fronts.len() - 1]} us, a new picture every ${(e.now - s.since) / 1000 / std.num.max(1, e.fresh - s.fresh)} us") }
+        return false
+    }
+    if e.now < s.until || (!s.meanwhile && (e.is_asking() || e.console.asks.len() > 0)) { return false }
+    if s.rest > 0 { s.rest -= 1; return false }
+    if s.at >= s.steps.len() { s.on = false; return false }
+    let step = s.steps[s.at].clone()
+    s.at += 1
+    s.rest = 3
+    let p = std.text.split(step.trim(), " ")
+    let button: u32 = if p.contains("right") { 1 } else if p.contains("middle") { 2 } else { 0 }
+    let hold: u32 = (if p.contains("cmd") { 1u32 } else { 0 }) | (if p.contains("shift") { 2u32 } else { 0 }) | (if p.contains("opt") { 4u32 } else { 0 })
+    match p[0] {
+        "click" | "double" | "right" => for _i in 0..(if p[0] == "double" { 2u64 } else { 1 }) {
+            let _ = sh.post_event(ui.engine.EV_MOVE, hold, place(p, 1), place(p, 2))
+            let _ = sh.post_event(ui.engine.EV_DOWN, hold | (button << 16), place(p, 1), place(p, 2))
+            let _ = sh.post_event(ui.engine.EV_UP, hold | (button << 16), place(p, 1), place(p, 2))
+        }
+        "down" => { let _ = sh.post_event(ui.engine.EV_MOVE, hold, place(p, 1), place(p, 2)); let _ = sh.post_event(ui.engine.EV_DOWN, hold | (button << 16), place(p, 1), place(p, 2)) }
+        "move" => { let _ = sh.post_event(ui.engine.EV_MOVE, hold, place(p, 1), place(p, 2)) }
+        "up" => { let _ = sh.post_event(ui.engine.EV_UP, hold | (button << 16), place(p, 1), place(p, 2)) }
+        "scroll" => { let _ = sh.post_event(ui.engine.EV_MOVE, 0, place(p, 1), place(p, 2)); let _ = sh.post_event(ui.engine.EV_SCROLL, 0, 0, place(p, 3)) }
+        // The password of a game goes to the game.
+        "type" if (if e.run is .Some(r) { r.face.asks_password() } else { false }) => e.script_text = std.text.replace(step[5..step.len()].clone(), "|", "\n")
+        "type" => for i in 5..step.len() { let _ = sh.post_event(ui.engine.EV_TEXT, 0, 0, step.byte(i).to_i32()) }
+        "key" => {
+            let code: i32 = match p[1] {
+                "enter" => 13, "escape" => 27, "tab" => 9, "delete" => 127, "space" => 32, "up" => 63232, "down" => 63233, "left" => 63234, "right" => 63235
+                _ => p[1].byte(0).to_i32()
+            }
+            let _ = sh.post_event(ui.engine.EV_KEY, hold, code, 0)
+            let _ = sh.post_event(ui.engine.EV_KEY_UP, hold, code, 0)
+        }
+        "size" | "stretch" => { e.frozen = p[0] == "stretch";  sh.set_logical_size((place(p, 1) / 16).to_u32(), (place(p, 2) / 16).to_u32()); let _ = sh.post_event(ui.engine.EV_RESIZE, 0, place(p, 1), place(p, 2)) }
+        "wait" => s.rest = (place(p, 1) / 16).to_u64()
+        "pause" => s.until = e.now + (place(p, 1) / 16).to_u64() * 1_000_000
+        "measure" | "glide" => { s.glide = if p[0] == "glide" { p.clone() } else { [] }; s.count = (place(p, 1) / 16).to_u64(); s.frames = s.count; s.since = 0; s.worst = 0; s.fronts = []; s.cards = []; s.full = 0; s.patience = 900; s.seen = e.fresh; if p.contains("all") { e.pace = NO_HURRY } }
+        "shot" => if !sh.screenshot(p[1]) { std.sys.Stdio.eprintln("no picture for ${p[1]}") }
+        "hold" => e.script_pad = .Some(pad.Held { forward: p.contains("forward"), back: p.contains("back"), left: p.contains("left"), right: p.contains("right"), jump: p.contains("jump"), run: p.contains("run"), up: p.contains("up"), down: p.contains("down"), ok: p.contains("ok"), shoot: p.contains("shoot"), letters: held_letters(p) })
+        "turn" => e.script_pad = .Some(pad.Held { x: place(p, 1).to_f32() / 16.0, y: place(p, 2).to_f32() / 16.0, ..(e.script_pad ?? pad.Held {}) })
+        "pad" => e.hold_gamepad(p)
+        "import" => e.asks.push(.Import { files: [p[1].clone()] })
+        "say" => std.sys.Stdio.eprintln("console ${e.console.up} of ${e.console.strips.len()} rows ${e.console.rows}, pointer ${e.pointer_x} ${e.pointer_y}, rays ${e.debug.beams.len()}, lines ${e.debug_lines().len()}, scene ${e.scene}, picked ${std.text.join(e.picked, " ")}, tool ${e.tool}, revision ${e.copy.revision}, toast ${e.toast}, menu ${e.menu}, typing ${e.typing is .Some(_)}, palette ${e.palette.open} ${e.palette.text}, window ${e.win_w} by ${e.win_h} at ${e.scale}${if e.run is .Some(r) { ", playing ${r.game.state} at ${r.game.seconds()} s, points ${r.game.points}, at ${r.game.player().0.x} ${r.game.player().0.y} ${r.game.player().0.z}" } else { "" }}")
+        "console" => for l in e.console.lines { std.sys.Stdio.eprintln("${l.level} ${l.when} ${l.text}${if l.times > 1 { " (${l.times})" } else { "" }}") }
+        "meanwhile" => s.meanwhile = !p.contains("off")
+        "trust" => e.on_mind(.Allow)
+        "quit" => return true
+        _ => std.sys.Stdio.eprintln("no step called ${p[0]}")
+    }
+    false
+}
+
+/// `hold f` keeps a letter down, and `hold up` the use key.
+fn held_letters(p: Vec<str>) -> u32 {
+    let out: u32 = if p.contains("up") { play.USE } else { 0 }
+    for w in p { if w.len() == 1 && w.byte(0) >= 'a' && w.byte(0) <= 'z' { out |= 1u32 << (w.byte(0) - 'a').to_u32() } }
+    out
+}
+
+/// Word `i` as a number of points, in the sixteenths that events use.
+fn place(p: Vec<str>, i: u64) -> i32 { if i < p.len() { ((std.num.parse_f64(p[i]) ?? 0.0) * 16.0).round().to_i32() } else { 0 } }

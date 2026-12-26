@@ -1,0 +1,71 @@
+namespace stage
+
+/// A scene with trees at these places, and a Scatter of small stones around them.
+priv fn grove(trees: Vec<(str, str, str)>) -> Scene {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    for (id, at, fields) in trees {
+        m.tree.write(doc.entity_key(d, id), .Some("true"))
+        for c in ["Transform", if id == "bed" { "Scatter" } else { "Plant" }] { m.tree.write(doc.component_key(d, id, c), .Some("true")) }
+        m.tree.write(doc.field_key(d, id, "Transform", "position"), .Some(at.clone()))
+        let words = std.text.split(fields, " ")
+        for i in 0..words.len() / 2 { m.tree.write(doc.field_key(d, id, if words[i * 2] == "scale" { "Transform" } else if id == "bed" { "Scatter" } else { "Plant" }, words[i * 2]), .Some(words[i * 2 + 1].clone())) }
+    }
+    Scene.of(m, d)
+}
+
+test "entities with the same plant share one form, and what nobody uses is forgotten" {
+    let s = grove([("a", "[0,0,0]", r#"kind "rock""#), ("b", "[3,0,0]", r#"kind "rock" color [1,0,0] wind 1"#), ("c", "[6,0,0]", r#"kind "rock" height 2"#)].to_vec())
+    let m = Models.new("")
+    provide { std.sys.Host } { m.read(s) }
+    assert m.seedlings.len() == 2 && m.asked.len() == 0
+    let v = View.make(math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.NEG_Z, math.Mat4.IDENTITY, 100.0, 100.0, true)
+    let shown = build(s, m, v, [], Marks {})
+    // Known without a renderer, which has none of them yet.
+    assert shown.frame.plants.len() == 0
+    let .Some(c) = s.find("c") else { assert false; return }
+    let .Some(a) = s.find("a") else { assert false; return }
+    assert shown.boxes[c].max.y > 1.9 && shown.boxes[c].max.y < 2.6 && shown.boxes[a].max.y < 1.5
+    provide { std.sys.Host } { m.read(grove([("c", "[6,0,0]", r#"kind "rock" height 3"#)].to_vec())) }
+    assert m.seedlings.len() == 1 && m.stands.len() == 1
+}
+
+test "in a window the old plant stays until the new one is there" {
+    let s = grove([("a", "[0,0,0]", r#"kind "rock" height 1"#)].to_vec())
+    let m = Models.new("")
+    m.beside = true
+    m.settle_plants(s)
+    // As if it had grown, and a renderer had taken it.
+    assert m.asked.len() == 1
+    let first = name_of(m.asked[0])
+    m.asked = []
+    let all = m.seedlings.values_view_mut()
+    all[0].id = render.ModelId { n: 7 }
+    m.settle_plants(s)
+    // Dragged twice while the next one grows: only one is asked for, and after it the newest.
+    for high in ["2", "3"] { m.settle_plants(grove([("a", "[0,0,0]", "kind \"rock\" height ${high}")].to_vec())) }
+    let .Some(x) = m.stands.get_view("a") else { assert false; return }
+    assert x.shows == first && m.asked.len() == 1 && m.asked[0].height == 2.0
+    m.asked = []
+    let .Some(i) = m.seedlings.index_of_str_opt(x.grows) else { assert false; return }
+    let some = m.seedlings.values_view_mut()
+    some[i].id = render.ModelId { n: 8 }
+    m.settle_plants(grove([("a", "[0,0,0]", r#"kind "rock" height 3"#)].to_vec()))
+    let .Some(y) = m.stands.get_view("a") else { assert false; return }
+    // Shows the second, waits for the third, and the first is given back.
+    assert y.shows != first && m.asked.len() == 1 && m.asked[0].height == 3.0 && !m.seedlings.contains(first) && m.old.len() == 1
+}
+
+test "a Scatter keeps away from the trunk of a Plant" {
+    let m = Models.new("")
+    // Without any ground they stand at the height of their Scatter.
+    let s = grove([("a", "[1,0,2]", "scale [2,2,2]"), ("bed", "[0,0,0]", r#"model "sphere" count 4000 around 5 clear 0.5 differs 0"#)].to_vec())
+    provide { std.sys.Host } { m.read(s) }
+    let .Some(x) = m.sown.get_view("bed") else { assert false; return }
+    let near: f32 = 1.0e9
+    for r in x.rows { for p in r.members { near = std.num.min(near, ((p.place.x - 1.0) * (p.place.x - 1.0) + (p.place.z - 2.0) * (p.place.z - 2.0)).sqrt()) } }
+    // Twice as large, so its trunk is twice as wide.
+    let trunk = grow.foot(core.Plant {}) * 2.0
+    assert near > trunk + 0.4 && near < trunk + 0.8
+}

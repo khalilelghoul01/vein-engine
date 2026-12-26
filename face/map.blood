@@ -1,0 +1,249 @@
+/// The small map: the scene from above, cut open a little over the player's head, so that rooms can be seen into.
+namespace face
+
+/// Metres over the player's feet where the scene is cut, and how far below them something can still be seen.
+const CUT: f32 = 2.3
+const DEEP: f32 = 30.0
+fn long(a: math.Vec4) -> f32 { std.f32.sqrt(a.x * a.x + a.y * a.y + a.z * a.z) }
+
+/// One row of the matrix from a model to the map: a direction in the world, and what is added.
+fn row(m: math.Mat4, x: f32, y: f32, z: f32, add: f32) -> Vec<f32> {
+    [m.x_axis.x * x + m.x_axis.y * y + m.x_axis.z * z, m.y_axis.x * x + m.y_axis.y * y + m.y_axis.z * z
+        m.z_axis.x * x + m.z_axis.y * y + m.z_axis.z * z, m.w_axis.x * x + m.w_axis.y * y + m.w_axis.z * z + add]
+}
+
+/// More things than this are not drawn. The largest go first.
+const MOST_ON_MAP: u64 = 500
+
+/// Where the world is on a map: around `feet`, with up along `ux`, `uz` of the world, and `reach` metres from the middle to the edge. With a camera's picture under it, places are
+/// where that camera sees them.
+@derive(Copy)
+struct Ground {
+    feet: math.Vec3
+    ux: f32
+    uz: f32
+    /// To the upper edge, and how many times as far it is to the side.
+    reach: f32
+    wide: f32 = 1.0
+    seen: Option<stage.View> = .None
+    /// The middle of the map in that picture, from -1 to 1, and how much larger the map shows it.
+    mx: f32 = 0.0
+    my: f32 = 0.0
+    zoom: f32 = 1.0
+}
+
+/// From the middle of the map, 1 is its edge: to the right, and down.
+fn Ground.at(g: Ground, p: math.Vec3) -> (f32, f32) {
+    if g.seen is .Some(v) {
+        let c = v.clip.mul_vec4(p.extend(1.0))
+        let w = std.num.max(c.w, 0.001)
+        return ((c.x / w - g.mx) * g.zoom, (g.my - c.y / w) * g.zoom)
+    }
+    let (dx, dz) = ((p.x - g.feet.x) / g.reach, (p.z - g.feet.z) / g.reach)
+    ((dz * g.ux - dx * g.uz) / g.wide, -(dx * g.ux + dz * g.uz))
+}
+
+/// From a camera's own measure to that of the map, both still times the third number.
+priv fn Ground.seen_as(g: Ground, c: math.Vec4) -> math.Vec3 { math.Vec3.new((c.x - g.mx * c.w) * g.zoom, (g.my * c.w - c.y) * g.zoom, c.w) }
+
+/// The way back: a matrix from a place on the map, and 1, to metres from `feet` along x and z, both times the third number.
+fn Ground.back(g: Ground) -> Option<math.Mat3> {
+    if g.seen is .Some(v) {
+        return math.Mat3.from_cols(g.seen_as(v.clip.x_axis), g.seen_as(v.clip.z_axis), g.seen_as(v.clip.mul_vec4(g.feet.extend(1.0)))).try_inverse()
+    }
+    let r = g.reach
+    .Some(math.Mat3.from_cols(math.Vec3.new(-g.uz * r * g.wide, g.ux * r * g.wide, 0.0), math.Vec3.new(-g.ux * r, -g.uz * r, 0.0), math.Vec3.new(0.0, 0.0, 1.0)))
+}
+
+/// How a drawn map is cut open, how it gets lighter upwards and darker downwards, all in metres, and how large it is drawn, in pixels. `vivid` is how much of a
+/// thing's own colour is in it, `shade` how long its shadow is for each metre of its height.
+@derive(Copy)
+struct Cut { over: f32 = CUT, deep: f32 = DEEP, rise: f32 = 1.8, fall: f32 = 14.0, most: u64 = MOST_ON_MAP, w: f32, h: f32, vivid: f32 = 0.4, shade: f32 = 0.0 }
+
+/// The camera's picture is a little larger than the map, so that the map can slide over it until there is a newer one.
+const SPARE: f32 = 1.16
+
+fn Face.ground(f: Face, s: stage.Scene, k: core.Minimap, reach: f32, feet: math.Vec3, ahead: math.Vec3, all: Vec<math.Mat4>, gone: Vec<bool>) -> Ground {
+    // Up on the map, along x and z of the world.
+    let g = Ground { feet, ux: 0.0, uz: -1.0, reach: std.num.max(reach, 0.5) }
+    let level = std.f32.sqrt(ahead.x * ahead.x + ahead.z * ahead.z)
+    if k.turns && level > 0.001 { g.ux = ahead.x / level; g.uz = ahead.z / level }
+    let .Some((i, v, _)) = s.camera_onto(k.camera, all, gone, .Some(stage.Middle { feet, ahead }), k.turns) else { return g }
+    g.seen = .Some(v)
+    g.zoom = SPARE
+    let own = s.things[i].parts.camera ?? core.Camera {}
+    if own.flat > 0.0 { g.zoom = std.num.max(own.flat / (g.reach * 2.0), SPARE) }
+    if s.things[i].parts.follow is .None { let c = v.clip.mul_vec4(feet.extend(1.0)); g.mx = c.x / std.num.max(c.w, 0.001); g.my = c.y / std.num.max(c.w, 0.001) }
+    g
+}
+
+fn Face.map(mut f: Face, s: stage.Scene, part: u64, k: core.Minimap, a: Area, v: stage.View, gone: Vec<bool>, mut l: List) needs { Native } {
+    let u = unit(l.w, l.h)
+    // The large one grows out of this one, and there is only one drawing of the scene.
+    if f.large is .Some { return }
+    if k.opens.trim().len() > 0 && !f.bare { f.small = a }
+    l.areas.push((f.parts[part].of, a))
+    let round = if k.round { a.w * 0.5 } else { a.w * 0.12 }
+    let all = if f.stand.len() == s.things.len() { f.stand.clone() } else { s.places([]) }
+    // Without a game it shows where the player will begin.
+    let feet = f.m.feet
+    let ahead = f.m.ahead
+    if f.bare { for i in 0..s.things.len() { if s.things[i].parts.player is .Some { feet = stage.origin(all[i]); break } } }
+    let g = f.ground(s, k, k.reach, feet, ahead, all, gone)
+
+    l.box(Area { x: a.x, y: a.y + 0.4 * u, w: a.w, h: a.h }, NIGHT, 0.26, round, 2.4 * u)
+    if g.seen is .Some(now) {
+        l.sights.push(Sight { name: k.camera.clone(), now, feet })
+        l.box(a, NIGHT, 0.7, round, 0.0)
+        l.pieces.push(Piece { kind: .View, x: a.x, y: a.y, w: a.w, h: a.h, more: [round, 1.0 / g.zoom, g.mx * 0.5 + 0.5, 0.5 - g.my * 0.5], id: l.sights.len().to_u32() - 1 })
+    } else if l.chart.len() == 0 { l.lay_chart(s, g, a, round, all, gone, Cut { w: std.num.min(a.w.ceil(), 1024.0), h: std.num.min(a.h.ceil(), 1024.0) }) }
+    if k.discover { f.veil_over(s, g, a, round, mut l) }
+    f.signs(s, g, a, k.round, round, all, gone, k.discover, 0.0, mut l)
+    f.stands(g, a, feet, ahead, 1.55 * u, mut l)
+    l.read("map")
+}
+
+/// An arrow where the player is, the way it looks.
+fn Face.stands(f: Face, g: Ground, a: Area, feet: math.Vec3, ahead: math.Vec3, r: f32, mut l: List) {
+    let (px, py) = g.at(feet)
+    let (mx, my) = (a.x + a.w * (0.5 + px * 0.5), a.y + a.h * (0.5 + py * 0.5))
+    let (ax, ay) = g.at(feet.add(math.Vec3.new(ahead.x, 0.0, ahead.z)))
+    let turn = std.f32.atan2((ax - px) * a.w, (py - ay) * a.h)
+    l.pieces.push(Piece { kind: .Arrow, x: mx - r, y: my - r, w: r * 2.0, h: r * 2.0, color: tint(WHITE, 1.0), more: [std.num.max(0.19 * r, 1.0), 0.0, 0.0, 0.0], other: tint(NIGHT, 0.7), turn, about_x: mx, about_y: my })
+}
+
+/// The calm map that is drawn out of the models themselves. Only one map has the scene in it; a second one would show the first.
+fn List.lay_chart(mut l: List, s: stage.Scene, g: Ground, a: Area, round: f32, all: Vec<math.Mat4>, gone: Vec<bool>, k: Cut) {
+    let (feet, reach, ux, uz) = (g.feet, g.reach, g.ux, g.uz)
+    let (rx, rz) = (-uz, ux)
+    let tall = k.over + k.deep
+    let far = 1.06 * std.f32.sqrt(1.0 + g.wide * g.wide)
+    let many: Vec<(f32, Chart)> = []
+    for i in 0..s.things.len() {
+        let .Some(mesh) = s.things[i].parts.mesh else { continue }
+        if !mesh.visible || (i < gone.len() && gone[i]) || s.things[i].parts.pickup is .Some || s.things[i].parts.player is .Some { continue }
+        let m = all[i]
+        let (cx, cz) = (m.w_axis.x - feet.x, m.w_axis.z - feet.z)
+        // Large enough to be seen, and near enough. Models are about a metre or as large as they are; the edge cuts off the rest.
+        let size = std.num.max(std.num.max(long(m.x_axis), long(m.y_axis)), long(m.z_axis))
+        if size < reach * 0.012 { continue }
+        if mesh.model.contains(".") == false && std.f32.sqrt(cx * cx + cz * cz) > reach * far + size { continue }
+        let c = core.Vec3 { x: mesh.color.x, y: mesh.color.y, z: mesh.color.z }
+        let grey = bright(c)
+        let lift = 0.55 / std.num.max(grey, 0.2)
+        // Calm and all about equally bright, so that the signs on the map are what is seen first.
+        let calm = blend(core.Vec3 { x: 0.42, y: 0.45, z: 0.51 }, core.Vec3 { x: c.x * lift, y: c.y * lift, z: c.z * lift }, k.vivid)
+        let e = 1.0 / reach
+        let ex = e / g.wide
+        let rows: Vec<f32> = []
+        rows.append_copy(row(m, rx * ex, 0.0, rz * ex, -(feet.x * rx + feet.z * rz) * ex))
+        rows.append_copy(row(m, ux * e, 0.0, uz * e, -(feet.x * ux + feet.z * uz) * e))
+        rows.append_copy(row(m, 0.0, -1.0 / tall, 0.0, (feet.y + k.over) / tall))
+        // Built-in shapes are solid. A model may be a whole house, with rooms in it.
+        let top = m.w_axis.y + (m.x_axis.y.abs() + m.y_axis.y.abs() + m.z_axis.y.abs()) * 0.5
+        rows.append_copy([calm.x, calm.y, calm.z, if top > feet.y + k.over && !mesh.model.contains(".") { -tall / reach } else { tall / reach }])
+        many.push((-size, Chart { model: mesh.model.clone(), rows }))
+    }
+    if many.len() > k.most { many.sort_by { (x: (f32, Chart), y: (f32, Chart)) -> Ordering => if x.0 < y.0 { .Less } else if x.0 > y.0 { .Greater } else { .Equal } }; many.truncate(k.most) }
+    for (_, c) in move many { l.chart.push(move c) }
+    l.box(a, core.Vec3 { x: 0.13, y: 0.15, z: 0.19 }, 0.58, round, 0.0)
+    l.pieces.push(Piece { kind: .Chart, x: a.x, y: a.y, w: a.w, h: a.h, color: [1.0, 1.0, 1.0, 0.94], more: [round, k.over, tall, k.rise], other: [k.w, k.h, k.fall, k.shade], about_x: k.shade / (reach * g.wide), about_y: k.shade / reach })
+}
+
+/// Something that has a place on the map.
+@derive(Copy)
+struct Spotted { of: u64, sign: u32, order: u32 }
+
+/// The signs on a map: what the game itself knows, and over it every Marker. `dark`: only where the player has been, but a Marker that waits at the edge is always there.
+/// `words` is how much of a Marker's words is to be seen.
+fn Face.signs(f: Face, s: stage.Scene, g: Ground, a: Area, round: bool, corner: f32, all: Vec<math.Mat4>, gone: Vec<bool>, dark: bool, words: f32, mut l: List) needs { Native } {
+    let u = unit(l.w, l.h)
+    let (mx, my) = (a.x + a.w * 0.5, a.y + a.h * 0.5)
+    let dot = std.num.max(0.62 * u, 2.5)
+    let seen: Vec<Spotted> = []
+    for i in 0..s.things.len() {
+        if i < gone.len() { if gone[i] { continue } }
+        let p: view stage.Parts = s.things[i].parts
+        let sign: u32 = if p.marker is .Some { 5 } else if p.goal is .Some { 1 } else if p.pickup is .Some { 2 } else if p.chaser is .Some || is_foe(p) || p.hazard is .Some || (p.harm is .Some && p.player is .None) { 3 } else if p.passage is .Some || p.portal is .Some { 4 } else { 0 }
+        if sign != 0 && dark && !(sign == 5 && (p.marker ?? core.Marker {}).edge) && !f.known(s, stage.origin(all[i])) { continue }
+        if sign != 0 { seen.push(Spotted { of: i, sign, order: if sign == 5 { if (p.marker ?? core.Marker {}).edge { 2 } else { 3 } } else if sign == 1 { 1 } else { 0 } }) }
+    }
+    // Many signs on one map get smaller, and what would lie on another that matters more is only a point.
+    let crowd: u64 = 0
+    for q in seen { if q.sign == 5 { let (px, py) = g.at(stage.origin(all[q.of])); if (s.things[q.of].parts.marker ?? core.Marker {}).edge || px * px + py * py < 1.0 { crowd += 1 } } }
+    let less = std.num.clamp(std.f32.sqrt(8.0 / std.num.max(crowd.to_f32(), 1.0)), 0.66, 1.0)
+    let taken: Vec<(f32, f32, f32)> = []
+    let said: Vec<(str, f32, f32, f32)> = []
+    let least = std.num.min(a.w, a.h)
+    // Small things first, so that nothing important is covered.
+    for order in 0..4u32 { for q in seen {
+        if q.order != order { continue }
+        let at = stage.origin(all[q.of])
+        let own = s.things[q.of].parts.marker ?? core.Marker {}
+        let stays = q.sign == 1 || (q.sign == 5 && own.edge)
+        // Another floor is another map.
+        if (at.y - g.feet.y).abs() > 8.0 && !stays && words <= 0.0 { continue }
+        let (px, py) = g.at(at)
+        let r = if q.sign == 5 { 1.5 * u * less * std.num.clamp(own.size, 0.3, 5.0) } else { 1.45 * u }
+        // Still wholly on the map. The Goal waits at the edge when it is far away, and so does a Marker, with a point that shows on.
+        let edge = 1.0 - (if q.sign == 5 { r * 1.12 } else if q.sign == 1 { 2.1 * u } else { 0.8 * u }) * 2.0 / least
+        let beyond = 1.0 - r * 2.05 * 2.0 / least
+        let far = std.f32.sqrt(px * px + py * py)
+        if !round {
+            // Into the round corner too.
+            let c = corner * 2.0 / least
+            let (cx, cy) = (std.num.max(px.abs() - (1.0 - c), 0.0), std.num.max(py.abs() - (1.0 - c), 0.0))
+            far = std.num.max(px.abs(), py.abs())
+            if cx > 0.0 && cy > 0.0 { far = std.num.max(far, 1.0 - c + std.f32.sqrt(cx * cx + cy * cy)) }
+        }
+        let out = far > edge
+        if out {
+            if !stays { continue }
+            let to = if q.sign == 5 { beyond } else { edge }
+            px = px / far * to
+            py = py / far * to
+        }
+        let (x, y) = (mx + px * a.w * 0.5, my + py * a.h * 0.5)
+        match q.sign {
+            1 => {
+                l.pieces.push(Piece { kind: .Star, x: x - r * 1.22, y: y - r * 1.22, w: r * 2.44, h: r * 2.44, color: tint(NIGHT, 0.75) })
+                l.pieces.push(Piece { kind: .Star, x: x - r, y: y - r, w: r * 2.0, h: r * 2.0, color: tint(GOLD, 1.0) })
+            }
+            4 => l.pieces.push(Piece { kind: .Ring, x: x - dot * 1.4, y: y - dot * 1.4, w: dot * 2.8, h: dot * 2.8, color: tint(core.Vec3 { x: 0.55, y: 0.85, z: 1.0 }, 1.0), more: [dot * 0.7, 0.0, 0.0, 0.0] })
+            5 => {
+                if (taken.any { t => (t.0 - x) * (t.0 - x) + (t.1 - y) * (t.1 - y) < (t.2 + r) * (t.2 + r) * 0.72 }) && !out {
+                    l.box(Area { x: x - dot * 1.4, y: y - dot * 1.4, w: dot * 2.8, h: dot * 2.8 }, NIGHT, 0.7, dot * 1.4, 0.0)
+                    l.box(Area { x: x - dot, y: y - dot, w: dot * 2.0, h: dot * 2.0 }, own.color, 1.0, dot, 0.0)
+                    continue
+                }
+                taken.push((x, y, r))
+                if out { l.toward(x, y, r * 0.42, r * 1.5, std.f32.atan2(px, -py), own.color, 1.0) }
+                l.sign(own.symbol, x, y, r, own.color, 1.0)
+                if words > 0.0 && own.words.trim().len() > 0 && !out { said.push((own.words.clone(), x, y, r)) }
+            }
+            _ => {
+                let c = if q.sign == 2 { GOLD } else { core.Vec3 { x: 1.0, y: 0.36, z: 0.34 } }
+                l.box(Area { x: x - dot * 1.4, y: y - dot * 1.4, w: dot * 2.8, h: dot * 2.8 }, NIGHT, 0.7, dot * 1.4, 0.0)
+                l.box(Area { x: x - dot, y: y - dot, w: dot * 2.0, h: dot * 2.0 }, c, 1.0, dot, 0.0)
+            }
+        }
+    } }
+    // Words stand to the right of their sign, or to the left, or not at all when others are there.
+    let full: Vec<Area> = []
+    for (_, x, y, r) in said { full.push(Area { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 }) }
+    for (text, x, y, r) in said {
+        let line = lay_words(text, 1.75 * u, SEMIBOLD, 0.0, 0.0)
+        for side in [1.0f32, -1.0f32] {
+            let left = if side > 0.0 { x + r + 0.7 * u } else { x - r - 0.7 * u - line.w }
+            let room = Area { x: left, y: y - line.h * 0.5, w: line.w, h: line.h }
+            if left < a.x + u || left + line.w > a.x + a.w - u || (full.any { q => q.meets(room) }) { continue }
+            l.put(line, left.round(), room.y.round(), Ink { alpha: words, shade: 1.0 })
+            l.read(text)
+            full.push(room.grown(0.4 * u))
+            break
+        }
+    }
+}
+
+/// Whether it hunts the player.
+priv fn is_foe(p: stage.Parts) -> bool { if p.creature is .Some(c) { (c.mind == .Hunter || c.mind == .Guard) && std.text.lower(c.foes).contains("player") } else { false } }

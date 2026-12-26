@@ -1,0 +1,34 @@
+/// What the running game sounds like. One place listens, so that starting, stopping, pausing and playing again all end up right.
+namespace editor
+
+struct Listening {
+    player: sound.Player
+    /// The game it belongs to.
+    round: u64
+    held: bool = false
+    quiet: bool = false
+}
+
+/// After every picture. A script's window makes no sound: nobody asked for it.
+fn Editor.sound_out(mut e: Editor, mut l: Option<Listening>) needs { sound.Native } {
+    let round = if e.run is .Some(r) { r.round } else { 0 }
+    let mine: Option<Listening> = move l.take()
+    if move mine is .Some(old) { if old.round == round && round > 0 { l = .Some(move old) } else { old.player.close() } }
+    let .Some(r) = move e.run.take() else { return }
+    let ears = if move l.take() is .Some(on) { on } else {
+        let p = sound.Player.open(e.root, if e.script_on { .Nowhere } else { .Speaker })
+        p.muted = e.sizes.quiet
+        p.start(r.game.scene())
+        for q in p.problems(r.game.scene()) { e.tell(.Error, "${q.at}: ${q.reason}. ${q.fix}", "") }
+        Listening { player: p, round, quiet: e.sizes.quiet }
+    }
+    for t in std.mem.take(mut r.told) { r.game.hear(t, mut ears.player) }
+    if ears.held != r.paused || ears.quiet != e.sizes.quiet {
+        ears.held = r.paused
+        ears.quiet = e.sizes.quiet
+        ears.player.muted = ears.quiet
+        ears.player.pause(ears.held)
+    }
+    e.run = .Some(r)
+    l = .Some(move ears)
+}

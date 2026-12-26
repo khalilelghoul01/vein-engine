@@ -1,0 +1,555 @@
+/// Flocks: birds, fish and others that look at each other, up to hundreds of thousands. The graphics card keeps where each of them is and
+/// moves them, see flock.metal. Here is what the kinds are like, in numbers, and what they look like.
+///
+/// They see those around them, keep apart, go the same way and stay together, and an alarm runs from one to the next. In an empty world the
+/// same `Many` always flies the same way. A picture of a flock that never moved shows it as it begins.
+namespace render
+
+/// What it is, which says how it moves its wings, fins or legs, and how it behaves with others.
+@derive(Copy, Eq, Show)
+pub enum FlockKind { Thing, Starling, Fish, Bat, Butterfly, Bee, Goose }
+
+/// The kinds by the names that a Swarm uses for its model.
+pub fn flock_names() -> Vec<str> { ["starling", "fish", "bat", "butterfly", "bee", "goose"] }
+pub fn flock_kind(name: str) -> Option<FlockKind> {
+    match name { "starling" => .Some(.Starling), "fish" => .Some(.Fish), "bat" => .Some(.Bat), "butterfly" => .Some(.Butterfly), "bee" => .Some(.Bee), "goose" => .Some(.Goose), _ => .None }
+}
+
+/// For `Many.flock`. The numbers are 1 as usual for the kind, 2 is twice as strong, 0 is not at all.
+@derive(Copy)
+pub struct Flock {
+    pub kind: FlockKind = .Thing
+    /// How far they stay away from each other.
+    pub apart: f32 = 1.0
+    /// How much they go the way the others go, and how much they stay together.
+    pub same: f32 = 1.0
+    pub together: f32 = 1.0
+    /// How easily they are startled, and how hard they swerve then.
+    pub shy: f32 = 1.0
+    /// Heights that they stay above and below: the water's surface for birds and for fish.
+    pub low: f32 = -100000.0
+    pub high: f32 = 100000.0
+}
+
+/// Somebody that flocks flee from, as they do from the player, or with `noise` something that startles all who hear it. They notice it `far` metres away.
+/// Whoever comes as near as `takes` is caught and gone for good.
+/// `id` tells it from others in the picture after, so that they see how it moves and get out of the way of what comes towards them.
+@derive(Copy)
+pub struct Scare { pub place: math.Vec3, pub far: f32 = 10.0, pub id: u32 = 0, pub noise: bool = false, pub takes: f32 = 0.0 }
+
+/// What a flock does, as the graphics card told it last. With `live` that is one to three pictures ago, with `Renderer.step` it is now.
+@derive(Copy)
+pub struct FlockNow {
+    /// `Many.tag`
+    pub tag: u32
+    pub count: u32
+    /// The middle of all of them. A flock that has split has nobody there.
+    pub place: math.Vec3
+    /// How many are within 10 metres of the player, and how far away the nearest one is. `f32.MAX` without a player.
+    pub near: u32
+    pub nearest: f32
+    /// How many were startled in the last second.
+    pub startled: u32
+}
+
+pub fn Renderer.flocks(r: Renderer) -> Vec<FlockNow> needs { Native } {
+    let out: Vec<FlockNow> = []
+    if r.plan.flocks.len() == 0 { return out }
+    let n = Vec.filled<u32>(64 * 9, 0)
+    for k in 0..Native.flock_told(r.gpu, mut n).to_u64() {
+        let at = k * 9
+        out.push(FlockNow { tag: n[at], count: n[at + 1], place: math.Vec3.new(std.f32.from_bits(n[at + 2]), std.f32.from_bits(n[at + 3]), std.f32.from_bits(n[at + 4])),
+            near: n[at + 5], startled: n[at + 6], nearest: if n[at + 7] >= 2_000_000_000 { f32.MAX } else { n[at + 7].to_f32() / 100.0 } })
+    }
+    out
+}
+
+/// Crowns of trees and the like that birds fly around: the middle and the radius of a ball for each. They stay with the renderer under the number
+/// `wood`, not 0, until others come for it, and are in the way in every `Frame` with that `wood`.
+pub fn Renderer.crowns(mut r: Renderer, wood: u64, balls: Vec<f32>) {
+    r.woods.retain { x => x.0 != wood }
+    r.woods.push((wood, balls.clone()))
+    if r.wood == wood { r.wood = 0 }
+}
+
+/// Before the flocks of a picture are handed over: a tile or a glance at another scene has other trees, and the birds in the window keep theirs.
+fn Renderer.lay_wood(mut r: Renderer) needs { Native } fails { Error } {
+    if r.plan.flocks.len() == 0 || r.plan.wood == r.wood { return }
+    let at = r.woods.find_index { x => x.0 == r.plan.wood }
+    let done = if at is .Some(k) { Native.flock_crowns(r.gpu, r.woods[k].1) } else { Native.flock_crowns(r.gpu, []) }
+    if done == 0 { fail problem() }
+    r.wood = r.plan.wood
+}
+
+/// One kind in numbers. Lengths are in sizes of the animal, times in the time that it takes to get as far as its neighbour, so that it looks
+/// right whatever size and speed somebody chooses.
+priv struct FlockNumbers {
+    /// Between two neighbours.
+    space: f32
+    /// How hard it turns, and how fast it leans into the turn, in radians per second.
+    turn: f32
+    roll: f32
+    /// How flat the flock is, how level each one stays, how much it goes its own way.
+    flat: f32
+    level: f32
+    own: f32
+    /// Seconds: until a neighbour takes an alarm up, how long that lasts, and how long it rests after that. How hard it swerves.
+    passes: f32
+    lasts: f32
+    rests: f32
+    swerves: f32
+    /// Seconds between two times that one of them is startled by nothing. 0 is never.
+    starts: f32
+    /// The slowest and the fastest, as shares of its speed.
+    slowest: f32
+    fastest: f32
+    /// How much it goes by the others at all: 1 is a flock, 0 is each for itself in the same place.
+    bond: f32 = 1.0
+    /// They fly one behind the other, in a V behind the first.
+    lines: bool = false
+    /// How it moves: 0 wings, 1 a wave along the body, 2 wings as stiff as a page, 8 not by itself. How often in a second, how far in radians, and how much it glides, from 0 to 1.
+    moves: f32
+    beat: f32
+    far: f32
+    glides: f32
+}
+
+priv fn FlockKind.numbers(k: FlockKind) -> FlockNumbers {
+    match k {
+        .Thing => FlockNumbers { space: 2.2, turn: 0.45, roll: 5.0, flat: 1.6, level: 0.8, own: 0.12, passes: 0.08, lasts: 0.6, rests: 2.5, swerves: 0.5, starts: 0.0,
+            slowest: 0.6, fastest: 1.5, moves: 8.0, beat: 0.0, far: 0.0, glides: 0.0 }
+        .Starling => FlockNumbers { space: 4.2, turn: 0.27, roll: 5.0, flat: 2.2, level: 1.0, own: 0.12, passes: 0.07, lasts: 0.7, rests: 2.5, swerves: 0.75, starts: 3.0,
+            slowest: 0.65, fastest: 1.5, moves: 0.0, beat: 8.5, far: 0.85, glides: 0.45 }
+        // Close together, all the same way, and gone in a flash.
+        .Fish => FlockNumbers { space: 1.5, turn: 0.4, roll: 4.0, flat: 1.5, level: 1.6, own: 0.1, passes: 0.04, lasts: 0.5, rests: 1.8, swerves: 1.0, starts: 5.0,
+            slowest: 0.4, fastest: 2.1, moves: 1.0, beat: 2.6, far: 0.16, glides: 0.4 }
+        // Out of the cave in one long band, and yet everybody in sudden turns of its own.
+        .Bat => FlockNumbers { space: 3.6, turn: 0.55, roll: 8.0, flat: 1.4, level: 0.8, own: 0.42, passes: 0.08, lasts: 0.5, rests: 2.0, swerves: 0.8, starts: 0.0,
+            slowest: 0.55, fastest: 1.5, bond: 0.75, moves: 0.0, beat: 9.5, far: 0.95, glides: 0.12 }
+        // Up and down and here and there, low over the ground.
+        .Butterfly => FlockNumbers { space: 9.0, turn: 1.0, roll: 6.0, flat: 3.5, level: 0.5, own: 1.2, passes: 0.2, lasts: 0.6, rests: 1.5, swerves: 0.7, starts: 0.0,
+            slowest: 0.25, fastest: 1.6, bond: 0.03, moves: 2.0, beat: 6.5, far: 1.05, glides: 0.35 }
+        .Bee => FlockNumbers { space: 3.2, turn: 1.1, roll: 9.0, flat: 1.0, level: 0.4, own: 0.65, passes: 0.1, lasts: 0.5, rests: 1.5, swerves: 0.6, starts: 0.0,
+            slowest: 0.2, fastest: 1.8, bond: 0.05, moves: 2.0, beat: 43.0, far: 0.75, glides: 0.0 }
+        .Goose => FlockNumbers { space: 2.0, turn: 0.12, roll: 2.0, flat: 3.0, level: 0.6, own: 0.05, passes: 0.25, lasts: 1.2, rests: 4.0, swerves: 0.25, starts: 0.0,
+            slowest: 0.75, fastest: 1.3, lines: true, moves: 0.0, beat: 3.4, far: 0.5, glides: 0.12 }
+    }
+}
+
+const CHASES: u32 = 1
+const WALKS: u32 = 2
+const CLIMBS: u32 = 4
+const LINES: u32 = 8
+
+/// What all flocks of a picture hear and flee from.
+fn Plan.scare(mut p: Plan, f: Frame) {
+    p.flocks.clear()
+    p.scares.clear()
+    p.wood = f.wood
+    for x in f.scares {
+        if p.scares.len() == 64 * 7 || !x.place.is_finite() || !(x.far > 0.0) { continue }
+        for q in [x.place.x, x.place.y, x.place.z, x.far] { p.scares.push(q.to_bits()) }
+        p.scares.append_copy([x.id, if x.noise { 1 } else { 0 }, std.num.clamp(x.takes, 0.0, 100.0).to_bits()])
+    }
+}
+
+/// The numbers of one flock, as `FlockIs` in flock.h, and those for its wings in the swarm that was just begun.
+fn Plan.flock(mut p: Plan, x: Many, c: Crowd) {
+    let f = x.flock ?? Flock {}
+    let k = f.kind.numbers()
+    let count = x.count.to_f32()
+    let speed = x.speed.max(0.05)
+    let climbs = false
+    let walks = x.ground || climbs
+    // How large one is, from one end to the other.
+    let size = x.scale * c.ball.w * 2.0
+    // In a small space they go closer together.
+    let room = if walks { 1.5 * x.around.max(0.1) / std.f32.sqrt(count) } else { 0.62 * x.around.max(0.1) * std.f32.cbrt(4.189 / (count * k.flat)) }
+    let space = (size * k.space * f.apart.max(0.05)).min(room.max(size * 0.6))
+    // Whoever walks turns on the spot.
+    let turn = speed * speed / space * k.turn + if walks { speed * 6.0 } else { 0.0 }
+    let near = (x.around * 0.25).min(x.player.w + space * 12.0).max(x.player.w + size * 2.0) * f.shy.max(0.0)
+    let chases = x.moves is .Chase
+    let sees = if walks { 2.2f32 } else { 3.6 } * speed * speed / turn + 0.3 * speed + size
+    p.flocks.append_copy([x.tag, x.count, x.seed, if chases { CHASES } else { 0u32 } | if walks { WALKS } else { 0u32 } | if climbs { CLIMBS } else { 0u32 } | if k.lines && !walks { LINES } else { 0u32 }])
+    let q: Vec<f32> = [
+        x.place.x, x.place.y, x.place.z, x.around, x.time.to_f32(), speed, size, space,
+        turn * 2.5, speed / space * 0.5 * f.same * k.bond, turn / space * 0.42 * f.together * k.bond, turn * if chases { 1.2f32 } else { 0.32 },
+        turn, k.roll, k.level, turn * k.own,
+        k.passes, k.lasts, k.rests, turn * k.swerves * f.shy,
+        k.flat, f.low.max(x.place.y - x.around), f.high.min(x.place.y + x.around), near,
+        x.player.x, x.player.y, x.player.z, x.player.w,
+        if f.shy > 0.0 { k.starts / f.shy } else { 0.0 }, if walks { k.slowest * 0.2 } else { k.slowest }, k.fastest, sees,
+    ]
+    for n in q { p.flocks.push(n.to_bits()) }
+    let at = p.many.len() - 4
+    p.many[at] = (k.moves + if climbs { 16.0f32 } else { 0.0 } + if walks { 32.0f32 } else { 0.0 }).to_bits()
+    p.many[at + 1] = k.beat.to_bits()
+    p.many[at + 2] = k.far.to_bits()
+    p.many[at + 3] = k.glides.to_bits()
+    // The ground is flock.metal's business.
+    p.many[at + 4 - SWARM + 43] = p.many[at + 4 - SWARM + 43] & 0xfffffffeu32
+}
+
+// ---- what they look like: birds one metre from wing to wing, fish one metre from nose to tail, looking along -z
+
+/// Puts the pieces of a creature together, a form after another.
+priv struct Maker { out: asset.Forms = asset.Forms {}, first: u32 = 0 }
+
+priv fn Maker.point(mut m: Maker, p: math.Vec3, n: math.Vec3, u: f32, v: f32) -> u32 {
+    let side = if n.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y.cross(n).normalize_or_zero() }
+    m.out.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, u, v, side.x, side.y, side.z, 1.0])
+    (m.out.vertices.len() / asset.STRIDE - 1).to_u32()
+}
+/// What was made since the last call is one part of the form.
+priv fn Maker.part(mut m: Maker) {
+    let now = m.out.indices.len().to_u32()
+    m.out.parts.append_copy([m.first, now - m.first])
+    m.first = now
+}
+
+/// A body: ovals along z, each with its place, its height, and half its width and height. See `painted` for where they lie in the picture.
+priv fn Maker.body(mut m: Maker, rings: Vec<[f32; 4]>, sides: u32) {
+    let last = rings.len() - 1
+    let base = (m.out.vertices.len() / asset.STRIDE).to_u32()
+    for r in 0..rings.len() {
+        let q = rings[r]
+        let a = rings[if r == 0 { 0u64 } else { r - 1 }]
+        let b = rings[if r == last { last } else { r + 1 }]
+        let long = (b[0] - a[0]).max(1.0e-4)
+        for k in 0..sides {
+            let turn = k.to_f32() / sides.to_f32() * std.f32.TAU
+            let (x, y) = (turn.sin(), turn.cos())
+            let slope = -((b[2] - a[2]) * x * x + (b[3] - a[3]) * y * y) / long
+            let n = math.Vec3.new(x / q[2].max(1.0e-3), y / q[3].max(1.0e-3), 0.0).normalize_or_zero().add(math.Vec3.Z.scale(slope)).normalize_or_zero()
+            let _ = m.point(math.Vec3.new(q[2] * x, q[1] + q[3] * y, q[0]), n, 0.01 + 0.48 * (1.0 - y) * 0.5, (q[0] - rings[0][0]) / (rings[last][0] - rings[0][0]))
+        }
+    }
+    for r in 0..last.to_u32() {
+        for k in 0..sides {
+            let j = (k + 1) % sides
+            let (a, b, c, d) = (base + r * sides + k, base + r * sides + j, base + (r + 1) * sides + k, base + (r + 1) * sides + j)
+            m.out.indices.append_copy([a, b, c, c, b, d])
+        }
+    }
+}
+
+/// A thin sheet between two lines, as wings, tails and fins are: for each step along it the point in front and the point behind, and how far its middle is raised.
+priv fn Maker.sheet(mut m: Maker, steps: Vec<(math.Vec3, math.Vec3, f32)>, up: math.Vec3, middle: bool) {
+    let base = (m.out.vertices.len() / asset.STRIDE).to_u32()
+    let wide: u32 = if middle { 3 } else { 2 }
+    let n = steps.len()
+    for k in 0..n {
+        let (front, back, high) = steps[k]
+        let v = k.to_f32() / (n - 1).to_f32()
+        let along = steps[if k + 1 < n { k + 1 } else { k }].0.sub(steps[if k > 0 { k - 1 } else { 0u64 }].0)
+        let across = back.sub(front)
+        let bent = across.cross(along).normalize_or_zero()
+        let flat = if bent.dot(up) < 0.0 { bent.scale(-1.0) } else { bent }
+        let lift = high / across.length().max(1.0e-3)
+        let forward = across.normalize_or_zero()
+        let _ = m.point(front, flat.sub(forward.scale(lift * 2.0)).normalize_or_zero(), 0.51, v)
+        if middle { let _ = m.point(front.add(across.scale(0.35)).add(up.scale(high)), flat, 0.68, v) }
+        let _ = m.point(back, flat.add(forward.scale(lift)).normalize_or_zero(), 0.99, v)
+    }
+    for k in 0..(n - 1).to_u32() {
+        for w in 0..wide - 1 {
+            let (a, b, c, d) = (base + k * wide + w, base + k * wide + w + 1, base + (k + 1) * wide + w, base + (k + 1) * wide + w + 1)
+            m.out.indices.append_copy([a, b, c, c, b, d])
+        }
+    }
+}
+
+/// A wing from the shoulder to the tip: for every step how far out, and where its front and its back are along z.
+priv fn wing(side: f32, steps: Vec<[f32; 3]>, high: f32) -> Vec<(math.Vec3, math.Vec3, f32)> {
+    let out: Vec<(math.Vec3, math.Vec3, f32)> = []
+    for q in steps { out.push((math.Vec3.new(q[0] * side, 0.012, q[1]), math.Vec3.new(q[0] * side, 0.004, q[2]), high * (0.55 - q[0]).max(0.0))) }
+    out
+}
+
+priv fn starling() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.315, -0.004, 0.001, 0.001], [-0.262, 0.0, 0.009, 0.008], [-0.245, 0.004, 0.024, 0.026], [-0.205, 0.008, 0.039, 0.041], [-0.155, 0.004, 0.046, 0.047],
+        [-0.085, -0.004, 0.062, 0.06], [0.0, -0.006, 0.06, 0.056], [0.09, 0.002, 0.038, 0.034], [0.16, 0.008, 0.02, 0.012], [0.19, 0.008, 0.004, 0.003]]
+    let steps: Vec<[f32; 3]> = [[0.035, -0.105, 0.045], [0.09, -0.118, 0.052], [0.15, -0.135, 0.048], [0.21, -0.142, 0.04], [0.28, -0.118, 0.034], [0.36, -0.072, 0.04], [0.44, -0.014, 0.053], [0.5, 0.052, 0.066]]
+    // Fine, middle, coarse, and a last one of a few triangles.
+    for (sides, every, wings, middle, error) in [(10u32, 1u64, 1u64, true, 0.0f32), (6, 2, 2, true, 0.012), (4, 4, 4, false, 0.03), (3, 9, 7, false, 0.06)] {
+        let r: Vec<[f32; 4]> = []
+        for k in 0..rings.len() { if k == 0 || k + 1 == rings.len() || (k % every == 0) || (every > 4 && k == 5) { r.push(rings[k]) } }
+        m.body(r, sides)
+        for side in [-1.0f32, 1.0] {
+            let w: Vec<[f32; 3]> = []
+            for k in 0..steps.len() { if k % wings == 0 || k + 1 == steps.len() || (wings > 4 && k == 3) { w.push(steps[k]) } }
+            m.sheet(wing(side, w, 0.05), math.Vec3.Y, middle)
+        }
+        let fan: Vec<(math.Vec3, math.Vec3, f32)> = []
+        for k in if middle { [-1.0f32, 0.0, 1.0] } else { [-1.0f32, 1.0, 1.0] } { fan.push((math.Vec3.new(k * 0.018, 0.008, 0.1), math.Vec3.new(k * 0.062, 0.004, 0.272 - k * k * 0.006), 0.0)) }
+        m.sheet(fan, math.Vec3.Y, false)
+        m.part()
+        m.out.errors.push(error)
+    }
+    // Seen from the side the wings, which go up and down, are most of it.
+    m.out.area = [0.062, 0.155, 0.04]
+    m.out.color = [0.038, 0.033, 0.03]
+    m.out
+}
+
+/// Its front and back at the body, and at the tip.
+priv fn Maker.fin(mut m: Maker, a: [f32; 3], b: [f32; 3], c: [f32; 3], d: [f32; 3], up: math.Vec3) {
+    m.sheet([(math.Vec3.new(a[0], a[1], a[2]), math.Vec3.new(b[0], b[1], b[2]), 0.0f32), (math.Vec3.new(c[0], c[1], c[2]), math.Vec3.new(d[0], d[1], d[2]), 0.0f32)].to_vec(), up, false)
+}
+
+/// A fish of the open water, as sardines and herrings are.
+priv fn fish() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.5, -0.008, 0.002, 0.003], [-0.485, -0.008, 0.012, 0.018], [-0.44, -0.004, 0.027, 0.043], [-0.36, 0.0, 0.043, 0.074], [-0.24, 0.0, 0.055, 0.1], [-0.1, -0.002, 0.056, 0.108],
+        [0.05, -0.002, 0.047, 0.094], [0.18, 0.0, 0.032, 0.064], [0.28, 0.002, 0.017, 0.034], [0.34, 0.002, 0.009, 0.023], [0.37, 0.002, 0.004, 0.024]]
+    for (sides, every, middle, error) in [(12u32, 1u64, true, 0.0f32), (8, 2, true, 0.008), (4, 4, false, 0.025), (3, 9, false, 0.05)] {
+        let r: Vec<[f32; 4]> = []
+        for k in 0..rings.len() { if k == 0 || k + 1 == rings.len() || (k % every == 0) || (every > 4 && k == 5) { r.push(rings[k]) } }
+        m.body(r, sides)
+        // The tail, a fork.
+        let tail: Vec<(math.Vec3, math.Vec3, f32)> = []
+        for q in if middle { [[-0.135f32, 0.47, 0.5], [-0.07, 0.405, 0.46], [0.002, 0.355, 0.415], [0.075, 0.405, 0.46], [0.14, 0.47, 0.5]].to_vec() } else { [[-0.135f32, 0.45, 0.5], [0.002, 0.35, 0.415], [0.14, 0.45, 0.5]].to_vec() } {
+            tail.push((math.Vec3.new(0.0, q[0], q[1]), math.Vec3.new(0.0, q[0], q[2]), 0.0))
+        }
+        m.sheet(tail, math.Vec3.X, false)
+        if middle {
+            // On its back, under its tail, and one on each side of the chest.
+            m.fin([0.0, 0.1, -0.1], [0.0, 0.09, 0.03], [0.0, 0.17, -0.03], [0.0, 0.125, 0.05], math.Vec3.X)
+            m.fin([0.0, -0.065, 0.14], [0.0, -0.035, 0.27], [0.0, -0.1, 0.19], [0.0, -0.06, 0.28], math.Vec3.X)
+            for q in [-1.0f32, 1.0] { m.fin([0.036 * q, -0.055, -0.3], [0.042 * q, -0.07, -0.25], [0.085 * q, -0.1, -0.21], [0.07 * q, -0.105, -0.17], math.Vec3.Y) }
+        }
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.128, 0.062, 0.019]
+    m.out.color = [0.42, 0.48, 0.51]
+    m.out
+}
+
+/// The rings of a body for a form: all of them near by, fewer far away, and always the first, the thickest and the last.
+priv fn fewer(rings: Vec<[f32; 4]>, every: u64, thick: u64) -> Vec<[f32; 4]> {
+    let out: Vec<[f32; 4]> = []
+    for k in 0..rings.len() { if k == 0 || k + 1 == rings.len() || k % every == 0 || k == thick { out.push(rings[k]) } }
+    out
+}
+/// The same for the steps of a wing.
+priv fn shorter(steps: Vec<[f32; 3]>, every: u64) -> Vec<[f32; 3]> {
+    let out: Vec<[f32; 3]> = []
+    for k in 0..steps.len() { if k + 1 == steps.len() || k % every == 0 { out.push(steps[k]) } }
+    out
+}
+
+/// Skin between long fingers, and ears.
+priv fn bat() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.2, 0.0, 0.004, 0.004], [-0.185, 0.004, 0.022, 0.02], [-0.15, 0.012, 0.036, 0.036], [-0.11, 0.008, 0.032, 0.03], [-0.07, 0.0, 0.05, 0.046], [0.0, -0.004, 0.054, 0.048], [0.07, 0.0, 0.038, 0.032], [0.13, 0.002, 0.01, 0.009]]
+    let steps: Vec<[f32; 3]> = [[0.035, -0.085, 0.13], [0.09, -0.115, 0.125], [0.135, -0.16, 0.075], [0.175, -0.195, 0.12], [0.23, -0.2, 0.05], [0.29, -0.175, 0.095], [0.35, -0.13, 0.025], [0.41, -0.065, 0.075], [0.46, 0.005, 0.045], [0.5, 0.075, 0.09]]
+    for (sides, every, wings, middle, error) in [(8u32, 1u64, 1u64, true, 0.0f32), (6, 2, 1, false, 0.012), (4, 4, 3, false, 0.03), (3, 9, 5, false, 0.06)] {
+        m.body(fewer(rings, every, 5), sides)
+        for side in [-1.0f32, 1.0] {
+            m.sheet(wing(side, shorter(steps, wings), 0.05), math.Vec3.Y, middle)
+            if every < 4 { m.fin([0.01 * side, 0.035, -0.168], [0.035 * side, 0.025, -0.14], [0.03 * side, 0.085, -0.15], [0.034 * side, 0.082, -0.146], math.Vec3.Z) }
+        }
+        if every < 4 { m.sheet([(math.Vec3.new(-0.045, 0.0, 0.08), math.Vec3.new(-0.06, 0.0, 0.17), 0.0f32), (math.Vec3.new(0.0, 0.0, 0.1), math.Vec3.new(0.0, 0.0, 0.15), 0.0f32), (math.Vec3.new(0.045, 0.0, 0.08), math.Vec3.new(0.06, 0.0, 0.17), 0.0f32)].to_vec(), math.Vec3.Y, false) }
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.06, 0.2, 0.04]
+    m.out.color = [0.034, 0.024, 0.02]
+    m.out
+}
+
+/// Two pairs of wings, a thin body and feelers.
+priv fn butterfly() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.2, 0.0, 0.004, 0.004], [-0.185, 0.0, 0.017, 0.017], [-0.155, 0.0, 0.017, 0.017], [-0.13, 0.0, 0.02, 0.022], [-0.07, 0.0, 0.027, 0.03], [0.0, 0.0, 0.016, 0.018], [0.09, -0.006, 0.018, 0.018], [0.2, -0.018, 0.004, 0.004]]
+    let fore: Vec<[f32; 3]> = [[0.02, -0.11, 0.0], [0.1, -0.175, 0.03], [0.2, -0.245, 0.055], [0.31, -0.3, 0.055], [0.41, -0.32, 0.01], [0.475, -0.295, -0.075], [0.5, -0.24, -0.17]]
+    let hind: Vec<[f32; 3]> = [[0.02, -0.03, 0.15], [0.09, 0.0, 0.25], [0.17, 0.02, 0.32], [0.26, 0.03, 0.335], [0.34, 0.04, 0.29], [0.385, 0.09, 0.2]]
+    for (sides, every, wings, middle, error) in [(8u32, 1u64, 1u64, true, 0.0f32), (5, 2, 1, false, 0.01), (3, 4, 2, false, 0.03), (3, 9, 3, false, 0.06)] {
+        m.body(fewer(rings, every, 4), sides)
+        for side in [-1.0f32, 1.0] {
+            for (steps, y) in [(fore.clone(), 0.012f32), (hind.clone(), 0.004)] {
+                let w: Vec<(math.Vec3, math.Vec3, f32)> = []
+                for q in shorter(steps, wings) { w.push((math.Vec3.new(q[0] * side, y, q[1]), math.Vec3.new(q[0] * side, y - 0.004, q[2]), 0.0)) }
+                m.sheet(w, math.Vec3.Y, false)
+            }
+            if middle { m.fin([0.008 * side, 0.01, -0.19], [0.012 * side, 0.01, -0.19], [0.07 * side, 0.045, -0.33], [0.078 * side, 0.045, -0.325], math.Vec3.Y) }
+        }
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.16, 0.26, 0.06]
+    m.out.color = [0.42, 0.16, 0.035]
+    m.out
+}
+
+/// Round, with a waist, and small stiff wings.
+priv fn bee() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.38, -0.02, 0.01, 0.01], [-0.355, -0.015, 0.075, 0.07], [-0.3, 0.0, 0.1, 0.095], [-0.245, 0.0, 0.055, 0.055], [-0.2, 0.01, 0.13, 0.125], [-0.11, 0.02, 0.16, 0.155], [-0.02, 0.01, 0.11, 0.1], [0.01, 0.0, 0.055, 0.05],
+        [0.06, 0.0, 0.13, 0.12], [0.16, -0.005, 0.165, 0.15], [0.28, -0.02, 0.135, 0.12], [0.38, -0.04, 0.07, 0.06], [0.43, -0.05, 0.008, 0.008]]
+    let fore: Vec<[f32; 3]> = [[0.09, -0.13, -0.08], [0.2, -0.16, 0.0], [0.33, -0.15, 0.04], [0.45, -0.09, 0.04], [0.5, -0.02, 0.02]]
+    let hind: Vec<[f32; 3]> = [[0.09, -0.07, -0.02], [0.19, 0.01, 0.1], [0.29, 0.05, 0.14], [0.36, 0.08, 0.12]]
+    for (sides, every, wings, middle, error) in [(10u32, 1u64, 1u64, true, 0.0f32), (6, 2, 2, true, 0.015), (4, 4, 2, false, 0.04), (3, 13, 4, false, 0.07)] {
+        m.body(fewer(rings, every, 9), sides)
+        for side in [-1.0f32, 1.0] {
+            for (steps, y) in [(fore.clone(), 0.15f32), (hind.clone(), 0.13)] {
+                if y < 0.14 && !middle { continue }
+                let w: Vec<(math.Vec3, math.Vec3, f32)> = []
+                for q in shorter(steps, wings) { w.push((math.Vec3.new(q[0] * side, y, q[1]), math.Vec3.new(q[0] * side, y - 0.006, q[2]), 0.0)) }
+                m.sheet(w, math.Vec3.Y, false)
+            }
+            // Feelers, and the hind legs with what it carries.
+            if middle { m.fin([0.02 * side, 0.05, -0.37], [0.032 * side, 0.05, -0.365], [0.06 * side, 0.09, -0.47], [0.072 * side, 0.085, -0.465], math.Vec3.Y)
+                m.fin([0.1 * side, -0.09, -0.02], [0.1 * side, -0.09, 0.03], [0.13 * side, -0.23, 0.12], [0.13 * side, -0.2, 0.19], math.Vec3.X) }
+        }
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.2, 0.26, 0.09]
+    m.out.color = [0.2, 0.12, 0.03]
+    m.out
+}
+
+/// A long neck and broad wings.
+priv fn goose() -> asset.Forms {
+    let m = Maker {}
+    let rings: Vec<[f32; 4]> = [[-0.4, 0.018, 0.004, 0.003], [-0.372, 0.021, 0.009, 0.008], [-0.355, 0.025, 0.017, 0.018], [-0.332, 0.026, 0.018, 0.02], [-0.305, 0.022, 0.013, 0.014], [-0.24, 0.012, 0.0125, 0.014], [-0.185, 0.004, 0.018, 0.022], [-0.13, -0.004, 0.038, 0.042],
+        [-0.06, -0.01, 0.054, 0.055], [0.03, -0.01, 0.056, 0.053], [0.11, -0.002, 0.042, 0.036], [0.17, 0.006, 0.02, 0.015], [0.2, 0.008, 0.006, 0.004]]
+    let steps: Vec<[f32; 3]> = [[0.035, -0.095, 0.055], [0.09, -0.105, 0.062], [0.15, -0.12, 0.058], [0.215, -0.128, 0.05], [0.28, -0.108, 0.04], [0.36, -0.068, 0.04], [0.44, -0.018, 0.05], [0.5, 0.045, 0.065]]
+    for (sides, every, wings, middle, error) in [(10u32, 1u64, 1u64, true, 0.0f32), (6, 2, 2, true, 0.01), (4, 4, 4, false, 0.03), (3, 6, 7, false, 0.06)] {
+        m.body(fewer(rings, every, 9), sides)
+        for side in [-1.0f32, 1.0] { m.sheet(wing(side, shorter(steps, wings), 0.045), math.Vec3.Y, middle) }
+        let fan: Vec<(math.Vec3, math.Vec3, f32)> = []
+        for k in if middle { [-1.0f32, 0.0, 1.0] } else { [-1.0f32, 1.0, 1.0] } { fan.push((math.Vec3.new(k * 0.02, 0.008, 0.14), math.Vec3.new(k * 0.05, 0.004, 0.245 - k * k * 0.02), 0.0)) }
+        m.sheet(fan, math.Vec3.Y, false)
+        m.part()
+        m.out.errors.push(error)
+    }
+    m.out.area = [0.055, 0.16, 0.03]
+    m.out.color = [0.12, 0.09, 0.065]
+    m.out
+}
+
+/// All forms of a creature, for `Renderer.crowd`. A `.Thing` has none of its own.
+pub fn FlockKind.forms(k: FlockKind) -> asset.Forms {
+    match k { .Thing => asset.Forms {}, .Starling => starling(), .Fish => fish(), .Bat => bat(), .Butterfly => butterfly(), .Bee => bee(), .Goose => goose() }
+}
+
+/// The creature itself, for `Renderer.put`.
+pub fn FlockKind.model(k: FlockKind) -> asset.Model {
+    let f = k.forms()
+    if f.parts.len() == 0 { return asset.Model {} }
+    let m = asset.Model { materials: [k.coat()], pictures: [k.painted()], parts: [asset.Part { first: 0, count: f.parts[1], material: 0 }] }
+    for i in f.indices.slice(0, f.parts[1].to_u64()) { m.indices.push(i) }
+    let most: u32 = 0
+    for i in m.indices { if i >= most { most = i + 1 } }
+    for q in f.vertices.slice(0, most.to_u64() * asset.STRIDE) { m.vertices.push(q) }
+    asset.measure(mut m)
+    m
+}
+
+priv fn FlockKind.coat(k: FlockKind) -> asset.Material {
+    match k {
+        .Fish => asset.Material { color_map: .Some(0), roughness: 0.32, metallic: 0.3, two_sided: true }
+        .Starling => asset.Material { color_map: .Some(0), roughness: 0.4, metallic: 0.08, two_sided: true }
+        _ => asset.Material { color_map: .Some(0), roughness: 0.75, two_sided: true }
+    }
+}
+
+const PAINTED: u32 = 64
+
+/// Its picture: the body on the left, from the back to the belly and from the beak to the tail, wings and tail on the right, from the front edge to the back edge and from the shoulder to the tip.
+priv fn FlockKind.painted(k: FlockKind) -> asset.Picture {
+    let out = asset.Picture { w: PAINTED, h: PAINTED, rgba: [] }
+    for y in 0..PAINTED { for x in 0..PAINTED {
+        let body = x < PAINTED / 2
+        let u = (x % (PAINTED / 2)).to_f32() / (PAINTED / 2 - 1).to_f32()
+        let v = y.to_f32() / (PAINTED - 1).to_f32()
+        let c = k.paint(body, u, v)
+        for q in c { out.rgba.push((std.f32.clamp(std.f32.sqrt(q), 0.0, 1.0) * 255.0 + 0.5).to_u8()) }
+        out.rgba.push(255)
+    } }
+    out
+}
+
+/// Linear colours.
+priv fn FlockKind.paint(k: FlockKind, body: bool, u: f32, v: f32) -> [f32; 3] {
+    match k {
+        .Fish => scales(body, u, v), .Bat => skin(body, u, v), .Butterfly => dust(body, u, v), .Bee => fur(body, u, v), .Goose => plumes(body, u, v)
+        _ => feathers(body, u, v)
+    }
+}
+
+/// Dark fur, and between the fingers thin skin that is a little lighter.
+priv fn skin(body: bool, u: f32, v: f32) -> [f32; 3] {
+    if body { let q = 0.8 + 0.5 * u; return [0.052 * q, 0.034 * q, 0.025 * q] }
+    let finger = if ((v * 3.6 + 0.1).fract() - 0.5).abs() < 0.035 || u < 0.08 { 1.0f32 } else { 0.0 }
+    [0.04 + 0.05 * finger, 0.026 + 0.03 * finger, 0.022 + 0.022 * finger]
+}
+
+/// Orange between black veins, and white points along the black edge.
+priv fn dust(body: bool, u: f32, v: f32) -> [f32; 3] {
+    if body { return [0.018, 0.015, 0.014] }
+    let edge = (v - 0.84).max(u - 0.86)
+    if edge > 0.0 || u < 0.05 {
+        let point = ((v * 13.0).fract() - 0.5).abs() < 0.24 && ((u - 0.93).abs() < 0.03 || (v > 0.88 && v < 0.96 && ((u * 8.0).fract() - 0.5).abs() < 0.25))
+        return if point { [0.85, 0.82, 0.74] } else { [0.016, 0.012, 0.011] }
+    }
+    if ((u * 4.0 + v * 0.5).fract() - 0.5).abs() < 0.055 || (v - 0.36).abs() < 0.018 { return [0.03, 0.016, 0.01] }
+    [0.86 - 0.12 * v, 0.29 - 0.12 * v, 0.03]
+}
+
+/// A black head, a golden collar, and bands on what follows the waist. The wings are pale.
+priv fn fur(body: bool, u: f32, v: f32) -> [f32; 3] {
+    if !body { let q = if u < 0.12 { 0.35f32 } else { 0.62 }; return [q * 0.95, q * 0.93, q * 0.85] }
+    if v < 0.15 { return [0.03, 0.022, 0.016] }
+    if v < 0.47 { return [0.42, 0.24, 0.055] }
+    if ((v - 0.47) * 9.0).fract() < 0.52 { [0.5, 0.27, 0.05] } else { [0.022, 0.016, 0.012] }
+}
+
+/// A black neck with a white cheek, a pale chest and brown wings.
+priv fn plumes(body: bool, u: f32, v: f32) -> [f32; 3] {
+    let bar = 0.8 + 0.3 * (v * 17.0).fract()
+    if !body { let edge = if u > 0.9 { 0.6f32 } else { 1.0 }; return [0.15 * bar * edge, 0.112 * bar * edge, 0.08 * bar * edge] }
+    if v < 0.07 { return [0.02, 0.018, 0.017] }
+    if v < 0.36 { return if u > 0.38 && v > 0.085 && v < 0.155 { [0.8, 0.78, 0.74] } else { [0.022, 0.019, 0.018] } }
+    if v > 0.84 { return if v > 0.95 && u < 0.5 { [0.03, 0.026, 0.024] } else { [0.78, 0.76, 0.72] } }
+    let belly = std.f32.clamp((u - 0.42) / 0.25, 0.0, 1.0)
+    [(0.14 + 0.36 * belly) * bar, (0.105 + 0.33 * belly) * bar, (0.075 + 0.28 * belly) * bar]
+}
+
+/// A dark blue back, silver sides with a row of spots, a white belly, and an eye.
+priv fn scales(body: bool, u: f32, v: f32) -> [f32; 3] {
+    if !body { return [0.16 + 0.1 * u, 0.19 + 0.1 * u, 0.2 + 0.09 * u] }
+    let eye = std.f32.sqrt((u - 0.43) * (u - 0.43) * 4.84 + (v - 0.085) * (v - 0.085) * 81.0)
+    if eye < 0.13 { return [0.01, 0.01, 0.012] }
+    if eye < 0.24 { return [0.75, 0.72, 0.6] }
+    let side = std.f32.clamp((u - 0.11) / 0.16, 0.0, 1.0)
+    let belly = std.f32.clamp((u - 0.62) / 0.23, 0.0, 1.0)
+    let row = if (v * 24.0).to_u32() % 2 == 0 { (u * 16.0).fract() } else { (u * 16.0 + 0.5).fract() }
+    let scale = 0.82 + 0.18 * row
+    let spot = if (u - 0.33).abs() < 0.03 && v > 0.2 && v < 0.75 && (v * 11.0).fract() < 0.35 { 0.35f32 } else { 1.0 }
+    let out: [f32; 3] = [0.0, 0.0, 0.0]
+    let (back, silver, white): ([f32; 3], [f32; 3], [f32; 3]) = ([0.07, 0.2, 0.28], [0.78, 0.84, 0.86], [0.92, 0.94, 0.92])
+    for i in 0..3 { out[i] = (back[i] + (silver[i] - back[i]) * side + (white[i] - silver[i]) * belly) * scale * spot }
+    out
+}
+
+priv fn feathers(body: bool, u: f32, v: f32) -> [f32; 3] {
+    // Feathers with pale tips, in rows.
+    let row = (v * 13.0).fract()
+    let dot = if ((u * 9.0 + if (v * 13.0).to_u32() % 2 == 0 { 0.0f32 } else { 0.5 }).fract() - 0.5).abs() < 0.17 && row > 0.72 { 1.0f32 } else { 0.0 }
+    if body {
+        if v < 0.13 { return [0.42, 0.3, 0.08] }
+        let shine = if v < 0.45 { [0.075f32, 0.04, 0.095] } else { [0.035f32, 0.085, 0.06] }
+        [shine[0] * 0.8 + 0.03 * u + dot * 0.2, shine[1] * 0.8 + 0.022 * u + dot * 0.15, shine[2] * 0.8 + 0.016 * u + dot * 0.09]
+    } else {
+        // The hand is paler, and every flight feather has a light edge.
+        let feather = if u > 0.4 && (v * 11.0).fract() > 0.78 { 1.0f32 } else { 0.0 }
+        let edge = if u < 0.1 || u > 0.93 { 1.0f32 } else { 0.0 }
+        [0.075 + 0.045 * v + feather * 0.1 + edge * 0.13, 0.053 + 0.03 * v + feather * 0.07 + edge * 0.092, 0.038 + 0.018 * v + feather * 0.045 + edge * 0.055]
+    }
+}

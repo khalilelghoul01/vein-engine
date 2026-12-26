@@ -1,0 +1,57 @@
+namespace play
+
+priv fn middle_of(g: Game, id: str) -> math.Vec3 {
+    let i = g.copy.find(id) ?? 0
+    for l in g.softs { if l.of == i { return g.world.soft_ball(l.id).0 } }
+    assert false
+    math.Vec3.ZERO
+}
+
+test "what bends hangs on what moves it, comes with a prefab, goes with its thing, and is the same on the next day" {
+    let sheet = r#""Mesh":{"model":"plane"},"Soft":{"wind":0}"#
+    let banner: Vec<(str, str)> = [("post", box_at(0.0, 0.0, 0.0, "")), ("post/cloth", "{\"Transform\":{\"position\":[0,-1,1],\"rotation\":[90,0,0]},${sheet}}")]
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME), ("still", "{\"Transform\":{\"position\":[3,2,-3],\"rotation\":[90,0,0]},${sheet}}")
+            ("lift", box_at(-3.0, 2.0, -3.0, ",\"Mover\":{\"by\":[0,3,0],\"seconds\":1,\"starts\":\"signal\",\"signal\":\"up\"}")), ("lift/skirt", "{\"Transform\":{\"position\":[0,-1,1],\"rotation\":[90,0,0]},${sheet}}")
+            ("jelly", box_at(6.0, 0.5, -4.0, ",\"Soft\":{\"kind\":\"jelly\",\"held\":\"none\"}"))
+            ("rope", r#"{"Transform":{"position":[-6,2,-4],"rotation":[0,0,90],"scale":[0.05,2.4,0.05]},"Mesh":{"model":"cylinder"},"Soft":{"kind":"rope","held":"ends"}}"#)], [("prefabs/banner", banner)])
+        assert g.softs.len() == 4 && g.world.bumps().len() == 0
+        let (still, skirt) = (middle_of(g, "still"), middle_of(g, "skirt"))
+        g.ask([.Send { signal: "up" }])
+        go(mut g, 1.5, Input {})
+        assert middle_of(g, "still").distance(still) < 0.1 && (middle_of(g, "skirt").y - skirt.y - 3.0).abs() < 0.2
+        let made = made_now(mut g, "prefabs/banner", math.Vec3.new(0.0, 3.0, -9.0), math.Quat.from_rotation_y(1.5708))
+        assert g.softs.len() == 5 && g.softs[4].of == made + 1
+        assert g.world.soft_ball(g.softs[4].id).0.distance(math.Vec3.new(1.0, 2.0, -9.0)) < 0.1
+        go(mut g, 0.5, Input {})
+
+        let shown = stage.build_at(g.copy, models_of(g.copy), g.view(1.0, 640.0, 360.0), g.places(0.5), g.gone(), stage.Marks {}).frame
+        assert shown.items.len() == 8
+        g.drape(models_of(g.copy), 0.5, mut shown)
+        for i in shown.items {
+            if g.softs.any({ l => l.of + 1 == i.tag.to_u64() }) != (i.bent > 0) { assert false }
+            if i.bent > 0 { assert shown.bent[i.bent.to_u64() - 1].vertices.len() > 500 && i.world == math.Mat4.IDENTITY }
+        }
+
+        let n = next_day(g)?
+        for id in ["still", "skirt", "jelly", "rope"] { assert middle_of(n, id).distance(middle_of(g, id)) < 0.01 }
+        assert n.softs.len() == 5
+        g.ask([.Remove { of: made.to_u32() }, .Take { of: (g.copy.find("still") ?? 0).to_u32(), component: "Soft" }])
+        g.step(Input {})
+        assert g.softs.len() == 3
+    }
+}
+
+test "a flat box makes one sheet of cloth, not a bag of two" {
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME), ("curtain", r#"{"Transform":{"position":[0,1.6,-6],"scale":[2.6,2.6,0.04]},"Mesh":{"model":"cube"},"Soft":{}}"#)], [])
+        assert g.softs.len() == 1
+        // As fine as it should be, and with folds, but where the box was.
+        let knots = g.world.soft_knots(g.softs[0].id)
+        let deep: f32 = 0.0
+        for n in 0..knots.len() / 3 { deep = std.num.max(deep, (knots[n * 3 + 2] + 6.0).abs()) }
+        assert knots.len() / 3 < 1300 && deep > 0.03 && deep < 0.15
+        go(mut g, 3.0, Input {})
+        assert middle_of(g, "curtain").distance(math.Vec3.new(0.0, 1.6, -6.0)) < 0.2
+    }
+}

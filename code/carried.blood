@@ -1,0 +1,3602 @@
+/// The package `game` as the engine carries it: written into the workshop, where the code of a game is built with it. Written by the test in
+/// `carried_tests.blood`. Change `game/` instead.
+namespace code
+
+fn carried_files() -> Vec<(str, str)> {
+    [
+        ("component.blood", r########"namespace game
+
+/// A component of your own game. Write a struct, a comment above every field, and `@derive(game.Component)`: it then stands in the inspector and
+/// is there for agents as the components of the engine are.
+///
+/// A field needs a value it starts with, as `pub speed: f32 = 2.0`. A field with `priv` is the component's own memory: it is kept like the
+/// others, also when the code changes, and not shown.
+@deriver(game.derive_component, uses: [game.Value, game.shape_record])
+pub trait Component {
+    fn title() -> str
+    /// The names of all fields, in the order in which `write` writes them.
+    fn fields() -> Vec<str>
+    fn shape() -> str
+    fn fresh() -> Self
+    fn write(v: Self, mut to: Vec<u8>)
+    fn read(from: [u8], mut at: u64) -> Self
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_component(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { fields, linear: false } => fields
+        _ => fail std.meta.Refused { field: "", reason: "a component is a struct" }
+    }
+    for f in fields {
+        if f.default is .Required { fail std.meta.Refused { field: f.name.clone(), reason: "needs a value it starts with, as in `${f.name}: ... = ...`" } }
+    }
+    let b = std.meta.builder(s)
+    let value = std.meta.declared_use(s, "game.Value")?
+    let me = std.meta.param(mut b, 0)
+    let to = std.meta.param(mut b, 1)
+    let names: Vec<std.meta.Expr> = []
+    let writes: Vec<std.meta.Expr> = []
+    let steps: Vec<std.meta.Step> = []
+    let inits: Vec<std.meta.FieldInit> = []
+    for i in 0..fields.len() {
+        let f = fields[i]
+        names.push(std.meta.str_lit(mut b, f.name))
+        let own = std.meta.field_expr(mut b, me, f.name)
+        writes.push(std.meta.trait_call_typed(mut b, value, "write", [f.ty], [std.meta.read_arg(own), std.meta.inout_arg(to)]))
+        let local = std.meta.numbered("f_", i)
+        let read = std.meta.trait_call_typed(mut b, value, "read", [f.ty], [std.meta.read_arg(me), std.meta.inout_arg(to)])
+        steps.push(std.meta.Step.Let { name: local.clone(), ty: f.ty, value: read })
+        inits.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.local(mut b, local) })
+    }
+    let title = std.meta.str_lit(mut b, info.name)
+    let fresh = fresh_of(mut b, s, value, fields)
+    let shape = shape_of(mut b, s, value, fields, info.doc)?
+    let target = s.target
+    let read = std.meta.seq(mut b, steps, quote { $target { ..$inits } })
+    let list = quote { [..$names] }
+    all_fns(b, [("title", title), ("fields", list), ("shape", shape), ("fresh", fresh), ("write", quote { ..$writes; () }), ("read", read)])
+}
+
+/// The struct with the values it starts with.
+fn fresh_of(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Def, fields: Vec<std.meta.Field>) -> std.meta.Expr {
+    let needed: Vec<std.meta.FieldInit> = []
+    for f in fields {
+        if f.default is .Required { needed.push(std.meta.FieldInit { name: f.name.clone(), value: std.meta.trait_call_typed(mut b, value, "fresh", [f.ty], []) }) }
+    }
+    let target = s.target
+    quote { $target { ..$needed } }
+}
+
+fn shape_of(mut b: std.meta.Builder, s: std.meta.Schema, value: std.meta.Def, fields: Vec<std.meta.Field>, doc: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let shapes: Vec<std.meta.Expr> = []
+    let names: Vec<std.meta.Expr> = []
+    let docs: Vec<std.meta.Expr> = []
+    for f in fields {
+        if f.private { continue }
+        names.push(std.meta.str_lit(mut b, f.name))
+        docs.push(std.meta.str_lit(mut b, f.doc))
+        shapes.push(std.meta.trait_call_typed(mut b, value, "shape", [f.ty], []))
+    }
+    let record = std.meta.declared_use(s, "game.shape_record")?
+    let words = std.meta.str_lit(mut b, doc)
+    quote { $record([..$names], [..$docs], [..$shapes], $words) }
+}
+
+fn all_fns(b: std.meta.Builder, all: Vec<(str, std.meta.Expr)>) -> std.meta.DerivePlan {
+    let fns: Vec<std.meta.ImplFn> = []
+    for f in all { fns.push(std.meta.ImplFn { name: f.0.clone(), overflow: std.meta.OverflowMode.Default, body: f.1 }) }
+    std.meta.emit(b, fns)
+}
+
+pub fn shape_record(names: Vec<str>, docs: Vec<str>, shapes: Vec<str>, doc: str) -> str {
+    let out = "{"
+    if doc.len() > 0 { out = "${out}\"description\":${line(doc)}," }
+    out = "${out}\"type\":\"object\",\"properties\":{"
+    for i in 0..names.len() {
+        // A description stands in front of what the type says about itself.
+        let shape = if docs[i].len() > 0 { "{\"description\":${line(docs[i])},${shapes[i][1..shapes[i].len()]}" } else { shapes[i].clone() }
+        out = "${out}${if i > 0 { "," } else { "" }}\"${names[i]}\":${shape}"
+    }
+    "${out}},\"additionalProperties\":false}"
+}
+
+fn line(s: str) -> str { std.json.Value.encode(.Str { value: std.text.trim(s).replace("\n", " ") }) }
+"########),
+        ("entity.blood", r########"namespace game
+
+/// One thing in the scene. It is a number, so it can be kept in a `priv` field; `s.there(who)` says if it still is.
+@derive(Copy, Eq)
+pub struct Entity { priv number: u32 = 4294967295 }
+
+pub const NOBODY: Entity = Entity {}
+
+impl std.Show for Entity { fn show(v: Self, mut s: str) { s.push(if v == NOBODY { "nobody" } else { "entity ${v.number}" }) } }
+
+impl Value for Entity {
+    fn shape() -> str { "{\"type\":\"integer\"}" }
+    fn fresh() -> Entity { Entity {} }
+    fn write(v: Entity, mut to: Vec<u8>) { to.push(WHO); word32(mut to, v.number) }
+    fn read(from: [u8], mut at: u64) -> Entity {
+        if at >= from.len() || from[at] != WHO { pass(from, mut at); return Entity {} }
+        at += 1
+        Entity { number: take32(from, mut at) }
+    }
+}
+"########),
+        ("flocks.blood", r########"/// Words for Swarms: where a flock is and what it does.
+namespace game
+
+/// What the birds or fish of a Swarm do.
+pub struct Flock {
+    /// The middle of all of them. A flock that has split may have nobody there.
+    pub at: Vec3
+    pub count: u32
+    /// How many are within 10 metres of the player, and how far away the nearest one is.
+    pub near: u32
+    pub nearest: f32
+    /// How many were startled in the last second.
+    pub startled: u32
+}
+
+/// What a Swarm does. The graphics card moves it and tells it a moment later, in a window up to three pictures. So take it for sounds, for words and for what
+/// somebody notices, and not for what has to come out the same in every game. Nothing before the flock was seen once.
+pub fn Scene.flock(mut s: Scene, who: Entity) -> Option<Flock> {
+    if !s.is(who) { return .None }
+    let q: Vec<u8> = [FLOCK]
+    word32(mut q, s.things[who.number.to_u64()].of)
+    let told = s.learnt(q)
+    if told.len() == 0 { return .None }
+    let h = told[0]
+    .Some(Flock { at: h.at, count: h.side.x.to_u32(), near: h.side.y.to_u32(), startled: h.side.z.to_u32(), nearest: h.far })
+}
+"########),
+        ("line.blood", r########"namespace game
+
+/// Sends a message, unless it is empty, and waits for the next one. `.None`: the engine is gone, or has no more to say.
+fn talk(line: Vec<u8>) -> Option<Reader> needs { std.sys.Stdio } {
+    if line.len() > 0 && (try std.sys.Stdio.write_out(line[0..line.len()])) is .Err { return .None }
+    hear()
+}
+
+/// Reads one whole message. The engine never sends the next one before this one is answered, so nothing is read too much.
+fn hear() -> Option<Reader> needs { std.sys.Stdio } {
+    let got = std.bytes.Bytes.with_capacity(65536)
+    let need: u64 = 4
+    while got.len() < need {
+        match try std.sys.Stdio.read_in_max(mut got, 1048576) {
+            .Ok(n) => if n == 0 { return .None }
+            .Err(_) => return .None
+        }
+        if got.len() >= 4 { need = 4 + got.byte(0).to_u64() + (got.byte(1).to_u64() << 8) + (got.byte(2).to_u64() << 16) + (got.byte(3).to_u64() << 24) }
+    }
+    let r = Reader.of(got.into_vec())
+    r.at = 4
+    .Some(r)
+}
+"########),
+        ("package.blood", r########"Package { name: "game" }
+"########),
+        ("parts.blood", r########"/// The components of the engine, for the code of a game. Written from `core/` by the test in `code/`: change them there.
+namespace game
+
+/// Walks along points while the scene plays, as a guard or a train.
+@derive(game.Component)
+pub struct Path {
+    /// Where it goes, one place after the other, in metres from where it stands in the scene, along the x, y and z of its parent.
+    pub points: Vec<Vec3> = []
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// Seconds it waits at each point.
+    pub pause: f32 = 0.0
+    /// `back` returns the same way, `again` goes from the last point straight to the first, `once` stays at the last.
+    pub repeat: MoverRepeat = .Back
+    /// Looks where it goes, with its front, negative z.
+    pub turns: bool = true
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+/// Turns to an angle and back while the scene plays: doors on hinges, pendulums, hammers. The point that stays is the entity's own position.
+@derive(game.Component)
+pub struct Swing {
+    /// How far, in degrees around its own x, y and z.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 1.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.0
+    pub repeat: MoverRepeat = .Back
+    /// As for a Mover, and `walks`: legs, arms and wheels that hang on a player or a creature swing half of it to each side while that walks, the
+    /// faster the faster it goes, and hang still when it stands. `seconds` then counts at 1 metre per second. For the other leg, turn `by` round.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// Goes after another entity and keeps a distance: a pet, a drone, a balloon.
+@derive(game.Component)
+pub struct Follow {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Metres it stays away.
+    pub distance: f32 = 2.0
+    /// Metres per second.
+    pub speed: f32 = 3.0
+    /// Flies at its own height instead of standing on the ground.
+    pub flies: bool = false
+}
+
+/// The character of a Creature.
+@derive(Copy, game.Value)
+pub enum Mind { Hunter, Guard, Shy, Calm, Herd, Friend }
+
+/// Lives by itself: an enemy that hunts, a guard, a deer that runs away, sheep that graze together, a dog that comes along. It finds its way around walls, up
+/// stairs and over bridges, sees and hears, remembers, and gets past others. Its feet are on the ground, and its front is negative z. With a Path it patrols
+/// along the points of that. It can be hurt: without a Health of its own it has one of 3 points.
+@derive(game.Component)
+pub struct Creature {
+    /// Its character. `hunter` strolls, chases its foes and searches where they were. `guard` patrols, and calls the others of its side. `shy` runs away and hides.
+    /// `calm` minds nobody until it is hurt. `herd` stays with its side and flees together. `friend` comes along with the player and fights whoever hunts it.
+    pub mind: Mind = .Hunter
+    /// What it does and when, one rule each, instead of those of its character: `sees player: chase`, `health under 0.3: flee`, `else: patrol`. The first rule
+    /// that is true counts. When: `sees foe`, `remembers foe`, `hears noise`, `hurt`, `called`, `alone`, `near player 5`, `far from home`, `signal WORD`, `health under 0.3`,
+    /// `else`, also with `not` and `and`. Then: `chase`, `flee`, `hide`, `look there`, `search`, `patrol`, `guard`, `stroll`, `graze`, `follow player`, `stand`, `go home`,
+    /// and before one of them `call` or `send WORD`.
+    pub rules: Vec<str> = []
+    /// A word for those who belong together. They do not hurt each other, and come when one of them calls. Empty is everybody of the same character.
+    pub side: str = ""
+    /// Whom it hunts or fears: `player`, the names of others or the words of their sides, with commas between them.
+    pub foes: str = "player"
+    /// Walking, in metres per second.
+    pub speed: f32 = 1.5
+    /// Hunting and fleeing, in metres per second.
+    pub runs: f32 = 5.0
+    /// How far it sees, in metres. Nothing through walls.
+    pub sees: f32 = 15.0
+    /// How wide it sees, in degrees. 360 is all around.
+    pub angle: f32 = 140.0
+    /// How well it hears. 1 hears somebody run 12 metres away, 2 twice as far, and 0 is deaf.
+    pub hears: f32 = 1.0
+    /// How near it has to be to hurt somebody, in metres between the two.
+    pub reach: f32 = 0.6
+    /// Points it takes from the Health of its foes. A player without a Health loses a life. 0 never hurts anybody.
+    pub harm: f32 = 1.0
+    /// Seconds from one attack to the next.
+    pub every: f32 = 1.2
+    /// How far from where it stands in the scene it strolls and grazes, in metres.
+    pub home: f32 = 10.0
+    /// Seconds until it gives up on somebody it does not see any more, and goes back.
+    pub forgets: f32 = 8.0
+    /// How deep it jumps down and how far it leaps over gaps on its way, in metres. 0 does neither.
+    pub jumps: f32 = 0.0
+}
+
+/// Turns its front, negative z, towards something: a turret, a sunflower, a sign that always faces the player.
+@derive(game.Component)
+pub struct LookAt {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Degrees per second.
+    pub speed: f32 = 180.0
+    /// Turns only to the sides and stays level.
+    pub level: bool = true
+}
+
+/// How much something can take. A player without any left loses a life. Anything else breaks and is gone.
+@derive(Copy, game.Component)
+pub struct Health {
+    pub points: f32 = 3.0
+    /// Seconds after being hurt in which nothing hurts again. Shots do not wait for it, except on the player.
+    pub rest: f32 = 0.8
+    /// Points the player gets when it breaks.
+    pub worth: f32 = 0.0
+}
+
+/// Hurts what touches it. Things without a Health are not hurt. To lose at once, use Hazard.
+@derive(Copy, game.Component)
+pub struct Harm {
+    /// Points it takes from the Health.
+    pub points: f32 = 1.0
+    /// Seconds until it hurts again while the touch lasts.
+    pub every: f32 = 1.0
+    /// Pushes the one it hurts away, in metres per second.
+    pub push: f32 = 4.0
+}
+
+@derive(Copy, game.Value)
+pub enum SwitchWhen { Touch, Near, Press, Weight }
+
+/// Sends a signal: a button, a pressure plate, a trip wire, a locked door's keyhole.
+@derive(game.Component)
+pub struct Switch {
+    /// The word it sends. Everything that waits for the same word starts.
+    pub sends: str = "open"
+    /// `touch` when the player touches it, `near` within 3 metres, `press` when the player is near and presses the use key,
+    /// `weight` when anything rests on it.
+    pub when: SwitchWhen = .Touch
+    /// Works only for a player who has collected a Pickup with this `key`.
+    pub needs: str = ""
+    /// Works a single time.
+    pub once: bool = true
+}
+
+/// Throws whoever steps on it into the air: a trampoline, a cannon, a jump pad.
+@derive(Copy, game.Component)
+pub struct Launcher {
+    /// Metres per second along its own x, y and z. 10 upwards is about 5 metres high.
+    pub speed: Vec3 = Vec3 { x: 0.0, y: 10.0, z: 0.0 }
+}
+
+/// Whoever touches it is somewhere else at once.
+@derive(game.Component)
+pub struct Portal {
+    /// The name of the entity to arrive at, often another portal. The way it looks, negative z, is where the player looks then.
+    pub to: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum Transition { None, Fade, Circle, Wipe, Slide, Blocks }
+
+/// Leads to another scene: the end of a level, a door into a house. Points, health, lives and keys go with the player.
+@derive(game.Component)
+pub struct Passage {
+    /// The scene, such as `scenes/level-2`.
+    pub scene: str = ""
+    /// The name of the entity to arrive at. Empty is where the player stands in that scene.
+    pub arrive: str = ""
+    /// How the picture changes over. `circle` closes around the player and opens again, `wipe` runs across, `blocks` covers it bit by bit.
+    pub change: Transition = .Fade
+    /// How long that takes in all.
+    pub seconds: f32 = 0.8
+    /// Red, green and blue from 0 to 1, of the cover.
+    pub color: Vec3 = Vec3 {}
+    /// Opens with this signal. Empty is always open.
+    pub signal: str = ""
+}
+
+/// Once touched, the player comes back here after losing a life.
+@derive(Copy, game.Component)
+pub struct Checkpoint {}
+
+@derive(Copy, game.Value)
+pub enum ShooterWhen { Press, Sees, Always, Signal }
+
+/// Shoots balls out of its front, negative z. On the Player it shoots where the player looks.
+@derive(game.Component)
+pub struct Shooter {
+    /// `press` with the shoot key, for the Player. `sees` when the player is within `reach` and nothing is between. `always` without
+    /// stopping. `signal` once for each signal. With `sees` it aims at the player, as far as 30 degrees from its front.
+    pub when: ShooterWhen = .Press
+    pub signal: str = ""
+    /// Seconds between two shots.
+    pub every: f32 = 0.4
+    /// Metres per second.
+    pub speed: f32 = 20.0
+    /// How far a shot goes, in metres.
+    pub reach: f32 = 30.0
+    /// Points a shot takes from a Health.
+    pub harm: f32 = 1.0
+    /// How large a shot is, in metres.
+    pub size: f32 = 0.18
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.75, z: 0.2 }
+    /// How strongly shots fall. 0 is straight, 1 as everything falls.
+    pub falls: f32 = 0.0
+}
+
+/// Makes copies of a prefab while the scene plays: enemies, coins, falling rocks.
+@derive(game.Component)
+pub struct Spawner {
+    /// The prefab, such as `prefabs/enemy`.
+    pub prefab: str = ""
+    /// Seconds between two.
+    pub every: f32 = 3.0
+    /// How many there may be at the same time.
+    pub most: f32 = 5.0
+    /// How many in all. 0 is without end.
+    pub total: f32 = 0.0
+    /// They appear anywhere within this many metres.
+    pub around: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum CountdownThen { Lose, Win, Signal }
+
+/// A clock on the screen that runs down.
+@derive(game.Component)
+pub struct Countdown {
+    pub seconds: f32 = 60.0
+    /// What happens at 0.
+    pub then: CountdownThen = .Lose
+    /// The signal it sends, with `then` at `signal`.
+    pub sends: str = ""
+    /// Starts with this signal, and again from the beginning each time. Empty starts at once.
+    pub signal: str = ""
+    /// Shows it on the screen.
+    pub shown: bool = true
+}
+
+/// A space where moving is different, as large as its mesh, or 1 metre times its scale without one: wind, water, the moon.
+@derive(Copy, game.Component)
+pub struct Zone {
+    /// Pushes everything in it, in metres per second each second.
+    pub push: Vec3 = Vec3 {}
+    /// 1 falls as usual, 0 floats, 0.17 is the moon.
+    pub gravity: f32 = 1.0
+    /// From 0, nothing, to 1, as thick as honey.
+    pub slows: f32 = 0.0
+    /// The player swims in it: jump goes up, and it does not fall.
+    pub swim: bool = false
+}
+
+/// The player climbs it by walking against it.
+@derive(Copy, game.Component)
+pub struct Ladder {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+}
+
+/// Words on the screen while the player is near: a sign, somebody who talks.
+@derive(game.Component)
+pub struct Sign {
+    /// What it says. A new line starts the next page, turned with the use key.
+    pub text: str = ""
+    /// Who says it. Empty is nobody.
+    pub who: str = ""
+    /// How near the player has to be, in metres.
+    pub near: f32 = 2.5
+}
+
+/// The player can pick it up with the use key, carry it and throw it. It needs a falling Body.
+@derive(Copy, game.Component)
+pub struct Holdable {
+    /// How fast it is thrown, in metres per second. 0 only puts it down.
+    pub throw: f32 = 6.0
+}
+
+@derive(Copy, game.Value)
+pub enum JointKind { Fixed, Hinge, Ball, Slider, Rope, Spring }
+
+/// Holds a falling Body to another thing, or to the world: hinges, ropes, wheels.
+@derive(game.Component)
+pub struct Joint {
+    /// `fixed` as if glued, `hinge` turns around `axis`, `ball` turns every way, `slider` moves along `axis`, `rope` is only a longest
+    /// distance, `spring` pulls back to `length`.
+    pub kind: JointKind = .Hinge
+    /// The name of the entity it is held to. Empty is the world. A rope or a spring ends at the place of that entity, and in the world
+    /// `length` metres above.
+    pub to: str = ""
+    /// The point that holds, in metres from this entity's position, along its own x, y and z.
+    pub at: Vec3 = Vec3 {}
+    pub axis: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// For a rope and a spring, in metres. 0 is the distance in the beginning.
+    pub length: f32 = 0.0
+    /// The lowest and highest angle in degrees, or place in metres. Both 0 is without an end.
+    pub from: f32 = 0.0
+    pub until: f32 = 0.0
+    /// Drives it, in degrees or metres per second. 0 is loose.
+    pub motor: f32 = 0.0
+    /// Breaks at this much force, in newtons. 0 never breaks.
+    pub breaks: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum SoftKind { Cloth, Jelly, Rope }
+
+/// A thing that bends: a flag, a curtain, a cushion, a hanging bridge. It needs a Mesh, and moves its corners.
+@derive(game.Component)
+pub struct Soft {
+    /// `cloth` is a sheet, `jelly` keeps its volume, `rope` hangs between its ends.
+    pub kind: SoftKind = .Cloth
+    /// From 0, silk, to 1, leather.
+    pub stiff: f32 = 0.3
+    /// Kilograms.
+    pub mass: f32 = 1.0
+    /// What holds it: `top`, `corners`, `left`, `ends`, `middle` or `none`.
+    pub held: str = "top"
+    /// How much the wind moves it, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Tears where it is pulled this many times its length. 0 never tears.
+    pub tears: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum Ease { Smooth, Even, Jump, Bounce, Elastic }
+
+/// One value at one moment of an Animation.
+@derive(game.Value)
+pub struct KeyFrame {
+    /// Seconds after the start.
+    pub at: f32 = 0.0
+    /// One number, or three for a place, an angle, a size or a colour.
+    pub value: Vec<f32> = []
+    /// How it gets from here to the next.
+    pub ease: Ease = .Smooth
+}
+
+/// One field that an Animation changes.
+@derive(game.Value)
+pub struct Track {
+    /// The name of an entity under this one. Empty is this one.
+    pub of: str = ""
+    /// Component and field, such as `Transform.position`, `Mesh.color` or `Light.intensity`.
+    pub field: str = "Transform.position"
+    pub keys: Vec<KeyFrame> = []
+}
+
+/// Changes any number or colour over time, by moments that are set on a time line: a bouncing logo, a cut scene, a light that warns.
+@derive(game.Component)
+pub struct Animation {
+    pub tracks: Vec<Track> = []
+    /// 2 is twice as fast.
+    pub speed: f32 = 1.0
+    pub repeat: MoverRepeat = .Again
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    /// The signal it sends at its end.
+    pub sends: str = ""
+}
+
+/// Looks along a straight line and says what it meets: a laser barrier, a guard's eye, a tripwire.
+@derive(game.Component)
+pub struct Ray {
+    /// Metres it reaches along its own negative z.
+    pub reach: f32 = 10.0
+    /// How thick it is, in metres. 0 is as thin as a thread.
+    pub thick: f32 = 0.0
+    /// What it notices: `player`, `all`, or the word of a Body's `group`. Everything else that is solid stops it.
+    pub sees: str = "player"
+    /// The signal it sends when something comes into it, and when it is free again.
+    pub sends: str = ""
+    pub leaves: str = ""
+    /// Points of Health it takes per second.
+    pub harm: f32 = 0.0
+    /// How many times it is thrown back by a Mesh that is metallic and smooth.
+    pub mirrors: f32 = 0.0
+    /// Seen as a beam of light in the game.
+    pub shows: bool = true
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.2, z: 0.15 }
+    /// Is off until this signal, and changes with each one. Empty is always on.
+    pub signal: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum SwarmMoves { Still, Drift, Flock, Chase, Flee, Orbit, Fall }
+
+/// A great many simple things at once, up to a million: birds, fish, bees, asteroids, a crowd. The graphics card moves and draws them all,
+/// so that they cost the game nothing. With `flock`, `chase` and `flee` they see each other, fly around what is in the way, and run from
+/// the player and from hunters, or after the player. For things that push each other, use a Body.
+@derive(game.Component)
+pub struct Swarm {
+    /// A model file, a built-in shape, or a creature that moves its wings or fins: `starling`, `bat`, `goose`, `butterfly`, `bee` or `fish`, 1 metre wide at a `scale` of 1.
+    pub model: str = "sphere"
+    pub count: f32 = 1000.0
+    /// They begin anywhere within this many metres, and stay about there.
+    pub around: f32 = 20.0
+    pub moves: SwarmMoves = .Drift
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// How large one is, and how much that differs, from 0 to 1.
+    pub scale: f32 = 0.2
+    pub differs: f32 = 0.3
+    /// Two colours they are mixed from. Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub other: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub glow: f32 = 0.0
+    /// They stand and run on the ground instead of flying.
+    pub ground: bool = false
+    /// How far those of a flock keep from each other, how much they stay together, and how easily they are startled. 1 is as usual, 2 twice as
+    /// much, 0 not at all.
+    pub apart: f32 = 1.0
+    pub together: f32 = 1.0
+    pub shy: f32 = 1.0
+    /// The player collects one by touching it, for this many points. 0 is not at all.
+    pub points: f32 = 0.0
+    /// Points a touch takes from the player's Health.
+    pub harm: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    pub seed: f32 = 1.0
+}
+
+/// Keeps the game for the next time: points, health, keys, where everything is, what is gone, and what game code wants to keep. The file is
+/// encrypted, lies in the player's own folder, and is refused when somebody has changed it. One in a scene is enough.
+@derive(game.Component)
+pub struct Save {
+    /// Saves at every Checkpoint.
+    pub checkpoints: bool = true
+    /// Saves again after this many seconds. 0 does not.
+    pub every: f32 = 60.0
+    /// Saves when the game is left.
+    pub leaving: bool = true
+    /// Saves at this signal, as from a Switch at a bed or a camp fire.
+    pub signal: str = ""
+    /// How many games a player can keep beside each other.
+    pub slots: f32 = 3.0
+    /// Goes on by itself where the player stopped the last time.
+    pub resumes: bool = false
+    /// The player chooses a password. Without it nobody can open the file, not even on the same computer, and nobody can help when it is forgotten.
+    pub password: bool = false
+}
+
+/// Where the entity is, relative to its parent.
+@derive(Copy, game.Component)
+pub struct Transform {
+    /// Metres. Y is up.
+    pub position: Vec3 = Vec3 {}
+    /// Degrees around x, y and z, applied in the order y, x, z.
+    pub rotation: Vec3 = Vec3 {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+@derive(Copy, game.Value)
+pub enum LightKind { Sun, Point, Spot }
+
+/// A light. A sun lights everything from one direction, so its position does not matter.
+@derive(Copy, game.Component)
+pub struct Light {
+    pub kind: LightKind = .Point
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub intensity: f32 = 1.0
+    /// How far a point or spot light reaches, in metres.
+    pub range: f32 = 10.0
+    /// Full opening angle of a spot light, in degrees.
+    pub angle: f32 = 45.0
+    pub shadows: bool = false
+    /// How big the light itself is: a larger one makes softer shadows. For a lamp in m across, for the sun in ° of the sky, where the
+    /// real one has 0.53. 0 is a bulb, or the real sun.
+    pub size: f32 = 0.0
+    /// How much it flickers, from 0 to 1, as a flame does.
+    pub flicker: f32 = 0.0
+    /// How much it shows in the air where there is Fog: 1 is as usual, 0 lights things but not the fog, 3 makes a strong beam.
+    pub air: f32 = 1.0
+}
+
+/// How the edges of things get smooth.
+@derive(Copy, game.Value)
+pub enum Edges { Best, Fast, None }
+
+/// A viewpoint. It looks along its own negative z axis.
+@derive(game.Component)
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov: f32 = 60.0
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+    /// The game starts on the active camera.
+    pub active: bool = true
+    /// Metres of the scene from the lower to the upper edge of a picture without depth, for 2D games. 0 is a usual camera with depth.
+    pub flat: f32 = 0.0
+    /// Which part of the window it fills: x and y of its lower left corner, from 0 to 1. For two players, or a mirror in a corner.
+    pub corner: Vec3 = Vec3 {}
+    /// Its width and height in the window, from 0 to 1.
+    pub part: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 0.0 }
+    /// Among several active cameras, higher ones are drawn over lower ones. Of two that fill the same part only the higher one is seen, and
+    /// a change between them glides.
+    pub order: f32 = 0.0
+    /// A word: the camera then draws onto a picture instead of the window. A Mesh shows it with `picture` at `camera:WORD`, as a screen or a mirror.
+    pub onto: str = ""
+    /// How many pixels wide and high that picture is. 0 for the height is as high as wide.
+    pub wide: f32 = 512.0
+    pub tall: f32 = 0.0
+    /// How often a second that picture is drawn again. 0 is with every picture of the window. 10 is enough for a small map or a guard's screen
+    /// and costs little.
+    pub often: f32 = 0.0
+    /// Sees only things on these layers, up to eight words with spaces between. Light, fog and sky are there all the same. Empty sees all.
+    pub layers: str = ""
+    /// How edges get smooth. `best` puts many pictures together, so that wires, twigs and leaves stay whole. `fast` uses one picture only: nothing can leave a
+    /// trail, but thin things flicker. `none` leaves every pixel hard, for pixel games.
+    pub edges: Edges = .Best
+    /// How finely the picture is worked out while something moves, from 0.5, half as wide and high, to 1. 0 finds it by itself: as fine as there is time for
+    /// at 120 pictures a second.
+    pub detail: f32 = 0.0
+}
+
+/// A visible 3D model.
+@derive(game.Component)
+pub struct Mesh {
+    /// A model file such as `assets/robot.glb`, or a built-in shape: `cube`, `sphere`, `plane`, `cylinder`.
+    /// Built-in shapes are 1 metre in every direction, with their middle at the entity's position. A plane is flat, facing up.
+    /// `man` and `woman`, and hundreds of others by a number (`man-12`, `woman-7`), the doll `person`, `wolf`, `dog`, `deer` and `stag` have bones and stand on
+    /// the entity's position in their own size, looking along -z. Animated moves them.
+    pub model: str = "cube"
+    /// Red, green and blue from 0 to 1, multiplied with the model's own colour.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// 0 is plastic, wood or stone, 1 is bare metal.
+    pub metallic: f32 = 0.0
+    /// 0 is a mirror, 1 leaves the model as matt as it is.
+    pub roughness: f32 = 1.0
+    /// Light the surface gives off in its own colour. It does not light other things.
+    pub glow: f32 = 0.0
+    pub visible: bool = true
+    /// `camera:WORD` shows what the Camera with this word in `onto` sees, as a screen. `mirror` makes it a mirror, `portal` a window to where its
+    /// Portal leads. An image file such as `assets/bricks.png` (PNG, JPEG or WebP) lies on it instead of its own surface, and where the image is see-through
+    /// the model has holes. Empty keeps the model's own.
+    pub picture: str = ""
+    /// How often the image repeats. On built-in shapes and terrain that is along one metre, and its height follows the image, so nothing is stretched however
+    /// long a wall is: 0.5 makes it 2 metres wide. 0 lays it once over each side. On a model file it multiplies the model's own layout.
+    pub tiles: f32 = 1.0
+    /// 1 is solid, 0 cannot be seen. Below 1 it looks like thin glass in its colour: it mirrors, and its shadow is lighter. Things that show through are
+    /// drawn after one another, so keep it for windows, ghosts and what fades away. With a `shader`, the shader decides.
+    pub opacity: f32 = 1.0
+    /// A shader file such as `shaders/lava.shader`. Empty is the usual surface.
+    pub shader: str = ""
+    /// What is set differently from the shader's own values, such as `{"speed": 0.8}`. The shader file says what there is.
+    /// A material file such as `materials/gold.material.json`, shared by many things. It replaces the fields from `color` to `shader`.
+    pub material: str = ""
+}
+
+/// The surroundings of a scene: what is behind everything, and the soft light that comes from it. Without a Sky,
+/// the surroundings follow the suns of the scene.
+@derive(game.Component)
+pub struct Sky {
+    /// Straight up. Red, green and blue from 0 to 1.
+    pub top: Vec3 = Vec3 { x: 0.2, y: 0.42, z: 0.75 }
+    /// Red, green and blue from 0 to 1.
+    pub horizon: Vec3 = Vec3 { x: 0.75, y: 0.84, z: 0.92 }
+    /// Below the horizon. Red, green and blue from 0 to 1.
+    pub ground: Vec3 = Vec3 { x: 0.32, y: 0.31, z: 0.3 }
+    /// How bright the surroundings are, and how much soft light they give.
+    pub strength: f32 = 1.0
+    /// A picture all around instead of the colours, such as `assets/sunset.hdr`: twice as wide as high, or six squares in a cross. It gives
+    /// the soft light too.
+    pub picture: str = ""
+    /// Turns the picture, in degrees to the left.
+    pub turn: f32 = 0.0
+    /// How many clouds there are, from 0 to 1, without a picture.
+    pub clouds: f32 = 0.35
+    /// Metres until things are half hidden in fog. 0 is no fog.
+    pub fog: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum BodyKind { Falling, Still, Ghost }
+
+@derive(Copy, game.Value)
+pub enum BodyShape { Auto, Box, Ball, Capsule, Cylinder, Exact }
+
+/// How a thing behaves while the scene plays. Without a Body, everything visible is solid and stays where it is.
+@derive(game.Component)
+pub struct Body {
+    /// `falling` falls, rolls and can be pushed. `still` is solid and never moves by itself. `ghost` lets everything through.
+    pub kind: BodyKind = .Falling
+    /// What it bumps with. `auto` takes the best fit: the model's exact form when it is still, a box or ball when it falls.
+    pub shape: BodyShape = .Auto
+    /// Kilograms. 0 works it out from the size.
+    pub mass: f32 = 0.0
+    /// From 0, slippery as ice, to 1, rubber on stone.
+    pub friction: f32 = 0.6
+    /// From 0, stays down, to 1, bounces back as high as it fell.
+    pub bounce: f32 = 0.1
+    /// Stays the way it stands instead of tipping over.
+    pub upright: bool = false
+    /// 1 falls as usual, 0 floats.
+    pub gravity: f32 = 1.0
+    /// How quickly it loses its speed in the air, from 0 to 1.
+    pub drag: f32 = 0.02
+    /// Its speed in the beginning, in metres per second.
+    pub velocity: Vec3 = Vec3 {}
+    /// A word for things that belong together, such as `shot`. Empty bumps into everything.
+    pub group: str = ""
+    /// Words of groups it goes through, with spaces between.
+    pub ignores: str = ""
+    /// Stays in one plane, x and y, for games seen from the side.
+    pub flat: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum PlayerView { First, Behind, Above, Side }
+
+/// The one the person plays. It walks with the keys, stands with its feet at the bottom of its own mesh, or at its position
+/// without one, and is seen as `view` says.
+@derive(Copy, game.Component)
+pub struct Player {
+    /// `first` looks through its eyes, `behind` follows it, `above` looks down on it, `side` watches it from the side.
+    pub view: PlayerView = .First
+    /// Walking, in metres per second.
+    pub speed: f32 = 4.0
+    /// How many times faster it runs than it walks.
+    pub run: f32 = 1.8
+    /// How high it jumps, in metres. 0 is not at all.
+    pub jump: f32 = 1.1
+    /// Its height in metres. It is a sixth of that to each side, or as wide as its Sprite when it has one.
+    pub height: f32 = 1.75
+    /// How often it may come to harm. After the last one the game is lost.
+    pub lives: f32 = 1.0
+    /// It can jump again in the air this many times.
+    pub extra_jumps: f32 = 0.0
+}
+
+/// Turns all the time while the scene plays.
+@derive(Copy, game.Component)
+pub struct Spin {
+    /// Degrees per second around the x, y and z of its parent, or of the world without one.
+    pub turn: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+}
+
+@derive(Copy, game.Value)
+pub enum MoverRepeat { Back, Again, Once }
+
+@derive(Copy, game.Value)
+pub enum MoverStart { Always, Near, Touch, Signal, Walks }
+
+/// Moves along a line while the scene plays, and carries what stands on it: platforms, lifts, doors.
+@derive(game.Component)
+pub struct Mover {
+    /// How far it goes from where it is, in metres, along the x, y and z of its parent, or of the world without one.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 2.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.5
+    /// `back` goes there and back, `again` starts over from the beginning, `once` stays at the end.
+    pub repeat: MoverRepeat = .Back
+    /// `always` runs from the start, `near` while a player is within 3 metres, as a door, `touch` once a player touched it, `signal` when
+    /// a Switch, a Countdown or enough points send its word. `walks` is for a Swing.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// The player collects it by touching it. Without a Goal, collecting all of them wins.
+@derive(game.Component)
+pub struct Pickup {
+    pub points: f32 = 1.0
+    /// Points it gives back to the player's Health.
+    pub heals: f32 = 0.0
+    /// The word on this key. A Switch with the same word in `needs` then works.
+    pub key: str = ""
+}
+
+/// The player wins by touching it.
+@derive(game.Component)
+pub struct Goal {
+    /// Points the player needs before it counts. More than there are in this scene means those of the whole game.
+    pub points: f32 = 0.0
+    /// A signal it sends as soon as the player has them, for a door or a light.
+    pub sends: str = ""
+    /// The scene that comes next, such as `scenes/level-2`. Empty ends the game.
+    pub next: str = ""
+}
+
+/// The player loses by touching it.
+@derive(Copy, game.Component)
+pub struct Hazard {
+    /// Seconds it takes to come to harm. 0 is at once.
+    pub patience: f32 = 0.0
+}
+
+/// Runs after the player on the ground when it is near enough.
+@derive(Copy, game.Component)
+pub struct Chaser {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+    /// How near the player has to be, in metres.
+    pub sees: f32 = 10.0
+}
+
+@derive(Copy, game.Value)
+pub enum Corner { TopLeft, Top, TopRight, Left, Middle, Right, BottomLeft, Bottom, BottomRight }
+
+@derive(Copy, game.Value)
+pub enum Order { Column, Row, Free }
+
+@derive(Copy, game.Value)
+pub enum PanelPlace { Screen, Over, World }
+
+/// An area on the screen that holds other parts of the interface and puts them in order.
+@derive(game.Component)
+pub struct Panel {
+    /// `screen` lies on the picture. `over` floats at the thing it is on, or hangs under, always turned to the player and always readable: a name, the
+    /// health of an enemy, what somebody says. Its own `Transform.position` says where, and without one it finds the place above by itself.
+    /// In it `{name}` in a Text is the name of that thing, and a Bar without `of` belongs to it.
+    /// `world` stands in the scene as a real surface: a terminal, the buttons of a lift, a sign. It is as wide and high as its `Transform.scale` says, in metres, and lies on the front of
+    /// a Mesh on the same thing. Its Buttons are pressed by looking at them from nearby, with the use key or the mouse, or with the pointer where it can be seen.
+    pub place: PanelPlace = .Screen
+    /// `over`: from so many metres it can be seen, and whether through things in front of it. 0 is from everywhere.
+    pub far: f32 = 25.0
+    pub through: bool = false
+    /// Where it is held, on the screen or in the panel around it.
+    pub at: Corner = .Middle
+    /// How far from there to the right and up, in hundredths of the picture's height.
+    pub shift: Vec3 = Vec3 {}
+    /// `world`: paint that needs light to be seen, as on a sign. Otherwise it shines by itself, as a screen does.
+    pub lit: bool = false
+    /// Width and height in hundredths of the picture's height. 0 is as large as what is in it. In the `world`, `width` is how many of them fit across it, 60 at 0: fewer make everything
+    /// on it larger.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    /// `column` puts what is in it below each other, `row` side by side, `free` lets each part be where it says.
+    /// They follow their `Transform.position`: the highest first in a column, the leftmost first in a row.
+    pub order: Order = .Column
+    /// Space between parts, and around them, in hundredths of the picture's height.
+    pub gap: f32 = 2.0
+    pub space: f32 = 3.0
+    /// Red, green and blue from 0 to 1, and how solid, from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.06, y: 0.065, z: 0.08 }
+    pub opacity: f32 = 0.7
+    /// Rounding of the corners, in hundredths of the picture's height.
+    pub round: f32 = 2.5
+    /// An image file that fills it, such as `assets/title.png`, or `camera:WORD` for what the Camera with this word in `onto` sees.
+    pub image: str = ""
+    /// It can only be seen after this signal. Empty is from the start.
+    pub signal: str = ""
+    /// The game stands still while it is seen, as behind a menu.
+    pub holds: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum ButtonDoes { Signal, Close, Restart, Save, Load, Scene, Quit }
+
+/// Something to press on the screen, in a Panel or alone.
+@derive(game.Component)
+pub struct Button {
+    pub text: str = "Start"
+    /// `signal` sends `sends`, `close` hides the panel around it, `restart` begins again, `save` saves the game in the slot named in `sends`, `load` goes back to it, or to the newest
+    /// when `sends` is empty, `scene` goes to `scene`, `quit` ends the game.
+    pub does: ButtonDoes = .Signal
+    pub sends: str = ""
+    pub scene: str = ""
+    /// Height of its letters, in hundredths of the picture's height.
+    pub size: f32 = 2.6
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.98, y: 0.56, z: 0.16 }
+}
+
+/// A bar that fills and empties, for health, time or points.
+@derive(game.Component)
+pub struct Bar {
+    /// `health`, `time`, `points`, or a field of your own as `Component.field` of the entity named in `of`.
+    pub shows: str = "health"
+    /// The name of the entity. Empty is the player.
+    pub of: str = ""
+    /// The value at which it is full. 0 is the value in the beginning.
+    pub full: f32 = 0.0
+    /// In hundredths of the picture's height.
+    pub width: f32 = 30.0
+    pub height: f32 = 2.0
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.92, y: 0.27, z: 0.22 }
+}
+
+/// A small map on the screen, seen from above, with the player in the middle.
+@derive(game.Component)
+pub struct Minimap {
+    pub at: Corner = .TopRight
+    /// How wide it is, in hundredths of the picture's height.
+    pub size: f32 = 24.0
+    /// Metres of the scene from its middle to its edge.
+    pub reach: f32 = 25.0
+    pub round: bool = true
+    /// Turns with the player instead of keeping north at the top.
+    pub turns: bool = false
+    /// The word of a Camera's `onto`: the map then shows what that camera sees, in the real light and colours. Empty draws a calm map by itself.
+    pub camera: str = ""
+    /// Shows only where the player has been. The rest stays dark until then.
+    pub discover: bool = false
+    /// The letter that opens it large over the whole picture, while the game stands still. Empty has none.
+    pub opens: str = "m"
+}
+
+/// Shows on the small map where this is.
+@derive(game.Component)
+pub struct Marker {
+    /// `dot`, `star`, `flag`, `heart`, `key`, `door`, `person`, `danger` or `house`.
+    pub symbol: str = "dot"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.76, z: 0.2 }
+    /// 1 is the usual size.
+    pub size: f32 = 1.0
+    /// When it is farther away than the map reaches, it stays at the edge, so that one knows the way.
+    pub edge: bool = true
+    /// Also floats over the thing itself in the picture, with the metres to go.
+    pub floats: bool = false
+    /// Stands beside it on the large map.
+    pub words: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum PromptWhen { Near, Look, Click }
+
+/// Asks for a key at the thing itself: `E` Open. It floats beside what it belongs to, and says what that key does.
+///
+/// A Switch that is pressed, a Sign and a Holdable show their key by themselves. A Prompt on the same thing gives them other words, a card, or a key that
+/// has to be held. Prompts on things below this one stand under each other, as several answers. Only one thing asks at a time, others are a small point.
+@derive(game.Component)
+pub struct Prompt {
+    /// What the key does, in one or two words, such as `Open` or `Talk`.
+    pub words: str = "Open"
+    /// The letter to press. The picture shows what is printed on the player's own keyboard at that place.
+    pub key: str = "e"
+    /// `near` as soon as the player is close, `look` when the player also looks at it, `click` after it was clicked.
+    /// A click finds what is solid, what bends, and what the player can pick up. It goes through plants, water and birds.
+    pub when: PromptWhen = .Near
+    /// From how many metres.
+    pub near: f32 = 2.5
+    /// Seconds the key has to be kept down, while a ring fills. 0 is a short press.
+    pub hold: f32 = 0.0
+    /// The word it sends, as a Switch does. Everything that waits for the same word starts.
+    /// Empty starts every Mover and Swing on the same thing or below it that waits for a signal without naming one, such as the lid of a chest,
+    /// or leaves the work to the Switch, Sign or Holdable on it, or to the game's own code.
+    pub sends: str = ""
+    /// Works only for a player who has collected a Pickup with this `key`. Without it there is a small lock.
+    pub needs: str = ""
+    /// Works a single time, and then does not ask again.
+    pub once: bool = true
+    /// The name of the thing, larger and above the key. Empty has none.
+    pub title: str = ""
+    /// One line under the name.
+    pub note: str = ""
+    /// Metres above the thing. 0 finds a good place by itself.
+    pub above: f32 = 0.0
+    /// A fine bright edge around the thing while it asks.
+    pub outline: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum TextPlace { World, Screen }
+
+/// Words, standing in the scene or lying on the screen. In the scene they are sharp from near and far, their middle is at the entity's position, and light
+/// and shadow leave them alone. A line ends where you end it.
+@derive(game.Component)
+pub struct Text {
+    /// `{points}`, `{health}`, `{lives}` and `{time}` are filled in while the scene plays.
+    pub text: str = "Text"
+    /// `world` stands in the scene, readable from its front, positive z. `screen` lies on the picture: `position` is then a place from
+    /// -1 to 1, left to right and bottom to top.
+    pub place: TextPlace = .World
+    /// Height of a capital letter: in metres in the world, in hundredths of the picture's height on the screen.
+    pub size: f32 = 0.5
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Light the letters give off, for signs at night. From about 3 on they shine a little beyond their edges. They do not light up what is around them.
+    pub glow: f32 = 0.0
+    /// Always turns towards the camera, in the world.
+    pub faces: bool = false
+}
+
+/// A flat picture in the scene, from an image file: for 2D games, plants, signs. It is seen from both sides. Its middle is at the
+/// entity's position, and on a Player or a Creature its feet are.
+@derive(game.Component)
+pub struct Sprite {
+    /// An image file such as `assets/hero.png`: PNG, JPEG or WebP. Without one it is a plain card in `color`.
+    pub image: str = ""
+    /// Metres high. The width follows the image.
+    pub height: f32 = 1.0
+    /// Red, green and blue from 0 to 1, multiplied with the image.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Pictures side by side in the image, shown one after the other. 1 is a still picture. On a Player or a Creature, or right under one, the first shows while it
+    /// stands, the others while it walks, and the second in the air.
+    pub frames: f32 = 1.0
+    /// Pictures per second.
+    pub speed: f32 = 8.0
+    /// Takes light and shadow, and throws one. Without, it shows exactly the colours of the file, however bright the scene is.
+    pub lit: bool = false
+    /// Always turns towards the camera, and is mirrored when the entity looks to the left: draw it looking to the right. One on a Player or a Creature, or right under one, does so by itself.
+    pub faces: bool = false
+    /// Hard edges for pixel art. With a Camera whose `flat` is set, the picture then moves by whole pixels, so nothing swims.
+    pub pixels: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum ParticleKind { Fire, Smoke, Sparks, Dust, Rain, Snow, Bubbles, Magic, Leaves, Burst, Embers, Steam, Splash, Confetti, Electric, Explosion }
+
+@derive(Copy, game.Value)
+pub enum ParticlePlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone }
+
+/// Many small things that fly: fire, smoke, rain.
+@derive(game.Component)
+pub struct Particles {
+    pub kind: ParticleKind = .Fire
+    /// 1 is the usual amount.
+    pub amount: f32 = 1.0
+    /// How wide the place is where they begin, in metres. Rain and snow fall over this much around the camera.
+    pub size: f32 = 0.5
+    /// Red, green and blue from 0 to 1, multiplied with their own colours.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How fast they fly, 1 is as usual.
+    pub speed: f32 = 1.0
+    /// Starts with this signal. Empty flies all the time. `burst`, `explosion`, `splash`, `confetti` and `electric` happen once for each signal, the others go on.
+    pub signal: str = ""
+    /// How long each of them lives. 1 is as usual.
+    pub life: f32 = 1.0
+    /// How large each of them is. 1 is as usual.
+    pub scale: f32 = 1.0
+    /// How much smoke, steam and what is kicked up swell as they grow older. 1 is as usual, 0 keeps them as they begin.
+    pub grows: f32 = 1.0
+    /// How far apart they fly. 1 is as usual, 0 is all the same way.
+    pub spread: f32 = 1.0
+    /// How strongly they are pulled down. 1 is as usual, 0 floats, below 0 falls up. Smoke and steam rise less from 1 on and sink above 2.
+    pub gravity: f32 = 1.0
+    /// How much the air whirls them about. 1 is as usual, 0 is still air.
+    pub swirl: f32 = 1.0
+    /// How high sparks and other small things jump off what they hit. 1 is as usual, 0 is not at all.
+    pub bounce: f32 = 1.0
+    /// How strongly fire, flashes and magic light up what stands around. 1 is as usual, 0 is not at all.
+    pub light: f32 = 1.0
+    /// Wind that takes them along, in metres per second.
+    pub drifts: Vec3 = Vec3 {}
+    /// Seconds of their way that sparks and embers leave behind them as a glowing line. 0 is none.
+    pub trail: f32 = 0.0
+    /// An image file such as `assets/heart.png`: each of them shows it instead of what is usual for the kind, and flies as that does. `scale` 1 is then 10 cm wide.
+    pub picture: str = ""
+    /// A model, named as in Mesh: each of them is such a piece, bounces and comes to rest. `scale` 1 is then 10 cm wide.
+    pub model: str = ""
+    /// Where they begin, `size` metres wide: `point`, all of a `ball` or `box`, a flat `disc`, its rim as a `ring`, a `line` from side to side, or a `cone` that opens upwards.
+    pub from: ParticlePlace = .Usual
+    /// An effect file such as `effects/blast.effect.json`: several of these together, each at its own time and place. It replaces all other fields but `signal`.
+    pub effect: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum WaterKind { Pool, Sea, River }
+
+/// Water with a surface that moves, mirrors, bends light and foams at its edges. What falls in makes waves that run and come back, things float
+/// by their weight, and the player swims.
+@derive(Copy, game.Component)
+pub struct Water {
+    /// `pool` is calm and shows every wave that is made in it, `sea` has wind waves of all sizes as far as one sees, `river` flows along its
+    /// negative z: tilt it to let it fall. It digs its own bed into a Terrain and runs around whatever stands in it.
+    pub kind: WaterKind = .Pool
+    /// Metres along x and z.
+    pub width: f32 = 20.0
+    pub length: f32 = 20.0
+    /// How high the waves are, in metres.
+    pub waves: f32 = 0.08
+    /// Red, green and blue from 0 to 1, deep down.
+    pub color: Vec3 = Vec3 { x: 0.05, y: 0.36, z: 0.42 }
+    /// How many metres one sees into it.
+    pub clear: f32 = 10.0
+    /// Metres down to its ground. Things float and players swim in this much.
+    pub deep: f32 = 4.0
+    /// Metres per second, in a river.
+    pub flow: f32 = 1.0
+    /// How easily it foams, from 0 to 1.
+    pub foam: f32 = 0.4
+}
+
+@derive(Copy, game.Value)
+pub enum TerrainGround { Grass, Sand }
+
+/// Ground with hills, made from a number. It is solid.
+@derive(Copy, game.Component)
+pub struct Terrain {
+    /// Metres along x and z.
+    pub size: f32 = 100.0
+    /// From the lowest to the highest place, in metres.
+    pub height: f32 = 12.0
+    /// How wide hills are, in metres.
+    pub hills: f32 = 35.0
+    /// From 0, round, to 1, broken rock.
+    pub rough: f32 = 0.35
+    /// Metres around the middle that stay level, for building on.
+    pub level: f32 = 0.0
+    /// Another number gives other hills.
+    pub seed: f32 = 1.0
+    /// What lies on level ground. `grass` is turf, or earth with fallen leaves when its colour is not green. `sand` has ripples and pebbles, for
+    /// beaches and deserts.
+    pub ground: TerrainGround = .Grass
+    /// The colour of level ground. Red, green and blue from 0 to 1. Sand that is left at the usual green has the colour of sand.
+    pub grass: Vec3 = Vec3 { x: 0.33, y: 0.42, z: 0.2 }
+    /// On steep slopes. Red, green and blue from 0 to 1.
+    pub rock: Vec3 = Vec3 { x: 0.33, y: 0.3, z: 0.27 }
+}
+
+/// Many copies of a model spread over the ground: grass, trees, stones. They are drawn together, so thousands cost little.
+@derive(game.Component)
+pub struct Scatter {
+    /// A model file, a built-in shape, `grass`, or a kind of Plant as `oak`, `pine`, `flower` or `rock`. Several with spaces between are mixed.
+    pub model: str = "grass"
+    pub count: f32 = 500.0
+    /// They stand anywhere within this many metres.
+    pub around: f32 = 10.0
+    /// How large they are, and how much that differs, from 0 to 1.
+    pub scale: f32 = 1.0
+    pub differs: f32 = 0.3
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Moves in the wind, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Another number gives other places.
+    pub seed: f32 = 1.0
+    /// Players and things bump into them.
+    pub solid: bool = false
+    /// They keep this many metres from each other. 0 leaves it to chance.
+    pub apart: f32 = 0.0
+    /// From 0, everywhere alike, to 1, in thick clumps with clearings between.
+    pub clumps: f32 = 0.0
+    /// None on slopes steeper than this, in degrees.
+    pub steep: f32 = 40.0
+    /// Only between these two heights in the world, in metres. Both 0 is at any height.
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+    /// Metres that stay free around everything that stands on the ground: houses, stones, paths.
+    pub clear: f32 = 0.2
+    /// The name of the entity they stand on. Empty is any ground.
+    pub on: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum PlantKind {
+    Oak, Birch, Pine, Palm, Dead, Bush, Fern, Flower, Cactus, Rock
+    /// Tall grass that stands in a tuft, with some seeds. A lawn is Scatter with `grass`.
+    Tuft
+    /// Fallen leaves that lie on the ground.
+    Litter
+    /// Low green that covers the ground of a wood: moss, and small leaves in threes.
+    Moss
+    /// A full crown of large leaves like open hands, which light shines through.
+    Maple
+    /// A trunk that fell long ago, with moss on it and dry sticks around it. It lies along x, and its height is how thick it is.
+    Log
+}
+
+/// A tree, a bush, a flower or a rock, grown from a number: no two are alike. For whole meadows and forests use Scatter.
+@derive(game.Component)
+pub struct Plant {
+    pub kind: PlantKind = .Oak
+    /// Metres from the ground to its top. 0 is the usual height of its kind.
+    pub height: f32 = 0.0
+    /// From 0, bare as in winter, to 1, full of leaves.
+    pub leaves: f32 = 0.8
+    /// Tints the leaves, or the rock. Red, green and blue from 0 to 1. White leaves them as they are, and autumn is about `[1, 0.45, 0.1]`.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// From 0, straight, to 1, bent by many storms.
+    pub crooked: f32 = 0.3
+    /// Moves in the wind, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Another number gives another one of its kind.
+    pub seed: f32 = 1.0
+    /// Players and things bump into the trunk or the rock.
+    pub solid: bool = true
+}
+
+/// Plays a movement that is in the model file: a figure that walks, a flag in the wind.
+@derive(game.Component)
+pub struct Animated {
+    /// The name of a movement in the file, empty for the first, or `auto`: it stands, walks, runs and jumps as it really goes, and a deer grazes.
+    /// Whoever has the bones of a person can do `stand`, `walk`, `run`, `jump`, `sit`, `wave`, `talk` and `strike` without a file, and an animal
+    /// on four legs `stand`, `walk`, `trot`, `run`, `jump`, `sit`, `eat` and `strike`. With `auto` a Creature that attacks strikes or bites by itself.
+    pub clip: str = "auto"
+    pub speed: f32 = 1.0
+    pub repeat: bool = true
+}
+
+/// Goes along with a bone of the figure it belongs to: a hat on the head, a torch in the hand, a saddle on the back. The entity is under the figure,
+/// or next to it under the same parent. Its Transform counts from the bone, with the figure standing upright and its arms hanging: x to its right, y up, -z ahead.
+@derive(game.Component)
+pub struct Worn {
+    /// `head`, `neck`, `chest`, `back`, `belt`, `hips`, `left hand`, `right hand`, `left elbow`, `right foot` and so on, `mouth` for an animal, or the name of a bone in the
+    /// model file.
+    pub on: str = "right hand"
+}
+
+/// A liquid made of many drops that flow, fill things and splash: a fountain, a glass that tips over, lava. The graphics card moves them.
+@derive(game.Component)
+pub struct Liquid {
+    /// Drops a second that come out of it. 0 is only what is there in the beginning.
+    pub flow: f32 = 0.0
+    /// Metres of the block of liquid that is there in the beginning, along x, y and z.
+    pub block: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How large a drop is, in metres. A block of 1 m has 8,000 drops of 0.05, and one liquid can have up to 200,000.
+    pub drop: f32 = 0.05
+    /// Metres per second along its own negative z with which it comes out.
+    pub speed: f32 = 2.0
+    /// From 0, water, to 1, honey.
+    pub thick: f32 = 0.0
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.35, y: 0.62, z: 0.75 }
+    /// How bright it shines by itself. What is thick as well is lava: it gets a dark crust that tears open where it is pulled about.
+    pub glow: f32 = 0.0
+    /// How many metres one sees into it.
+    pub clear: f32 = 1.0
+}
+
+/// The layer that an entity and everything under it belongs to. A Camera with `layers` sees only what is on one of those.
+@derive(game.Component)
+pub struct Layer {
+    /// A word of your own, such as `ghosts`.
+    pub name: str = ""
+}
+
+/// How the whole picture is finished, as a photographer would. The first one in the scene counts.
+@derive(Copy, game.Component)
+pub struct Finish {
+    /// 1 is as it is, 2 twice as bright.
+    pub exposure: f32 = 1.0
+    /// How much bright places shine beyond their edges.
+    pub shine: f32 = 1.0
+    pub contrast: f32 = 1.0
+    /// 0 is black and white.
+    pub saturation: f32 = 1.0
+    /// From -1, cold, to 1, warm.
+    pub warmth: f32 = 0.0
+    /// Darker towards the corners, from 0 to 1.
+    pub corners: f32 = 0.0
+    /// Metres from the camera at which things are sharpest, and everything else gets soft. 0 is sharp everywhere.
+    pub focus: f32 = 0.0
+    /// Gets used to dark and bright places as an eye does (photographers: automatic exposure), from 0, not at all, to 1. A room by day gets up to 3 stops brighter, which
+    /// is 8 times, within 1.5 seconds; snow in the sun gets darker; a night stays a night. With 0 the brightness is fixed, and `exposure` alone decides.
+    pub eye: f32 = 1.0
+    /// Fast movements leave a soft trail, from 0 to 1 (photographers: motion blur). 1 is what a cinema camera shows, whose shutter is open for 1/48 of a second.
+    /// Things that stand still, and things in front of what moves, stay sharp. Only in the game, never in the editor's own view.
+    pub trail: f32 = 0.0
+    /// Fine grain of a film, from 0 to 1.
+    pub grain: f32 = 0.0
+    /// Uses the full brightness of an HDR screen, where there is one. Others get the same picture, fitted to them.
+    pub hdr: bool = true
+}
+
+@derive(Copy, game.Value)
+pub enum SoundWhen { Start, Touch, Near, Signal, Gone }
+
+/// Something to hear.
+@derive(game.Component)
+pub struct Sound {
+    /// A sound file such as `assets/bell.wav`, or a built-in one: `jump`, `step`, `land`, `coin`, `win`, `lose`, `hurt`, `shoot`, `door`,
+    /// `click`, `explosion`, `splash`, `knock`, `whoosh`, `chime`,
+    /// `wind`, `rain`, `sea`, `fire`, `night`, `hum`, and as music `calm` and `chase`.
+    pub sound: str = "coin"
+    /// `start` when the scene starts, `touch` when the player touches it, `near` while the player is within `reach`, `signal` with each
+    /// signal, `gone` when the entity is collected or breaks.
+    pub when: SoundWhen = .Start
+    pub signal: str = ""
+    pub volume: f32 = 1.0
+    /// 2 is twice as fast and an octave higher.
+    pub pitch: f32 = 1.0
+    pub repeat: bool = false
+    /// Metres at which it can no longer be heard. 0 is equally loud everywhere, as music.
+    pub reach: f32 = 20.0
+}
+
+/// What one letter of a Map stands for.
+@derive(game.Value)
+pub struct Tile {
+    /// The letter, such as `#`. A space is always empty.
+    pub mark: str = "#"
+    /// A built-in shape, which fills its field, or a prefab such as `prefabs/coin` or a model file, which keep their size and stand in the middle of the field.
+    /// In a map that stands, `plane` is a flat picture, for games of pictures only.
+    pub model: str = "cube"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// An image file on it, once per field, going on from field to field.
+    pub picture: str = ""
+    /// Of one field: 1 is as high as wide.
+    pub height: f32 = 1.0
+    /// Only for `model` at `plane` in a Map that `stands`: the picture takes light and shadow, and throws one, instead of showing exactly the colours of
+    /// its file. Everything else is always lit.
+    pub lit: bool = false
+    /// Only for `model` at `plane` in a Map that `stands`: hard edges for pixel art. It does nothing for anything else.
+    pub pixels: bool = false
+    /// Players and things bump into it.
+    pub solid: bool = true
+}
+
+/// A level drawn with letters, one row of text per row of fields. Equal fields next to each other are drawn and touched as one, so large
+/// maps cost little. One letter stands for one thing: for a coin on a floor, draw the coins in a second Map in the same place.
+@derive(game.Component)
+pub struct Map {
+    /// The first row is at the back, negative z, or at the top when it stands. The middle of the map is the entity's position, and there its floor is. A space,
+    /// and a letter that no tile has, stays empty.
+    pub rows: Vec<str> = ["#####", "#   #", "#   #", "#####"]
+    pub tiles: Vec<Tile> = [Tile {}]
+    /// How wide one field is, in metres.
+    pub size: f32 = 2.0
+    /// Stands upright, for a game seen from the side, instead of lying on the ground. Shapes are one field deep.
+    pub stands: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum FogKind { Fog, Mist, Forest, Haze, Dust, Smoke, Steam, Sandstorm }
+
+@derive(Copy, game.Value)
+pub enum FogSpace { Scene, Box, Ball }
+
+/// Air that one does not see through as far as usual, and in which light shows: beams of the sun between trees, a glow around a lantern, morning
+/// mist over a meadow. Where there are several, they add up. Whoever walks through leaves a trail in it that closes again after a few seconds.
+@derive(Copy, game.Component)
+pub struct Fog {
+    /// What it is like as long as the numbers below are left alone. `fog` is even, `mist` lies low over the ground in banks, `forest` is thin
+    /// and full of beams between the trees, `haze` only shows far away, `dust` hangs in rooms and old barns, `smoke` is dark, `steam` rises in
+    /// shreds, `sandstorm` races past.
+    pub kind: FogKind = .Fog
+    /// How many metres one sees through it: 300 is a light veil, 60 is fog, 10 is so thick that one loses the way. 0 is the usual of its kind.
+    pub thick: f32 = 0.0
+    /// `scene` is everywhere. `box` and `ball` are only inside of the entity, 1 metre wide times its scale: a valley, a cave, a dusty room.
+    pub within: FogSpace = .Scene
+    /// How soft the edge of a box or ball is, from 0 to 1: over which part of the way to its middle it gets thicker.
+    pub edge: f32 = 0.35
+    /// It is thickest at this many metres above the entity, and everywhere below.
+    pub floor: f32 = 0.0
+    /// How many metres above that it ends, thinner and thinner on the way. 0 is the usual of its kind.
+    pub top: f32 = 0.0
+    /// Tints it. Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How strongly it lights up around the sun and lamps when one looks towards them, and so how clear beams of light are. 1 is as usual.
+    pub sun: f32 = 1.0
+    /// How much it comes in banks and shreds instead of evenly. 1 is the usual of its kind, 0 is even.
+    pub patches: f32 = 1.0
+    /// How much those move and curl by themselves. 1 is as usual, 0 keeps them still.
+    pub swirl: f32 = 1.0
+    /// Wind that takes it along, in metres per second.
+    pub drifts: Vec3 = Vec3 {}
+    /// How many fine specks shine in the beams of light. 1 is the usual of its kind, 0 is none. `forest`, `dust` and `sandstorm` have some.
+    pub dust: f32 = 1.0
+}
+
+/// One material of a Voxels world.
+@derive(game.Value)
+pub struct Block {
+    pub name: str = "stone"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    /// An image file for its sides, and another for its top. Empty is the plain colour.
+    pub picture: str = ""
+    pub top: str = ""
+    pub glow: f32 = 0.0
+    /// 1 is solid, 0.5 is like glass.
+    pub opacity: f32 = 1.0
+    /// Seconds the player needs to dig it out. 0 is at once, below 0 never.
+    pub hard: f32 = 0.5
+    /// Falls down when nothing is under it, as sand does.
+    pub falls: bool = false
+    /// Flows, as water does.
+    pub flows: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum VoxelsMade { Hills, Islands, Caves, Flat, City, Model, Empty }
+
+/// A world, or a thing, made of small blocks that can be dug out and built with. It has no end when `reach` is 0, is made while the player
+/// walks, and only what was changed is kept.
+@derive(game.Component)
+pub struct Voxels {
+    /// `model` turns the Mesh of this entity into blocks, `empty` is for building and for code.
+    pub made: VoxelsMade = .Hills
+    /// How wide one block is, in metres: 1 as in a building game, 0.1 for fine things that crumble.
+    pub block: f32 = 1.0
+    /// Metres from the middle to the edge. 0 is without an end.
+    pub reach: f32 = 0.0
+    /// From the lowest to the highest place, in metres.
+    pub height: f32 = 40.0
+    /// The first is the ground, the second lies on top, the third below, the fourth is water. More are for building.
+    pub blocks: Vec<Block> = []
+    /// Round and smooth like real ground instead of blocks.
+    pub smooth: bool = false
+    /// The player digs and builds: a click takes a block out, a right click puts one there.
+    pub build: bool = true
+    /// Parts that hang on nothing fall down as a piece.
+    pub collapse: bool = false
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, game.Value)
+pub enum BreaksLike { Stone, Glass, Wood, Metal, Dust }
+
+/// Breaks into pieces that fall, roll and hurt. Where it is hit it breaks smallest, and what still stands keeps standing.
+@derive(game.Component)
+pub struct Breakable {
+    /// `stone` in lumps, `glass` in long splinters from the place of the hit, `wood` along its length, `metal` bends before it tears.
+    pub like: BreaksLike = .Stone
+    /// How hard a hit has to be, in metres per second for something as heavy as itself. 0 breaks at a touch.
+    pub strength: f32 = 4.0
+    /// About how many pieces it falls into.
+    pub pieces: f32 = 24.0
+    /// Pieces that break again, how many times.
+    pub again: f32 = 1.0
+    /// Its lowest part is fast to the ground, as a wall or a pillar. What it carried falls when it is gone.
+    pub stands: bool = true
+    /// Seconds until the pieces are cleared away. 0 is never.
+    pub lasts: f32 = 20.0
+    /// Colour inside, where it broke. Red, green and blue from 0 to 1.
+    pub inside: Vec3 = Vec3 { x: 0.45, y: 0.42, z: 0.4 }
+    /// The signal it sends when it breaks, and the one that breaks it.
+    pub sends: str = ""
+    pub signal: str = ""
+}
+
+/// An explosion: it throws, breaks, hurts, and digs into Voxels.
+@derive(game.Component)
+pub struct Blast {
+    /// Metres to its edge.
+    pub reach: f32 = 5.0
+    /// How fast it throws a thing next to it, in metres per second.
+    pub force: f32 = 12.0
+    /// Points of Health it takes in the middle.
+    pub harm: f32 = 50.0
+    /// Goes off with this signal, or `after` seconds later. Empty is when something hits it, or `after` seconds. What stands still goes off at a touch, as a mine.
+    pub signal: str = ""
+    /// Seconds after the start, or after a Holdable was thrown, as a hand grenade. 0 is not by time.
+    pub after: f32 = 0.0
+    /// Flash, fire and smoke.
+    pub shows: bool = true
+}
+
+/// What fills a World: one kind of thing, spread by rules.
+@derive(game.Value)
+pub struct Filling {
+    /// A prefab, a model file or a built-in shape.
+    pub model: str = "cube"
+    /// About how many on 100 by 100 metres.
+    pub many: f32 = 20.0
+    /// Only on ground this many degrees steep, at most.
+    pub steep: f32 = 30.0
+    /// Only between these heights, in metres.
+    pub low: f32 = -1000.0
+    pub high: f32 = 1000.0
+    /// From 0, evenly spread, to 1, in dense groups with empty places between.
+    pub groups: f32 = 0.4
+    pub scale: f32 = 1.0
+    pub differs: f32 = 0.3
+    /// Follows the slope instead of standing upright.
+    pub leans: bool = false
+}
+
+/// A world as large as wanted, up to 1,000 km. Only what is near is in memory, everything far away is drawn in a simple form, down to the
+/// horizon. Entities that lie in it are loaded with their part.
+@derive(game.Component)
+pub struct World {
+    /// Kilometres from its middle to its edge.
+    pub reach: f32 = 4.0
+    /// Metres of one part that is loaded and left as a whole.
+    pub part: f32 = 256.0
+    /// Metres around the player in which everything is there and moves.
+    pub near: f32 = 400.0
+    /// What grows and stands in it, besides the entities placed by hand. It goes on the Terrain or the Voxels of the scene.
+    pub fill: Vec<Filling> = []
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+/// Streets with houses, pavements, lamps and trees, laid out by rules. Houses can be entered when their prefab has rooms.
+@derive(game.Component)
+pub struct City {
+    /// Metres from its middle to its edge.
+    pub reach: f32 = 400.0
+    /// Metres from one street to the next.
+    pub streets: f32 = 80.0
+    /// From 0, a grid, to 1, an old town.
+    pub crooked: f32 = 0.2
+    /// Metres of the highest houses, in the middle.
+    pub high: f32 = 60.0
+    /// Prefabs or models of houses. Empty takes built-in ones with windows that are lit at night.
+    pub houses: Vec<str> = []
+    /// From 0, no cars and people, to 1, a full street.
+    pub busy: f32 = 0.5
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, game.Value)
+pub enum VehicleKind { Car, Bike, Boat, Plane, Helicopter, Tank }
+
+/// Can be driven. The player gets in with the use key and out again, others drive it along streets by themselves.
+@derive(game.Component)
+pub struct Vehicle {
+    pub kind: VehicleKind = .Car
+    /// Kilometres per hour at most.
+    pub fast: f32 = 140.0
+    /// Seconds to 100 km/h.
+    pub pull: f32 = 7.0
+    /// From 0, ice, to 1, a race car.
+    pub grip: f32 = 0.7
+    /// From 0, soft, to 1, hard springs.
+    pub hard: f32 = 0.4
+    /// Names of the wheels under it. Empty finds everything whose name has `wheel` in it.
+    pub wheels: str = ""
+    /// Who sits in it: `player` when the game starts, `nobody`, or `itself` drives along the streets.
+    pub driver: str = "nobody"
+    /// It gets dents and loses parts.
+    pub dents: bool = true
+}
+
+/// People, animals or cars that live around the player: as many as wanted are thought of, those that are near walk, look, talk and get out of
+/// the way.
+@derive(game.Component)
+pub struct Crowd {
+    /// Prefabs or models they are chosen from. Empty takes built-in figures.
+    pub models: Vec<str> = []
+    pub count: f32 = 100.0
+    /// Metres within which they live. 0 is the whole World.
+    pub around: f32 = 0.0
+    /// Metres per second.
+    pub speed: f32 = 1.4
+    /// They run away from danger.
+    pub afraid: bool = true
+    pub seed: f32 = 1.0
+}
+
+/// The hour of the day, which moves the sun, the moon, the stars and the colour of the sky, and lights lamps at night. While it runs every full hour is a
+/// signal, such as `hour 8`, and `sunrise` (6), `noon`, `sunset` (18) and `midnight` as well.
+@derive(Copy, game.Component)
+pub struct Daytime {
+    /// The hour at the start, from 0 to 24.
+    pub hour: f32 = 10.0
+    /// Minutes that a whole day takes. 0 is standing still.
+    pub minutes: f32 = 0.0
+    /// From 0, clear, to 1, storm with rain.
+    pub weather: f32 = 0.1
+}
+
+/// Moves more slowly than the camera, as things far away do: for layers behind each other in a 2D game. Everything under this entity goes with it. When the camera is
+/// where it begins, all is where you put it. It shows in the game and through a Camera, not while you look around freely.
+@derive(Copy, game.Component)
+pub struct Parallax {
+    /// From 0, stands still in the scene, to 1, goes with the camera as the sky.
+    pub by: f32 = 0.5
+    /// Repeats its pictures sideways without an end, those of this entity and of all under it. One is as wide as the Sprite here, or else as all of them together.
+    pub repeat: bool = false
+}
+
+/// One picture of a Cutscene: which camera, and for how long.
+@derive(game.Value)
+pub struct Shot {
+    /// Seconds after the start of the cut scene.
+    pub at: f32 = 0.0
+    /// The name of an entity with a Camera.
+    pub camera: str = ""
+    /// Seconds it glides there from the camera before. 0 cuts.
+    pub glide: f32 = 0.0
+    /// The name of what it keeps in the picture. Empty looks where the camera looks.
+    pub looks: str = ""
+    /// From 0, steady, to 1, held by hand.
+    pub shakes: f32 = 0.0
+    /// What is said, and by whom. The name of an entity there turns its head and moves its lips.
+    pub says: str = ""
+    pub who: str = ""
+    /// A sound file or a built-in sound.
+    pub sound: str = ""
+    /// A signal it sends, for doors, lights and an Animation.
+    pub sends: str = ""
+}
+
+/// A little film inside the game: cameras, words, sounds and movements, one after the other. Things move by an Animation with the same signal.
+@derive(game.Component)
+pub struct Cutscene {
+    pub shots: Vec<Shot> = []
+    /// Seconds in all. 0 ends with the last shot, 3 seconds after its beginning.
+    pub seconds: f32 = 0.0
+    /// Starts with this signal. Empty starts with the scene.
+    pub signal: str = ""
+    /// The signal at its end, also when it was skipped.
+    pub sends: str = ""
+    /// Black bars above and below, as in the cinema.
+    pub bars: bool = true
+    /// The person can skip it.
+    pub skip: bool = true
+}
+
+/// One bone of a Rig.
+@derive(game.Value)
+pub struct Bone {
+    pub name: str = ""
+    /// The name of the bone it hangs on. Empty is the root.
+    pub on: str = ""
+    /// Where it begins, in metres along the model's x, y and z.
+    pub at: Vec3 = Vec3 {}
+}
+
+@derive(Copy, game.Value)
+pub enum RigLike { Person, Animal, Bird, Snake, Own }
+
+/// Puts a skeleton into a model that has none, so that it can walk and be posed. The engine finds the joints by itself and works out how the
+/// skin follows them. Everything found can be corrected.
+@derive(game.Component)
+pub struct Rig {
+    pub like: RigLike = .Person
+    /// Bones that are set by hand. They take the place of those that were found with the same name.
+    pub bones: Vec<Bone> = []
+    /// Falls like a doll when it loses its Health or is hit hard.
+    pub limp: bool = true
+    /// Hands and feet reach for these: `left hand: Wheel, right hand: Door handle`, by the names of entities.
+    pub reach: str = ""
+}
+"########),
+        ("run.blood", r########"/// What the program around a game's code does. The engine writes that program itself, so none of this is of use in a game.
+namespace game
+
+/// A world with nothing in it. The engine fills it with its first message.
+pub fn world() -> Scene { Scene { turn: Turn { known: std.Map.new() } } }
+
+fn Scene.begin(mut s: Scene, mut r: Reader) {
+    s.opening = r.yes()
+    s.chance = r.word().to_u64() + 88172645463325252
+    let rate = r.number()
+    if rate > 0.0 { s.step = 1.0 / rate }
+    s.things = []; s.ours = []; s.tables = []; s.early = []; s.met = []; s.moved = []; s.before = []
+    let n = r.word()
+    for of in 0..n {
+        s.ours.push(of)
+        let t = thing(mut r, of)
+        s.things.push(t)
+    }
+    let columns = r.word()
+    for _ in 0..columns {
+        let k = Before { name: r.text(), fields: [], rows: [] }
+        let fields = r.word()
+        for _ in 0..fields { k.fields.push(r.text()) }
+        let rows = r.word()
+        for _ in 0..rows { let who = r.word(); k.rows.push(Row { who, started: true, bytes: r.some() }) }
+        s.before.push(k)
+    }
+    let pairs = r.word()
+    for _ in 0..pairs { let a = r.word(); let b = r.word(); s.join(a, b) }
+    s.hear_memory(mut r)
+    s.hear_shelf(mut r)
+    s.status(mut r)
+}
+
+fn thing(mut r: Reader, of: u32) -> Thing {
+    let t = Thing { name: r.text(), of }
+    t.parent = r.word()
+    t.gone = r.yes()
+    t.place = r.place()
+    t.home = r.spot()
+    let parts = r.word()
+    for _ in 0..parts { let name = r.text(); let json = r.text(); t.parts.push((name, json)) }
+    t
+}
+
+fn Scene.join(mut s: Scene, a: u32, b: u32) {
+    let (i, k) = (a.to_u64(), b.to_u64())
+    if i >= s.things.len() || k >= s.things.len() { return }
+    if !s.things[i].touches.contains(b) { s.things[i].touches.push(b) }
+    if !s.things[k].touches.contains(a) { s.things[k].touches.push(a) }
+}
+fn Scene.part(mut s: Scene, a: u32, b: u32) {
+    let (i, k) = (a.to_u64(), b.to_u64())
+    if i >= s.things.len() || k >= s.things.len() { return }
+    s.things[i].touches.retain { t => t != b }
+    s.things[k].touches.retain { t => t != a }
+}
+
+/// The numbers and keys that every message brings.
+fn Scene.status(mut s: Scene, mut r: Reader) {
+    s.steps = r.word().to_u64()
+    s.time = s.steps.to_f32() * s.step
+    s.points = r.number()
+    s.health = r.number()
+    s.lives = r.number()
+    s.player = Entity { number: s.our(r.word()) }
+    let k = Keys { right: r.number(), forward: r.number() }
+    let bits = r.word()
+    k.jump = bits & 1 != 0; k.run = bits & 2 != 0; k.use = bits & 4 != 0; k.shoot = bits & 8 != 0
+    s.pressed = Keys {
+        right: if s.keys.right == 0.0 { k.right } else { 0.0 }, forward: if s.keys.forward == 0.0 { k.forward } else { 0.0 },
+        jump: k.jump && !s.keys.jump, run: k.run && !s.keys.run, use: k.use && !s.keys.use, shoot: k.shoot && !s.keys.shoot,
+    }
+    s.keys = k
+}
+
+/// Makes a component of the game known, in the order of the program.
+pub fn knows<T: Component>(mut s: Scene) { let _ = s.learn<T>(true) }
+
+/// What `about` says of all components, for the engine's first answer.
+pub fn ready(mut s: Scene, about: Vec<str>) { s.about = about.clone() }
+
+/// The answer to `HELLO`: which components there are.
+fn Scene.present(mut s: Scene) {
+    let line: Vec<u8> = []
+    open(mut line, READY)
+    word32(mut line, LINES)
+    let n: u32 = 0
+    for t in s.tables { if t.own { n += 1 } }
+    word32(mut line, n)
+    for t in s.tables {
+        if !t.own { continue }
+        words(mut line, t.name)
+        word32(mut line, t.fields.len().to_u32())
+        for f in t.fields { words(mut line, f) }
+        put_some(mut line, t.fresh)
+    }
+    words(mut line, "{${std.text.join(s.about, ",")}}")
+    close(mut line)
+    s.line = line
+}
+
+/// What stands in `schema.json`, for the inspector and for agents.
+pub fn about<T: Component>() -> str {
+    let bytes: Vec<u8> = []
+    let v = T.fresh()
+    T.write(v, mut bytes)
+    let all: Vec<u8> = []
+    named(T.fields(), bytes, mut all)
+    let at: u64 = 0
+    "\"${T.title()}\":{\"schema\":${T.shape()},\"defaults\":${to_json(all[0..all.len()], mut at)}}"
+}
+
+/// Tells the engine what the code wished for and waits for the next step. False when the game is over.
+pub fn next(mut s: Scene) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    loop {
+        let .Some(r) = talk(std.mem.take(mut s.line)) else { return false }
+        let kind = r.byte()
+        if kind == HELLO { s.again(mut r); s.present(); continue }
+        if kind != STEP { return false }
+        s.since = std.sys.Clock.now()
+        s.hear_step(mut r)
+        return true
+    }
+}
+
+/// The scene is another one, or was changed while it plays, or this program takes over from an older one.
+fn Scene.again(mut s: Scene, mut r: Reader) {
+    let own: Vec<(str, Vec<str>, Vec<u8>)> = []
+    for t in s.tables { if t.own { own.push((t.name.clone(), t.fields.clone(), t.fresh.clone())) } }
+    s.begin(mut r)
+    for o in own {
+        let t = Table { name: o.0.clone(), fields: o.1.clone(), own: true, fresh: o.2.clone() }
+        for k in s.before { if k.name == t.name { for x in k.rows { let _ = t.add(x.who, adapt(k.fields, x.bytes, t.fields, t.fresh), x.started, true) } } }
+        for i in 0..s.things.len() { s.fill(mut t, i) }
+        s.tables.push(t)
+    }
+    s.before = []
+}
+
+fn Scene.hear_step(mut s: Scene, mut r: Reader) {
+    s.first = s.opening
+    s.opening = false
+    for i in s.met { s.things[i.to_u64()].fresh.clear() }
+    s.met.clear()
+    s.calls.clear()
+    s.news.clear()
+    let moved = r.word()
+    for _ in 0..moved {
+        let i = s.our(r.word())
+        let p = r.place()
+        if i != NONE { s.things[i.to_u64()].place = p }
+    }
+    let came = r.word()
+    for _ in 0..came { s.welcome(mut r) }
+    let went = r.word()
+    for _ in 0..went { let i = s.our(r.word()); if i != NONE { s.things[i.to_u64()].gone = true } }
+    let touches = r.word()
+    for _ in 0..touches {
+        let a = s.our(r.word())
+        let b = s.our(r.word())
+        let begins = r.yes()
+        let ends = r.yes()
+        let at = r.spot()
+        let way = r.spot()
+        let hard = r.number()
+        if a == NONE || b == NONE { continue }
+        if begins {
+            s.join(a, b)
+            s.things[a.to_u64()].fresh.push(Touch { who: Entity { number: b }, at, way, hard })
+            s.things[b.to_u64()].fresh.push(Touch { who: Entity { number: a }, at, way: way.times(-1.0), hard })
+            s.met.push(a); s.met.push(b)
+        }
+        if ends { s.part(a, b) }
+    }
+    let calls = r.word()
+    for _ in 0..calls { s.calls.push(r.text()) }
+    let news = r.word()
+    for _ in 0..news { let what = r.text(); s.news.push(News { what, who: Entity { number: s.our(r.word()) } }) }
+    if r.yes() { s.hear_shelf(mut r) }
+    s.status(mut r)
+}
+
+/// Something new is in the scene. When the code made it, it already has a place among ours.
+fn Scene.welcome(mut s: Scene, mut r: Reader) {
+    let of = r.word()
+    let ticket = r.word()
+    let t = thing(mut r, of)
+    t.parent = s.our(t.parent)
+    while s.ours.len() <= of.to_u64() { s.ours.push(NONE) }
+    let i = s.things.len()
+    if ticket.to_u64() < s.things.len() && s.things[ticket.to_u64()].of == NONE {
+        i = ticket.to_u64()
+        t.gone = s.things[i].gone
+        t.late = std.mem.take(mut s.things[i].late)
+        if s.things[i].put { t.put = true; t.place = s.things[i].place }
+        s.things[i] = t
+    } else { s.things.push(t) }
+    s.ours[of.to_u64()] = i.to_u32()
+    for k in 0..s.tables.len() {
+        let table = std.mem.replace(mut s.tables[k], Table { name: "", fields: [], own: false, fresh: [] })
+        s.fill(mut table, i)
+        s.tables[k] = table
+    }
+}
+
+/// Before the code of a step runs.
+pub fn begin(mut s: Scene) {
+    s.out.clear()
+    s.turn = Turn { known: std.Map.new() }
+    // What was wished for things that the engine had not made yet.
+    for i in 0..s.ours.len() {
+        let k = s.ours[i]
+        if k == NONE || s.things[k.to_u64()].late.len() == 0 { continue }
+        let late = Reader.of(std.mem.take(mut s.things[k.to_u64()].late))
+        while late.left() > 0 {
+            let one = late.some()
+            for b in 0..4 { one[1 + b] = ((i.to_u32() >> (b.to_u32() * 8)) & 255).to_u8() }
+            s.out.push_bytes(one[0..one.len()])
+        }
+        for t in 0..s.tables.len() { if s.tables[t].own { s.report(t, k) } }
+    }
+    for (t, who) in std.mem.take(mut s.early) { if s.things[who.to_u64()].of != NONE { s.report(t.to_u64(), who) } }
+}
+
+/// True in the first step of a scene.
+pub fn first(s: Scene) -> bool { s.first }
+
+/// Runs `start` of a component for every entity that has it and did not start yet.
+pub fn starts<T: Component>(mut s: Scene, run: |mut T, Entity, mut Scene| -> ()) { s.each<T>(true, run) }
+/// Runs `step` of a component for every entity that has it.
+pub fn steps<T: Component>(mut s: Scene, run: |mut T, Entity, mut Scene| -> ()) { s.each<T>(false, run) }
+
+fn Scene.each<T: Component>(mut s: Scene, starting: bool, run: |mut T, Entity, mut Scene| -> ()) {
+    s.turn.site += 1
+    let site = s.turn.site
+    let t = s.table<T>()
+    let list: Vec<u32> = []
+    if s.turn.round == 0 { for r in s.tables[t].rows { if !starting || !r.started { list.push(r.who) } } }
+    else { for a in s.turn.todo { if a.0 == site { list.push(a.1) } } }
+    for i in list {
+        if s.things[i.to_u64()].gone { continue }
+        if s.turn.halt || s.things[i.to_u64()].waits { s.put_aside(site, i); continue }
+        let .Some(r) = s.tables[t].row(i) else { continue }
+        let at: u64 = 0
+        let v = T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)
+        s.busy_table = t; s.busy = i
+        s.note()
+        run(mut v, Entity { number: i }, mut s)
+        s.busy = NONE
+        if s.back() { s.put_aside(site, i); continue }
+        let .Some(now) = s.tables[t].row(i) else { continue }
+        if starting { s.tables[t].rows[now].started = true }
+        if s.things[i.to_u64()].gone { continue }
+        let said = s.out.len()
+        s.hold<T>(t, i, v)
+        // The engine has to know who started, so that a new program does not start them again.
+        if starting && s.tables[t].own && s.out.len() == said && s.things[i.to_u64()].of != NONE { s.report(t, i) }
+    }
+}
+
+/// Runs a function of the whole game.
+pub fn whole(mut s: Scene, starting: bool, run: |mut Scene| -> ()) {
+    s.turn.site += 1
+    let site = s.turn.site
+    if s.turn.round > 0 && !s.turn.todo.contains((site, NONE)) { return }
+    if s.turn.halt { s.turn.aside.push((site, NONE)); return }
+    s.note()
+    run(mut s)
+    if s.back() { s.turn.aside.push((site, NONE)); if starting { s.turn.halt = true } }
+}
+
+fn Scene.put_aside(mut s: Scene, site: u32, who: u32) {
+    s.turn.aside.push((site, who))
+    s.things[who.to_u64()].waits = true
+}
+
+fn Scene.note(mut s: Scene) {
+    s.pen = Pen {}
+    s.turn.undo.clear()
+    s.turn.mark = Mark { out: s.out.len(), things: s.things.len(), moved: s.moved.len(), said: s.said.len(), early: s.early.len(), chance: s.chance, points: s.points }
+}
+
+/// When the function that just ran asked something, everything it did is undone. True then.
+fn Scene.back(mut s: Scene) -> bool {
+    if s.turn.asked.len() == 0 { return false }
+    for q in std.mem.take(mut s.turn.asked) { s.turn.open.push(q.clone()) }
+    let undo = std.mem.take(mut s.turn.undo)
+    loop {
+        match try undo.pop() {
+            .Err(_) => break
+            .Ok(u) => match u {
+                .Place { who, place, put } => { s.things[who].place = place; s.things[who].put = put }
+                .Row { table, who, old } => match old {
+                    .Some(r) => { let k = s.tables[table].add(who, r.bytes.clone(), r.started, r.raw); s.tables[table].rows[k].started = r.started }
+                    .None => s.tables[table].lose(who)
+                }
+                .Gone { who } => s.things[who].gone = false
+                .Late { who, long } => s.things[who].late.truncate(long)
+                .Memory { name, old } => s.set_memory(name, old)
+            }
+        }
+    }
+    let m = s.turn.mark
+    s.out.truncate(m.out); s.things.truncate(m.things); s.moved.truncate(m.moved); s.said.truncate(m.said); s.early.truncate(m.early)
+    s.chance = m.chance; s.points = m.points
+    true
+}
+
+/// Asks the engine what the code wants to know. True: go through the step once more, for those who asked.
+pub fn asks(mut s: Scene) -> bool needs { std.sys.Stdio } {
+    if s.turn.aside.len() == 0 { return false }
+    for a in s.turn.aside { if a.1 != NONE { s.things[a.1.to_u64()].waits = false } }
+    s.turn.todo = std.mem.take(mut s.turn.aside)
+    s.turn.halt = false; s.turn.site = 0; s.turn.round += 1
+    let open = std.mem.take(mut s.turn.open)
+    let line: Vec<u8> = []
+    open_message(mut line, open)
+    let .Some(r) = talk(line) else { return false }
+    let _ = r.byte()
+    for q in open {
+        let hits: Vec<Hit> = []
+        let n = r.word()
+        for _ in 0..n { hits.push(Hit { who: Entity { number: s.our(r.word()) }, at: r.spot(), side: r.spot(), far: r.number() }) }
+        s.turn.known.insert(mark_of(q), s.turn.answers.len().to_u32())
+        s.turn.answers.push((q.clone(), hits))
+    }
+    true
+}
+fn open_message(mut line: Vec<u8>, questions: Vec<Vec<u8>>) {
+    open(mut line, ASK)
+    word32(mut line, questions.len().to_u32())
+    for q in questions { put_some(mut line, q) }
+    close(mut line)
+}
+
+/// After the code of a step has run: everything it wished for, as one message.
+pub fn finish(mut s: Scene) needs { std.sys.Clock } {
+    let line = std.mem.take(mut s.line)
+    open(mut line, DONE)
+    word32(mut line, (s.chance & 4294967295).to_u32())
+    word32(mut line, ((std.sys.Clock.now() - s.since) / 1000).to_u32())
+    let later: Vec<u32> = []
+    for i in s.moved {
+        let k = i.to_u64()
+        if s.things[k].gone || !s.things[k].put { continue }
+        if s.things[k].of == NONE { later.push(i); continue }
+        s.things[k].put = false
+        let p = s.things[k].place
+        line.push(PUT)
+        word32(mut line, s.things[k].of)
+        spot(mut line, p.at); spot(mut line, p.right); spot(mut line, p.up); spot(mut line, p.back)
+    }
+    s.moved = later
+    line.push_bytes(s.out[0..s.out.len()])
+    close(mut line)
+    s.line = line
+}
+"########),
+        ("saving.blood", r########"/// What a game keeps for the next time, and its saved games.
+///
+/// The components of a game's own are saved with it, without anybody asking. `s.keep` is for what belongs to no entity: the best time, which
+/// doors are open, how the player likes the sound.
+namespace game
+
+/// So many bytes a game can keep in all.
+const MOST_KEPT: u64 = 65536
+
+/// A game that can be loaded.
+pub struct SavedGame {
+    /// `auto`, or the name that `s.save_as` got.
+    pub slot: str
+    /// The scene, and how far one is: `sky garden, 3 of 6 points, 12 min`.
+    pub title: str
+    /// When it was saved, in seconds since 1970, and how long had been played, in seconds.
+    pub at: i64
+    pub played: f32
+}
+
+/// Keeps a value under a name of its own: `s.keep("best", s.time)`. Text, numbers, `bool`, `game.Vec3`, and lists of them; not an entity, because
+/// the next time it may be another one. It is written to the disk when the game is saved.
+pub fn Scene.keep<T: Value>(mut s: Scene, name: str, value: T) {
+    let bytes: Vec<u8> = []
+    T.write(value, mut bytes)
+    let entity = false
+    let copy = bytes.clone()
+    renumber(mut copy) { n => entity = true; n }
+    if entity { s.once("s.keep(\"${name}\", ..) cannot keep an entity. Keep its name, and look for it with s.find."); return }
+    if name.len() == 0 { s.once("s.keep needs a name for the value."); return }
+    let all = name.len() + bytes.len()
+    for m in s.memory { if m.0 != name { all += m.0.len() + m.1.len() } }
+    if all > MOST_KEPT { s.once("s.keep(\"${name}\", ..) did nothing: a game keeps at most 64 KB in all. Take something away with s.forget."); return }
+    s.memorize(name, .Some(bytes))
+}
+
+/// What was kept under this name: `let best = s.kept<f32>("best") ?? 0.0`. `.None` when there is nothing, or something of another kind.
+pub fn Scene.kept<T: Value>(s: Scene, name: str) -> Option<T> {
+    for m in s.memory {
+        if m.0 != name { continue }
+        let like: Vec<u8> = []
+        T.write(T.fresh(), mut like)
+        if m.1.len() == 0 || !alike(m.1[0], like[0]) { return .None }
+        let at: u64 = 0
+        return .Some(T.read(m.1[0..m.1.len()], mut at))
+    }
+    .None
+}
+
+/// Takes away what was kept under this name.
+pub fn Scene.forget(mut s: Scene, name: str) { s.memorize(name, .None) }
+
+fn Scene.memorize(mut s: Scene, name: str, value: Option<Vec<u8>>) {
+    let old: Option<Vec<u8>> = .None
+    for m in s.memory { if m.0 == name { old = .Some(m.1.clone()) } }
+    if old == value { return }
+    s.out.push(MEMO)
+    words(mut s.out, name)
+    match value { .Some(v) => { s.out.push(1); s.out.push_bytes(v[0..v.len()]) }, .None => s.out.push(0) }
+    s.set_memory(name, value)
+    s.turn.undo.push(.Memory { name: name.clone(), old })
+}
+fn Scene.set_memory(mut s: Scene, name: str, value: Option<Vec<u8>>) {
+    s.memory.retain { m => m.0 != name }
+    if value is .Some(v) { s.memory.push((name.clone(), v.clone())) }
+}
+
+/// Saves the game as it does by itself at a Checkpoint. It takes some pictures, and then `s.news` has `saved`.
+pub fn Scene.save(mut s: Scene) { s.save_as("auto") }
+/// Saves the game beside the others: `s.save_as("1")`. Small letters, digits and `-`.
+pub fn Scene.save_as(mut s: Scene, slot: str) { s.out.push(SAVE); words(mut s.out, slot) }
+/// Goes back to a saved game: `s.load("1")`. An empty text is the newest one. What the code does after it in this step is lost.
+pub fn Scene.load(mut s: Scene, slot: str) { s.out.push(LOAD); words(mut s.out, slot) }
+/// The saved games there are, the newest first.
+pub fn Scene.saved_games(s: Scene) -> [SavedGame] { s.shelf[0..s.shelf.len()] }
+
+fn Scene.hear_memory(mut s: Scene, mut r: Reader) {
+    s.memory = []
+    let n = r.word()
+    for _ in 0..n { let name = r.text(); s.memory.push((name, r.some())) }
+}
+fn Scene.hear_shelf(mut s: Scene, mut r: Reader) {
+    s.shelf = []
+    let n = r.word()
+    for _ in 0..n { s.shelf.push(SavedGame { slot: r.text(), title: r.text(), at: r.long(), played: r.number() }) }
+}
+"########),
+        ("scene.blood", r########"/// The world of a game while it plays, for the code of that game.
+namespace game
+
+/// What is held down on the keyboard, the mouse or a gamepad.
+@derive(Copy, Eq)
+pub struct Keys {
+    /// From -1 to 1: A and D, the arrow keys, the left stick.
+    pub right: f32 = 0.0
+    pub forward: f32 = 0.0
+    pub jump: bool = false
+    pub run: bool = false
+    pub use: bool = false
+    pub shoot: bool = false
+}
+
+/// Something that began to touch.
+@derive(Copy)
+pub struct Touch {
+    pub who: Entity
+    pub at: Vec3
+    /// The direction of the push, away from the other one.
+    pub way: Vec3
+    /// Metres per second with which they met.
+    pub hard: f32
+}
+
+/// What a look along a line found.
+@derive(Copy)
+pub struct Hit {
+    pub who: Entity
+    pub at: Vec3
+    /// Which way the surface looks.
+    pub side: Vec3
+    pub far: f32
+}
+
+/// How `line`, `arrow`, `ball` and `text` draw. It is a fresh one for every function that the engine calls.
+@derive(Copy)
+pub struct Pen {
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.8, z: 0.1 }
+    /// 0 is this step only.
+    pub seconds: f32 = 0.0
+}
+
+/// Something that happened: `collected`, `jumped`, `landed`, `hurt`, `won` and others.
+pub struct News { pub what: str, pub who: Entity }
+
+struct Thing {
+    name: str
+    /// Its number in the engine. `NONE` until the engine has made it.
+    of: u32
+    parent: u32 = NONE
+    gone: bool = false
+    /// It gets a new place at the end of this step.
+    put: bool = false
+    /// Its code waits for an answer of the engine.
+    waits: bool = false
+    place: Place = Place {}
+    /// Where it was when it came.
+    home: Vec3 = Vec3 {}
+    /// The components with which it came, as the scene has them: name and JSON.
+    parts: Vec<(str, str)> = []
+    touches: Vec<u32> = []
+    fresh: Vec<Touch> = []
+    /// What the code wished for it before the engine had made it.
+    late: Vec<u8> = []
+}
+
+/// All values of one component. The engine keeps a copy, so a new program goes on with them.
+struct Table {
+    name: str
+    fields: Vec<str>
+    /// The game's own, not one of the engine.
+    own: bool
+    fresh: Vec<u8>
+    rows: Vec<Row> = []
+    /// Row of each thing, plus one.
+    at: Vec<u32> = []
+}
+
+struct Row {
+    who: u32
+    started: bool = false
+    /// Straight from a file, not yet in the words of its type.
+    raw: bool = false
+    bytes: Vec<u8> = []
+}
+
+const NONE: u32 = 4294967295
+
+pub struct Scene {
+    /// The entity with a Player.
+    pub player: Entity = NOBODY
+    /// Seconds since the scene began.
+    pub time: f32 = 0.0
+    /// How long one step lasts, in seconds.
+    pub step: f32 = 0.016666668
+    /// What is held down now.
+    pub keys: Keys = Keys {}
+    /// What was pressed down in this very step.
+    pub pressed: Keys = Keys {}
+    pub points: f32 = 0.0
+    pub health: f32 = 0.0
+    pub lives: f32 = 0.0
+    pub news: Vec<News> = []
+    pub pen: Pen = Pen {}
+    priv things: Vec<Thing> = []
+    /// Our number for each of the engine's.
+    priv ours: Vec<u32> = []
+    priv tables: Vec<Table> = []
+    /// Things with new contacts, and things that got a new place, in this step.
+    priv met: Vec<u32> = []
+    priv moved: Vec<u32> = []
+    priv calls: Vec<str> = []
+    priv out: Vec<u8> = []
+    priv scratch: Vec<u8> = []
+    priv steps: u64 = 0
+    priv chance: u64 = 1
+    /// When this step began.
+    priv since: u64 = 0
+    priv said: Vec<str> = []
+    /// The component that runs now, and its entity.
+    priv busy_table: u64 = 0
+    priv busy: u32 = NONE
+    priv first: bool = false
+    /// The next step is the first one of the scene.
+    priv opening: bool = false
+    priv about: Vec<str> = []
+    /// Values that remember an entity which the engine had not made yet: table and entity.
+    priv early: Vec<(u32, u32)> = []
+    /// Columns of the program before this one, until the components are known.
+    priv before: Vec<Before> = []
+    /// What the game keeps for the next time, and its saved games.
+    priv memory: Vec<(str, Vec<u8>)> = []
+    priv shelf: Vec<SavedGame> = []
+    priv line: Vec<u8> = []
+    priv turn: Turn
+}
+
+/// Looking along a line needs the engine, and the code of a game must not have to know that. So its functions run as if they knew all answers:
+/// one that asks something new is undone, waits until the others have run, and runs again with the answer. One question to the engine
+/// carries those of all entities, and the code stays free of everything outside of the game: it cannot open files or the network.
+struct Turn {
+    /// How often the step was gone through.
+    round: u32 = 0
+    /// Counts the functions in the order of the program.
+    site: u32 = 0
+    todo: Vec<(u32, u32)> = []
+    aside: Vec<(u32, u32)> = []
+    /// The beginning of the game waits, so everything does.
+    halt: bool = false
+    /// Asked by the function that runs now, and by all of this round.
+    asked: Vec<Vec<u8>> = []
+    open: Vec<Vec<u8>> = []
+    known: std.Map<u64, u32>
+    answers: Vec<(Vec<u8>, Vec<Hit>)> = []
+    undo: Vec<Undo> = []
+    mark: Mark = Mark {}
+}
+
+struct Mark { out: u64 = 0, things: u64 = 0, moved: u64 = 0, said: u64 = 0, early: u64 = 0, chance: u64 = 0, points: f32 = 0.0 }
+
+enum Undo {
+    Place { who: u64, place: Place, put: bool }
+    Row { table: u64, who: u32, old: Option<Row> }
+    Gone { who: u64 }
+    Late { who: u64, long: u64 }
+    Memory { name: str, old: Option<Vec<u8>> }
+}
+
+struct Before { name: str, fields: Vec<str>, rows: Vec<Row> }
+
+/// The number of the thing that the engine calls `of`.
+fn Scene.our(s: Scene, of: u32) -> u32 { if of.to_u64() < s.ours.len() { s.ours[of.to_u64()] } else { NONE } }
+fn Scene.is(s: Scene, who: Entity) -> bool { who.number.to_u64() < s.things.len() && !s.things[who.number.to_u64()].gone }
+
+// Finding.
+
+/// The entity with this name. Nothing is wrong with asking something of an entity that is not there: it stands at 0, 0, 0 and what it is told
+/// does nothing. That the name is missing is said once among the messages.
+pub fn Scene.find(mut s: Scene, name: str) -> Entity {
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].name == name { return Entity { number: i.to_u32() } } }
+    s.once("There is nothing called \"${name}\" in this scene.")
+    NOBODY
+}
+/// Everything with this name. Copies of a prefab all have its name.
+pub fn Scene.all(s: Scene, name: str) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].name == name { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+/// Everything with this component: `s.with<game.Pickup>()`.
+pub fn Scene.with<T: Component>(mut s: Scene) -> Vec<Entity> {
+    let t = s.table<T>()
+    let out: Vec<Entity> = []
+    for r in s.tables[t].rows { if !s.things[r.who.to_u64()].gone { out.push(Entity { number: r.who }) } }
+    out
+}
+/// Everything whose middle is this near, in metres.
+pub fn Scene.near(s: Scene, place: Vec3, radius: f32) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].place.at.sub(place).long() <= radius { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+pub fn Scene.there(s: Scene, who: Entity) -> bool { s.is(who) }
+pub fn Scene.name(s: Scene, who: Entity) -> str { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].name.clone() } else { "" } }
+pub fn Scene.parent(s: Scene, who: Entity) -> Entity {
+    if !s.is(who) { return NOBODY }
+    let p = s.things[who.number.to_u64()].parent
+    Entity { number: p }
+}
+pub fn Scene.children(s: Scene, who: Entity) -> Vec<Entity> {
+    let out: Vec<Entity> = []
+    if !s.is(who) { return out }
+    for i in 0..s.things.len() { if !s.things[i].gone && s.things[i].parent == who.number { out.push(Entity { number: i.to_u32() }) } }
+    out
+}
+
+// Places. All in the world, in metres.
+
+pub fn Scene.at(s: Scene, who: Entity) -> Vec3 { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].place.at } else { Vec3 {} } }
+/// Where it stood when the scene began, or where it was made.
+pub fn Scene.home(s: Scene, who: Entity) -> Vec3 { if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].home } else { Vec3 {} } }
+/// How far apart the two are.
+pub fn Scene.far(s: Scene, a: Entity, b: Entity) -> f32 { s.at(a).sub(s.at(b)).long() }
+/// The direction it looks, length 1.
+pub fn Scene.front(s: Scene, who: Entity) -> Vec3 {
+    if who.number.to_u64() < s.things.len() { s.things[who.number.to_u64()].place.back.times(-1.0).unit() } else { Vec3 { x: 0.0, y: 0.0, z: -1.0 } }
+}
+/// Puts it somewhere else at once.
+pub fn Scene.put(mut s: Scene, who: Entity, place: Vec3) {
+    if !s.is(who) { return }
+    s.stir(who.number)
+    s.things[who.number.to_u64()].place.at = place
+}
+/// Goes straight to a place, in metres per second. True when it is there.
+pub fn Scene.go(mut s: Scene, who: Entity, to: Vec3, speed: f32) -> bool {
+    let way = to.sub(s.at(who))
+    let step = speed * s.step
+    let there = way.long() <= step
+    s.put(who, if there { to } else { s.at(who).add(way.unit().times(step)) })
+    there
+}
+/// Goes to a place over the ground and looks there. Its height stays. True when it is there. Like `go` it does not mind walls: what should bump
+/// needs a Body and `speed`.
+pub fn Scene.walk(mut s: Scene, who: Entity, to: Vec3, speed: f32) -> bool {
+    let level = Vec3 { x: to.x, y: s.at(who).y, z: to.z }
+    s.face(who, level)
+    s.go(who, level, speed)
+}
+/// Goes on with this speed, in metres per second, for this step.
+pub fn Scene.drift(mut s: Scene, who: Entity, speed: Vec3) { s.put(who, s.at(who).add(speed.times(s.step))) }
+/// Turns it, standing upright, so that it looks at this place.
+pub fn Scene.face(mut s: Scene, who: Entity, to: Vec3) {
+    if !s.is(who) { return }
+    let i = who.number.to_u64()
+    let way = to.sub(s.things[i].place.at).flat().unit()
+    if way.long() < 0.5 { return }
+    let p = s.things[i].place
+    let up = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    let back = way.times(-1.0)
+    s.stir(who.number)
+    s.things[i].place = Place { at: p.at, right: up.cross(back).times(p.right.long()), up: up.times(p.up.long()), back: back.times(p.back.long()) }
+}
+/// Turns it around the upright axis, in degrees per second. More than 0 is to the left.
+pub fn Scene.turn(mut s: Scene, who: Entity, speed: f32) {
+    if !s.is(who) { return }
+    let i = who.number.to_u64()
+    let a = speed * s.step * 3.14159265 / 180.0
+    let p = s.things[i].place
+    s.stir(who.number)
+    s.things[i].place = Place { at: p.at, right: around(p.right, a), up: around(p.up, a), back: around(p.back, a) }
+}
+fn around(v: Vec3, a: f32) -> Vec3 { let (s, c) = (a.sin(), a.cos()); Vec3 { x: v.x * c + v.z * s, y: v.y, z: v.z * c - v.x * s } }
+/// Before it gets another place.
+fn Scene.stir(mut s: Scene, i: u32) {
+    let k = i.to_u64()
+    s.turn.undo.push(.Place { who: k, place: s.things[k].place, put: s.things[k].put })
+    if !s.things[k].put { s.things[k].put = true; s.moved.push(i) }
+}
+/// Gives a falling Body this speed, in metres per second.
+pub fn Scene.speed(mut s: Scene, who: Entity, speed: Vec3) { if s.wish(SPEED, who) { spot(mut s.scratch, speed); s.wished(who) } }
+/// Makes a falling Body, the player or a Chaser faster by this much, in metres per second.
+pub fn Scene.push(mut s: Scene, who: Entity, push: Vec3) { if s.wish(PUSH, who) { spot(mut s.scratch, push); s.wished(who) } }
+
+// Touching and looking.
+
+/// Everything that touches it now.
+pub fn Scene.touches(s: Scene, who: Entity) -> Vec<Entity> {
+    if !s.is(who) { return [] }
+    s.things[who.number.to_u64()].touches.map { t => Entity { number: t } }
+}
+/// What began to touch it in this step.
+pub fn Scene.touched(s: Scene, who: Entity) -> Vec<Touch> { if s.is(who) { s.things[who.number.to_u64()].fresh.clone() } else { [] } }
+pub fn Scene.touch(s: Scene, a: Entity, b: Entity) -> bool { s.is(a) && s.things[a.number.to_u64()].touches.contains(b.number) }
+/// The first thing along a line, up to `far` metres. The entity whose code asks is not in the way of its own ray, nor is what hangs under it.
+pub fn Scene.ray(mut s: Scene, from: Vec3, way: Vec3, far: f32) -> Option<Hit> { first_of(s.cast(from, way, far, "", 1)) }
+/// The same for only some groups, as a Body has them: `s.ray_in("enemy wall", from, way, 20.0)`. All others are not in the way.
+pub fn Scene.ray_in(mut s: Scene, groups: str, from: Vec3, way: Vec3, far: f32) -> Option<Hit> { first_of(s.cast(from, way, far, groups, 1)) }
+/// Everything along a line, the nearest first, as if each were made of glass.
+pub fn Scene.ray_all(mut s: Scene, from: Vec3, way: Vec3, far: f32) -> Vec<Hit> { s.cast(from, way, far, "", 64) }
+
+fn first_of(all: Vec<Hit>) -> Option<Hit> { if all.len() > 0 { .Some(all[0]) } else { .None } }
+fn Scene.cast(mut s: Scene, from: Vec3, way: Vec3, far: f32, groups: str, most: u32) -> Vec<Hit> {
+    let q: Vec<u8> = [RAY]
+    spot(mut q, from); spot(mut q, way.unit()); put_number(mut q, far)
+    word32(mut q, s.busy_of())
+    word32(mut q, most)
+    words(mut q, groups)
+    s.learnt(q)
+}
+/// Tells questions apart.
+fn mark_of(q: Vec<u8>) -> u64 {
+    let h: u64 = 14695981039346656037
+    for b in q { h = (h ^ b.to_u64()).wrapping_mul(1099511628211) }
+    h
+}
+/// Nothing stands between the two. For a Player and a Chaser this goes from the height of the chest.
+pub fn Scene.sees(mut s: Scene, a: Entity, b: Entity) -> bool {
+    if !s.is(a) || !s.is(b) { return false }
+    let q: Vec<u8> = [SEES]
+    word32(mut q, s.things[a.number.to_u64()].of)
+    word32(mut q, s.things[b.number.to_u64()].of)
+    s.learnt(q).len() > 0
+}
+/// The answer to a question, if the engine gave it in this step. If not it is asked, and the function that wants to know runs again.
+fn Scene.learnt(mut s: Scene, q: Vec<u8>) -> Vec<Hit> {
+    let n = (s.turn.known.get(mark_of(q)) ?? NONE).to_u64()
+    if n < s.turn.answers.len() {
+        if std.bytes.eq(s.turn.answers[n].0[0..s.turn.answers[n].0.len()], q[0..q.len()]) { return s.turn.answers[n].1.clone() }
+    }
+    if s.turn.round < 40 { s.turn.asked.push(q.clone()) }
+    []
+}
+
+// Components.
+
+pub fn Scene.has<T: Component>(mut s: Scene, who: Entity) -> bool { let t = s.table<T>(); s.is(who) && s.tables[t].row(who.number) is .Some }
+/// The component of this entity, if it has one: `if s.get<Lamp>(who) is .Some(lamp) { .. }`. Change it with `s.set` or `s.change`.
+pub fn Scene.get<T: Component>(mut s: Scene, who: Entity) -> Option<T> {
+    let t = s.table<T>()
+    if !s.is(who) { return .None }
+    match s.tables[t].row(who.number) {
+        .Some(r) => { let at: u64 = 0; .Some(T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)) }
+        .None => .None
+    }
+}
+/// Gives it this component, or these values if it has one.
+pub fn Scene.set<T: Component>(mut s: Scene, who: Entity, value: T) {
+    let t = s.table<T>()
+    if !s.is(who) { return }
+    if s.busy == who.number && s.busy_table == t {
+        s.once("${T.title()}.step cannot use s.set on its own ${T.title()}: change the value it was given.")
+        return
+    }
+    s.hold<T>(t, who.number, value)
+}
+/// Changes some fields: `s.change<game.Light>(lamp) { mut l => l.power = 0.0 }`. Does nothing when it has no such component.
+pub fn Scene.change<T: Component>(mut s: Scene, who: Entity, how: |mut T| -> ()) {
+    if s.get<T>(who) is .Some(v) {
+        let now = v
+        how(mut now)
+        s.set<T>(who, now)
+    }
+}
+/// Takes the component away.
+pub fn Scene.take<T: Component>(mut s: Scene, who: Entity) {
+    let t = s.table<T>()
+    if !s.is(who) || s.tables[t].row(who.number) is .None { return }
+    s.remember(t, who.number)
+    s.tables[t].lose(who.number)
+    if s.wish(if s.tables[t].own { DROP } else { TAKE }, who) { words(mut s.scratch, T.title()); s.wished(who) }
+}
+
+// Making and removing.
+
+/// Puts a copy of a prefab into the scene: `s.make("prefabs/coin", place)`.
+pub fn Scene.make(mut s: Scene, prefab: str, place: Vec3) -> Entity {
+    let i = s.things.len().to_u32()
+    let from = match try std.text.rfind(prefab, "/") { .Ok(k) => k + 1, .Err(_) => 0 }
+    let name = prefab[from..prefab.len()].clone()
+    s.things.push(Thing { name, of: NONE, place: Place { at: place }, home: place })
+    s.out.push(MAKE)
+    word32(mut s.out, i)
+    words(mut s.out, prefab)
+    spot(mut s.out, place)
+    Entity { number: i }
+}
+pub fn Scene.remove(mut s: Scene, who: Entity) {
+    if !s.is(who) { return }
+    if s.wish(REMOVE, who) { s.wished(who) }
+    s.turn.undo.push(.Gone { who: who.number.to_u64() })
+    s.things[who.number.to_u64()].gone = true
+}
+
+// Signals, time and chance.
+
+pub fn Scene.send(mut s: Scene, signal: str) { s.out.push(SEND); words(mut s.out, signal) }
+/// Somebody sent this signal in the last step: a Switch, a Button, or code.
+pub fn Scene.heard(s: Scene, signal: str) -> bool { s.calls.contains(signal) }
+pub fn Scene.signals(s: Scene) -> Vec<str> { s.calls.clone() }
+/// Shows a key at this thing with what it does: `s.ask(door, "Open", "e")`. `s.answered(door)` tells that it was pressed. It asks until
+/// `s.take<game.Prompt>(door)`. How near one has to be, a title and more are fields of `game.Prompt`.
+pub fn Scene.ask(mut s: Scene, who: Entity, words: str, key: str) {
+    let old = s.get<Prompt>(who)
+    if old is .Some(p) { if p.words == words && p.key == key { return } }
+    let p = old ?? Prompt { once: false }
+    p.words = words.clone()
+    p.key = key.clone()
+    s.set<Prompt>(who, p)
+}
+/// The key that stands at this thing was pressed, or held for as long as it asks.
+pub fn Scene.answered(s: Scene, who: Entity) -> bool { s.met_with("answered", who) }
+/// Somebody clicked on it.
+pub fn Scene.clicked(s: Scene, who: Entity) -> bool { s.met_with("clicked", who) }
+fn Scene.met_with(s: Scene, what: str, who: Entity) -> bool { s.news.any { n => n.what == what && n.who.number == who.number } }
+/// True once every so many seconds.
+pub fn Scene.every(s: Scene, seconds: f32) -> bool {
+    let n = (seconds / s.step + 0.5).to_u64()
+    n < 2 || s.steps % n == 0
+}
+/// Between 0 and 1. The same game gives the same numbers again.
+pub fn Scene.random(mut s: Scene) -> f32 {
+    s.chance = s.chance ^ (s.chance << 13)
+    s.chance = s.chance ^ (s.chance >> 7)
+    s.chance = s.chance ^ (s.chance << 17)
+    (s.chance >> 40).to_f32() / 16777216.0
+}
+pub fn Scene.between(mut s: Scene, low: f32, high: f32) -> f32 { low + (high - low) * s.random() }
+
+// The game.
+
+pub fn Scene.score(mut s: Scene, points: f32) { s.points += points; s.out.push(SCORE); put_number(mut s.out, points) }
+/// Takes points from a Health: `s.hurt(s.player, 10.0)`. Less than 0 heals.
+pub fn Scene.hurt(mut s: Scene, who: Entity, points: f32) { if s.wish(HURT, who) { put_number(mut s.scratch, points); s.wished(who) } }
+pub fn Scene.win(mut s: Scene, why: str) { s.out.push(WIN); words(mut s.out, why) }
+pub fn Scene.lose(mut s: Scene, why: str) { s.out.push(LOSE); words(mut s.out, why) }
+/// Goes to another scene: `s.enter("scenes/cellar")`.
+pub fn Scene.enter(mut s: Scene, name: str) { s.out.push(GO); words(mut s.out, name) }
+/// Shows a line to the player for a moment.
+pub fn Scene.say(mut s: Scene, text: str) { s.out.push(SAY); words(mut s.out, text) }
+/// Particles where the entity is, once: `s.burst(me, "explosion")`. The names are the kinds of a Particles, such as `sparks`, `dust`, `splash` or `confetti`. When it has
+/// a Particles itself, that one's size, amount, color and speed count.
+pub fn Scene.burst(mut s: Scene, who: Entity, kind: str) { if s.wish(BURST, who) { put_text(mut s.scratch, kind); s.wished(who) } }
+/// Plays a sound from where the entity is whose code runs: a file such as `assets/bell.wav`, or a built-in one such as `coin`. The code of the whole
+/// game plays it in the ears.
+pub fn Scene.sound(mut s: Scene, name: str) { s.out.push(SOUND); word32(mut s.out, s.busy_of()); words(mut s.out, name) }
+
+// For whoever makes the game. The player sees none of this.
+
+/// Writes a line into the console: `s.log("so fast: ${speed}")`, `s.log(place)`. The file, the line and the entity stand beside it.
+pub fn Scene.log<T: std.Show>(mut s: Scene, value: T) { s.write_line(NOTE, 0, "${value}") }
+pub fn Scene.warn<T: std.Show>(mut s: Scene, value: T) { s.write_line(WARNING, 0, "${value}") }
+pub fn Scene.error<T: std.Show>(mut s: Scene, value: T) { s.write_line(ERROR, 0, "${value}") }
+/// What the three above become when the engine builds the code: with the number of the place.
+pub fn Scene.log_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(NOTE, place, "${value}") }
+pub fn Scene.warn_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(WARNING, place, "${value}") }
+pub fn Scene.error_at<T: std.Show>(mut s: Scene, place: u32, value: T) { s.write_line(ERROR, place, "${value}") }
+/// Shows the newest value under a name instead of a line in every step: `s.watch("speed", speed)`. Each entity has its own.
+pub fn Scene.watch<T: std.Show>(mut s: Scene, name: str, value: T) {
+    s.out.push(WATCH)
+    word32(mut s.out, s.busy_of())
+    words(mut s.out, name)
+    words(mut s.out, "${value}")
+}
+
+/// Draws into the scene while debugging, for this step, or for as long as `s.pen` says: `s.pen.seconds = 2.0`.
+pub fn Scene.line(mut s: Scene, from: Vec3, to: Vec3) { s.draw(LINE, from, to, 0.0, "") }
+pub fn Scene.arrow(mut s: Scene, from: Vec3, to: Vec3) { s.draw(ARROW, from, to, 0.0, "") }
+pub fn Scene.ball(mut s: Scene, at: Vec3, radius: f32) { s.draw(BALL, at, at, radius, "") }
+pub fn Scene.text<T: std.Show>(mut s: Scene, at: Vec3, value: T) { s.draw(WORDS, at, at, 0.0, "${value}") }
+
+fn Scene.draw(mut s: Scene, shape: u8, a: Vec3, b: Vec3, radius: f32, text: str) {
+    s.out.push(DRAW); s.out.push(shape)
+    spot(mut s.out, s.pen.color); put_number(mut s.out, s.pen.seconds)
+    spot(mut s.out, a); spot(mut s.out, b); put_number(mut s.out, radius)
+    words(mut s.out, text)
+}
+fn Scene.busy_of(s: Scene) -> u32 { if s.busy == NONE { NONE } else { s.things[s.busy.to_u64()].of } }
+fn Scene.write_line(mut s: Scene, level: u8, place: u32, text: str) {
+    s.out.push(LOG); s.out.push(level)
+    word32(mut s.out, place)
+    word32(mut s.out, s.busy_of())
+    words(mut s.out, text)
+}
+/// Something is wrong with how the game is put together. Said only once.
+fn Scene.once(mut s: Scene, text: str) {
+    if s.said.contains(text) || s.said.len() > 100 { return }
+    s.said.push(text.clone())
+    s.write_line(WARNING, 0, text)
+}
+
+/// Begins a wish for one entity in `scratch`. For something that the engine has not made yet it waits.
+fn Scene.wish(mut s: Scene, kind: u8, who: Entity) -> bool {
+    if !s.is(who) { return false }
+    s.scratch.clear()
+    s.scratch.push(kind)
+    word32(mut s.scratch, s.things[who.number.to_u64()].of)
+    true
+}
+fn Scene.wished(mut s: Scene, who: Entity) {
+    let i = who.number.to_u64()
+    let n = s.scratch.len()
+    if s.things[i].of == NONE {
+        s.turn.undo.push(.Late { who: i, long: s.things[i].late.len() })
+        word32(mut s.things[i].late, n.to_u32())
+        s.things[i].late.push_bytes(s.scratch[0..n])
+    } else { s.out.push_bytes(s.scratch[0..n]) }
+}
+"########),
+        ("table.blood", r########"namespace game
+
+fn Table.row(t: Table, who: u32) -> Option<u64> {
+    if who.to_u64() >= t.at.len() { return .None }
+    let k = t.at[who.to_u64()].to_u64()
+    if k == 0 { .None } else { .Some(k - 1) }
+}
+
+fn Table.add(mut t: Table, who: u32, move bytes: Vec<u8>, started: bool, raw: bool) -> u64 {
+    if t.row(who) is .Some(r) { t.rows[r].bytes = bytes; t.rows[r].raw = raw; return r }
+    while t.at.len() <= who.to_u64() { t.at.push(0) }
+    t.rows.push(Row { who, started, raw, bytes })
+    t.at[who.to_u64()] = t.rows.len().to_u32()
+    t.rows.len() - 1
+}
+
+fn Table.lose(mut t: Table, who: u32) {
+    let .Some(r) = t.row(who) else { return }
+    t.at[who.to_u64()] = 0
+    let last = t.rows.len() - 1
+    if r < last {
+        let w = t.rows[last].who
+        t.at[w.to_u64()] = (r + 1).to_u32()
+        let moved = Row { who: w, started: t.rows[last].started, raw: t.rows[last].raw, bytes: t.rows[last].bytes.clone() }
+        t.rows[r] = moved
+    }
+    t.rows.truncate(last)
+}
+
+/// The place of a component's table. The first one who asks makes it, from what the scene says.
+fn Scene.table<T: Component>(mut s: Scene) -> u64 {
+    let name = T.title()
+    for i in 0..s.tables.len() { if s.tables[i].name == name { return i } }
+    s.learn<T>(false)
+}
+
+fn Scene.learn<T: Component>(mut s: Scene, own: bool) -> u64 {
+    let fresh: Vec<u8> = []
+    let first = T.fresh()
+    T.write(first, mut fresh)
+    let t = Table { name: T.title(), fields: T.fields(), own, fresh }
+    let k: u64 = 0
+    while k < s.before.len() {
+        if s.before[k].name == t.name {
+            for r in s.before[k].rows { let _ = t.add(r.who, adapt(s.before[k].fields, r.bytes, t.fields, t.fresh), r.started, true) }
+        }
+        k += 1
+    }
+    for i in 0..s.things.len() { s.fill(mut t, i) }
+    s.tables.push(t)
+    s.tables.len() - 1
+}
+
+/// Takes what the scene says about one thing, unless there is something newer.
+fn Scene.fill(s: Scene, mut t: Table, i: u64) {
+    if t.row(i.to_u32()) is .Some { return }
+    for p in s.things[i].parts { if p.0 == t.name { let _ = t.add(i.to_u32(), from_scene(p.1, t.fields, t.fresh), false, true) } }
+}
+
+/// What a scene says about a component. What it leaves out, or what does not fit, has the value it starts with.
+fn from_scene(text: str, fields: Vec<str>, fresh: Vec<u8>) -> Vec<u8> {
+    let v = std.json.Value.parse(text) catch { std.json.Bad { .. } => std.json.Value.Null }
+    let names: Vec<str> = []
+    let bytes: Vec<u8> = []
+    for f in fields { if v.get_view(f) is .Some(x) { names.push(f.clone()); plain(x, mut bytes) } }
+    adapt(names, bytes, fields, fresh)
+}
+
+/// The values of an older form of a component in its new form. New fields get the value they start with.
+pub fn adapt(old: Vec<str>, bytes: Vec<u8>, new: Vec<str>, fresh: Vec<u8>) -> Vec<u8> {
+    if same(old, new) { return bytes.clone() }
+    let (a, b) = (spans(bytes), spans(fresh))
+    let out: Vec<u8> = []
+    for i in 0..new.len() {
+        if i >= b.len() { break }
+        let from = b[i]
+        let use = false
+        for k in 0..old.len() { if old[k] == new[i] && k < a.len() && alike(bytes[a[k].0], fresh[b[i].0]) { from = a[k]; use = true } }
+        if use { out.push_bytes(bytes[from.0..from.1]) } else { out.push_bytes(fresh[from.0..from.1]) }
+    }
+    out
+}
+fn same(a: Vec<str>, b: Vec<str>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if a[i] != b[i] { return false } }
+    true
+}
+fn alike(a: u8, b: u8) -> bool {
+    a == b || a == NOTHING || b == NOTHING || (a == NAMED && b == SPOT) || (a <= WHOLE && b <= WHOLE) || ((a == NO || a == YES) && (b == NO || b == YES))
+}
+/// Where each value begins and ends.
+pub fn spans(bytes: Vec<u8>) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let at: u64 = 0
+    while at < bytes.len() {
+        let from = at
+        pass(bytes[0..bytes.len()], mut at)
+        if at > bytes.len() { break }
+        out.push((from, at))
+    }
+    out
+}
+
+/// Writes a value down, tells the engine when something changed, and nothing else.
+fn Scene.hold<T: Component>(mut s: Scene, t: u64, who: u32, value: T) {
+    let of = s.things[who.to_u64()].of
+    if s.tables[t].row(who) is .Some(r) { s.settle<T>(t, r) }
+    s.scratch.clear()
+    T.write(value, mut s.scratch)
+    let n = s.scratch.len()
+    match s.tables[t].row(who) {
+        .Some(r) => {
+            if std.bytes.eq(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], s.scratch[0..n]) { return }
+            s.remember(t, who)
+            if !s.tables[t].own { s.differ(t, r, who); return }
+            s.tables[t].rows[r].bytes.clear()
+            s.tables[t].rows[r].bytes.push_bytes(s.scratch[0..n])
+        }
+        .None => {
+            let bytes: Vec<u8> = []
+            bytes.push_bytes(s.scratch[0..n])
+            s.remember(t, who)
+            let _ = s.tables[t].add(who, bytes, false, false)
+            if !s.tables[t].own {
+                let all: Vec<u8> = []
+                named(s.tables[t].fields, s.scratch, mut all)
+                s.tell(GIVE, who, s.tables[t].name.clone(), "", all)
+                return
+            }
+        }
+    }
+    if of != NONE { s.report(t, who) }
+}
+
+/// Puts a row from a file into the words of its type, so that a comparison shows only real changes.
+fn Scene.settle<T: Component>(mut s: Scene, t: u64, r: u64) {
+    if !s.tables[t].rows[r].raw { return }
+    let at: u64 = 0
+    let v = T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)
+    let out: Vec<u8> = []
+    T.write(v, mut out)
+    s.tables[t].rows[r].bytes = out
+    s.tables[t].rows[r].raw = false
+}
+
+/// Before a row changes.
+fn Scene.remember(mut s: Scene, t: u64, who: u32) {
+    let old: Option<Row> = match s.tables[t].row(who) {
+        .Some(r) => { let x = s.tables[t].rows[r]; Option.Some(Row { who, started: x.started, raw: x.raw, bytes: x.bytes.clone() }) }
+        .None => .None
+    }
+    s.turn.undo.push(.Row { table: t, who, old })
+}
+
+/// The new values of a component of the engine: one wish for each field that changed.
+fn Scene.differ(mut s: Scene, t: u64, r: u64, who: u32) {
+    let new: Vec<u8> = []
+    new.push_bytes(s.scratch[0..s.scratch.len()])
+    let old = std.mem.replace(mut s.tables[t].rows[r].bytes, new.clone())
+    let (a, b) = (spans(old), spans(new))
+    for i in 0..b.len() {
+        if i < a.len() && std.bytes.eq(old[a[i].0..a[i].1], new[b[i].0..b[i].1]) { continue }
+        let one: Vec<u8> = []
+        one.push_bytes(new[b[i].0..b[i].1])
+        s.tell(SET, who, s.tables[t].name.clone(), s.tables[t].fields[i].clone(), one)
+    }
+}
+
+fn Scene.tell(mut s: Scene, kind: u8, who: u32, name: str, field: str, value: Vec<u8>) {
+    let e = Entity { number: who }
+    if !s.wish(kind, e) { return }
+    words(mut s.scratch, name)
+    if kind == SET { words(mut s.scratch, field) }
+    s.scratch.push_bytes(value[0..value.len()])
+    s.wished(e)
+}
+
+/// All fields with their names in front, as one value.
+pub fn named(fields: Vec<str>, bytes: Vec<u8>, mut to: Vec<u8>) {
+    let all = spans(bytes)
+    to.push(NAMED)
+    word32(mut to, all.len().to_u32())
+    for i in 0..all.len() {
+        to.push(TEXT); words(mut to, fields[i])
+        to.push_bytes(bytes[all[i].0..all[i].1])
+    }
+}
+
+/// Tells the engine the values of a component of the game's own.
+fn Scene.report(mut s: Scene, t: u64, who: u32) {
+    let .Some(r) = s.tables[t].row(who) else { return }
+    s.out.push(KEEP)
+    word32(mut s.out, t.to_u32())
+    word32(mut s.out, s.things[who.to_u64()].of)
+    let bytes = s.tables[t].rows[r].bytes.clone()
+    // It may remember other entities. The engine keeps those by its own numbers, and what it has not made yet is told once more later.
+    let early = false
+    renumber(mut bytes) { n => if n.to_u64() >= s.things.len() { NONE } else { if s.things[n.to_u64()].of == NONE { early = true }; s.things[n.to_u64()].of } }
+    if early { s.early.push((t.to_u32(), who)) }
+    put_some(mut s.out, bytes)
+}
+
+/// Puts another number for each entity in some values.
+pub fn renumber(mut bytes: Vec<u8>, new: |u32| -> u32) { let at: u64 = 0; while at < bytes.len() { renumber_one(mut bytes, mut at, new) } }
+fn renumber_one(mut bytes: Vec<u8>, mut at: u64, new: |u32| -> u32) {
+    match bytes[at] {
+        WHO => {
+            let from = at + 1
+            at = from
+            let n = new(take32(bytes[0..bytes.len()], mut at))
+            for i in 0..4 { bytes[from + i] = ((n >> (i.to_u32() * 8)) & 255).to_u8() }
+        }
+        LIST | NAMED => {
+            let pairs: u32 = if bytes[at] == NAMED { 2 } else { 1 }
+            at += 1
+            let n = take32(bytes[0..bytes.len()], mut at) * pairs
+            for _ in 0..n { if at < bytes.len() { renumber_one(mut bytes, mut at, new) } }
+        }
+        _ => pass(bytes[0..bytes.len()], mut at)
+    }
+}
+
+/// One value as JSON, for a file, the inspector or an agent.
+pub fn to_json(bytes: [u8], mut at: u64) -> str {
+    if at >= bytes.len() { return "null" }
+    let kind = bytes[at]
+    match kind {
+        NUMBER => round_number(number(bytes, mut at) ?? 0.0)
+        WIDE => { let n = number(bytes, mut at) ?? 0.0; if n.is_finite() { std.json.encode(n) } else { "0" } }
+        WHOLE => { let n = whole_at(bytes, mut at); "${n}" }
+        NO => { at += 1; "false" }
+        YES => { at += 1; "true" }
+        TEXT => { at += 1; std.json.Value.encode(.Str { value: words_at(bytes, mut at) }) }
+        SPOT => {
+            at += 1
+            let v = spot_at(bytes, mut at)
+            "{\"x\":${round_number(v.x.to_f64())},\"y\":${round_number(v.y.to_f64())},\"z\":${round_number(v.z.to_f64())}}"
+        }
+        WHO => { at += 1; let n = take32(bytes, mut at); "${n}" }
+        LIST => {
+            at += 1
+            let n = take32(bytes, mut at)
+            let all: Vec<str> = []
+            for _ in 0..n { all.push(to_json(bytes, mut at)) }
+            "[${std.text.join(all, ",")}]"
+        }
+        NAMED => {
+            at += 1
+            let n = take32(bytes, mut at)
+            let all: Vec<str> = []
+            for _ in 0..n { let name = to_json(bytes, mut at); let value = to_json(bytes, mut at); all.push("${name}:${value}") }
+            "{${std.text.join(all, ",")}}"
+        }
+        _ => { at += 1; "null" }
+    }
+}
+
+/// `0.1` and not `0.10000000149`: these are 32 bit numbers.
+fn round_number(n: f64) -> str {
+    if !(n > -1.0e30 && n < 1.0e30) { return "0" }
+    let short = n.to_f32()
+    std.json.encode(short)
+}
+"########),
+        ("value.blood", r########"/// What a field of a component can hold, and how it goes to the engine and back: each value says itself what it is, so the engine can show
+/// it, and keep it when the code changes, without knowing the struct it came from.
+namespace game
+
+const NUMBER: u8 = 1
+const WIDE: u8 = 2
+const WHOLE: u8 = 3
+const NO: u8 = 4
+const YES: u8 = 5
+const TEXT: u8 = 6
+const LIST: u8 = 7
+const NAMED: u8 = 8
+const NOTHING: u8 = 9
+const SPOT: u8 = 10
+const WHO: u8 = 11
+
+/// Something a field can hold. Numbers, texts, `bool`, `game.Vec3`, `game.Entity`, `Vec` and `Option` of them can already. An enum without
+/// fields and a struct of your own can with `@derive(game.Value)`.
+@deriver(game.derive_value, uses: [game.shape_record, game.shape_choice, game.word, game.read_word, game.open_named, game.name, game.take, game.pass])
+pub trait Value {
+    /// Its JSON Schema.
+    fn shape() -> str
+    fn fresh() -> Self
+    fn write(v: Self, mut to: Vec<u8>)
+    /// Reads what `write` wrote. What does not fit any more, because the type changed, becomes the fresh value.
+    fn read(from: [u8], mut at: u64) -> Self
+}
+
+fn word32(mut to: Vec<u8>, v: u32) {
+    to.push((v & 255).to_u8()); to.push(((v >> 8) & 255).to_u8()); to.push(((v >> 16) & 255).to_u8()); to.push((v >> 24).to_u8())
+}
+
+fn take32(from: [u8], mut at: u64) -> u32 {
+    if at + 4 > from.len() { at = from.len(); return 0 }
+    let v = std.bytes.load_u32_le(from, at)
+    at += 4
+    v
+}
+
+/// The number at `at`, whatever kind of number it is.
+fn number(from: [u8], mut at: u64) -> Option<f64> {
+    if at >= from.len() { return .None }
+    match from[at] {
+        NUMBER => { at += 1; .Some(f32.from_bits(take32(from, mut at)).to_f64()) }
+        WIDE => { at += 1; let v = f64.from_bits(std.bytes.load_u64_le(from, at)); at += 8; .Some(v) }
+        WHOLE => { at += 1; let v = std.bytes.load_i64_le(from, at); at += 8; .Some(v.to_f64()) }
+        _ => { pass(from, mut at); .None }
+    }
+}
+
+/// Goes over one value without reading it.
+pub fn pass(from: [u8], mut at: u64) {
+    if at >= from.len() { return }
+    let kind = from[at]
+    at += 1
+    match kind {
+        NUMBER | WHO => at += 4
+        WIDE | WHOLE => at += 8
+        SPOT => at += 12
+        TEXT => { let n = take32(from, mut at); at += n.to_u64() }
+        LIST => { let n = take32(from, mut at); for _ in 0..n { pass(from, mut at) } }
+        NAMED => { let n = take32(from, mut at); for _ in 0..n { pass(from, mut at); pass(from, mut at) } }
+        _ => {}
+    }
+}
+
+impl Value for f32 {
+    fn shape() -> str { "{\"type\":\"number\"}" }
+    fn fresh() -> f32 { 0.0 }
+    fn write(v: f32, mut to: Vec<u8>) { to.push(NUMBER); word32(mut to, f32.to_bits(v)) }
+    fn read(from: [u8], mut at: u64) -> f32 { (number(from, mut at) ?? 0.0).to_f32() }
+}
+impl Value for f64 {
+    fn shape() -> str { "{\"type\":\"number\"}" }
+    fn fresh() -> f64 { 0.0 }
+    fn write(v: f64, mut to: Vec<u8>) { to.push(WIDE); wide(mut to, f64.to_bits(v)) }
+    fn read(from: [u8], mut at: u64) -> f64 { number(from, mut at) ?? 0.0 }
+}
+impl Value for i32 {
+    fn shape() -> str { "{\"type\":\"integer\"}" }
+    fn fresh() -> i32 { 0 }
+    fn write(v: i32, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> i32 { let n = whole_at(from, mut at); fit_i32(n) }
+}
+fn fit_i32(n: i64) -> i32 { (if n < -2147483648 { -2147483648 } else if n > 2147483647 { 2147483647 } else { n }).to_i32() }
+impl Value for i64 {
+    fn shape() -> str { "{\"type\":\"integer\"}" }
+    fn fresh() -> i64 { 0 }
+    fn write(v: i64, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v) }
+    fn read(from: [u8], mut at: u64) -> i64 { let n = whole_at(from, mut at); fit_i64(n) }
+}
+fn fit_i64(n: i64) -> i64 { n }
+impl Value for u32 {
+    fn shape() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn fresh() -> u32 { 0 }
+    fn write(v: u32, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> u32 { let n = whole_at(from, mut at); fit_u32(n) }
+}
+fn fit_u32(n: i64) -> u32 { (if n < 0 { 0 } else if n > 4294967295 { 4294967295 } else { n }).to_u32() }
+impl Value for u64 {
+    fn shape() -> str { "{\"type\":\"integer\",\"minimum\":0}" }
+    fn fresh() -> u64 { 0 }
+    fn write(v: u64, mut to: Vec<u8>) { to.push(WHOLE); push_whole(mut to, v.to_i64()) }
+    fn read(from: [u8], mut at: u64) -> u64 { let n = whole_at(from, mut at); fit_u64(n) }
+}
+fn fit_u64(n: i64) -> u64 { (if n < 0 { 0 } else { n }).to_u64() }
+impl Value for bool {
+    fn shape() -> str { "{\"type\":\"boolean\"}" }
+    fn fresh() -> bool { false }
+    fn write(v: bool, mut to: Vec<u8>) { to.push(if v { YES } else { NO }) }
+    fn read(from: [u8], mut at: u64) -> bool {
+        let yes = at < from.len() && from[at] == YES
+        pass(from, mut at)
+        yes
+    }
+}
+impl Value for str {
+    fn shape() -> str { "{\"type\":\"string\"}" }
+    fn fresh() -> str { "" }
+    fn write(v: str, mut to: Vec<u8>) { to.push(TEXT); words(mut to, v) }
+    fn read(from: [u8], mut at: u64) -> str {
+        if at >= from.len() || from[at] != TEXT { pass(from, mut at); return "" }
+        at += 1
+        words_at(from, mut at)
+    }
+}
+impl<T: Value> Value for Vec<T> {
+    fn shape() -> str { "{\"type\":\"array\",\"items\":${T.shape()}}" }
+    fn fresh() -> Vec<T> { [] }
+    fn write(v: Vec<T>, mut to: Vec<u8>) { to.push(LIST); word32(mut to, v.len().to_u32()); for x in v { T.write(x, mut to) } }
+    fn read(from: [u8], mut at: u64) -> Vec<T> {
+        if at >= from.len() || from[at] != LIST { pass(from, mut at); return [] }
+        at += 1
+        let n = take32(from, mut at)
+        let out: Vec<T> = []
+        for _ in 0..n { out.push(T.read(from, mut at)) }
+        out
+    }
+}
+impl<T: Value> Value for Option<T> {
+    fn shape() -> str { T.shape() }
+    fn fresh() -> Option<T> { .None }
+    fn write(v: Option<T>, mut to: Vec<u8>) { match v { .Some(x) => T.write(x, mut to), .None => to.push(NOTHING) } }
+    fn read(from: [u8], mut at: u64) -> Option<T> {
+        if at >= from.len() || from[at] == NOTHING { pass(from, mut at); return .None }
+        .Some(T.read(from, mut at))
+    }
+}
+
+fn wide(mut to: Vec<u8>, v: u64) { word32(mut to, (v & 0xffffffff).to_u32()); word32(mut to, (v >> 32).to_u32()) }
+fn push_whole(mut to: Vec<u8>, v: i64) { wide(mut to, v.to_u64()) }
+fn whole_at(from: [u8], mut at: u64) -> i64 {
+    if at < from.len() && from[at] == WHOLE { at += 1; let v = std.bytes.load_i64_le(from, at); at += 8; return v }
+    let n = number(from, mut at) ?? 0.0
+    if n > -9.0e15 && n < 9.0e15 { n.to_i64() } else { 0 }
+}
+fn words(mut to: Vec<u8>, v: str) {
+    word32(mut to, v.len().to_u32())
+    let all: [u8] = v
+    to.push_bytes(all)
+}
+fn words_at(from: [u8], mut at: u64) -> str {
+    let n = take32(from, mut at).to_u64()
+    let start = at
+    at = if start + n < from.len() { start + n } else { from.len() }
+    std.bytes.to_str(from[start..at]) catch { std.Malformed => "" }
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_value(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let b = std.meta.builder(s)
+    match info.shape {
+        .Struct { fields, .. } => emit_inner(b, s, fields, info.doc)?
+        .Enum { variants, .. } => {
+            let names: Vec<std.meta.Expr> = []
+            for v in variants {
+                if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "a game.Value enum has names only, no fields" } }
+                names.push(std.meta.str_lit(mut b, word_of(v.name)))
+            }
+            if variants.len() == 0 { fail std.meta.Refused { field: "", reason: "needs at least one name" } }
+            let target = s.target
+            let me = std.meta.param(mut b, 0)
+            let at = std.meta.param(mut b, 1)
+            let first = std.meta.enum_unit(mut b, target, variants[0].name)
+            let known: Vec<std.meta.MatchArm> = []
+            for k in 1..variants.len() {
+                let pat = std.meta.str_pat(mut b, word_of(variants[k].name))
+                let one = std.meta.enum_unit(mut b, target, variants[k].name)
+                known.push(std.meta.arm(mut b, pat, one))
+            }
+            let any = std.meta.wild_pat(mut b)
+            known.push(std.meta.arm(mut b, any, first))
+            let arms: Vec<std.meta.MatchArm> = []
+            for k in 0..variants.len() {
+                let pat = std.meta.variant_bind_pat(mut b, target, variants[k].name, "x", [])
+                arms.push(std.meta.arm(mut b, pat, names[k]))
+            }
+            let name = std.meta.match_expr(mut b, me, arms)
+            let choice = std.meta.declared_use(s, "game.shape_choice")?
+            let word = std.meta.declared_use(s, "game.word")?
+            let read_word = std.meta.declared_use(s, "game.read_word")?
+            let doc = std.meta.str_lit(mut b, info.doc)
+            let fns: Vec<std.meta.ImplFn> = []
+            let from = std.meta.match_expr(mut b, quote { $read_word($me, mut $at) }, known)
+            let all: Vec<(str, std.meta.Expr)> = [
+                ("shape", quote { $choice([..$names], $doc) }), ("fresh", first), ("write", quote { $word($name, mut $at) }),
+                ("read", from),
+            ]
+            for f in all { fns.push(std.meta.ImplFn { name: f.0.clone(), overflow: std.meta.OverflowMode.Default, body: f.1 }) }
+            std.meta.emit(b, fns)
+        }
+        _ => fail std.meta.Refused { field: "", reason: "a game.Value is a struct or an enum" }
+    }
+}
+
+/// `TopLeft` is `top-left`, as in the scene files.
+fn word_of(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name[i..i + 1]
+        let small = std.text.lower(c)
+        out = "${out}${if i > 0 && small != c { "-" } else { "" }}${small}"
+    }
+    out
+}
+
+pub fn shape_choice(names: Vec<str>, doc: str) -> str {
+    let all = std.text.join(names.map { n => "\"${n}\"" }, ",")
+    if doc.len() > 0 { "{\"description\":${line(doc)},\"type\":\"string\",\"enum\":[${all}]}" } else { "{\"type\":\"string\",\"enum\":[${all}]}" }
+}
+pub fn word(v: str, mut to: Vec<u8>) { Value.write<str>(v, mut to) }
+pub fn read_word(from: [u8], mut at: u64) -> str { Value.read<str>(from, mut at) }
+
+/// A struct inside of a component. It names its fields, so that the engine can show them.
+fn emit_inner(move b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, doc: str) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let me = std.meta.param(mut b, 0)
+    let to = std.meta.param(mut b, 1)
+    let named = std.meta.declared_use(s, "game.name")?
+    let take = std.meta.declared_use(s, "game.take")?
+    let begin = std.meta.declared_use(s, "game.open_named")?
+    let count = std.meta.uint_lit(mut b, fields.len())
+    let writes: Vec<std.meta.Expr> = [quote { $begin($count, mut $to) }]
+    let takes: Vec<std.meta.Expr> = []
+    for f in fields {
+        let key = std.meta.str_lit(mut b, f.name)
+        let own = std.meta.field_expr(mut b, me, f.name)
+        writes.push(quote { $named($key, mut $to) })
+        writes.push(std.meta.trait_call_typed(mut b, s.trait_def, "write", [f.ty], [std.meta.read_arg(own), std.meta.inout_arg(to)]))
+        let out = std.meta.local(mut b, "out")
+        let slot = std.meta.field_expr(mut b, out, f.name)
+        takes.push(quote { $take($me, $to, $key, mut $slot) })
+    }
+    let fresh = fresh_of(mut b, s, s.trait_def, fields)
+    let ty = std.meta.named_ty(mut b, s.target)
+    let out = std.meta.local(mut b, "out")
+    let over = std.meta.declared_use(s, "game.pass")?
+    let read = std.meta.let_expr(mut b, "out", ty, fresh, quote { ..$takes; $over($me, mut $to); $out })
+    let shape = shape_of(mut b, s, s.trait_def, fields, doc)?
+    all_fns(b, [("shape", shape), ("fresh", fresh), ("write", quote { ..$writes; () }), ("read", read)])
+}
+
+pub fn open_named(count: u64, mut to: Vec<u8>) { to.push(NAMED); word32(mut to, count.to_u32()) }
+pub fn name(key: str, mut to: Vec<u8>) { to.push(TEXT); words(mut to, key) }
+
+/// Reads one named field of the record that begins at `at`, if it is there and is still of the same kind.
+pub fn take<T: Value>(from: [u8], at: u64, key: str, mut into: T) {
+    if at >= from.len() || from[at] != NAMED { return }
+    let k = at + 1
+    let n = take32(from, mut k)
+    for _ in 0..n {
+        if k >= from.len() || from[k] != TEXT { return }
+        k += 1
+        let found = words_at(from, mut k) == key
+        if found {
+            let mine: Vec<u8> = []
+            T.write(into, mut mine)
+            if k < from.len() && alike(from[k], mine[0]) { into = T.read(from, mut k) }
+            return
+        }
+        pass(from, mut k)
+    }
+}
+
+/// A value from a file, written so that `read` of the type that belongs there understands it.
+pub fn plain(v: std.json.Value, mut to: Vec<u8>) {
+    match v {
+        .Null => to.push(NOTHING)
+        .Bool { value } => to.push(if value { YES } else { NO })
+        .Str { value } => name(value, mut to)
+        .List { .. } => {
+            to.push(LIST); word32(mut to, v.len().to_u32())
+            for i in 0..v.len() { if v.at_view(i) is .Some(x) { plain(x, mut to) } }
+        }
+        .Object { keys, values } => {
+            open_named(keys.len(), mut to)
+            for i in 0..keys.len() { name(keys[i], mut to); plain(values[i], mut to) }
+        }
+        _ => Value.write<f64>(v.as_f64() ?? 0.0, mut to)
+    }
+}
+"########),
+        ("vec3.blood", r########"namespace game
+
+/// A place, a direction, a size, a speed or a colour. `y` is up.
+@derive(Copy, Eq)
+pub struct Vec3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+/// Short for `game.Vec3 { x: .., y: .., z: .. }`.
+pub fn at(x: f32, y: f32, z: f32) -> Vec3 { Vec3 { x, y, z } }
+pub fn Vec3.add(a: Vec3, b: Vec3) -> Vec3 { at(a.x + b.x, a.y + b.y, a.z + b.z) }
+pub fn Vec3.plus(a: Vec3, x: f32, y: f32, z: f32) -> Vec3 { at(a.x + x, a.y + y, a.z + z) }
+pub fn Vec3.sub(a: Vec3, b: Vec3) -> Vec3 { at(a.x - b.x, a.y - b.y, a.z - b.z) }
+pub fn Vec3.times(a: Vec3, n: f32) -> Vec3 { at(a.x * n, a.y * n, a.z * n) }
+pub fn Vec3.dot(a: Vec3, b: Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+pub fn Vec3.cross(a: Vec3, b: Vec3) -> Vec3 { at(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x) }
+pub fn Vec3.long(a: Vec3) -> f32 { a.dot(a).sqrt() }
+/// The same direction, one long. Of nothing it is nothing.
+pub fn Vec3.unit(a: Vec3) -> Vec3 { let l = a.long(); if l > 0.000001 { a.times(1.0 / l) } else { at(0.0, 0.0, 0.0) } }
+/// Without its height: for walking.
+pub fn Vec3.flat(a: Vec3) -> Vec3 { at(a.x, 0.0, a.z) }
+/// Between the two: 0 is `a`, 1 is `b`.
+pub fn Vec3.mix(a: Vec3, b: Vec3, n: f32) -> Vec3 { a.add(b.sub(a).times(n)) }
+
+impl std.Show for Vec3 { fn show(v: Self, mut s: str) { s.push("(${v.x}, ${v.y}, ${v.z})") } }
+
+impl Value for Vec3 {
+    fn shape() -> str {
+        "{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"},\"y\":{\"type\":\"number\"},\"z\":{\"type\":\"number\"}},\"required\":[\"x\",\"y\",\"z\"],\"additionalProperties\":false}"
+    }
+    fn fresh() -> Vec3 { at(0.0, 0.0, 0.0) }
+    fn write(v: Vec3, mut to: Vec<u8>) { to.push(SPOT); spot(mut to, v) }
+    fn read(from: [u8], mut at: u64) -> Vec3 {
+        if at < from.len() && from[at] == NAMED {
+            let out = Vec3 {}
+            take(from, at, "x", mut out.x); take(from, at, "y", mut out.y); take(from, at, "z", mut out.z)
+            pass(from, mut at)
+            return out
+        }
+        if at >= from.len() || from[at] != SPOT { pass(from, mut at); return Vec3 {} }
+        at += 1
+        spot_at(from, mut at)
+    }
+}
+
+fn spot(mut to: Vec<u8>, v: Vec3) { word32(mut to, f32.to_bits(v.x)); word32(mut to, f32.to_bits(v.y)); word32(mut to, f32.to_bits(v.z)) }
+fn spot_at(from: [u8], mut at: u64) -> Vec3 {
+    let x = f32.from_bits(take32(from, mut at))
+    let y = f32.from_bits(take32(from, mut at))
+    let z = f32.from_bits(take32(from, mut at))
+    Vec3 { x, y, z }
+}
+"########),
+        ("ways.blood", r########"/// Words for creatures and for ways: asking for one, sending somebody along it, and what a Creature notices.
+namespace game
+
+/// The way from one place to another for somebody as large as a person, around everything solid and over bridges: the places where it turns, and the end. Nothing when
+/// there is none.
+pub fn Scene.path(mut s: Scene, from: Vec3, to: Vec3) -> Vec<Vec3> {
+    let q: Vec<u8> = [WAY]
+    spot(mut q, from)
+    spot(mut q, to)
+    s.learnt(q).map { h => h.at }
+}
+
+/// Whether a Creature notices somebody now: near enough, in front of it, in plain sight, and for long enough. `sees` only asks whether nothing is between the two.
+pub fn Scene.notices(mut s: Scene, who: Entity, whom: Entity) -> bool {
+    if !s.is(who) || !s.is(whom) { return false }
+    let q: Vec<u8> = [NOTICES]
+    word32(mut q, s.things[who.number.to_u64()].of)
+    word32(mut q, s.things[whom.number.to_u64()].of)
+    s.learnt(q).len() > 0
+}
+
+/// Sends a Creature to a place. It finds its own way, around walls and past others, and its rules wait until it is there or finds no way. Once is enough. The news
+/// `arrived` says that it is there.
+pub fn Scene.go_to(mut s: Scene, who: Entity, place: Vec3) { if s.wish(GO_TO, who) { spot(mut s.scratch, place); s.wished(who) } }
+
+/// Frightens every Creature within `far` metres of a place, as a shot does. They run from there for a few seconds. Friends of the player stay. Birds and fish
+/// of a Swarm start too, and those beside them after them.
+pub fn Scene.scare(mut s: Scene, place: Vec3, far: f32) { s.out.push(SCARE); spot(mut s.out, place); word32(mut s.out, f32.to_bits(far)) }
+"########),
+        ("wire.blood", r########"/// The lines between the engine and the program that a game's code is built into. Each message is its length, its kind and its bytes, on the
+/// standard input and output of the program.
+///
+/// Engine to program: `HELLO` with all there is, at the beginning and whenever the numbers stand for other things; `STEP` once for each step of the
+/// game; `ANSWER` for each `ASK`. Program to engine: `READY` with its components for each `HELLO`; for each `STEP` any number of `ASK`, then one
+/// `DONE` with the wishes.
+namespace game
+
+/// Raised with every change of what is in the messages. The engine writes this package itself, so the two always fit.
+pub const LINES: u32 = 6
+
+pub const HELLO: u8 = 1
+pub const STEP: u8 = 2
+pub const ANSWER: u8 = 3
+pub const READY: u8 = 1
+pub const DONE: u8 = 2
+pub const ASK: u8 = 3
+
+/// Wishes. The entity stands behind the kind in each that has one.
+pub const PUT: u8 = 1
+pub const PUSH: u8 = 2
+pub const SPEED: u8 = 3
+pub const SET: u8 = 4
+pub const GIVE: u8 = 5
+pub const TAKE: u8 = 6
+pub const MAKE: u8 = 7
+pub const REMOVE: u8 = 8
+pub const SEND: u8 = 9
+pub const SCORE: u8 = 10
+pub const HURT: u8 = 11
+pub const SAY: u8 = 12
+pub const WIN: u8 = 13
+pub const LOSE: u8 = 14
+pub const GO: u8 = 15
+/// A line for whoever makes the game: how bad, the place in the code, the entity, the words.
+pub const LOG: u8 = 16
+pub const SOUND: u8 = 17
+/// The values of a component of the game's own: component, entity, bytes.
+pub const KEEP: u8 = 18
+/// The component of the game's own is no longer on the entity.
+pub const DROP: u8 = 19
+/// The newest value of something: entity, name, value.
+pub const WATCH: u8 = 20
+/// Something drawn into the scene while debugging: shape, colour, seconds, two places, radius, words.
+pub const DRAW: u8 = 21
+/// Something that the game keeps for the next time: name, whether there is a value, value.
+pub const MEMO: u8 = 22
+/// Saves the game, or goes back to a saved one: the slot.
+pub const SAVE: u8 = 23
+pub const LOAD: u8 = 24
+/// Sends a Creature somewhere: entity, place. Frightens creatures: place, how far.
+pub const GO_TO: u8 = 25
+pub const SCARE: u8 = 26
+/// Particles where an entity is, once: the entity, the name of the kind.
+pub const BURST: u8 = 27
+/// The last one.
+pub const WISHES: u8 = 27
+
+pub const NOTE: u8 = 0
+pub const WARNING: u8 = 1
+pub const ERROR: u8 = 2
+
+pub const LINE: u8 = 0
+pub const ARROW: u8 = 1
+pub const BALL: u8 = 2
+pub const WORDS: u8 = 3
+
+/// Questions. A line through the world, and whether two see each other. The answer to each is a list of hits.
+pub const RAY: u8 = 1
+pub const SEES: u8 = 2
+/// A way: from, to. And whether a Creature notices somebody: both of them.
+pub const WAY: u8 = 3
+pub const NOTICES: u8 = 4
+/// What a Swarm does.
+pub const FLOCK: u8 = 5
+
+/// Reads a message from its beginning to its end. Past the end everything is nothing.
+pub struct Reader { bytes: Vec<u8>, pub at: u64 = 0 }
+
+pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { bytes } }
+pub fn Reader.left(r: Reader) -> u64 { r.bytes.len() - r.at }
+pub fn Reader.byte(mut r: Reader) -> u8 { if r.at >= r.bytes.len() { return 0 }; r.at += 1; r.bytes[r.at - 1] }
+pub fn Reader.yes(mut r: Reader) -> bool { r.byte() != 0 }
+pub fn Reader.word(mut r: Reader) -> u32 { take32(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.number(mut r: Reader) -> f32 { f32.from_bits(r.word()) }
+pub fn Reader.text(mut r: Reader) -> str { words_at(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.spot(mut r: Reader) -> Vec3 { spot_at(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.long(mut r: Reader) -> i64 { let low = r.word().to_u64(); (low + (r.word().to_u64() << 32)).to_i64() }
+/// Some bytes with their length in front.
+pub fn Reader.some(mut r: Reader) -> Vec<u8> {
+    let n = r.word().to_u64()
+    let end = if r.at + n < r.bytes.len() { r.at + n } else { r.bytes.len() }
+    let out: Vec<u8> = []
+    out.push_bytes(r.bytes[r.at..end])
+    r.at = end
+    out
+}
+/// A value of any type, as JSON.
+pub fn Reader.value(mut r: Reader) -> str { to_json(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.place(mut r: Reader) -> Place { Place { at: r.spot(), right: r.spot(), up: r.spot(), back: r.spot() } }
+
+pub fn put_yes(mut to: Vec<u8>, v: bool) { to.push(if v { 1 } else { 0 }) }
+pub fn put_word(mut to: Vec<u8>, v: u32) { word32(mut to, v) }
+pub fn put_long(mut to: Vec<u8>, v: i64) { wide(mut to, v.to_u64()) }
+pub fn put_number(mut to: Vec<u8>, v: f32) { word32(mut to, f32.to_bits(v)) }
+pub fn put_text(mut to: Vec<u8>, v: str) { words(mut to, v) }
+pub fn put_spot(mut to: Vec<u8>, v: Vec3) { spot(mut to, v) }
+pub fn put_some(mut to: Vec<u8>, v: Vec<u8>) { word32(mut to, v.len().to_u32()); to.push_bytes(v[0..v.len()]) }
+
+/// Starts a message: its length is filled in by `close`.
+pub fn open(mut to: Vec<u8>, kind: u8) { to.clear(); word32(mut to, 0); to.push(kind) }
+pub fn close(mut to: Vec<u8>) {
+    let n = (to.len() - 4).to_u32()
+    for i in 0..4 { to[i] = ((n >> (i.to_u32() * 8)) & 255).to_u8() }
+}
+
+/// Where something is in the world: its middle, and its own three directions, as long as it is large.
+@derive(Copy)
+pub struct Place {
+    pub at: Vec3 = Vec3 {}
+    pub right: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub up: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub back: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+"########),
+    ]
+}
+
+/// `docs/CODE.md`, for people in the terminal and for agents.
+pub fn guide() -> str {
+    r########"# Writing code for a game
+
+Most of a game needs no code: put Player, Pickup, Mover and the other components on things. Write code when you want something they do not do.
+Code is written in Blood, in files under `src`. You need the Blood compiler, and nothing else.
+
+    engine code new guard     writes src/guard.blood, with a component that works
+    engine code               says what is wrong, with file and line
+
+Save the file while the game plays, and the change is in it about a second later. The game goes on from where it is.
+
+## A component of your own
+
+A struct, and a function that runs 60 times a second for everything that has it.
+
+```blood
+namespace code
+
+/// Walks to and fro. When it sees the player it runs after them.
+@derive(game.Component)
+struct Guard {
+    /// Metres per second. It runs twice as fast.
+    speed: f32 = 2.0
+    /// How far it sees, in metres.
+    sees: f32 = 8.0
+    priv back: bool = false
+}
+
+fn Guard.step(mut g: Guard, me: game.Entity, mut s: game.Scene) {
+    if s.far(me, s.player) < g.sees && s.sees(me, s.player) {
+        s.walk(me, s.at(s.player), g.speed * 2.0)
+        if s.far(me, s.player) < 1.0 { s.lose("The guard got you") }
+    } else {
+        let end = if g.back { s.home(me) } else { s.home(me).plus(6.0, 0.0, 0.0) }
+        if s.walk(me, end, g.speed) { g.back = !g.back }
+    }
+}
+```
+
+- Every field has a value to begin with and a comment above it. That is what the window and agents show beside it.
+- A `priv` field is the component's memory. It is not shown.
+- `g` is the component, `me` the thing that has it, `s` the scene. Leave out what you do not need: `fn Guard.step(mut s: game.Scene)`.
+- `fn Guard.start(..)` runs once, before the first step of each.
+- Numbers with a point are `f32`: write `2.0`, not `2`. What a function changes has `mut` in front.
+
+This one keeps what was typed. The plates are things called 1, 2 and 3, each with a Body.
+
+```blood
+namespace code
+
+/// A door that opens when the player steps on the numbered plates in the right order.
+@derive(game.Component)
+struct CodeDoor {
+    /// The names of the plates, one digit each.
+    code: str = "231"
+    priv typed: str = ""
+}
+
+fn CodeDoor.step(mut door: CodeDoor, me: game.Entity, mut s: game.Scene) {
+    if door.typed == door.code { s.go(me, s.home(me).plus(0.0, 3.0, 0.0), 2.0); return }
+    for plate in s.touched(s.player) {
+        if s.name(plate.who).len() != 1 { continue }
+        door.typed.push(s.name(plate.who))
+        s.sound("click")
+        if !door.code.starts_with(door.typed) { door.typed = ""; s.say("Wrong. Begin again") }
+    }
+}
+```
+
+## The whole game
+
+`start` and `step` without a name in front run for the scene itself. A whole small 2D game: the Player is seen from the side,
+and `prefabs/star` has the component Star and a Body of the kind `ghost`, so that a star pushes nobody.
+
+```blood
+/// Stars fall from the sky. Catch twenty of them within a minute.
+namespace code
+
+@derive(game.Component)
+struct Star {
+    /// Metres per second.
+    speed: f32 = 3.0
+}
+
+fn step(mut s: game.Scene) {
+    if s.every(0.5) { s.make("prefabs/star", game.at(s.between(-8.0, 8.0), 10.0, 0.0)) }
+    if s.points >= 20.0 { s.win("You caught twenty stars") }
+    if s.time > 60.0 { s.lose("The time is up") }
+}
+
+fn Star.step(star: Star, me: game.Entity, mut s: game.Scene) {
+    s.drift(me, game.at(0.0, -star.speed, 0.0))
+    if s.far(me, s.player) < 1.0 { s.score(1.0); s.sound("coin"); s.remove(me) }
+    if s.at(me).y < 0.0 { s.remove(me) }
+}
+```
+
+## What a scene can do
+
+Lengths are metres, times are seconds, `y` is up. A place is `game.at(x, y, z)`, with `add`, `sub`, `times`, `plus(x, y, z)`, `long`, `unit`,
+`flat`, `mix`, `dot` and `cross`.
+
+| | |
+|---|---|
+| Find | `s.player`, `s.find("Door")`, `s.all("Coin")`, `s.with<Guard>()`, `s.near(place, 5.0)`, `s.parent(who)`, `s.children(who)` |
+| Know | `s.at(who)`, `s.home(who)` where it began, `s.far(a, b)`, `s.front(who)`, `s.name(who)`, `s.there(who)` |
+| Move | `s.walk(who, to, speed)`, `s.go(who, to, speed)`, `s.drift(who, speed)`, `s.put(who, place)`, `s.face(who, place)`, `s.turn(who, degrees_per_second)` |
+| Creatures | `s.go_to(who, place)` sends a Creature there on its own way, around walls and over bridges. `s.notices(who, whom)` whether it sees somebody now. `s.scare(place, 6.0)` makes all within 6 m run away. `s.path(from, to)` is a way as a list of places. In `s.news`: `noticed`, `arrived`, `lost_way` |
+| Flocks | `s.scare(place, 20.0)` startles birds and fish too, and it runs through the whole flock. `s.flock(birds)` tells where the flock of a Swarm is: `at`, `count`, `near` the player, `nearest`, `startled`. A Creature with the name of a Swarm among its `foes` hunts it. In `s.news`: `caught`, with how many in `strength` |
+| Push what falls | `s.push(who, faster_by)`, `s.speed(who, speed)` |
+| Touch | `s.touched(who)` what began to touch it now: `who`, `at`, `way`, `hard`. `s.touches(who)`, `s.touch(a, b)` |
+| Look | `s.sees(a, b)`, `s.ray(from, way, far)`, `s.ray_in("wall enemy", from, way, far)` for groups of a Body, `s.ray_all(from, way, far)` |
+| Components | `s.get<game.Light>(who)`, `s.change<game.Light>(who) { mut l => l.intensity = 0.0 }`, `s.set(who, Star {})`, `s.has<Star>(who)`, `s.take<Star>(who)` |
+| Make | `s.make("prefabs/star", place)`, `s.remove(who)` |
+| Keep | `s.keep("best", s.time)`, `s.kept<f32>("best")`, `s.forget("best")`, `s.save()`, `s.save_as("1")`, `s.load("1")`, `s.saved_games()` |
+| Keys on things | `s.ask(door, "Open", "e")`, `s.answered(door)`, `s.clicked(door)`; `s.take<game.Prompt>(door)` takes the key away |
+| Signals | `s.send("gate")`, `s.heard("gate")`: the same words as in a Switch or a Mover |
+| Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot` |
+| Time and chance | `s.time`, `s.step`, `s.every(0.5)`, `s.random()`, `s.between(1.0, 6.0)`. The same game gets the same numbers |
+| The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
+
+Something that is not there does no harm: `s.find` of a wrong name gives `game.NOBODY`, says so once in the console, and all you do with it does nothing.
+
+Places change at once for the code that comes after. What the engine has to do, such as bumping, falling and points, happens in the next step.
+
+**Keeping something for the next time.** The values of your own components, also those with `priv`, are saved with the game and come back with it. What belongs
+to no entity goes under a name: `s.keep("best", s.time)`, and later `let best = s.kept<f32>("best") ?? 0.0`. It can be text, a number, `bool`, a place or a list of
+them, 64 KB in all. A plain number needs its type: `s.keep("level", 2i32)`. All of it is encrypted on the disk.
+
+The game is saved by a Save in the scene, by a person, or by your code:
+
+```
+if s.kept<i32>("doors") == .Some(3) { s.save_as("1") }
+for g in s.saved_games() { s.log("${g.slot}: ${g.title}") }
+if s.pressed.use { s.load("1") }
+```
+
+`s.save()` takes the slot of the scene's own Save. It takes a few pictures, and then `s.news` has `saved`. `s.load("")` goes back to the newest. After loading,
+`start` does not run again for what was there already.
+
+**Rays.** Write `if s.ray(from, way, 20.0) is .Some(hit) { .. }` and go on with `hit.who`, `hit.at`, `hit.side` and `hit.far`. The answer is there at once. Behind
+it the engine asks for the rays of all things together: a function that asks is stopped, everything it did in this step is undone, and it
+runs again with the answer. So nothing happens twice, but ten rays that each depend on the one before take ten rounds. Ask for many at once with
+`s.ray_all`. A thing does not hit itself.
+
+## Looking for mistakes
+
+Only whoever makes the game sees these. They stand in the console, and agents get them from `play`.
+
+- `s.log("speed ${speed}")`, `s.warn(..)`, `s.error(..)` take any value, and show the file, the line and whose code it was.
+- `s.watch("speed", speed)` shows the newest value instead of 60 lines a second.
+- `s.line(a, b)`, `s.arrow(a, b)`, `s.ball(at, radius)`, `s.text(at, "here")` draw into the scene for one step. `s.pen.seconds = 2.0` before them keeps them longer,
+  `s.pen.color = game.at(1.0, 0.0, 0.0)` makes them red.
+- In the window, the menu under the beetle draws every ray that the code asks for. `code` in the console lists the files and how they are, and
+  `code guard` shows what one of them said last. A double click on a file, or on its line in the console, opens it in your own editor.
+- A test stands beside the code: `test "two and two" { assert add(2, 2) == 4 }`. `engine code test` runs them all.
+
+A mistake in the code does not end the game: the last version that was in order plays on. When code falls over, or does not come back within two
+seconds, the game holds still, says where, and goes on when you have changed it.
+
+## Good to know
+
+- Your code runs in a program of its own. It can neither open files nor use the network, and `extern`, `provide`, `layer` and `unsafe` are not allowed in it.
+- Several files are one program. Each begins with `namespace code`.
+- A new field gets its value to begin with, everything else stays. A field with another name is a new field.
+- Code that somebody else wrote does not run before you agreed once: look through `src`, then `engine code agree`, or Allow in the window.
+- After `s.enter` the code of the other scene begins, with the values that stand there. What has to come along is kept with `s.keep`.
+- `engine describe` says which components do nothing yet.
+"########
+}

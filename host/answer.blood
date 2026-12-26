@@ -1,0 +1,214 @@
+/// What the host answers to each method. One JSON object per line, both ways: see `wire`.
+namespace host
+
+pub struct Session {
+    name: str = ""
+    kind: str = ""
+    /// The last revision this session was told about.
+    base: u64 = 0
+}
+
+fn refuse(at: str, reason: str, fix: str) -> core.Refused { core.Refused.one(at, reason, fix) }
+
+fn Host.answer_line(mut h: Host, i: u64, line: Line) needs { std.sys.Fs, std.sys.Clock, std.sys.Process } {
+    let reply = wire.Reply { id: 0, ok: false, revision: 0 }
+    match line {
+        .Unusable(reason) => { reply.problems = [core.Problem { at: "request", reason: reason.clone() }] }
+        .Whole(text) => {
+            match try std.json.decode<wire.Request>(text) {
+                .Ok(r) => {
+                    reply.id = r.id
+                    try { reply.result = h.carry_out(i, r)?; reply.ok = true } catch { core.Refused { problems } => { reply.problems = problems } }
+                }
+                .Err(e) => {
+                    reply.id = id_in(text)
+                    reply.problems = [core.Problem { at: "request", reason: "not a request: expected ${e.expected} at byte ${e.at}", fix: "Send one object per line, like {\"id\": 1, \"method\": \"overview\"}" }]
+                }
+            }
+        }
+    }
+    reply.revision = h.project.revision()
+    let s = h.conns[i].session
+    if s.name.len() > 0 && h.failed.len() == 0 {
+        if s.base < reply.revision { reply.news = std.json.Value.encode(h.project.news(s.base, s.name)) }
+        h.conns[i].session.base = reply.revision
+    }
+    h.conns[i].push(std.json.encode(reply))
+}
+
+/// The id of something that is not quite a request, so that the refusal finds its way.
+fn id_in(text: str) -> u64 {
+    let v = try { std.json.Value.parse(text)? } catch { _ => return 0 }
+    let .Some(id) = v.get_view("id") else { return 0 }
+    id.as_u64() ?? 0
+}
+
+fn args<T: std.Json + core.Shape>(params: str) -> T fails { core.Refused } { args_of<T>(params, core.field_names(core.Shape.shape<T>()))? }
+
+fn args_of<T: std.Json>(params: str, fields: Vec<str>) -> T fails { core.Refused } {
+    try { std.json.decode<T>(params)? } catch {
+        std.json.Bad { field, expected, found, .. } => {
+            let place = field ?? "params"
+            let reason = if found is .Missing { "is missing" } else if place != "params" && expected == "a known field" { "no such field" } else { "should be ${expected}" }
+            // Something missing inside one of the fields is not in this list.
+            let nested = found is .Missing && !fields.contains(place)
+            fail refuse(place, reason, if nested { "Use `describe` to see what this method takes" } else { "Fields: ${std.text.join(fields, ", ")}" })
+        }
+    }
+}
+
+fn Host.carry_out(mut h: Host, i: u64, r: wire.Request) -> str needs { std.sys.Fs, std.sys.Clock, std.sys.Process } fails { core.Refused } {
+    if r.method == "stop" { h.stopping = true }
+    if h.failed.len() > 0 { fail core.Refused { problems: h.failed.clone() } }
+    if r.method == "stop" { h.finish(); return "{}" }
+    if r.method != "hello" && h.conns[i].session.name.len() == 0 { fail refuse("request", "the first request has to be `hello`", "Say who you are: {\"id\": 1, \"method\": \"hello\", \"params\": {\"protocol\": ${wire.PROTOCOL}, \"name\": \"..\", \"kind\": \"human\"}}") }
+    h.look()
+    match r.method {
+        "hello" => h.hello(i, args_of<wire.Hello>(r.params, ["protocol", "name", "kind", "base"])?)?
+        "overview" => {
+            let fields = core.members(h.project.overview()) ?? []
+            fields.push(("file_problems", std.json.Value.parse(std.json.encode(h.file_problems())) ?? .Null))
+            std.json.Value.encode(core.object(move fields))
+        }
+        "describe" => std.json.Value.encode(h.describe(args<command.DescribeArgs>(r.params)?)?)
+        "query" => std.json.Value.encode(h.project.query(args<command.QueryArgs>(r.params)?)?)
+        "apply" => h.apply(i, args<command.ApplyArgs>(r.params)?, r.request)?
+        "history" => {
+            let a = args<command.HistoryArgs>(r.params)?
+            match a.action {
+                "list" | "show" | "compare" => std.json.Value.encode(h.project.read_history(a)?)
+                "undo" | "redo" | "restore" => h.step(i, a, r.request)?
+                _ => fail refuse("action", "`${a.action}` is not something history can do", core.suggest(a.action, ["list", "show", "undo", "redo", "compare", "restore"]))
+            }
+        }
+        "tree" => h.tree(args<TreeArgs>(r.params)?.since)
+        "subscribe" => { h.conns[i].listening = true; "{}" }
+        _ => fail refuse("method", "there is no method `${r.method}`", core.suggest(r.method, ["hello", "overview", "describe", "query", "apply", "history", "tree", "subscribe", "stop"]))
+    }
+}
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+struct TreeArgs { since: u64 = 0 }
+
+/// Every key touched after revision `since`, for a client that keeps its own copy of the project.
+fn Host.tree(h: Host, since: u64) -> str needs { std.sys.Fs } {
+    let keys = ""
+    h.project.tree.slots.for_each { k, s =>
+        if s.rev > since || (since == 0 && s.value is .Some) {
+            if keys.len() > 0 { keys.push(",") }
+            keys.push("[${core.quoted(k)},${s.value ?? "null"},${s.rev}]")
+        }
+    }
+    let schema: Option<str> = try std.sys.Fs.read_text("${h.root}/schema.json")
+    "{\"revision\":${h.project.revision()},\"schema\":${match schema { .Some(t) => core.quoted(t), .None => "null" }},\"keys\":[${keys}]}"
+}
+
+fn Host.hello(mut h: Host, i: u64, a: wire.Hello) -> str needs { std.sys.Process } fails { core.Refused } {
+    if a.protocol != wire.PROTOCOL { fail refuse("protocol", "this host speaks protocol ${wire.PROTOCOL}, not ${a.protocol}", "Stop the host with `engine stop`, so that the newer version can start") }
+    if a.name.trim().len() == 0 { fail refuse("name", "is empty", "") }
+    if a.kind != "human" && a.kind != "agent" && a.kind != "script" { fail refuse("kind", "should be `human`, `agent` or `script`, not `${a.kind}`", "") }
+    // Edits of files are signed `disk`, and nobody else may own them.
+    if a.name == "disk" { fail refuse("name", "`disk` stands for edits made in the files", "Use another name") }
+    let now = h.project.revision()
+    h.conns[i].session = Session { name: a.name.clone(), kind: a.kind.clone(), base: std.num.min(a.base ?? now, now) }
+    let name = h.project.tree.get("project@name") ?? "\"\""
+    "{\"project\":${name},\"root\":${core.quoted(h.root)},\"pid\":${std.sys.Process.pid()},\"program\":${h.program}}"
+}
+
+fn Host.who(h: Host, i: u64, request: str) -> command.Who needs { std.sys.Clock } {
+    let s = h.conns[i].session
+    command.Who { name: s.name.clone(), kind: s.kind.clone(), at: std.sys.Clock.wall().ns / 1_000_000, request: request.clone() }
+}
+
+const SHOWN: u64 = 50
+
+fn Host.apply(mut h: Host, i: u64, a: command.ApplyArgs, request: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    if !a.dry_run { if h.project.by_request(request) is .Some(c) { return std.json.Value.encode(h.project.show_change(c, SHOWN)) } }
+    let list = core.parse(a.commands, "commands")?
+    if !list.is_array() { fail refuse("commands", "should be a list of commands", "Like [{\"do\": \"entity.create\", \"name\": \"Lamp\"}]") }
+    let commands: Vec<std.json.Value> = []
+    for n in 0..list.len() { if list.at_view(n) is .Some(c) { commands.push(c.to_owned()) } }
+    let base = a.base_revision ?? h.conns[i].session.base
+    if base > h.project.revision() { fail refuse("base_revision", "there is no revision ${base}, the latest is ${h.project.revision()}", "") }
+    let c = h.project.plan(commands, h.who(i, request), a.label, base)?
+    h.conclude(move c, a.dry_run)?
+}
+
+/// Undo, redo and restore.
+fn Host.step(mut h: Host, i: u64, a: command.HistoryArgs, request: str) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    if !a.dry_run { if h.project.by_request(request) is .Some(c) { return std.json.Value.encode(h.project.show_change(c, SHOWN)) } }
+    let who = h.who(i, request)
+    let c = match a.action {
+        "undo" => {
+            let .Some(n) = (if a.revision is .Some { a.revision } else { h.project.last_own(who) }) else { fail refuse("undo", "you have no change to undo", "Name a revision to undo somebody else's change. `history` lists them") }
+            h.project.plan_undo(n, who)?
+        }
+        "redo" => {
+            let .Some(n) = (if a.revision is .Some { a.revision } else { h.project.last_undone(who) }) else { fail refuse("redo", "you have nothing to redo", "Redo brings back your latest undo, as long as you changed nothing after it") }
+            h.project.plan_redo(n, who)?
+        }
+        _ => {
+            let .Some(n) = a.revision else { fail refuse("revision", "is missing", "Say which revision to go back to") }
+            h.project.plan_restore(n, who)?
+        }
+    }
+    h.conclude(move c, a.dry_run)?
+}
+
+/// The one way from a plan to a change: checks what the files allow, then keeps it or takes it back.
+fn Host.conclude(mut h: Host, move c: command.Change, dry_run: bool) -> str needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    let problems = h.in_the_way(c)
+    if problems.len() > 0 { h.project.abandon(c); fail core.Refused { problems } }
+    if dry_run || c.edits.len() == 0 {
+        if c.edits.len() == 0 { c.revision = h.project.revision() }
+        let shown = h.project.show_change(c, SHOWN)
+        h.project.abandon(c)
+        if !dry_run { return std.json.Value.encode(shown) }
+        let fields = core.members(shown) ?? []
+        fields.push(("dry_run", std.json.Value.Bool(true)))
+        return std.json.Value.encode(core.object(move fields))
+    }
+    let done = c.clone()
+    h.commit(move c)?
+    std.json.Value.encode(h.project.show_change(done, SHOWN))
+}
+
+const LONGEST_PATH: u64 = 200
+
+/// Reasons why the files could not follow this change.
+fn Host.in_the_way(h: Host, c: command.Change) -> Vec<core.Problem> needs { std.sys.Fs } {
+    let out: Vec<core.Problem> = []
+    let seen: std.Set<str> = std.Set.new()
+    for e in c.edits {
+        if e.key == "project@name" && e.after is .None { out.push(core.Problem { at: "project setting name", reason: "a project needs a name, and this would take it away", fix: "Restore a later revision, or undo single changes" }) }
+        let d = doc.Key.parse(e.key).doc
+        if seen.insert(d.clone()) {
+            if h.by_path.get_view(doc.file_of(d)) is .Some(i) {
+                let f = h.files[i.to_owned()]
+                for p in f.problems {
+                    out.push(core.Problem { at: p.at.clone(), reason: "the file cannot be used, so nothing in it can be changed: ${p.reason}", fix: if p.fix.len() > 0 { p.fix.clone() } else { "Fix the file first. The last good version is still in the project" } })
+                }
+            }
+        }
+        if e.after is .None || !doc.is_doc(e.key) { continue }
+        if d.len() > LONGEST_PATH { out.push(core.Problem { at: d.clone(), reason: "is too long for a file name", fix: "Use at most ${LONGEST_PATH} characters" }) }
+        if h.link_on_the_way(doc.file_of(d)) is .Some(dir) { out.push(core.Problem { at: d.clone(), reason: "would be written outside the project, because the folder ${dir} is a link", fix: "Use another folder" }) }
+        if h.twin(d) is .Some(other) { out.push(core.Problem { at: d.clone(), reason: "differs from ${other} only in upper and lower case, and many disks take them for the same file", fix: "Use another name" }) }
+    }
+    out
+}
+
+/// A document whose file or folder a disk that ignores case would mix up with this one's.
+fn Host.twin(h: Host, d: str) -> Option<str> {
+    let mine = std.text.split(d, "/")
+    for other in h.project.tree.docs_in("${mine[0]}/") {
+        let parts = std.text.split(other, "/")
+        for k in 0..std.num.min(mine.len(), parts.len()) {
+            if mine[k] == parts[k] { continue }
+            if std.text.lower(mine[k]) == std.text.lower(parts[k]) && (k + 1 == mine.len()) == (k + 1 == parts.len()) { return .Some(other.clone()) }
+            break
+        }
+    }
+    .None
+}

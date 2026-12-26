@@ -1,0 +1,179 @@
+/// Panels that float at a thing: a name, how well an enemy is, what somebody says. Always turned to the player and always readable. They get smaller
+/// with the distance, but never too small, and come and go softly.
+namespace face
+
+/// What the game knows of a thing that has a Panel over it, with the number that `Face.overs` gave: around it, seen from its own place, and whether it can be
+/// seen from where the camera is.
+@derive(Copy)
+pub struct Over { pub n: u32, pub low: math.Vec3, pub high: math.Vec3, pub seen: bool = true }
+
+/// Such a Panel.
+@derive(Copy)
+struct Hung {
+    part: u64
+    /// The thing it belongs to, and whether its own Transform says where over it.
+    of: u32
+    own: bool = false
+    low: math.Vec3 = math.Vec3 { x: -0.5, y: -0.5, z: -0.5 }
+    high: math.Vec3 = math.Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    seen: bool = true
+    /// The game was asked about it, and it is not too far away to be of interest.
+    asked: bool = false
+    near: bool = true
+    /// How much of it is to be there, and is there. Below 0 it was never drawn, and does not come softly.
+    goal: f32 = 0.0
+    t: f32 = -1.0
+    /// How large it was last at its whole size, in hundredths of the picture's height.
+    w: f32 = 0.0
+    h: f32 = 0.0
+}
+
+/// So many metres behind the player it still has its whole size. Then it gets smaller, down to this share of it in a large picture.
+const KEEPS: f32 = 6.0
+const SMALLEST: f32 = 0.6
+
+/// In so many steps each of them is asked about once.
+const ROUND: u64 = 12
+
+/// Numbers and things of those the game should look at now. Ask before every step that is told.
+pub fn Face.overs(f: Face) -> Vec<(u32, u32)> {
+    let out: Vec<(u32, u32)> = []
+    for n in 0..f.hung.len() { let h = f.hung[n]; if !h.asked || (h.near && (f.round + n) % ROUND == 0) { out.push((n.to_u32(), h.of)) } }
+    out
+}
+
+/// The thing a Panel floats at: the entity itself when it can be seen, or the one it hangs under.
+fn thing_of(s: stage.Scene, i: u64) -> u64 { if s.things[i].parts.mesh is .Some { i } else { s.parent(i) ?? i } }
+
+/// The nearest one that has a Health, from a thing upward, or below it.
+fn alive_at(s: stage.Scene, of: u64) -> u64 {
+    let at: Option<u64> = .Some(of)
+    while at is .Some(i) { if s.things[i].parts.health is .Some { return i }; at = s.parent(i) }
+    for i in of..s.end(of) { if s.things[i].parts.health is .Some { return i } }
+    of
+}
+
+/// Notes a Panel over a thing. What was known of it stays.
+fn Face.hang(mut f: Face, s: stage.Scene, i: u64, part: u64, old: Vec<Hung>) {
+    let of = thing_of(s, i)
+    let at = place_of(s, i)
+    let h = Hung { part, of: of.to_u32(), own: of != i && (at.x != 0.0 || at.y != 0.0 || at.z != 0.0) }
+    for o in old { if o.of == h.of && o.part == part { h.low = o.low; h.high = o.high; h.seen = o.seen; h.asked = o.asked; h.near = o.near; h.goal = o.goal; h.t = o.t; h.w = o.w; h.h = o.h } }
+    f.hung.push(h)
+}
+
+/// The number in `hung` of the Panel in which a part lies.
+fn Face.hung_at(f: Face, part: u64) -> Option<u64> {
+    if f.hung.len() == 0 { return .None }
+    let r = f.root(part)
+    f.hung.find_index({ h => h.part == r })
+}
+
+/// Where one of them stands in this picture: the middle of its lower edge, how large it is, and how much of it the distance leaves.
+@derive(Copy)
+struct Stood { n: u64, x: f32, y: f32, size: f32, far: f32, there: bool }
+
+/// How much of a Panel may lie over a nearer one, as a share of the smaller of the two: while it is shown, and before it comes again.
+const COVERED: f32 = 0.18
+const FREE: f32 = 0.06
+
+/// Draws them, the nearest last. `shown` is where everything is. One that a nearer one covers goes away until there is room, so that a crowd stays readable.
+fn Face.show_over(mut f: Face, s: stage.Scene, v: stage.View, shown: Vec<math.Mat4>, gone: Vec<bool>, mut l: List) needs { Native } {
+    if f.hung.len() == 0 { return }
+    let all: Vec<(f32, u64)> = []
+    for n in 0..f.hung.len() {
+        let of = f.hung[n].of.to_u64()
+        if of < shown.len() && f.open_part(f.hung[n].part) > 0.0 { all.push((stage.origin(shown[of]).distance(v.eye), n)) }
+    }
+    all.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => a.0.cmp(b.0) }
+    let u = unit(v.w, v.h) * (if v.h > v.w { 1.3 } else { 1.0 })
+    let q = Plan { u, tall: v.h, least: std.num.max(u * LEAST, LEAST_PIXELS), size: Vec.filled(f.parts.len(), (0.0, 0.0)), line: Vec.filled(f.parts.len(), Line {}), text: Vec.filled(f.parts.len(), "") }
+    // How far the camera stands behind the player.
+    let behind = if f.bare { 8.0 } else if f.m.eyes { 0.0 } else { v.eye.distance(f.m.feet) }
+    let stood: Vec<Stood> = []
+    let taken: Vec<Area> = []
+    for (away, n) in all {
+        let .Some(o) = f.stand(s, n, away - behind, v, u, shown, gone) else { continue }
+        // Measured once. Later the size it had last is good enough to see whether there is room.
+        if f.hung[n].w <= 0.0 { let (w, h) = f.measure(s, mut q, f.hung[n].part, std.num.min(46.0 * u, v.w), if o.there { gone } else { [] }); f.hung[n].w = w / u; f.hung[n].h = h / u }
+        let h = f.hung[n]
+        let (w, tall) = (h.w * u * o.size, h.h * u * o.size)
+        let area = Area { x: o.x - w * 0.5, y: o.y - tall, w, h: tall }
+        let most = if h.goal > 0.5 { COVERED } else { FREE }
+        let wanted = o.there && o.far > 0.0 && (h.seen || f.through(s, h.part) || f.bare)
+        let goal = if wanted && !taken.any({ x => x.shares(area) > most }) { 1.0f32 } else { 0.0 }
+        f.hung[n].goal = goal
+        if h.t < 0.0 || f.bare { f.hung[n].t = goal }
+        if goal > 0.0 { taken.push(area) }
+        if f.hung[n].t > 0.0 { stood.push(o) }
+    }
+    let k = stood.len()
+    while k > 0 { k -= 1; f.show_hung(s, stood[k], v, mut q, gone, mut l) }
+}
+
+fn Face.through(f: Face, s: stage.Scene, part: u64) -> bool { if s.things[f.parts[part].of.to_u64()].parts.panel is .Some(k) { k.through } else { false } }
+
+fn Face.stand(mut f: Face, s: stage.Scene, n: u64, away: f32, v: stage.View, u: f32, shown: Vec<math.Mat4>, gone: Vec<bool>) -> Option<Stood> {
+    let h = f.hung[n]
+    let i = f.parts[h.part].of.to_u64()
+    let k = s.things[i].parts.panel?
+    let (_, half, middle) = around(shown[h.of.to_u64()], h.low, h.high)
+    let at = if h.own { stage.origin(shown[i]) } else { math.Vec3.new(middle.x, middle.y + half.y + 0.16, middle.z) }
+    let far = if f.bare || k.far <= 0.0 { 1.0 } else { std.num.clamp((k.far - middle.distance(f.m.feet)) / std.num.max(k.far * 0.15, 0.5), 0.0, 1.0) }
+    f.hung[n].near = far > 0.0
+    let c = v.clip.mul_vec4(at.extend(1.0))
+    if c.w <= 0.05 { return .None }
+    let (x, y) = ((c.x / c.w * 0.5 + 0.5) * v.w + k.shift.x * u, (0.5 - c.y / c.w * 0.5) * v.h - k.shift.y * u)
+    // A key that is asked for at the same thing stands below it.
+    for o in f.floats { if o.ask.of == h.of && o.rise > 0.0 { y -= o.rise * o.t * o.t * (3.0 - 2.0 * o.t) } }
+    let least = std.num.clamp(SMALLEST * 1000.0 / v.h, SMALLEST, 1.0)
+    let size = std.num.clamp(KEEPS / std.num.max(away, KEEPS), least, 1.0)
+    let (w, tall) = (std.num.max(h.w, 46.0) * u * size, std.num.max(h.h, 10.0) * u * size)
+    if x + w * 0.5 < 0.0 || x - w * 0.5 > v.w || y < 0.0 || y - tall > v.h { return .None }
+    // Whatever is gone takes its name along.
+    .Some(Stood { n, x, y, size, far, there: f.there(h.part, gone) })
+}
+
+fn Face.show_hung(mut f: Face, s: stage.Scene, o: Stood, v: stage.View, mut q: Plan, gone: Vec<bool>, mut l: List) needs { Native } {
+    let h = f.hung[o.n]
+    let t = std.num.min(h.t, f.open_part(h.part))
+    let alpha = t * t * (3.0 - 2.0 * t) * o.far * (if f.bare { 1.0 } else { f.calm })
+    if alpha <= 0.0 { return }
+    // Laid out as if it were near, and then made smaller as a whole: so its letters are the same ones in every picture.
+    let (w, tall) = f.measure(s, mut q, h.part, std.num.min(46.0 * q.u, v.w), if o.there { gone } else { [] })
+    f.hung[o.n].w = w / q.u
+    f.hung[o.n].h = tall / q.u
+    let (from, areas, spots) = (l.pieces.len(), l.areas.len(), l.spots.len())
+    let (left, top) = ((o.x - w * 0.5).round(), (o.y - tall).round())
+    f.place(s, q, h.part, left, top, 0.0, f.parts[h.part].of, if o.there { gone } else { [] }, mut l)
+    let (px, py) = (left + w * 0.5, top + tall)
+    let soft = o.size * (0.96 + 0.04 * t)
+    l.fade(from, px, py, soft, alpha)
+    // Whole pixels are for things that lie still. This one glides with the picture.
+    l.slide(from, o.x - px, o.y - py)
+    for m in areas..l.areas.len() { let (of, a) = l.areas[m]; l.areas[m] = (of, a.around(px, py, soft, o.x, o.y)) }
+    for m in spots..l.spots.len() { l.spots[m].area = l.spots[m].area.around(px, py, soft, o.x, o.y) }
+}
+
+/// How much two areas share, from the smaller one.
+fn Area.shares(a: Area, b: Area) -> f32 {
+    let w = std.num.min(a.x + a.w, b.x + b.w) - std.num.max(a.x, b.x)
+    let h = std.num.min(a.y + a.h, b.y + b.h) - std.num.max(a.y, b.y)
+    if w <= 0.0 || h <= 0.0 { return 0.0 }
+    w * h / std.num.max(std.num.min(a.w * a.h, b.w * b.h), 1.0)
+}
+
+/// Moves everything from a piece on.
+fn List.slide(mut l: List, from: u64, dx: f32, dy: f32) {
+    for i in from..l.pieces.len() {
+        let p = l.pieces[i]
+        p.x += dx
+        p.y += dy
+        p.about_x += dx
+        p.about_y += dy
+        l.pieces[i] = p
+    }
+}
+
+/// Made smaller around a point, which goes to `x`, `y`.
+fn Area.around(a: Area, px: f32, py: f32, k: f32, x: f32, y: f32) -> Area { Area { x: x + (a.x - px) * k, y: y + (a.y - py) * k, w: a.w * k, h: a.h * k } }

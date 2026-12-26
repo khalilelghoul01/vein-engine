@@ -1,0 +1,58 @@
+/// Things that a figure wears or holds: a hat on the head, a torch in the hand, a saddle on the back.
+namespace bone
+
+/// Where a thing hangs on a figure.
+@derive(Copy)
+pub struct Grip {
+    joint: u32
+    /// From the axes of the whole figure, when it stands upright with its arms hanging, to those of the joint.
+    turn: math.Quat
+    /// Its place from the joint, in the axes of the figure.
+    at: math.Vec3
+}
+
+/// Finds the place by the name of a part, such as `head`, `right hand`, `back` or `mouth`, or by the name of a joint in the file.
+pub fn Figure.grip(f: Figure, name: str) -> Option<Grip> {
+    if f.body() is .Some(b) {
+        let (part, at) = match name {
+            "back" => ("chest", math.Vec3.new(0.0, 0.02, 0.15))
+            "belt" => ("hips", math.Vec3.new(0.0, 0.04, 0.0))
+            // In the middle of the fist.
+            "left hand" | "right hand" => (name.clone(), math.Vec3.new(0.0, -0.10, 0.0))
+            _ => (name.clone(), math.Vec3.ZERO)
+        }
+        for p in 0..PARTS {
+            if NAMES[p] != part || b.joints[p] == NONE { continue }
+            let j = b.joints[p].to_u64()
+            let hangs = p > COLLAR && p < LEG && p != COLLAR + 4
+            let rest = if hangs { b.hang[if p < COLLAR + 4 { std.num.min(p, COLLAR + 2) } else { std.num.min(p, COLLAR + 6) }].mul(b.turns[j]) } else { b.turns[j] }
+            return .Some(Grip { joint: b.joints[p], turn: rest.conjugate(), at: at.scale(b.leg) })
+        }
+    }
+    if f.beast() is .Some(b) {
+        let (part, at) = match name {
+            "back" => ("belly", b.places[b.joints[BREAST].to_u64()].sub(b.places[b.joints[BELLY].to_u64()]).scale(0.5).add(math.Vec3.Y.scale(b.leg * 0.20)))
+            "mouth" => ("head", math.Vec3.new(0.0, -0.06, -0.26).scale(b.leg))
+            _ => (name.clone(), math.Vec3.ZERO)
+        }
+        for p in 0..BEAST_PARTS { if BEAST_NAMES[p] == part { return .Some(Grip { joint: b.joints[p], turn: b.turns[b.joints[p].to_u64()].conjugate(), at }) } }
+    }
+    for j in 0..f.joints.len() { if f.joints[j].name == name { return .Some(Grip { joint: j.to_u32(), turn: turn_of(f.worlds(f.rest())[j]).conjugate(), at: math.Vec3.ZERO }) } }
+    .None
+}
+
+/// Every name that `grip` knows for this figure, those of its parts first.
+pub fn Figure.grips(f: Figure) -> Vec<str> {
+    let out: Vec<str> = []
+    if f.body() is .Some(b) { for n in ["back", "belt"] { out.push(n.clone()) }; for p in 0..PARTS { if b.joints[p] != NONE { out.push(NAMES[p].clone()) } } }
+    if f.beast() is .Some { for n in ["back", "mouth"] { out.push(n.clone()) }; for n in BEAST_NAMES { out.push(n.clone()) } }
+    for j in f.joints { if !out.contains(j.name) { out.push(j.name.clone()) } }
+    out
+}
+
+/// Where the thing is in the figure, whose joints are at `worlds`.
+pub fn Grip.place(g: Grip, worlds: Vec<math.Mat4>) -> math.Mat4 {
+    let w = worlds[g.joint.to_u64()]
+    let turn = turn_of(w).mul(g.turn).normalize_or_identity()
+    math.Mat4.from_rotation_translation(turn, origin(w).add(turn.mul_vec3(g.at)))
+}

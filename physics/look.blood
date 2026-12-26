@@ -1,0 +1,199 @@
+/// Rays, balls that fly, and whether there is room for somebody.
+namespace physics
+
+/// What a ray meets first, up to `far` metres along `way`, which has length 1. Ghosts are not in the way, and neither is what has one of
+/// the tags `without`. Walkers are, with their tags.
+pub fn World.cast(w: World, from: math.Vec3, way: math.Vec3, far: f32, without: Vec<u32>) -> Option<Hit> { w.cast_only(from, way, far, 0.0, 0, without) }
+
+/// The same for a ball. `point` is where it touches, and its middle is then at `from + way * far` with the `far` of the answer.
+/// It is 0 when the ball is in something from the start and goes further in.
+pub fn World.sweep_ball(w: World, from: math.Vec3, way: math.Vec3, far: f32, radius: f32, without: Vec<u32>) -> Option<Hit> {
+    w.cast_only(from, way, far, high(radius, 0.001), 0, without)
+}
+
+/// Both of them, and only for what belongs to one of the groups in `only`: see `bit_of`. 0 is everything. A ray is a ball of radius 0.
+pub fn World.cast_only(w: World, from: math.Vec3, way: math.Vec3, far: f32, radius: f32, only: u64, without: Vec<u32>) -> Option<Hit> {
+    let ids: Vec<u32> = []
+    let .Some(line) = on_line(w, from, way, far, radius, mut ids) else { return .None }
+    let long = size(line.way)
+    let best: f32 = 1.0
+    let hit: Option<Hit> = .None
+    for i in ids {
+        let t: view Thing = w.all[i.to_u64()]
+        if !counts(t, only, without) || !line_meets(line, t.span, best) { continue }
+        if meets_line(w, t, line, best) is .Some(m) { if m.0 < best { best = m.0; hit = .Some(hit_of(i, t, m, long)) } }
+    }
+    hit
+}
+
+/// Everything along the way in order, the nearest first and at most `most` of them: each body once, where it is met first.
+pub fn World.cast_all(w: World, from: math.Vec3, way: math.Vec3, far: f32, radius: f32, only: u64, without: Vec<u32>, most: u64) -> Vec<Hit> {
+    all_along(w, from, way, far, radius, most, |t| counts(t, only, without))
+}
+
+/// Only the ghosts along the way, the nearest first. One that `from` is in is not met: nobody sees a zone from inside.
+pub fn World.ghosts_along(w: World, from: math.Vec3, way: math.Vec3, far: f32, without: Vec<u32>, most: u64) -> Vec<Hit> {
+    all_along(w, from, way, far, 0.0, most, |t| t.ghost && !without.contains(t.tag))
+}
+
+priv fn all_along(w: World, from: math.Vec3, way: math.Vec3, far: f32, radius: f32, most: u64, wanted: view Thing -> bool) -> Vec<Hit> {
+    let ids: Vec<u32> = []
+    let out: Vec<Hit> = []
+    let .Some(line) = on_line(w, from, way, far, radius, mut ids) else { return out }
+    let long = size(line.way)
+    for i in ids {
+        let t: view Thing = w.all[i.to_u64()]
+        if !wanted(t) { continue }
+        if meets_line(w, t, line, 1.0) is .Some(m) { if m.0 > 0.0 || !t.ghost { out.push(hit_of(i, t, m, long)) } }
+    }
+    // Equally near ones stay in the order of their numbers.
+    out.sort_by { x, y => place_in_line(x).cmp(place_in_line(y)) }
+    out.truncate(most)
+    out
+}
+
+/// Numbers that are not below 0 are in the same order as their bits.
+@inline
+priv fn place_in_line(h: Hit) -> u64 { (h.far.to_bits().to_u64() << 32) | (h.body.n & 0x3f_ffff).to_u64() }
+
+/// The line as it is looked up, and all whose boxes it goes through, always in the same order.
+priv fn on_line(w: World, from: math.Vec3, way: math.Vec3, far: f32, radius: f32, mut ids: Vec<u32>) -> Option<Line> {
+    let d = unit(way, math.Vec3.ZERO)
+    if !(far > 0.0) || !from.is_finite() || d == math.Vec3.ZERO { return .None }
+    let line = line_of(from, d.scale(low(far, 100000.0)), if radius > 0.0 { radius } else { 0.0 })
+    grove_line(w.fixed, line, mut ids)
+    grove_line(w.resting, line, mut ids)
+    grove_line(w.moving, line, mut ids)
+    ids.sort()
+    .Some(line)
+}
+
+@inline
+priv fn counts(t: Thing, only: u64, without: Vec<u32>) -> bool { !t.ghost && (only == 0 || only & bit_of(t.clan) != 0) && !without.contains(t.tag) }
+
+@inline
+priv fn hit_of(i: u32, t: Thing, m: (f32, math.Vec3, math.Vec3), long: f32) -> Hit {
+    Hit { tag: t.tag, body: id_of(i.to_u64(), t.age), point: m.1, normal: m.2, far: m.0 * long }
+}
+
+/// Which part of its way the line goes until it meets the thing, where that is, and the direction out of its skin there.
+priv fn meets_line(w: World, t: Thing, l: Line, most: f32) -> Option<(f32, math.Vec3, math.Vec3)> {
+    if t.form != .Surface {
+        let .Some(f) = fly_to(solid_of(t), l.from, l.from, l.way, l.thick, most) else { return .None }
+        return .Some((f.0, f.1.on, f.1.way))
+    }
+    let from = into(t.ax, minus(l.from, t.place))
+    let way = into(t.ax, l.way)
+    let net: view Net = w.nets[t.net.to_u64()]
+    let near: Vec<u32> = []
+    tree_line(net.tree, line_of(from, way, l.thick), most, mut near)
+    let best = most
+    let on = math.Vec3.ZERO; let n = on
+    let some = false
+    for k in near {
+        let f = net.tris[k.to_u64()]
+        if l.thick == 0.0 {
+            if ray_tri(f, from, way) is .Some(x) {
+                if x < best { best = x; on = along(from, way, x); n = if dot(f.n, way) > 0.0 { f.n.neg() } else { f.n }; some = true }
+            }
+        } else if fly(triangle_of(f.a, f.b, f.c, f.n), from, from, way, l.thick) is .Some(x) {
+            if x.0 < best { best = x.0; on = x.1.on; n = x.1.way; some = true }
+        }
+    }
+    if some { .Some((best, plus(t.place, out_of(t.ax, on)), out_of(t.ax, n))) } else { .None }
+}
+
+/// One solid near a walker: a body where it will be after the step, or a triangle of one.
+@derive(Copy)
+priv struct Piece {
+    s: Solid
+    span: Span
+    thing: u32
+    kind: Kind
+    ghost: bool
+    /// Kilograms of what falls, 0 for the others. What a joint holds counts as heavy: a plank of a bridge is something to walk on.
+    mass: f32
+    /// Which net a surface has.
+    net: u32
+}
+
+priv const HELD: f32 = 1000.0
+
+/// Everything within `s`, body by body. A sofa has thousands of triangles near a walker who touches three of them, so those are
+/// looked up in the surface's tree each time, for exactly the way in question.
+priv fn gather(w: World, s: Span, me: u32, mut out: Vec<Piece>) {
+    let ids: Vec<u32> = []
+    around(w, s, mut ids)
+    for i in ids {
+        if i == me { continue }
+        let t = w.all[i.to_u64()]
+        if me != NOBODY && through(w.all[me.to_u64()], t) { continue }
+        let k = if t.sent { solid_at(t, t.goal, axes_of(t.goal_turn)) } else { solid_at(t, t.place, t.ax) }
+        let span = if t.form == .Surface { s } else { span_of(k) }
+        out.push(Piece { s: k, span, thing: i, kind: t.kind, ghost: t.ghost, mass: if t.kind != .Falling { 0.0 } else if t.tied > 0 { HELD } else { 1.0 / t.light }, net: t.net })
+    }
+}
+
+/// A room as a surface sees it. When the surface stands upright that is a room again, otherwise the box around it has to do.
+@derive(Copy)
+priv struct Seen { upright: bool, room: Room, box: Span }
+
+priv fn seen_by(s: Solid, m: Room) -> Seen {
+    let up = s.ax.y
+    let box = span_in(m)
+    if up.y > 0.0 && up.x.abs() + up.z.abs() < 0.0002 {
+        let at = into(s.ax, minus(math.Vec3 { x: m.x, y: m.lo, z: m.z }, s.at))
+        return Seen { upright: true, room: Room { x: at.x, z: at.z, lo: at.y, hi: at.y + m.hi - m.lo, wide: m.wide }, box }
+    }
+    Seen { upright: false, room: m, box: span_into(s.at, s.ax, box) }
+}
+
+/// Above 0 when the box is outside, and the smaller the nearer it is to the middle.
+@inline(always)
+priv fn beyond(v: Seen, s: Span) -> f32 { if v.upright { apart_by(v.room, s) - v.room.wide } else if meets(v.box, s) { 0.0 } else { 1.0 } }
+
+/// All solids that reach into the room, surfaces as their triangles, always in the same order.
+priv fn pieces_in(w: World, near: Vec<Piece>, m: Room, mut out: Vec<Piece>) { for x in near { pieces_of(w, x, m, mut out) } }
+
+priv fn pieces_of(w: World, x: Piece, m: Room, mut out: Vec<Piece>) {
+    if x.s.form != .Surface { if !outside(m, x.span) { out.push(x) }; return }
+    let v = seen_by(x.s, m)
+    let net: view Net = w.nets[x.net.to_u64()]
+    if net.tree.nodes.len() == 0 { return }
+    let stack: [u32; 80] = [0; 80]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = stack[top]
+        let o = net.tree.nodes[at.to_u64()]
+        if beyond(v, o.span) > 0.0 { continue }
+        if o.n == 0 {
+            if top + 2 <= DEEP { stack[top] = o.next; stack[top + 1] = at + 1; top += 2 }
+            continue
+        }
+        for i in o.next.to_u64()..(o.next + o.n).to_u64() {
+            let l = net.tree.leaves[i]
+            if beyond(v, l.span) > 0.0 { continue }
+            let y = x
+            y.s = tri_out(x.s.at, x.s.ax, net.tris[l.id.to_u64()])
+            out.push(y)
+        }
+    }
+}
+
+/// Whether somebody fits there, standing upright. Walkers are not in the way, everything else that is solid is.
+pub fn World.room(w: World, feet: math.Vec3, radius: f32, height: f32) -> bool {
+    let k = Walker { feet, radius, height }
+    let (p, q) = spine(k, feet)
+    let room = room_of(p, q, math.Vec3.ZERO, radius)
+    let near: Vec<Piece> = []
+    gather(w, span_in(room), NOBODY, mut near)
+    let found: Vec<Piece> = []
+    pieces_in(w, near, room, mut found)
+    for x in found {
+        if x.ghost || w.all[x.thing.to_u64()].walker { continue }
+        if gap(x.s, p, q).far < radius - 0.005 { return false }
+    }
+    // In the middle of something hollow and closed is no place to stand, but a room is hollow and closed as well, so that counts as room.
+    true
+}

@@ -1,0 +1,290 @@
+/// The answers of the host, as text.
+namespace words
+
+pub fn Page.overview(mut p: Page, v: std.json.Value) {
+    let main = text_in(v, "main_scene")
+    p.line("${p.bold(text_in(v, "name"))}  ${p.dim("revision ${count_in(v, "revision")}")}")
+    let scenes = items_in(v, "scenes")
+    p.head("Scenes")
+    if scenes.len() == 0 { p.line("  none yet. Create one with: engine do scene.create scene=scenes/level-1") }
+    p.table(scenes.map { s => [text_in(s, "scene"), counted(count_in(s, "entities"), "entity", "entities"), if text_in(s, "scene") == main { "main scene" } else { "" }] }, [1, 2])
+    let prefabs = items_in(v, "prefabs")
+    if prefabs.len() > 0 {
+        p.head("Prefabs")
+        p.table(prefabs.map { s => [text_in(s, "prefab"), counted(count_in(s, "entities"), "entity", "entities"), counted(count_in(s, "copies"), "copy", "copies")] }, [1, 2])
+    }
+    let used = members_in(v, "components")
+    if used.len() > 0 {
+        p.head("Components")
+        p.table(used.map { c => [c.0.clone(), plain(c.1)] }, [1])
+    }
+    let changes = items_in(v, "changes")
+    if changes.len() > 0 {
+        p.head("Latest changes")
+        for i in 0..std.num.min(5, changes.len()) { p.line("  ${cut(changes[i].as_str() ?? "", 100)}") }
+    }
+    let problems = problems_in(v, "problems")
+    problems.append_move(problems_in(v, "file_problems"))
+    if problems.len() > 0 {
+        p.head("Problems")
+        p.problems(problems, [])
+    }
+}
+
+/// `describe` without names. The host writes each entry as `(fields) What it is for.`
+pub fn Page.names(mut p: Page, v: std.json.Value) {
+    for group in ["commands", "components"] {
+        let list = members_in(v, group)
+        if list.len() == 0 { continue }
+        p.head(if group == "commands" { "Commands" } else { "Components" })
+        let rows: Vec<Vec<str>> = []
+        for (name, about) in list {
+            let text = about.as_str() ?? ""
+            let end = std.text.find(text, ")") ?? 0
+            if end == 0 || !text.starts_with("(") { rows.push([name.clone(), text]); continue }
+            let what = std.text.trim(text[end + 1..text.len()])
+            let fields = text[1..end].clone()
+            if what.len() > 0 { rows.push([name.clone(), what]); rows.push(["", p.dim(fields)]) }
+            else { rows.push([name.clone(), p.dim(fields)]) }
+        }
+        p.table(rows, [])
+    }
+    p.gap()
+    p.line(p.dim("A ? marks what may be left out. More about one of them: engine help entity.create"))
+}
+
+pub fn Page.description(mut p: Page, v: std.json.Value) {
+    let name = text_in(v, "name")
+    p.gap()
+    p.line("${p.bold(name)}  ${p.dim(text_in(v, "is"))}")
+    let schema = if v.get_view("schema") is .Some(s) { s.to_owned() } else { std.json.Value.Null }
+    let about = text_in(schema, "description")
+    if about.len() > 0 { p.line("  ${about}") }
+    let needed = items_in(schema, "required").map { r => r.as_str() ?? "" }
+    let defaults = members_in(v, "defaults")
+    let is_command = text_in(v, "is") == "command"
+    let rows: Vec<Vec<str>> = []
+    for (field, s) in members_in(schema, "properties") {
+        if field == "do" { continue }
+        let normal = if defaults.find_index({ d => d.0 == field }) is .Some(i) { "normally ${plain(defaults[i].1)}" }
+            else if is_command && needed.contains(field) { "needed" } else { "" }
+        rows.push([field.clone(), kind_of(s), normal, text_in(s, "description")])
+    }
+    if rows.len() > 0 { p.gap(); p.table(rows, [1, 2]) }
+    if v.get_view("example") is .Some(e) { p.gap(); p.line("  ${typed(e)}") }
+}
+
+pub fn kind_of(s: std.json.Value) -> str {
+    let choices = items_in(s, "enum")
+    if choices.len() > 0 { return std.text.join(choices.map { c => plain(c) }, " | ") }
+    if count_in(s, "minItems") == 3 && count_in(s, "maxItems") == 3 { return "three numbers" }
+    match text_in(s, "type") {
+        "string" => "text"
+        "number" => "number"
+        "integer" => "whole number"
+        "boolean" => "true | false"
+        "array" => "list"
+        _ => "fields"
+    }
+}
+
+/// A command as it is typed in a terminal.
+pub fn typed(v: std.json.Value) -> str {
+    let out = "engine do ${text_in(v, "do")}"
+    for (key, one) in core.members(v) ?? [] { if key != "do" { type_value(key, one, mut out) } }
+    out
+}
+
+pub fn type_value(key: str, v: std.json.Value, mut out: str) {
+    let inner = core.members(v) ?? []
+    if inner.len() > 0 { for (k, one) in inner { type_value("${key}.${k}", one, mut out) }; return }
+    let text = match v {
+        .Str(value) => value.clone()
+        .List { .. } => std.text.join(items_of(v).map { i => i.as_str() ?? std.json.Value.encode(i) }, ",")
+        _ => std.json.Value.encode(v)
+    }
+    let word = "${key}=${text}"
+    let safe = true
+    for i in 0..word.len() {
+        let c = word.byte(i)
+        if !std.text.is_ascii_alnum(c) && c != '.' && c != '_' && c != '-' && c != '/' && c != '=' && c != ',' && c != ':' { safe = false }
+    }
+    out.push(if safe { " ${word}" } else { " '${std.text.replace(word, "'", "'\\''")}'" })
+}
+
+pub fn Page.found(mut p: Page, v: std.json.Value) {
+    let total = count_in(v, "total")
+    let list = items_in(v, "entities")
+    if total == 0 { p.line("Nothing found."); return }
+    p.line(p.bold(if list.len() == total { counted(total, "entity", "entities") } else { "${list.len()} of ${counted(total, "entity", "entities")}" }))
+    let scene = ""
+    let rows: Vec<Vec<str>> = []
+    for e in list {
+        if e.as_str() is .Some(id) { p.line("  ${id}"); continue }
+        let own = text_in(e, "scene")
+        if own != scene {
+            if rows.len() > 0 { p.table(rows, [1, 3]) }
+            rows = []
+            scene = own.clone()
+            p.head(own)
+        }
+        let about: Vec<str> = []
+        if text_in(e, "parent").len() > 0 { about.push("in ${text_in(e, "parent_name")}") }
+        if text_in(e, "prefab").len() > 0 { about.push("copy of ${text_in(e, "prefab")}") }
+        if e.get_view("distance") is .Some(d) { about.push("${plain(d)} m away") }
+        let names = items_in(e, "components")
+        if names.len() > 0 || !(e.get_view("components") is .Some(c) && c.is_object()) {
+            rows.push([text_in(e, "name"), text_in(e, "id"), std.text.join(names.map { n => plain(n) }, ", "), std.text.join(about, ", ")])
+            continue
+        }
+        p.line("  ${text_in(e, "name")}  ${p.dim("${text_in(e, "id")}  ${std.text.join(about, ", ")}")}")
+        let own_values = items_in(e, "own").map { o => o.as_str() ?? "" }
+        let values: Vec<Vec<str>> = []
+        for (component, fields) in members_in(e, "components") {
+            let first = true
+            for (field, one) in core.members(fields) ?? [] {
+                let mark = if own_values.contains("${component}.${field}") { "changed in this copy" } else { "" }
+                values.push([if first { "  ${component}" } else { "" }, field.clone(), plain(one), mark])
+                first = false
+            }
+            if first { values.push(["  ${component}"]) }
+        }
+        p.table(values, [1, 3])
+        let removed = items_in(e, "removed").map { o => o.as_str() ?? "" }
+        if removed.len() > 0 { p.line("    ${p.dim("taken off this copy: ${std.text.join(removed, ", ")}")}") }
+    }
+    if rows.len() > 0 { p.table(rows, [1, 3]) }
+    if text_in(v, "next").len() > 0 { p.gap(); p.line(p.dim("There is more. Add: after=${text_in(v, "next")}")) }
+}
+
+/// One change, with at most `limit` lines of what it changed.
+pub fn Page.change(mut p: Page, v: std.json.Value, dry_run: bool, limit: u64) needs { std.sys.Host } {
+    if text_in(v, "created").len() > 0 { p.line("Created ${text_in(v, "created")}") }
+    let changed = items_in(v, "changed")
+    let more = count_in(v, "more")
+    if v.get_view("changed") is .None { return }
+    if changed.len() == 0 && more == 0 { p.line("Nothing changed: it was like that already."); return }
+    if dry_run { p.line("This would change, and nothing was changed yet:") }
+    else {
+        let label = text_in(v, "label")
+        let at = text_in(v, "at")
+        let end = if count_in(v, "undone_by") > 0 { "undone by ${count_in(v, "undone_by")}" } else { "" }
+        let head = "${p.bold("Revision ${count_in(v, "revision")}")}  ${text_in(v, "by")}"
+        if label.len() > 0 { head.push(": ${label}") }
+        if at.len() > 0 { head.push("  ${p.dim(when(at))}") }
+        if end.len() > 0 { head.push("  ${p.dim(end)}") }
+        p.line(head)
+    }
+    p.edits(changed, more, limit, count_in(v, "revision"))
+    for m in items_in(v, "made") {
+        if text_in(m, "as").len() > 0 { p.line("  ${p.dim("${text_in(m, "as")} is ${text_in(m, "entity")}")}") }
+    }
+}
+
+/// What changed, gathered by entity. Something new or gone stands for what is obvious about it.
+pub fn Page.edits(mut p: Page, changed: Vec<std.json.Value>, more: u64, limit: u64, revision: u64) {
+    let groups: Vec<Group> = []
+    for e in changed {
+        let place = Place.read(text_in(e, "at"))
+        let at = groups.find_index({ g => g.thing == place.thing }) ?? groups.len()
+        if at == groups.len() { groups.push(Group { thing: place.thing.clone() }) }
+        if place.part.len() == 0 { groups[at].state = became(e, true) } else { groups[at].parts.push((place.part.clone(), became(e, !place.part.contains(".")))) }
+    }
+    let shown: u64 = 0
+    let left = more > 0
+    for g in groups {
+        if shown >= limit { left = true; break }
+        p.line("  ${g.thing}${if g.state.len() > 0 { "  ${p.bold(g.state)}" } else { "" }}")
+        shown += 1
+        let rows: Vec<Vec<str>> = []
+        for (part, state) in g.parts {
+            if g.state == "gone" || (g.state == "new" && part == "name") || g.covers(part, state) { continue }
+            if shown >= limit { left = true; break }
+            // An entity that became a copy still has the component, only not by itself.
+            let copied = state == "gone" && g.parts.find_index({ q => q.0 == "prefab" && !q.1.ends_with("not set") }) is .Some
+            rows.push(["  ${part}", if copied { "now from the prefab" } else { state.clone() }])
+            shown += 1
+        }
+        p.table(rows, [])
+    }
+    if left { p.line("  ${p.dim(if revision > 0 { "and more. All of it: engine show ${revision}" } else { "and more" })}") }
+}
+
+/// Everything one change did to one entity, or to something that is no entity.
+pub struct Group { thing: str, state: str = "", parts: Vec<(str, str)> = [] }
+
+/// Whether another line says it already: the fields of a component that is gone, and a new component whose fields are listed.
+pub fn Group.covers(g: Group, part: str, state: str) -> bool {
+    let dot = std.text.find(part, ".") ?? part.len()
+    for (other, now) in g.parts {
+        if dot < part.len() && now == "gone" && other == part[0..dot] { return true }
+        if dot == part.len() && state == "new" && other.starts_with("${part}.") { return true }
+    }
+    false
+}
+
+/// `Lamp (k3f9x2ab7q) Light.intensity in scenes/level-1` as the entity and the part of it.
+pub struct Place { thing: str, part: str }
+
+pub fn Place.read(at: str) -> Place {
+    let whole = Place { thing: at.clone(), part: "" }
+    let end = std.text.rfind(at, " in ") ?? { return whole }
+    let head = at[0..end].clone()
+    if head.ends_with(")") { return whole }
+    let space = std.text.rfind(head, " ") ?? { return whole }
+    Place { thing: "${head[0..space]}${at[end..at.len()]}", part: head[space + 1..head.len()].clone() }
+}
+
+/// `thing` when the value only says that something is there.
+pub fn became(e: std.json.Value, thing: bool) -> str {
+    let before = e.get_view("before")
+    let after = e.get_view("after")
+    if thing {
+        let was: Option<bool> = if before is .Some(v) { v.as_bool() } else { .None }
+        let is_now: Option<bool> = if after is .Some(v) { v.as_bool() } else { .None }
+        if is_now == Option.Some(true) { return "new" }
+        if is_now == Option.Some(false) { return "taken off this copy" }
+        if was == Option.Some(true) && after is .None { return "gone" }
+        if was == Option.Some(false) && after is .None { return "back from the prefab" }
+    }
+    match (before, after) {
+        (.Some(a), .Some(b)) => "was ${plain(a)}, now ${plain(b)}"
+        (.None, .Some(b)) => plain(b)
+        (.Some(a), .None) => "was ${plain(a)}, now not set"
+        _ => ""
+    }
+}
+
+pub fn Page.history(mut p: Page, v: std.json.Value) needs { std.sys.Host } {
+    let rows: Vec<Vec<str>> = []
+    for c in items_in(v, "changes") {
+        let label = text_in(c, "label")
+        let what = if label.len() > 0 { label } else { std.text.join(items_in(c, "changed").map { x => x.as_str() ?? "" }, ", ") }
+        let undone = count_in(c, "undone_by")
+        rows.push(["${count_in(c, "revision")}", when(text_in(c, "at")), text_in(c, "by"), cut(what, 80), if undone > 0 { "undone by ${undone}" } else { "" }])
+    }
+    if rows.len() == 0 { p.line("No changes yet."); return }
+    p.table(rows, [1, 4])
+    if count_in(v, "next") > 0 { p.gap(); p.line(p.dim("There is more. Add: before=${count_in(v, "next")}")) }
+}
+
+pub fn Page.compared(mut p: Page, v: std.json.Value) {
+    let changed = items_in(v, "changed")
+    let between = "revision ${count_in(v, "from")} and revision ${count_in(v, "to")}"
+    if changed.len() == 0 { p.line("There is no difference between ${between}."); return }
+    p.line(p.bold("From ${between.replace(" and ", " to ")}"))
+    p.edits(changed, count_in(v, "more"), 1000, 0)
+}
+
+test "a place is split into the entity and its part" {
+    let a = Place.read("Lamp in hall (k3f9x2ab7q) Mesh.visible in scenes/a")
+    assert a.thing == "Lamp in hall (k3f9x2ab7q) in scenes/a" && a.part == "Mesh.visible"
+    let b = Place.read("Eye (a.b) in scenes/a")
+    assert b.thing == "Eye (a.b) in scenes/a" && b.part == ""
+    assert Place.read("k3f Light in scenes/a").part == "Light" && Place.read("project setting name").part == "" && Place.read("k3f in scenes/a").part == ""
+}
+
+test "an example can be typed as it is shown" {
+    let v = std.json.Value.parse(r#"{"do":"entity.create","as":"$lamp","name":"Street lamp","components":{"Transform":{"position":[0,2,0]}}}"#)?
+    assert typed(v) == "engine do entity.create 'as=$$lamp' 'name=Street lamp' components.Transform.position=0,2,0"
+}

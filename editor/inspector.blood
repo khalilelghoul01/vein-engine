@@ -1,0 +1,283 @@
+/// Everything about the selected object, on the right. Made from the component schemas, so that a game's own
+/// components look like the engine's.
+namespace editor
+
+const LABEL_W: f32 = 84.0
+
+fn inspector(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let side = v.style(ui.Style { bg: .Some(k.panel) })
+    v.stack("right", ui.Box { w: .Fixed(e.right_w), h: .Fill }) { mut v =>
+        v.col("pane", ui.Box { w: .Fill, h: .Fill, style: side }) { mut v => about_picked(e, mut v) }
+        v.row("edge", ui.Box { w: .Fill, h: .Fill }) { mut v => grip(e, mut v, .Right) }
+    }
+}
+
+fn about_picked(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    if e.picked.len() == 0 { nothing_picked(k, mut v); return }
+    heading(e, mut v)
+    v.scroll("fields", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 20.0 } }) { mut v =>
+        for i in 0..e.sections.len() { section(e, i, mut v) }
+        v.row("more", ui.Box { h: .Hug, justify: .Center, pad: ui.Insets.xy(14.0, 14.0) }) { mut v =>
+            let st = v.style(ui.Style { radius: 8.0, bg: .Some(k.raised), hover_bg: .Some(ui.Color.over_srgb(k.raised, k.text, 0.07)), pad: ui.Insets.xy(12.0, 0.0) })
+            v.row("add", ui.Box { w: .Fill, h: .Fixed(32.0), align: .Center, justify: .Center, gap: 7.0, style: st }) { mut v =>
+                v.on_click(.Open { menu: .Components })
+                mark(mut v, "p", "plus", 10.0, k.soft)
+                let t = words(mut v, 12.5, ui.FACE_MEDIUM, k.text)
+                v.text("t", "Add component", t)
+            }
+            v.describe(0, "What the object can do: fall, be collected, shine, move")
+        }
+    }
+}
+
+/// Before anything is selected: how to begin.
+fn nothing_picked(k: Ink, mut v: ui.View<Msg>) {
+    v.col("none", ui.Box { h: .Fill, align: .Center, justify: .Center, gap: 5.0, pad: ui.Insets { left: 24.0, top: 0.0, right: 24.0, bottom: 60.0 } }) { mut v =>
+        let a = words(mut v, 13.5, ui.FACE_SEMIBOLD, k.text)
+        let b = v.style(ui.Style { font: ui.Font { line_height: 17.0, ..ui.Font.aligned(12.0, ui.FACE_REGULAR, .Center) }, color: .Some(k.soft) })
+        v.text("a", "Nothing selected", a)
+        v.text_box("b", "Click something in the view or in the list to see and change it", .Fixed(210.0), .Hug, b)
+        gap(mut v, "g", 8.0)
+        press(k, mut v, "add", "Add something", "", false, .Open { menu: .Add })
+    }
+}
+
+fn heading(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let id = e.picked[e.picked.len() - 1].clone()
+    let from = e.copy.tree.prefab(e.scene, id) ?? ""
+    v.col("head", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 14.0, top: 9.0, right: 10.0, bottom: 7.0 } }) { mut v =>
+        v.row("n", ui.Box { h: .Fixed(30.0), align: .Center, gap: 4.0 }) { mut v =>
+            mark(mut v, "s", e.symbol(id), 15.0, k.mine)
+            typing_box(e, mut v, "name|${id}", e.name_now(id), .Fill, 28.0)
+            let hidden = e.is_off(id)
+            tap(k, mut v, "eye", if hidden { "eye.slash" } else { "eye" }, if hidden { "Show it again (H)" } else { "Hide it, only for you. The game still shows it (H)" }, false, .SwitchPicked { locks: false, only: false })
+            tap(k, mut v, "trash", "trash", "Delete the object (Backspace)", false, .Delete)
+        }
+        let small = words(mut v, 11.5, ui.FACE_REGULAR, k.faint)
+        if e.picked.len() > 1 { v.text("many", "${e.picked.len()} objects selected. Changes go to all of them", small) }
+        else if from.len() > 0 { v.text("from", "A copy of ${plain(from)}. Orange dots differ from it", small) }
+        else if doc.split_id(id) is .Some { v.text("in", "Part of a prefab copy", small) }
+    }
+}
+
+fn section(e: Editor, i: u64, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let s = e.sections[i]
+    v.col(s.kind, ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 14.0, top: 7.0, right: 14.0, bottom: 9.0 } }) { mut v =>
+        let over = v.hover_within(v.scope_id())
+        v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: 5.0 }) { mut v =>
+            v.row("t", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: 7.0 }) { mut v =>
+                v.on_click(.ToggleSection { kind: s.kind.clone() })
+                mark(mut v, "i", kind_symbol(s.kind), 12.5, k.soft)
+                title(k, mut v, spaced(s.kind))
+                mark(mut v, "c", if s.shut { "chevron.right" } else { "chevron.down" }, 8.0, k.faint)
+            }
+            if s.note.len() > 0 { v.describe(0, s.note) }
+            if s.kind == KEY || s.kind == SHOT { if over { tap(k, mut v, "x", "trash", "Delete it (Backspace)", false, .Time { act: .Erase }) } }
+            else if s.kind != "Transform" && over { tap(k, mut v, "x", "trash", "Remove this component", false, .RemoveComponent { kind: s.kind.clone() }) }
+        }
+        if s.shut { return }
+        if s.fields.len() == 0 { let t = words(mut v, 12.0, ui.FACE_REGULAR, k.faint); v.text("none", "Nothing to set", t) }
+        for f in s.fields { field(e, s, f, mut v) }
+    }
+}
+
+fn spaced(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let b = name.byte(i)
+        if i > 0 && b >= 'A' && b <= 'Z' && !(name.byte(i - 1) >= 'A' && name.byte(i - 1) <= 'Z') { out.push(" ") }
+        out.push(name[i..i + 1])
+    }
+    out
+}
+
+fn field(e: Editor, s: Section, f: Field, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let at = "${s.kind}|${f.name}"
+    v.row(f.name, ui.Box { h: .Hug, align: .Center, gap: 6.0 }) { mut v =>
+        v.row("l", ui.Box { w: .Fixed(LABEL_W), h: .Fixed(26.0), align: .Center, gap: 5.0 }) { mut v =>
+            let t = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+            v.text("t", f.label, t)
+            if f.control is .Vector && f.unit.len() > 0 { let u = words(mut v, 11.0, ui.FACE_REGULAR, k.faint); v.text("u", f.unit, u) }
+            // A dot where this object differs from its prefab. Pressing it goes back.
+            let set = f.own && std.text.starts_with(f.name, SETTING)
+            if (f.own && s.from_prefab) || set {
+                let dot = v.style(ui.Style { corners: .Circle, bg: .Some(k.mine) })
+                v.rect("own", ui.Box { w: .Fixed(6.0), h: .Fixed(6.0), style: dot })
+                v.on_click(.Reset { kind: s.kind.clone(), field: f.name.clone() })
+                v.describe(0, if set { "Differs from the shader file. Press to go back to it" } else { "Differs from the prefab. Press to go back to it" })
+            }
+        }
+        if f.control is .Number { v.on_drag(|d| .Some(Msg.Slide { at: at.clone(), by: d.dx, done: d.kind is .End || d.kind is .Cancel })) } else { v.on_input(|move _i| .Pass) }
+        if f.note.len() > 0 { v.describe(0, without_ticks(f.note)) }
+        match f.control {
+            .Number => {
+                if f.high > f.low { slider(e, mut v, at, f) }
+                measure_box(e, mut v, at, e.live_text(at, number(f.numbers[0])), f.unit, if f.high > f.low { .Fixed(box_w(f)) } else { .Fill })
+            }
+            .Vector => {
+                let axes = [("X", k.red), ("Y", k.green), ("Z", k.blue)]
+                for n in 0..3u64 { axis(e, mut v, "${at}|${n}", axes[n].0, axes[n].1, brief(e.live_number(s.kind, f, n))) }
+            }
+            .Color => {
+                let c = ui.Color.srgb(byte(f.numbers[0]), byte(f.numbers[1]), byte(f.numbers[2]), 1.0)
+                let swatch = v.style(ui.Style { radius: 6.0, bg: .Some(c) })
+                v.rect("swatch", ui.Box { w: .Fill, h: .Fixed(26.0), style: swatch })
+                v.on_click(.Open { menu: .Color { at: at.clone() } })
+                v.describe(0, "Choose a colour")
+                typing_box(e, mut v, at, hex(f.numbers), .Fixed(78.0), 26.0)
+            }
+            .Switch => switch(k, mut v, f.value == "true", .Set { at: at.clone(), value: if f.value == "true" { "false" } else { "true" } })
+            .Choice { of } => choice(k, mut v, core.unquoted(f.value) ?? "", 0, .Open { menu: .Choice { at: at.clone() } })
+            .Model => {
+                let now = core.unquoted(f.value) ?? ""
+                choice(k, mut v, if now.len() == 0 { "None" } else { stem(model_name(now)) }, e.slot_of(now), .Open { menu: .Model { at: at.clone() } })
+            }
+            .File { folder: _ } => choice(k, mut v, surface_name(core.unquoted(f.value) ?? ""), 0, .Open { menu: .Choice { at: at.clone() } })
+            .Text => typing_box(e, mut v, at, core.unquoted(f.value) ?? "", .Fill, 26.0)
+            .Json => typing_box(e, mut v, at, f.value, .Fill, 26.0)
+            .Line => {
+                let st = v.style(ui.Style { radius: 6.0, bg: .Some(k.raised), hover_bg: .Some(ui.Color.over_srgb(k.raised, k.text, 0.08)), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row("open", ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, gap: 7.0, style: st }) { mut v =>
+                    v.on_click(.UseDock { dock: .Time })
+                    let n = (std.json.Value.parse(f.value) ?? .Null).len()
+                    let t = words(mut v, 12.0, ui.FACE_REGULAR, k.text)
+                    v.text_box("t", "${n} on the time line", .Fill, .Fixed(17.0), t)
+                    mark(mut v, "i", "timeline.selection", 11.0, k.soft)
+                }
+            }
+        }
+    }
+}
+
+const BOX_W: f32 = 62.0
+
+/// How wide the box of a number beside a slider is. A unit such as `m/s` must not take the place of the number.
+fn box_w(f: Field) -> f32 { BOX_W + 6.5 * (f.unit.len().to_f32() - 1.0).max(0.0) }
+const KNOB: f32 = 12.0
+
+/// A number with its unit behind it.
+fn measure_box(e: Editor, mut v: ui.View<Msg>, at: str, shown: str, unit: str, w: ui.Sizing) {
+    if unit.len() == 0 { typing_box(e, mut v, at, shown, w, 26.0); return }
+    let k = e.ink()
+    let well = v.style(ui.Style { radius: 6.0, bg: .Some(k.well), pad: ui.Insets { left: 0.0, top: 0.0, right: 8.0, bottom: 0.0 } })
+    v.row("m", ui.Box { w, h: .Fixed(26.0), align: .Center, style: well }) { mut v =>
+        typing_box(e, mut v, at, shown, .Fill, 26.0)
+        let t = words(mut v, 11.5, ui.FACE_REGULAR, k.faint)
+        v.text("u", unit, t)
+    }
+}
+
+/// A number between natural limits.
+fn slider(e: Editor, mut v: ui.View<Msg>, at: str, f: Field) {
+    let k = e.ink()
+    let w = std.f32.max(40.0, e.right_w - 28.0 - LABEL_W - box_w(f) - 12.0)
+    let now = if e.held_bar == at { calculate(e.live_text(at, "")) ?? f.numbers[0] } else { f.numbers[0] }
+    let part = std.f64.clamp((now - f.low) / (f.high - f.low), 0.0, 1.0).to_f32()
+    let held = e.held_bar == at
+    v.row("bar", ui.Box { w: .Fixed(w), h: .Fixed(26.0), align: .Center }) { mut v =>
+        let full = v.style(ui.Style { corners: .Capsule, bg: .Some(k.soft) })
+        let rest = v.style(ui.Style { corners: .Capsule, bg: .Some(k.raised) })
+        let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if held { rgb(0xFFFFFF) } else { k.text }) })
+        v.rect("a", ui.Box { w: .Fixed(part * (w - KNOB)), h: .Fixed(3.0), style: full })
+        v.rect("k", ui.Box { w: .Fixed(KNOB), h: .Fixed(KNOB), style: knob })
+        v.rect("b", ui.Box { w: .Fill, h: .Fixed(3.0), style: rest })
+    }
+    v.on_input(|move i| match i.kind {
+        .Down { .. } => .Send(Msg.Put { at: at.clone(), value: slid(f, i.x, w), done: false })
+        .Move => if held { .Send(Msg.Put { at: at.clone(), value: slid(f, i.x, w), done: false }) } else { .Pass }
+        .Up { .. } => if held { .Send(Msg.Put { at: at.clone(), value: slid(f, i.x, w), done: true }) } else { .Pass }
+        .Cancel => if held { .Send(Msg.Put { at: at.clone(), value: now, done: true }) } else { .Pass }
+        _ => .Pass
+    })
+}
+
+/// The number at a place on a slider, in hundredths of its range.
+fn slid(f: Field, x: f32, w: f32) -> f64 { f.low + (std.f32.clamp((x - KNOB * 0.5) / (w - KNOB), 0.0, 1.0).to_f64() * 100.0).round() / 100.0 * (f.high - f.low) }
+
+/// What a number box shows while the number is being dragged.
+fn Editor.live_text(e: Editor, at: str, shown: str) -> str { if e.typing is .Some(t) { if t.at == at { return t.text.clone() } }; shown.clone() }
+
+/// The picture of a model or shape, 0 when there is none yet.
+fn Editor.slot_of(e: Editor, what: str) -> u32 { if e.goods.find_index({ g => g.what == what }) is .Some(i) { e.goods[i].slot } else { 0 } }
+
+fn model_name(m: str) -> str { if std.text.starts_with(m, "assets/") { m[7..m.len()].clone() } else { plain(m) } }
+
+fn byte(n: f64) -> u8 { (std.f64.clamp(n, 0.0, 1.0) * 255.0 + 0.5).floor().to_u8() }
+
+fn hex(c: Vec<f64>) -> str {
+    let digits = "0123456789ABCDEF"
+    let out = "#"
+    for n in c {
+        let b = byte(n).to_u64()
+        out.push(digits[b / 16..b / 16 + 1])
+        out.push(digits[b % 16..b % 16 + 1])
+    }
+    out
+}
+
+/// One coordinate. Dragging its letter slides the number.
+fn axis(e: Editor, mut v: ui.View<Msg>, at: str, letter: str, color: ui.Color, shown: str) {
+    let k = e.ink()
+    let well = v.style(ui.Style { radius: 6.0, bg: .Some(k.well) })
+    v.row(letter, ui.Box { w: .Fill, h: .Fixed(26.0), align: .Center, style: well }) { mut v =>
+        let hold = v.style(ui.Style { pad: ui.Insets { left: 7.0, top: 0.0, right: 0.0, bottom: 0.0 } })
+        v.row("d", ui.Box { w: .Fixed(18.0), h: .Fill, align: .Center, style: hold }) { mut v =>
+            v.on_drag(|d| .Some(Msg.Slide { at: at.clone(), by: d.dx, done: d.kind is .End || d.kind is .Cancel }))
+            let t = words(mut v, 10.5, ui.FACE_SEMIBOLD, color)
+            v.text("l", letter, t)
+        }
+        typing_box(e, mut v, at, shown, .Fill, 26.0)
+    }
+}
+
+/// A box to type in. The loop sends what was typed when it loses the focus.
+pub fn typing_box(e: Editor, mut v: ui.View<Msg>, at: str, shown: str, w: ui.Sizing, h: f32) {
+    let k = e.ink()
+    let text = if e.typing is .Some(t) { if t.at == at { t.text.clone() } else { shown.clone() } } else { shown.clone() }
+    let bare = std.text.starts_with(at, "name|")
+    // One of three beside each other, as `Transform|position|0`: room for a digit more.
+    let tight = at.len() > 2 && at.byte(at.len() - 2) == '|'
+    let st = v.style(ui.Style {
+        radius: 6.0, bg: .Some(if bare && e.renaming.len() == 0 { ui.Color.clear() } else { k.well }), hover_bg: .Some(k.well)
+        color: .Some(k.text), font: size(if bare { 13.0 } else { 12.0 }, if bare { ui.FACE_MEDIUM } else { ui.FACE_REGULAR }), pad: ui.Insets.xy(if bare { 6.0 } else if tight { 4.0 } else { 7.0 }, 0.0)
+    })
+    v.field("box", if bare { "Name" } else { "None" }, text, ui.FieldSpec { w, h: .Fixed(h), style: st }, |move text| Msg.Type { at: at.clone(), text })
+    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Leave)
+    v.on_key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+}
+
+fn switch(k: Ink, mut v: ui.View<Msg>, on: bool, move msg: Msg) {
+    let track = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { k.mine } else { ui.Color.over_srgb(k.raised, k.text, 0.17) }), pad: ui.Insets.all(2.0) })
+    v.row("sw", ui.Box { w: .Fixed(32.0), h: .Fixed(19.0), align: .Center, justify: if on { .End } else { .Start }, style: track }) { mut v =>
+        v.on_click(msg)
+        let knob = v.style(ui.Style { corners: .Circle, bg: .Some(if on { rgb(0xFFFFFF) } else { ui.Color.over_srgb(k.raised, k.text, 0.82) }) })
+        v.rect("k", ui.Box { w: .Fixed(15.0), h: .Fixed(15.0), style: knob })
+    }
+}
+
+fn choice(k: Ink, mut v: ui.View<Msg>, shown: str, slot: u32, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(k.well), hover_bg: .Some(k.raised), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row("ch", ui.Box { w: .Fill, h: .Fixed(if slot > 0 { 34.0 } else { 26.0 }), align: .Center, gap: 7.0, style: st }) { mut v =>
+        v.on_click(msg)
+        if slot > 0 { picture(mut v, slot, 41.0, 27.0) }
+        let t = words(mut v, 12.0, ui.FACE_REGULAR, k.text)
+        v.text_box("t", plain(shown), .Fill, .Fixed(17.0), t)
+        mark(mut v, "c", "chevron.up.chevron.down", 9.0, k.faint)
+    }
+}
+
+/// What to show for one coordinate: where a handle has the object right now, else what the project says.
+fn Editor.live_number(e: Editor, kind: str, f: Field, n: u64) -> f64 {
+    if e.live is .Some(t) {
+        if kind == "Transform" {
+            let v = match f.name { "position" => t.position, "rotation" => t.rotation, _ => t.scale }
+            return (match n { 0 => v.x, 1 => v.y, _ => v.z }).to_f64()
+        }
+    }
+    f.numbers[n]
+}

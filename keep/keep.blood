@@ -1,0 +1,283 @@
+/// Saved games: encrypted, sealed, and written so that a power cut never costs more than the last minute.
+///
+/// A file is: `BLDSAVE1`, how it is locked (0 with the key of this computer, 1 with a password), 3 zeros, 16 bytes that make one password a
+/// different key everywhere, 32 random bytes that make the key of this one file, and then the sealed part with 32 bytes of stamp at the end.
+/// Sealed with it, though not in it, are the name of the game and of the slot: a file that was renamed, or comes from another game, does
+/// not open. Inside: the card, the data, and zeros up to a full 4,096 bytes, so that the size says little.
+///
+/// Without a password whoever may read this person's files can also read the key. That is as far as it goes on a computer that belongs to the
+/// player: it keeps out who only gets the file, and everybody who changes it. With a password it keeps out everybody.
+namespace keep
+
+pub extern service Native {
+    fn random(mut out: [u8]) -> u32 = "keep_random"
+    fn password(word: [u8], salt: [u8], mut out: [u8]) -> u32 = "keep_password"
+    fn seal(master: [u8], salt: [u8], about: [u8], plain: [u8], mut out: [u8]) -> u32 = "keep_seal"
+    fn open(master: [u8], salt: [u8], about: [u8], sealed: [u8], mut out: [u8]) -> u32 = "keep_open"
+    fn forget(mut bytes: [u8]) = "keep_forget"
+    fn write(path: [u8], bytes: [u8], spare: u32) -> u32 = "keep_write"
+    fn writing() -> u32 = "keep_writing"
+    fn wrong() -> u32 = "keep_wrong"
+    fn finish() = "keep_finish"
+}
+
+const MAGIC: str = "BLDSAVE1"
+const HEAD: u64 = 60
+const TAG: u64 = 32
+const BLOCK: u64 = 4096
+/// A saved game is never larger, and a larger file is not read at all.
+pub const MOST: u64 = 67_108_864
+
+/// Only the owner may read and write, and only the owner may look into the folder.
+const PRIVATE: u32 = 384
+const PRIVATE_FOLDER: u32 = 448
+
+/// Where the saved games of one game lie.
+pub struct Shelf {
+    pub folder: str
+    keys: str
+    game: str
+}
+
+/// What opens them.
+pub struct Key {
+    bytes: Vec<u8>
+    /// What the password was mixed with. Empty for the key of this computer.
+    word: Vec<u8> = []
+}
+
+/// What stands on the outside for the player, though only after it was opened.
+@derive(Eq, Show, std.Json)
+pub struct Card {
+    /// `auto`, or `1` to the number of slots.
+    pub slot: str = ""
+    /// The scene, and how far one is: `Sky garden, 3 of 6 coins`.
+    pub title: str = ""
+    /// When, in seconds since 1970, and how long was played, in seconds.
+    pub at: i64 = 0
+    pub played: f64 = 0.0
+}
+
+pub struct Taken {
+    pub card: Card
+    pub data: str
+    /// The newest was damaged, and this is the one before. Says what was wrong.
+    pub instead: str = ""
+}
+
+/// `game` tells games apart: a finished one gives its name, the editor the project's name and folder.
+pub fn Shelf.of(game: str) -> Shelf needs { std.sys.Host } {
+    let home = std.sys.Env.var("VEIN_RUN") ?? ""
+    if home.len() == 0 { home = "${std.sys.Env.var("HOME") ?? "/tmp"}/.vein-engine" }
+    Shelf.within(home, game)
+}
+
+/// The same in a folder that somebody chooses.
+pub fn Shelf.within(home: str, game: str) -> Shelf {
+    let short = ""
+    let low = std.text.lower(game)
+    for i in 0..low.len() { let b = low.byte(i); if short.len() < 24 { if (b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') { short.push(low[i..i + 1]) } else if !short.ends_with("-") && short.len() > 0 { short.push("-") } } }
+    let name = "${short}${if short.len() > 0 && !short.ends_with("-") { "-" } else { "" }}${std.hash.fnv1a(game)}"
+    Shelf { folder: "${home}/saves/${name}", keys: "${home}/keys", game: game.clone() }
+}
+
+fn Shelf.path(s: Shelf, slot: str) -> str { "${s.folder}/${slot}.save" }
+
+/// What belongs to the file without being in it.
+fn Shelf.about(s: Shelf, slot: str, head: [u8]) -> Vec<u8> {
+    let v: Vec<u8> = []
+    for part in ["blood engine save", s.game.clone(), slot.clone()] { add_text(mut v, part) }
+    for b in head { v.push(b) }
+    v
+}
+
+/// How long it is in four bytes, and then the text.
+fn add_text(mut v: Vec<u8>, text: str) {
+    for k in 0..4 { v.push(((text.len() >> (k * 8)) & 255).to_u8()) }
+    v.append_move(std.bytes.of_str(text))
+}
+
+fn check_slot(slot: str) fails { core.Refused } {
+    let good = slot.len() > 0 && slot.len() <= 40
+    for i in 0..slot.len() { let b = slot.byte(i); if !((b >= 'a' && b <= 'z') || (b >= '0' && b <= '9') || b == '-') { good = false } }
+    if !good { fail core.Refused.one("slot", "is not a name for a saved game: `${slot}`", "Use small letters, digits and -, at most 40") }
+}
+
+fn chance(n: u64) -> Vec<u8> needs { Native } fails { core.Refused } {
+    let v: Vec<u8> = Vec.filled(n, 0)
+    if Native.random(mut v) == 0 { fail core.Refused.one("save", "this computer gave no random numbers, and without them nothing can be encrypted", "Try again") }
+    v
+}
+
+fn trouble(at: str, doing: str, e: std.sys.IoError) -> core.Refused { core.Refused.one(at, "cannot be ${doing}: ${e.kind.message()}", "") }
+
+/// Where the name of the file begins in a path.
+fn last_part(path: str) -> u64 { let at: u64 = 0; for i in 0..path.len() { if path.byte(i) == '/' { at = i + 1 } }; at }
+
+fn make_private(folder: str) needs { std.sys.Host } fails { core.Refused } {
+    if std.sys.Fs.exists(folder) ?? false { return }
+    let cut = last_part(folder)
+    if cut > 1 { make_private(folder[0..cut - 1].clone())? }
+    try { std.sys.Fs.create_dir_mode(folder, PRIVATE_FOLDER)? } catch { e => if !(e.kind is .Exists) { fail trouble(folder, "made", e) } }
+}
+
+/// What went wrong on the disk since the last question, for a person. Empty when all is well.
+pub fn wrong() -> str needs { Native } {
+    match Native.wrong() {
+        0 => ""
+        28 | 69 => "The game could not be saved: the disk is full"
+        1 | 13 | 30 => "The game could not be saved: this computer does not let it write there"
+        n => "The game could not be saved: the disk said ${n}"
+    }
+}
+
+/// Whether something is still on its way to the disk, and waiting until nothing is.
+pub fn busy() -> bool needs { Native } { Native.writing() > 0 }
+pub fn finish() needs { Native } { Native.finish() }
+
+/// The key of this computer for this game, made at the first time. It lies apart from the saved games, so that whoever copies those has no key.
+pub fn Shelf.key(s: Shelf) -> Key needs { std.sys.Host, Native } fails { core.Refused } {
+    make_private(s.keys)?
+    let path = "${s.keys}/${s.folder[last_part(s.folder)..s.folder.len()]}"
+    for _ in 0..2 {
+        let old = try { Option.Some(std.sys.Fs.read_regular_bounded_nofollow(path, 4096)?.into_vec()) } catch { e => if e.kind is .NotFound { .None } else { fail trouble(path, "read", e) } }
+        if old is .Some(bytes) {
+            // A new one in its place would close every saved game for ever.
+            if bytes.len() != 32 { fail core.Refused.one(path, "holds the key of the saved games and is damaged", "Bring it back from a backup. If there is none, delete it: the saved games of this game are lost then, and new ones work") }
+            return Key { bytes }
+        }
+        let fresh = chance(32)?
+        // Whoever comes first wins: two windows of one game must have one key.
+        try {
+            let fd = std.sys.Fs.open_mode_os(std.path.OsPath.from_str(path), .CreateNew, PRIVATE)?
+            defer std.sys.Fs.close_quiet(move fd)
+            std.sys.Fs.write_all(fd, fresh)?
+            std.sys.Fs.sync(fd, .Ordered)?
+        } catch { e => if e.kind is .Exists { continue } else { fail trouble(path, "written", e) } }
+        return Key { bytes: move fresh }
+    }
+    fail core.Refused.one(path, "cannot be read", "Try again")
+}
+
+/// The key a password makes. It takes a good tenth of a second on purpose, so ask once and keep it while the game runs. For a slot that exists it
+/// becomes the key of that file. Whether the password is right only shows when something is opened.
+pub fn Shelf.key_of(s: Shelf, password: str, slot: str) -> Key needs { std.sys.Host, Native } fails { core.Refused } {
+    if password.trim().len() < 4 { fail core.Refused.one("password", "is too short", "Take at least 4 characters. Longer is better: three words are good") }
+    let word: Vec<u8> = []
+    for p in ["${s.path(slot)}", "${s.path(slot)}.before"] { if word.len() == 0 { if read_file(p) is .Some(b) { if b.len() > HEAD && b[8] == 1 { word = b.slice(12, 28).clone() } } } }
+    if word.len() == 0 { word = chance(16)? }
+    let bytes: Vec<u8> = Vec.filled(32, 0)
+    if Native.password(std.bytes.of_str(password), word, mut bytes) == 0 { fail core.Refused.one("password", "could not be turned into a key", "Try another one") }
+    Key { bytes, word }
+}
+
+/// Wipes it from memory.
+pub fn Key.forget(mut k: Key) needs { Native } { Native.forget(mut k.bytes) }
+pub fn Key.has_password(k: Key) -> bool { k.word.len() > 0 }
+
+fn read_file(path: str) -> Option<Vec<u8>> needs { std.sys.Host } { try { .Some(std.sys.Fs.read_regular_bounded_nofollow(path, MOST + BLOCK)?.into_vec()) } catch { std.sys.IoError { .. } => .None } }
+
+fn number(v: [u8], at: u64) -> u64 { v[at].to_u64() | v[at + 1].to_u64() << 8 | v[at + 2].to_u64() << 16 | v[at + 3].to_u64() << 24 }
+
+/// Saves, and is done when it is on the disk. The one that was there stays beside it as the one before, if it was still good.
+pub fn Shelf.put(s: Shelf, k: Key, card: Card, data: str) needs { std.sys.Host, Native } fails { core.Refused } {
+    let good = if read_file(s.path(card.slot)) is .Some(old) { s.open(k, card.slot, old) is .Ok } else { false }
+    s.put_later(k, card, data, good)?
+    finish()
+    let bad = wrong()
+    if bad.len() > 0 { fail core.Refused.one(card.slot, bad, "") }
+}
+
+/// The same without waiting for the disk: `busy` and `wrong` say how it went. `good` is that the one there now is known to open, as when it
+/// was written or read since the start. A bad one does not take the place of the one before.
+pub fn Shelf.put_later(s: Shelf, k: Key, card: Card, data: str, good: bool) needs { std.sys.Host, Native } fails { core.Refused } {
+    check_slot(card.slot)?
+    let front = std.json.encode(card)
+    let used = 8 + front.len() + data.len()
+    if used > MOST { fail core.Refused.one("save", "is too large: ${data.len() / 1_048_576} MB", "At most 64 MB fit into a saved game") }
+    let plain: Vec<u8> = Vec.with_capacity(used + BLOCK)
+    add_text(mut plain, front)
+    add_text(mut plain, data)
+    while plain.len() % BLOCK != 0 { plain.push(0) }
+
+    let file: Vec<u8> = Vec.with_capacity(HEAD + plain.len() + TAG)
+    file.append_move(std.bytes.of_str(MAGIC))
+    file.append_copy([if k.has_password() { 1u8 } else { 0u8 }, 0u8, 0u8, 0u8])
+    if k.has_password() { file.append_copy(k.word) } else { for _ in 0..16 { file.push(0) } }
+    let salt = chance(32)?
+    file.append_copy(salt)
+    let sealed: Vec<u8> = Vec.filled(plain.len() + TAG, 0)
+    if Native.seal(k.bytes, salt, s.about(card.slot, file), plain, mut sealed) == 0 { fail core.Refused.one("save", "could not be encrypted, so nothing was written", "") }
+    file.append_copy(sealed)
+
+    make_private(s.folder)?
+    if Native.write(std.bytes.of_str(s.path(card.slot)), file, if good { 1 } else { 0 }) == 0 { fail core.Refused.one("save", "is too large for the memory that is left", "") }
+}
+
+/// Everything in it, or why not.
+fn Shelf.open(s: Shelf, k: Key, slot: str, file: [u8]) -> Result<(Card, str), str> needs { Native } {
+    if file.len < HEAD + TAG + BLOCK || (file.len - HEAD - TAG) % BLOCK != 0 { return .Err("it is not whole") }
+    if std.text.from_utf8_lossy(file[0..7]) != "BLDSAVE" { return .Err("it is not a saved game") }
+    if file[7] != '1' { return .Err("it was saved by a newer version of the game") }
+    let locked = file[8] == 1
+    if locked && !k.has_password() { return .Err("it needs its password") }
+    if !locked && k.has_password() { return .Err("it has no password") }
+    let plain: Vec<u8> = Vec.filled(file.len - HEAD - TAG, 0)
+    if Native.open(k.bytes, file[28..60], s.about(slot, file[0..HEAD]), file[HEAD..file.len], mut plain) == 0 {
+        return .Err(if locked { "the password is wrong, or the file was changed" } else { "it was changed, or it comes from another game or another computer" })
+    }
+    let texts: Vec<str> = []
+    let at: u64 = 0
+    for _ in 0..2 {
+        if at + 4 > plain.len() { return .Err("it is not whole") }
+        let n = number(plain, at)
+        if at + 4 + n > plain.len() { return .Err("it is not whole") }
+        let text = std.text.from_utf8(plain.slice(at + 4, at + 4 + n)) catch { _ => return .Err("it is not whole") }
+        texts.push(text)
+        at += 4 + n
+    }
+    let card = try { std.json.decode<Card>(texts[0])? } catch { _ => return .Err("it is not whole") }
+    .Ok((card, texts[1].clone()))
+}
+
+/// Opens a saved game. When the newest is damaged, the one before is given instead, and `instead` says so.
+pub fn Shelf.take(s: Shelf, k: Key, slot: str) -> Taken needs { std.sys.Host, Native } fails { core.Refused } {
+    check_slot(slot)?
+    let path = s.path(slot)
+    let why = ""
+    if read_file(path) is .Some(file) {
+        match s.open(k, slot, file) {
+            .Ok((card, data)) => return Taken { card, data }
+            .Err(reason) => { why = reason }
+        }
+    }
+    if read_file("${path}.before") is .Some(file) {
+        if s.open(k, slot, file) is .Ok((card, data)) { return Taken { card, data, instead: if why.len() > 0 { "The newest one cannot be opened, ${why}. This is the one before" } else { "The newest one is missing. This is the one before" } } }
+    }
+    if why.len() > 0 { fail core.Refused.one(slot, "cannot be opened: ${why}", "") }
+    fail core.Refused.one(slot, "there is no saved game with this name", "")
+}
+
+/// What there is, the newest first. What this key does not open is there as well, with an empty title.
+pub fn Shelf.list(s: Shelf, k: Key) -> Vec<Card> needs { std.sys.Host, Native } {
+    let out: Vec<Card> = []
+    for e in std.sys.Fs.list(s.folder) ?? [] {
+        if !e.name.ends_with(".save") { continue }
+        let slot = e.name[0..e.name.len() - 5]
+        let card = Card { slot: slot.clone() }
+        if read_file(s.path(slot)) is .Some(file) { if s.open(k, slot, file) is .Ok((c, _)) { card = c } }
+        out.push(card)
+    }
+    out.sort_by { (a: Card, b: Card) -> Ordering => if a.at > b.at { .Less } else if a.at < b.at { .Greater } else if a.slot < b.slot { .Less } else { .Greater } }
+    out
+}
+
+/// Deletes it, and the one before.
+pub fn Shelf.remove(s: Shelf, slot: str) needs { std.sys.Host } fails { core.Refused } {
+    check_slot(slot)?
+    let there = false
+    for p in [s.path(slot), "${s.path(slot)}.before"] {
+        try { std.sys.Fs.remove(p)?; there = true } catch { e => if !(e.kind is .NotFound) { fail trouble(slot, "deleted", e) } }
+    }
+    if !there { fail core.Refused.one(slot, "there is no saved game with this name", "") }
+}

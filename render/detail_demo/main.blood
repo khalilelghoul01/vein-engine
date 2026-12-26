@@ -1,0 +1,330 @@
+/// A billion triangles: one rock of two million, 500 times. `detail_demo make FILE [N]` makes the rock, about 200 MB.
+/// `detail_demo check FOLDER` compares odd uses of a small rock. `detail_demo time FILE [WIDTH HEIGHT]` measures, `detail_demo shots FILE FOLDER` compares with the rock drawn whole.
+namespace detail_demo
+
+pub fn main() -> u8 needs { std.sys.Env, std.sys.Fs, std.sys.Stdio, std.sys.Clock } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, asset.Cook } {
+            if args.len() >= 2 && args[0] == "make" {
+                make(args[1], if args.len() > 2 { std.num.parse_u32(args[2])? } else { 408 })?
+            } else if args.len() >= 2 && args[0] == "time" {
+                let sized = args.len() > 3
+                times(args[1], if sized { std.num.parse_u32(args[2])? } else { 2880 }, if sized { std.num.parse_u32(args[3])? } else { 1800 })?
+            } else if args.len() == 3 && args[0] == "shots" {
+                shots(args[1], args[2])?
+            } else if args.len() == 2 && args[0] == "check" {
+                check(args[1])?
+            } else {
+                std.sys.Stdio.eprintln("usage: detail_demo check FOLDER | make FILE [N] | time FILE [WIDTH HEIGHT] | shots FILE FOLDER")
+                return 2
+            }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn push_words(mut out: Vec<u8>, list: Vec<u32>) {
+    out.push_u64_le(list.len())
+    for n in list { out.push_u32_le(n) }
+}
+
+fn words(mut r: std.bytes.Reader) -> Vec<u32> {
+    let n = r.u64_le() ?? 0
+    let out: Vec<u32> = Vec.with_capacity(n)
+    for _ in 0..n { out.push(r.u32_le() ?? 0) }
+    out
+}
+
+fn read(file: str) -> asset.Model needs { std.sys.Fs } fails { std.sys.IoError } {
+    let bytes = std.sys.Fs.read(file)?
+    let r = std.bytes.Reader.new(bytes)
+    let m = asset.Model { low: math.Vec3.new(9.0, 9.0, 9.0), high: math.Vec3.new(-9.0, -9.0, -9.0) }
+    for x in words(mut r) { m.vertices.push(std.f32.from_bits(x)) }
+    for i in 0..m.vertices.len() / 12 {
+        let at = math.Vec3.new(m.vertices[i * 12], m.vertices[i * 12 + 1], m.vertices[i * 12 + 2])
+        m.low = m.low.min(at)
+        m.high = m.high.max(at)
+    }
+    m.indices = words(mut r)
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    m.materials = [stone()]
+    m.detail = asset.Detail { vertices: words(mut r), triangles: words(mut r), clusters: words(mut r), groups: words(mut r) }
+    m
+}
+
+fn make(file: str, n: u32) needs { asset.Cook, std.sys.Fs, std.sys.Stdio } fails { std.sys.IoError } {
+    let t0 = std.perf.now_ns()
+    let m = rock(n)
+    let t1 = std.perf.now_ns()
+    let d = asset.detail_of(m)
+    let t2 = std.perf.now_ns()
+    std.sys.Stdio.write_out("${m.triangles()} triangles, rock ${(t1 - t0) / 1000000} ms, forms ${(t2 - t1) / 1000000} ms, clusters ${d.clusters.len() / asset.CLUSTER}\n")?
+    let bytes: Vec<u8> = []
+    let bits: Vec<u32> = Vec.with_capacity(m.vertices.len())
+    for x in m.vertices { bits.push(x.to_bits()) }
+    push_words(mut bytes, bits)
+    push_words(mut bytes, m.indices)
+    push_words(mut bytes, d.vertices)
+    push_words(mut bytes, d.triangles)
+    push_words(mut bytes, d.clusters)
+    push_words(mut bytes, d.groups)
+    std.sys.Fs.write(file, bytes)?
+}
+
+/// 500 rocks in rows on a floor, seen by somebody who stands among them.
+fn field(rock: render.ModelId, floor: render.ModelId, turn: f32, aspect: f32, high: f32) -> render.Frame {
+    let eye = math.Vec3.new(1.6 + turn * 0.4, high, 33.0 - turn)
+    let to = math.Vec3.new(1.6 + turn * 3.0, high * 0.45 + 0.5, 0.0)
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(1.0, aspect, 0.1, 1000.0), eye }
+    f.items.push(render.Item { model: floor, world: math.Mat4.from_scale(math.Vec3.new(400.0, 1.0, 400.0)), color: [0.2, 0.22, 0.13], tag: 1 })
+    for n in 0u32..500 {
+        let x = ((n % 25).to_f32() - 12.0) * 3.2 + (n * 37 % 11).to_f32() * 0.08
+        let z = 28.0 - (n / 25).to_f32() * 3.2 + (n * 53 % 13).to_f32() * 0.08
+        let s = 0.8 + (n * 29 % 17).to_f32() * 0.035
+        f.items.push(render.Item { model: rock, world: math.Mat4.from_translation(math.Vec3.new(x, s * 0.8, z)).mul(math.Mat4.from_rotation_y(n.to_f32() * 1.7)).mul(math.Mat4.from_scale(math.Vec3.new(s, s, s))), tag: n + 2 })
+    }
+    f.lamps = [render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.55, -0.6, -0.5).normalize_or_zero(), color: [3.2, 3.0, 2.7], shadows: true }]
+    f
+}
+
+/// One rock from close by.
+fn close(rock: render.ModelId, floor: render.ModelId, far: f32, aspect: f32) -> render.Frame {
+    let eye = math.Vec3.new(0.5, 0.6, 1.0).normalize_or_zero().scale(far).add(math.Vec3.new(0.0, 0.9, 0.0))
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.new(0.0, 0.9, 0.0), math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(1.0, aspect, 0.05, 1000.0), eye }
+    f.items = [
+        render.Item { model: floor, world: math.Mat4.from_scale(math.Vec3.new(60.0, 1.0, 60.0)), color: [0.2, 0.22, 0.13], tag: 1 }
+        render.Item { model: rock, world: math.Mat4.from_translation(math.Vec3.new(0.0, 0.9, 0.0)), tag: 2 }
+    ]
+    f.lamps = [
+        render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.55, -0.6, -0.5).normalize_or_zero(), color: [3.2, 3.0, 2.7], shadows: true }
+        render.Lamp { kind: .Point, position: math.Vec3.new(-2.0, 2.4, 1.6), color: [9.0, 4.0, 1.5], range: 8.0, shadows: true }
+    ]
+    f
+}
+
+fn times(file: str, w: u32, h: u32) needs { render.Native, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, std.sys.IoError } {
+    let m = read(file)?
+    let r = render.Renderer.open()?
+    let floor = r.put(asset.shape("plane") ?? asset.Model {})?
+    let t = std.perf.now_ns()
+    let rock = r.put(m)?
+    std.sys.Stdio.write_out("copied to the graphics card in ${(std.perf.now_ns() - t) / 1000000} ms\n")?
+    let cube = r.put(asset.shape("cube") ?? asset.Model {})?
+    let out: Vec<u8> = []
+    let ids: Vec<u32> = []
+    for (name, model, high) in [("rocks from eye height", rock, 1.7f32), ("rocks from above", rock, 14.0), ("cubes in their place", cube, 1.7)] {
+        let all: Vec<u64> = []
+        let picks: Vec<u64> = []
+        for n in 0u64..100 {
+            let f = field(model, floor, n.to_f32() * 0.02, w.to_f32() / h.to_f32(), high)
+            let a = std.perf.now_ns()
+            r.draw(f, w, h, mut out)?
+            let b = std.perf.now_ns()
+            if n >= 20 { all.push((b - a) / 1000) }
+            if n % 10 == 9 {
+                r.tags(f, w, h, mut ids)?
+                picks.push((std.perf.now_ns() - b) / 1000)
+            }
+        }
+        let took: Vec<u32> = []
+        let share: u32 = 0
+        let own: Vec<u64> = []
+        let next = std.perf.now_ns()
+        for n in 0u64..160 {
+            let f = field(model, floor, n.to_f32() * 0.02, w.to_f32() / h.to_f32(), high)
+            let a = std.perf.now_ns()
+            let got = r.live(f, w, h)?
+            let b = std.perf.now_ns()
+            if n >= 60 { took.push(got.took); own.push((b - a) / 1000); share += got.share }
+            next += 8_333_000                                    // 120 times a second
+            if next > b { std.time.sleep(std.time.nanos(next - b)) } else { next = b }
+        }
+        took.sort()
+        own.sort()
+        std.sys.Stdio.write_out("${name}, ${w}x${h}, live, microseconds on the graphics card: middle ${took[50]} slow ${took[95]}, the call ${own[50]} slow ${own[95]}, pixels ${share / 100} of 1000 each way\n")?
+        all.sort()
+        picks.sort()
+        std.sys.Stdio.write_out("${name}, ${w}x${h}, microseconds with copying back: fast ${all[0]} middle ${all[40]} slow ${all[76]}, ids ${picks[5]}\n")?
+    }
+    r.close()
+}
+
+fn shots(file: str, folder: str) needs { render.Native, std.sys.Fs, std.sys.Stdio } fails { render.Error, image.Error, std.sys.IoError } {
+    let m = read(file)?
+    let r = render.Renderer.open()?
+    let floor = r.put(asset.shape("plane") ?? asset.Model {})?
+    let rock = r.put(m)?
+    m.detail = asset.Detail {}
+    let whole = r.put(m)?
+    let out: Vec<u8> = []
+    let again: Vec<u8> = []
+    let (w, h) = (1440u32, 900u32)
+    for (name, far) in [("near", 1.7f32), ("middle", 4.0), ("away", 12.0)] {
+        r.draw(close(whole, floor, far, 1.6), w, h, mut out)?
+        r.draw(close(rock, floor, far, 1.6), w, h, mut again)?
+        std.sys.Stdio.write_out("${name}: ${differ(out, again)}\n")?
+        std.sys.Fs.write("${folder}/${name}-whole.png", png(out, w, h)?)?
+        std.sys.Fs.write("${folder}/${name}-forms.png", png(again, w, h)?)?
+        let marked = close(rock, floor, far, 1.6)
+        marked.items[1].mark = 1
+        r.draw(marked, w, h, mut out)?
+        if name == "middle" { std.sys.Fs.write("${folder}/${name}-marked.png", png(out, w, h)?)? }
+        let ids: Vec<u32> = []
+        let other: Vec<u32> = []
+        r.tags(close(whole, floor, far, 1.6), w, h, mut ids)?
+        r.tags(close(rock, floor, far, 1.6), w, h, mut other)?
+        let wrong: u32 = 0
+        for i in 0..ids.len() { if ids[i] != other[i] { wrong += 1 } }
+        std.sys.Stdio.write_out("${name}: ${wrong} of ${ids.len()} tags differ\n")?
+    }
+    // The picture may not depend on what was drawn before it.
+    for (name, high) in [("field", 1.7f32), ("above", 14.0)] {
+        let f = field(rock, floor, 0.0, 1.6, high)
+        r.draw(f, w, h, mut out)?
+        r.draw(field(rock, floor, 9.0, 1.6, 5.0), w, h, mut again)?
+        r.draw(f, w, h, mut again)?
+        std.sys.Stdio.write_out("${name}, after another picture: ${differ(out, again)}\n")?
+        r.draw(f, w, h, mut again)?
+        std.sys.Stdio.write_out("${name}, once more: ${differ(out, again)}\n")?
+        std.sys.Fs.write("${folder}/${name}.png", png(out, w, h)?)?
+    }
+    r.close()
+}
+
+fn differ(a: Vec<u8>, b: Vec<u8>) -> str {
+    let sum: u64 = 0
+    let most: u32 = 0
+    let some: u64 = 0
+    for i in 0..a.len() / 4 {
+        let d: u32 = 0
+        for k in 0u64..3 {
+            let x = a[i * 4 + k].to_u32()
+            let y = b[i * 4 + k].to_u32()
+            let q = if x > y { x - y } else { y - x }
+            if q > d { d = q }
+        }
+        sum += d.to_u64()
+        if d > most { most = d }
+        if d > 12 { some += 1 }
+    }
+    "middle difference ${sum.to_f64() / (a.len() / 4).to_f64()} of 255, most ${most}, more than 12 in ${some} of ${a.len() / 4} pixels"
+}
+
+/// Blue green red alpha as a PNG.
+fn png(bgra: [u8], w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let rgba: Vec<u8> = Vec.with_capacity(bgra.len())
+    for i in 0..bgra.len() / 4 { rgba.append_copy([bgra[i * 4 + 2], bgra[i * 4 + 1], bgra[i * 4], bgra[i * 4 + 3]]) }
+    image.png_encode(image.Image { w, h, pixels: rgba })?
+}
+
+/// A small rock of four parts: plain, with holes, seen from both sides, and glass.
+fn patchwork() -> asset.Model needs { asset.Cook } {
+    let m = rock(66)
+    let color: Vec<u8> = []
+    for y in 0u32..64 { for x in 0u32..64 { color.append_copy([200, 150, 90, if (x / 8 + y / 8) % 2 == 0 { 255u8 } else { 0u8 }]) } }
+    m.pictures = [asset.Picture { w: 64, h: 64, rgba: color }]
+    m.materials = [stone(), asset.Material { color_map: .Some(0), cutoff: 0.5, two_sided: true }, asset.Material { color: [0.2, 0.3, 0.6, 1.0], two_sided: true, roughness: 0.4 },
+        asset.Material { color: [0.3, 0.7, 0.6, 0.35], see_through: true, roughness: 0.1 }]
+    let side = m.indices.len().to_u32() / 6
+    m.parts = [asset.Part { first: 0, count: side * 3, material: 0 }, asset.Part { first: side * 3, count: side, material: 1 },
+        asset.Part { first: side * 4, count: side, material: 2 }, asset.Part { first: side * 5, count: side, material: 3 }]
+    m.detail = asset.detail_of(m)
+    m
+}
+
+fn odd(rock: render.ModelId, floor: render.ModelId, flat: bool) -> render.Frame {
+    let eye = math.Vec3.new(1.5, 4.5, 9.0)
+    let lens = if flat { math.Mat4.orthographic_rh_zo(-7.2, 7.2, -4.5, 4.5, 0.1, 60.0) } else { math.Mat4.perspective_rh_zo(0.9, 1.6, 0.1, 500.0) }
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.new(0.0, 0.6, 0.0), math.Vec3.Y), projection: lens, eye }
+    f.items.push(render.Item { model: floor, world: math.Mat4.from_scale(math.Vec3.new(30.0, 1.0, 30.0)), color: [0.2, 0.22, 0.13], tag: 1 })
+    let forms: [math.Mat4; 6] = [
+        math.Mat4.IDENTITY, math.Mat4.from_scale(math.Vec3.new(-1.0, 1.0, 1.0)), math.Mat4.from_scale(math.Vec3.new(1.4, 0.4, 0.9)),
+        math.Mat4.from_scale(math.Vec3.new(1.3, 0.5, 1.0)).mul(math.Mat4.from_rotation_y(0.7)), math.Mat4.from_rotation_y(2.0), math.Mat4.from_scale(math.Vec3.new(0.5, -1.2, 0.5)),
+    ]
+    for n in 0u32..6 {
+        let at = math.Vec3.new((n % 3).to_f32() * 3.2 - 3.2, 1.0, (n / 3).to_f32() * -3.2 + 1.6)
+        f.items.push(render.Item { model: rock, world: math.Mat4.from_translation(at).mul(forms[n.to_u64()]), tag: n + 2, mark: if n == 1 { 1 } else if n == 3 { 2 } else { 0 } })
+    }
+    f.lamps = [
+        render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.55, -0.6, -0.5).normalize_or_zero(), color: [2.4, 2.2, 2.0], shadows: true }
+        render.Lamp { kind: .Spot, position: math.Vec3.new(4.0, 5.0, 4.0), direction: math.Vec3.new(-0.6, -0.7, -0.5).normalize_or_zero(), color: [40.0, 20.0, 8.0], range: 14.0, angle: 0.9, shadows: true }
+    ]
+    f
+}
+
+/// Prints how far each odd use is from the same model drawn whole.
+fn check(folder: str) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio } fails { render.Error, image.Error, std.sys.IoError } {
+    let m = patchwork()
+    let r = render.Renderer.open()?
+    let floor = r.put(asset.shape("plane") ?? asset.Model {})?
+    let rock = r.put(m)?
+    let plain = m.clone()
+    plain.detail = asset.Detail {}
+    let whole = r.put(plain)?
+    let a: Vec<u8> = []
+    let b: Vec<u8> = []
+    let ids: Vec<u32> = []
+    let other: Vec<u32> = []
+    for flat in [false, true] {
+        let name = if flat { "flat" } else { "deep" }
+        r.draw(odd(whole, floor, flat), 1440, 900, mut a)?
+        r.draw(odd(rock, floor, flat), 1440, 900, mut b)?
+        std.sys.Fs.write("${folder}/${name}-whole.png", png(a, 1440, 900)?)?
+        std.sys.Fs.write("${folder}/${name}-forms.png", png(b, 1440, 900)?)?
+        r.tags(odd(whole, floor, flat), 1440, 900, mut ids)?
+        r.tags(odd(rock, floor, flat), 1440, 900, mut other)?
+        let wrong: u32 = 0
+        for i in 0..ids.len() { if ids[i] != other[i] { wrong += 1 } }
+        std.sys.Stdio.write_out("${name}: ${differ(a, b)}, ${wrong} tags differ\n")?
+    }
+    // The camera jumps: what the last picture hid may not be missing now.
+    for (name, model) in [("whole", whole), ("in forms", rock)] {
+        r.draw(odd(model, floor, false), 1440, 900, mut a)?
+        r.draw(odd(model, floor, false), 1440, 900, mut a)?
+        r.draw(odd(model, floor, true), 1440, 900, mut b)?
+        r.draw(odd(model, floor, false), 1440, 900, mut b)?
+        std.sys.Stdio.write_out("${name}, after a flat camera: ${differ(a, b)}\n")?
+        r.draw(odd(model, floor, true), 1440, 900, mut b)?
+        r.tags(odd(model, floor, true), 1440, 900, mut ids)?
+        r.draw(odd(model, floor, false), 1440, 900, mut b)?
+        std.sys.Stdio.write_out("${name}, after a flat id picture: ${differ(a, b)}\n")?
+        std.sys.Fs.write("${folder}/jump.png", png(b, 1440, 900)?)?
+        r.draw(odd(model, floor, false), 1440, 900, mut b)?
+        std.sys.Stdio.write_out("${name}, and once more: ${differ(a, b)}\n")?
+    }
+    // Models that come and go, of different sizes, must not disturb the one that stays.
+    let before: Vec<u8> = []
+    r.draw(odd(whole, floor, false), 1440, 900, mut before)?
+    r.draw(odd(rock, floor, false), 1440, 900, mut a)?
+    let small = rock_of(44)
+    let big = rock_of(90)
+    let held: Vec<render.ModelId> = []
+    for n in 0u32..60 {
+        held.push(r.put(if n % 3 == 0 { big } else { small })?)
+        if held.len() > 4 { r.drop(held.remove((n % 4).to_u64()) ?? rock) }
+        if n % 10 == 0 { r.draw(odd(held[0], floor, false), 640, 400, mut b)? }
+    }
+    r.draw(odd(rock, floor, false), 1440, 900, mut b)?
+    std.sys.Stdio.write_out("after 60 models came and went: ${differ(a, b)}\n")?
+    std.sys.Fs.write("${folder}/after.png", png(b, 1440, 900)?)?
+    r.draw(odd(whole, floor, false), 1440, 900, mut b)?
+    std.sys.Stdio.write_out("the same for the model drawn whole: ${differ(before, b)}\n")?
+    // Forms that do not belong to the model are refused, and the renderer goes on.
+    let wrong = m.clone()
+    wrong.detail.vertices[5] = 4000000
+    let said = "taken"
+    try { let _ = r.put(wrong)? } catch { render.Error { reason } => { said = reason } }
+    r.draw(odd(rock, floor, false), 1440, 900, mut b)?
+    std.sys.Stdio.write_out("damaged forms: ${said}; then ${differ(a, b)}\n")?
+    r.close()
+}
+
+fn rock_of(n: u32) -> asset.Model needs { asset.Cook } {
+    let m = rock(n)
+    m.detail = asset.detail_of(m)
+    m
+}

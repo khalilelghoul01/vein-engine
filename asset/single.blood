@@ -1,0 +1,75 @@
+/// Packs a `.gltf` and its neighbours into one `.glb`.
+namespace asset
+
+/// The bytes of a `.glb` that needs no other file. One that is such a file already stays as it is.
+priv fn as_single(s: Source) -> Vec<u8> fails { core.Refused } {
+    if s.near.len() == 0 && s.text.0 == 20 { return s.bytes.clone() }
+    let root = if s.root.is_null() { read_root(s)? } else { s.root.clone() }
+    let tables = open_tables(s)?
+    let data: Vec<u8> = []
+    let moved: Vec<u64> = []
+    for i in 0..tables.blocks.len() {
+        fill_up(mut data, 0)
+        moved.push(data.len())
+        let b = tables.blocks[i]
+        data.push_bytes(bytes_in(s, tables, i)[b.from..b.from + b.len])
+        if data.len() > MAX_BYTES { fail wrong(s.at, "is larger than ${MAX_BYTES / 1_048_576} MB in one piece") }
+    }
+    let views: Vec<std.json.Value> = []
+    for i in 0..how_many(s, "bufferViews") {
+        let v = entry(s, "bufferViews", i)?
+        let block = whole(v, "buffer", 0, s.at)?
+        if block >= moved.len() { fail wrong(s.at, "is damaged: it points to buffer ${block}, and has ${moved.len()}") }
+        views.push(with(with(v, "buffer", std.json.Value.from_u64(0)), "byteOffset", std.json.Value.from_u64(moved[block] + whole(v, "byteOffset", 0, s.at)?)))
+    }
+    let images: Vec<std.json.Value> = []
+    for i in 0..how_many(s, "images") {
+        let v = entry(s, "images", i)?
+        let uri = text_of(v, "uri")
+        if uri.len() == 0 { images.push(v.to_owned()); continue }
+        let bytes = linked(s, uri)?
+        fill_up(mut data, 0)
+        let kept: Vec<(str, std.json.Value)> = [("bufferView", std.json.Value.from_u64(views.len())), ("mimeType", core.text(kind_of(bytes)))]
+        for (name, x) in core.members(v) ?? [] { if name != "uri" && name != "mimeType" && name != "bufferView" { kept.push((name.clone(), x.clone())) } }
+        images.push(core.object(move kept))
+        views.push(core.object([("buffer", std.json.Value.from_u64(0)), ("byteOffset", std.json.Value.from_u64(data.len())), ("byteLength", std.json.Value.from_u64(bytes.len()))]))
+        data.push_bytes(bytes)
+        if data.len() > MAX_BYTES { fail wrong(s.at, "is larger than ${MAX_BYTES / 1_048_576} MB in one piece") }
+    }
+    if views.len() > 0 { root = with(root, "bufferViews", core.list(move views)) }
+    if images.len() > 0 { root = with(root, "images", core.list(move images)) }
+    if data.len() > 0 { root = with(root, "buffers", core.list([core.object([("byteLength", std.json.Value.from_u64(data.len()))])])) }
+    fill_up(mut data, 0)
+    let text = std.bytes.of_str(std.json.Value.encode(root))
+    fill_up(mut text, ' ')
+
+    let out: Vec<u8> = []
+    out.push_bytes(b"glTF")
+    out.push_u32_le(2)
+    out.push_u32_le((20 + text.len() + if data.len() > 0 { 8 + data.len() } else { 0 }).to_u32())
+    out.push_u32_le(text.len().to_u32())
+    out.push_u32_le(0x4E4F534A)
+    out.push_bytes(text)
+    if data.len() > 0 {
+        out.push_u32_le(data.len().to_u32())
+        out.push_u32_le(0x004E4942)
+        out.push_bytes(data)
+    }
+    out
+}
+
+/// Every part of a `.glb` begins at a multiple of 4 bytes.
+priv fn fill_up(mut v: Vec<u8>, with: u8) { while v.len() % 4 != 0 { v.push(with) } }
+
+priv fn with(object: std.json.Value, name: str, value: std.json.Value) -> std.json.Value {
+    let fields = core.members(object) ?? []
+    match fields.find_index({ f => f.0 == name }) {
+        .Some(i) => { fields[i].1 = value.clone() }
+        .None => fields.push((name.clone(), value.clone()))
+    }
+    core.object(move fields)
+}
+
+priv fn kind_of(bytes: Vec<u8>) -> str {
+    match image.probe(bytes, image.Caps { max_pixels: image.MAX_RASTER_PIXELS }) { .Some(h) => h.format.mime(), .None => "application/octet-stream" }
+}

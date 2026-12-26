@@ -1,0 +1,124 @@
+/// The lines between the engine and the program that a game's code is built into. Each message is its length, its kind and its bytes, on the
+/// standard input and output of the program.
+///
+/// Engine to program: `HELLO` with all there is, at the beginning and whenever the numbers stand for other things; `STEP` once for each step of the
+/// game; `ANSWER` for each `ASK`. Program to engine: `READY` with its components for each `HELLO`; for each `STEP` any number of `ASK`, then one
+/// `DONE` with the wishes.
+namespace game
+
+/// Raised with every change of what is in the messages. The engine writes this package itself, so the two always fit.
+pub const LINES: u32 = 6
+
+pub const HELLO: u8 = 1
+pub const STEP: u8 = 2
+pub const ANSWER: u8 = 3
+pub const READY: u8 = 1
+pub const DONE: u8 = 2
+pub const ASK: u8 = 3
+
+/// Wishes. The entity stands behind the kind in each that has one.
+pub const PUT: u8 = 1
+pub const PUSH: u8 = 2
+pub const SPEED: u8 = 3
+pub const SET: u8 = 4
+pub const GIVE: u8 = 5
+pub const TAKE: u8 = 6
+pub const MAKE: u8 = 7
+pub const REMOVE: u8 = 8
+pub const SEND: u8 = 9
+pub const SCORE: u8 = 10
+pub const HURT: u8 = 11
+pub const SAY: u8 = 12
+pub const WIN: u8 = 13
+pub const LOSE: u8 = 14
+pub const GO: u8 = 15
+/// A line for whoever makes the game: how bad, the place in the code, the entity, the words.
+pub const LOG: u8 = 16
+pub const SOUND: u8 = 17
+/// The values of a component of the game's own: component, entity, bytes.
+pub const KEEP: u8 = 18
+/// The component of the game's own is no longer on the entity.
+pub const DROP: u8 = 19
+/// The newest value of something: entity, name, value.
+pub const WATCH: u8 = 20
+/// Something drawn into the scene while debugging: shape, colour, seconds, two places, radius, words.
+pub const DRAW: u8 = 21
+/// Something that the game keeps for the next time: name, whether there is a value, value.
+pub const MEMO: u8 = 22
+/// Saves the game, or goes back to a saved one: the slot.
+pub const SAVE: u8 = 23
+pub const LOAD: u8 = 24
+/// Sends a Creature somewhere: entity, place. Frightens creatures: place, how far.
+pub const GO_TO: u8 = 25
+pub const SCARE: u8 = 26
+/// Particles where an entity is, once: the entity, the name of the kind.
+pub const BURST: u8 = 27
+/// The last one.
+pub const WISHES: u8 = 27
+
+pub const NOTE: u8 = 0
+pub const WARNING: u8 = 1
+pub const ERROR: u8 = 2
+
+pub const LINE: u8 = 0
+pub const ARROW: u8 = 1
+pub const BALL: u8 = 2
+pub const WORDS: u8 = 3
+
+/// Questions. A line through the world, and whether two see each other. The answer to each is a list of hits.
+pub const RAY: u8 = 1
+pub const SEES: u8 = 2
+/// A way: from, to. And whether a Creature notices somebody: both of them.
+pub const WAY: u8 = 3
+pub const NOTICES: u8 = 4
+/// What a Swarm does.
+pub const FLOCK: u8 = 5
+
+/// Reads a message from its beginning to its end. Past the end everything is nothing.
+pub struct Reader { bytes: Vec<u8>, pub at: u64 = 0 }
+
+pub fn Reader.of(move bytes: Vec<u8>) -> Reader { Reader { bytes } }
+pub fn Reader.left(r: Reader) -> u64 { r.bytes.len() - r.at }
+pub fn Reader.byte(mut r: Reader) -> u8 { if r.at >= r.bytes.len() { return 0 }; r.at += 1; r.bytes[r.at - 1] }
+pub fn Reader.yes(mut r: Reader) -> bool { r.byte() != 0 }
+pub fn Reader.word(mut r: Reader) -> u32 { take32(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.number(mut r: Reader) -> f32 { f32.from_bits(r.word()) }
+pub fn Reader.text(mut r: Reader) -> str { words_at(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.spot(mut r: Reader) -> Vec3 { spot_at(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.long(mut r: Reader) -> i64 { let low = r.word().to_u64(); (low + (r.word().to_u64() << 32)).to_i64() }
+/// Some bytes with their length in front.
+pub fn Reader.some(mut r: Reader) -> Vec<u8> {
+    let n = r.word().to_u64()
+    let end = if r.at + n < r.bytes.len() { r.at + n } else { r.bytes.len() }
+    let out: Vec<u8> = []
+    out.push_bytes(r.bytes[r.at..end])
+    r.at = end
+    out
+}
+/// A value of any type, as JSON.
+pub fn Reader.value(mut r: Reader) -> str { to_json(r.bytes[0..r.bytes.len()], mut r.at) }
+pub fn Reader.place(mut r: Reader) -> Place { Place { at: r.spot(), right: r.spot(), up: r.spot(), back: r.spot() } }
+
+pub fn put_yes(mut to: Vec<u8>, v: bool) { to.push(if v { 1 } else { 0 }) }
+pub fn put_word(mut to: Vec<u8>, v: u32) { word32(mut to, v) }
+pub fn put_long(mut to: Vec<u8>, v: i64) { wide(mut to, v.to_u64()) }
+pub fn put_number(mut to: Vec<u8>, v: f32) { word32(mut to, f32.to_bits(v)) }
+pub fn put_text(mut to: Vec<u8>, v: str) { words(mut to, v) }
+pub fn put_spot(mut to: Vec<u8>, v: Vec3) { spot(mut to, v) }
+pub fn put_some(mut to: Vec<u8>, v: Vec<u8>) { word32(mut to, v.len().to_u32()); to.push_bytes(v[0..v.len()]) }
+
+/// Starts a message: its length is filled in by `close`.
+pub fn open(mut to: Vec<u8>, kind: u8) { to.clear(); word32(mut to, 0); to.push(kind) }
+pub fn close(mut to: Vec<u8>) {
+    let n = (to.len() - 4).to_u32()
+    for i in 0..4 { to[i] = ((n >> (i.to_u32() * 8)) & 255).to_u8() }
+}
+
+/// Where something is in the world: its middle, and its own three directions, as long as it is large.
+@derive(Copy)
+pub struct Place {
+    pub at: Vec3 = Vec3 {}
+    pub right: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub up: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    pub back: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}

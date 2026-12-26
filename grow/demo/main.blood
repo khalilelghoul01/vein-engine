@@ -1,0 +1,306 @@
+/// Pictures of plants without a window: `grow_demo one KIND SEED FILE [name=value ..]` draws one, `forest FILE` a path
+/// through a wood, `sheet FILE` all kinds with three numbers each, `row KIND FILE [far= tall= leaves= red=1]` one line of that, and `numbers` says how
+/// long it takes to grow them and how many triangles they have.
+namespace grow_demo
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, asset.Cook } {
+            if args.len() >= 1 && args[0] == "numbers" { numbers()? }
+            else if args.len() >= 1 && args[0] == "skins" { pictures(args[1], args[2])? }
+            else if args.len() >= 2 && args[0] == "forest" { wood(args)? }
+            else if args.len() >= 2 && args[0] == "up" { up(args)? }
+            else if args.len() >= 1 && args[0] == "trunks" { trunks()? }
+            else if args.len() >= 1 && args[0] == "beside" { provide { Work, std.tasks.PoolTasks, std.sys.Threads.Live } { beside()? } }
+            else if args.len() >= 4 && args[0] == "one" { one(args)? }
+            else if args.len() >= 2 && args[0] == "sheet" { sheet(args)? }
+            else if args.len() >= 3 && args[0] == "row" { row(args)? }
+            else { std.sys.Stdio.eprintln("usage: grow_demo one KIND SEED FILE [name=value ..] | forest FILE [without=KIND] [w= h= thick= fast=1] | sheet FILE [w= h=] | row KIND FILE [far= leaves=] | skins KIND FOLDER | numbers"); return 2 }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+/// How thick trunks are between 0.8 and 1.2 metres and how far beside their foot, next to what one bumps into, and how high and deep everything reaches.
+fn trunks() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    for word in ["oak", "maple", "birch", "pine", "palm", "dead", "cactus", "rock", "bush", "fern", "flower", "tuft", "litter", "moss"] {
+        let kind = grow.kind_of(word) ?? core.PlantKind.Oak
+        let k = grow.skins(kind)
+        let line = "${word}: bumps ${(grow.foot(core.Plant { kind }) * 100.0).round()} cm, reaches down ${(grow.root(core.Plant { kind }) * 100.0).round()} cm |"
+        for seed in 1u32..7 {
+            let p = core.Plant { kind, seed: seed.to_f32() }
+            let f = grow.plant_forms(p, k)
+            let (x, z, n) = (0.0f32, 0.0f32, 0.0f32)
+            let (low, high) = (1.0e9f32, -1.0e9f32)
+            for i in 0..f.vertices.len() / asset.STRIDE { let y = f.vertices[i * asset.STRIDE + 1]; low = low.min(y); high = high.max(y) }
+            for q in f.leaves { high = high.max(q.place.y) }
+            let ring: Vec<(f32, f32)> = []
+            for i in f.indices[f.parts[0].to_u64()..(f.parts[0] + f.parts[1]).to_u64()] {
+                let at = i.to_u64() * asset.STRIDE
+                let y = f.vertices[at + 1]
+                if y > 0.7 && y < 1.1 { ring.push((f.vertices[at], f.vertices[at + 2])); x += f.vertices[at]; z += f.vertices[at + 2]; n += 1.0 }
+            }
+            n = n.max(1.0)
+            let sum: f32 = 0.0
+            for q in ring { sum += ((q.0 - x / n) * (q.0 - x / n) + (q.1 - z / n) * (q.1 - z / n)).sqrt() }
+            let b = grow.bump(p).middle
+            let miss = ((b.x - x / n) * (b.x - x / n) + (b.z - z / n) * (b.z - z / n)).sqrt()
+            line = "${line} ${(sum / n * 100.0).round()} wide, ${(miss * 100.0).round()} beside, ${(low * 100.0).round()} to ${(high * 100.0).round()} of ${(grow.usual_height(kind) * 100.0).round()} |"
+        }
+        std.sys.Stdio.write_out("${line}\n")?
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+fn number(args: Vec<str>, name: str, other: f32) -> f32 {
+    for a in args {
+        let head = "${name}="
+        if a.starts_with(head) { let rest = a[head.len()..]; return (std.num.parse_f64(rest) ?? other.to_f64()).to_f32() }
+    }
+    other
+}
+
+fn ground() -> asset.Model {
+    let m = asset.shape("plane") ?? asset.Model {}
+    m.materials = [asset.Material { color: [0.13, 0.16, 0.07, 1.0], roughness: 0.95 }]
+    m
+}
+
+fn frame(eye: math.Vec3, to: math.Vec3, aspect: f32, fov: f32, sun: f32) -> render.Frame {
+    let a = sun * 0.0174533
+    render.Frame {
+        view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y)
+        projection: math.Mat4.perspective_rh_zo(fov, aspect, 0.05, 2000.0)
+        eye
+        lamps: [render.Lamp { kind: .Sun, direction: math.Vec3.new(-std.f32.sin(a) * 0.75, -0.66, -std.f32.cos(a) * 0.75).normalize_or_zero(), color: [3.4, 3.15, 2.8], shadows: true }]
+    }
+}
+
+fn one(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let kind = grow.kind_of(args[1]) ?? core.PlantKind.Oak
+    let p = core.Plant { kind, seed: number(args, "seed", (std.num.parse_f64(args[2]) ?? 1.0).to_f32()), height: number(args, "height", 0.0), leaves: number(args, "leaves", 0.8), crooked: number(args, "crooked", 0.3) }
+    let r = render.Renderer.open()?
+    let floor = r.put(ground())?
+    let k = grow.skins(kind)
+    let f = grow.plant_forms(p, k)
+    let form = number(args, "form", 0.0).to_u64()
+    let m = grow.whole(grow.dressed(p, k), f, form, number(args, "shape", 0.0).to_u64(), number(args, "count", 1000000.0).to_u64(), number(args, "twigs", 1.0) > 0.0)
+    let model = r.put(m)?
+    let w = number(args, "w", 1100.0).to_u32()
+    let h = number(args, "h", 1100.0).to_u32()
+    let high = m.high.y
+    let far = number(args, "far", high * 1.35)
+    let turn = number(args, "turn", 0.0) * 0.0174533
+    let ax = number(args, "x", 0.0)
+    let az = number(args, "z", 0.0)
+    let eye = math.Vec3.new(ax + std.f32.sin(turn) * far, number(args, "eye", 1.7), az + std.f32.cos(turn) * far)
+    let to = math.Vec3.new(ax, number(args, "to", high * 0.48), az)
+    let q = frame(eye, to, w.to_f32() / h.to_f32(), number(args, "fov", 1.0), number(args, "sun", 40.0))
+    q.items = [render.Item { model: floor, world: math.Mat4.from_scale(math.Vec3.new(2000.0, 1.0, 2000.0)), tag: 1, ground: true }, render.Item { model, world: math.Mat4.IDENTITY, tag: 2 }]
+    let out: Vec<u8> = []
+    r.draw(q, w, h, mut out)?
+    std.sys.Fs.write(args[3], png(out, w, h)?)?
+    let sizes: Vec<u32> = []
+    let per = f.parts.len() / f.errors.len()
+    for k in 0..f.errors.len() { let n: u32 = 0; for j in 0..per / 2 { n += f.parts[k * per + j * 2 + 1] }; sizes.push(n / 3) }
+    let card = f.vertices.len() / 12 * 28 + f.indices.len() * 4 + (f.leaves.len() + f.twigs.len()) * 32
+    std.sys.Stdio.write_out("${args[1]} ${args[2]}: high ${high}, wide ${m.high.x - m.low.x} by ${m.high.z - m.low.z}, triangles ${sizes}, leaves ${f.leaves.len()}, twigs ${f.twigs.len()}, on the card ${card / 1024} KB, area ${f.area[0]} ${f.area[1]} ${f.area[2]}, colour ${f.color[0]} ${f.color[1]} ${f.color[2]}, open ${f.open}\n")?
+    r.close()
+}
+
+/// Three plants of a kind beside each other on bare ground, drawn as a game draws them. `far`: metres from the eye, or 0 for as near as all three fit in.
+struct Row { kind: core.PlantKind, first: f32 = 1.0, far: f32 = 0.0, leaves: f32 = 0.8, color: math.Vec3 = math.Vec3.ONE, sun: f32 = 215.0, fov: f32 = 0.75 }
+
+fn three(mut r: render.Renderer, q: Row, w: u32, h: u32, mut out: Vec<u8>) needs { render.Native, asset.Cook } fails { render.Error } {
+    let k = grow.skins(q.kind)
+    let floor = r.put(ground())?
+    let own: Vec<render.ModelId> = []
+    let alone: Vec<render.Alone> = []
+    let high: f32 = 0.0
+    // How far it goes to the left and to the right of the first one.
+    let (left, right) = (0.0f32, 0.0f32)
+    for i in 0u32..3 {
+        let p = core.Plant { kind: q.kind, seed: q.first + i.to_f32(), leaves: q.leaves }
+        let f = grow.plant_forms(p, k)
+        let half: f32 = 0.0
+        for n in 0..f.vertices.len() / asset.STRIDE { half = half.max(f.vertices[n * asset.STRIDE].abs()); high = high.max(f.vertices[n * asset.STRIDE + 1]) }
+        for x in f.leaves { half = half.max(x.place.x.abs()); high = high.max(x.place.y) }
+        half *= 1.06
+        if i == 0 { left = -half; right = -half }
+        let id = r.put_plant(if i == 0 { grow.dressed(p, k) } else { grow.undressed(p) }, asset.packed(move f), if i == 0 { render.ModelId {} } else { own[0] }, 16)?
+        own.push(id)
+        alone.push(render.Alone { model: id, place: math.Vec3.new(right + half, 0.0, 0.0), yaw: 0.0, size: 1.0, color: grow.tint(q.kind, [q.color.x, q.color.y, q.color.z]), wind: 0.0, time: 0.0, tag: i + 2, mark: 0 })
+        right += half * 2.0
+    }
+    let _ = r.send(0)?
+    let middle = (left + right) * 0.5
+    let aspect = w.to_f32() / h.to_f32()
+    let t = std.f32.tan(q.fov * 0.5)
+    let far = if q.far > 0.0 { q.far } else { ((right - left) * 0.5 / (t * aspect)).max(high * 0.56 / t) * 1.12 }
+    let eye = math.Vec3.new(middle, if high > 3.0 { 1.7 } else { high * 0.75 + far * 0.22 }, far)
+    let f = frame(eye, math.Vec3.new(middle, high * 0.46, 0.0), aspect, q.fov, q.sun)
+    f.around = render.Surroundings { fog: 0.0 }
+    f.items = [render.Item { model: floor, world: math.Mat4.from_scale(math.Vec3.new(4000.0, 1.0, 4000.0)), tag: 1, ground: true }]
+    f.plants = move alone
+    r.draw(f, w, h, mut out)?
+    let _ = r.drop(floor)
+    // The first one has the pictures of all three.
+    for i in 0u64..3 { let _ = r.drop(own[2 - i]) }
+}
+
+fn row(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let (w, h) = (number(args, "w", 1800.0).to_u32(), number(args, "h", 900.0).to_u32())
+    let red = number(args, "red", 0.0) > 0.0
+    let out: Vec<u8> = []
+    three(mut r, Row { kind: grow.kind_of(args[1]) ?? core.PlantKind.Oak, first: number(args, "first", 1.0), far: number(args, "far", 0.0), leaves: number(args, "leaves", 0.8), sun: number(args, "sun", 215.0)
+        fov: number(args, "fov", 0.75), color: if red { math.Vec3.new(1.0, 0.24, 0.02) } else { math.Vec3.ONE } }, w, h, mut out)?
+    std.sys.Fs.write(args[2], png(out, w, h)?)?
+    r.close()
+}
+
+/// From the left to the right, line by line: oak, maple, birch, pine; palm, dead, bush, cactus; fern, flower, tuft, rock; litter, moss, a fallen trunk, and a
+/// maple in autumn. Three numbers each.
+fn sheet(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let (w, h) = (number(args, "w", 640.0).to_u32(), number(args, "h", 420.0).to_u32())
+    let rows: Vec<Row> = []
+    for kind in [core.PlantKind.Oak, .Maple, .Birch, .Pine, .Palm, .Dead, .Bush, .Cactus, .Fern, .Flower, .Tuft, .Rock, .Litter, .Moss] { rows.push(Row { kind }) }
+    rows.push(Row { kind: .Log })
+    rows.push(Row { kind: .Maple, first: 4.0, color: math.Vec3.new(1.0, 0.24, 0.02) })
+    let whole: Vec<u8> = Vec.filled((w * h * 64).to_u64(), 255)
+    for n in 0..rows.len() {
+        let one: Vec<u8> = []
+        three(mut r, rows[n], w, h, mut one)?
+        let (x, y) = ((n % 4).to_u32() * w, (n / 4).to_u32() * h)
+        for j in 0..h { for i in 0..(w * 4).to_u64() { whole[((y + j) * w * 4 + x).to_u64() * 4 + i] = one[(j * w * 4).to_u64() + i] } }
+    }
+    std.sys.Fs.write(args[1], png(whole, w * 4, h * 4)?)?
+    r.close()
+}
+
+fn up(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let w = number(args, "w", 1500.0).to_u32()
+    let h = number(args, "h", 1000.0).to_u32()
+    let f = roof(mut r, w, h, number(args, "fast", 0.0) > 0.0, Roof { mist: number(args, "mist", 180.0), off: number(args, "off", 0.1), near: number(args, "near", 4.6), leaves: number(args, "leaves", 0.35) })?
+    f.film.bright = number(args, "bright", f.film.bright)
+    let out: Vec<u8> = []
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(args[1], png(out, w, h)?)?
+    r.close()
+}
+
+fn wood(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let w = number(args, "w", 1600.0).to_u32()
+    let h = number(args, "h", 1000.0).to_u32()
+    let fast = number(args, "fast", 0.0) > 0.0
+    let start = std.perf.now_ns()
+    let f = forest(mut r, w, h, number(args, "thick", 1.0), fast, if args.len() > 2 && args[2].starts_with("without=") { "${args[2][8..]}" } else { "" })?
+    let ready = std.perf.now_ns()
+    let out: Vec<u8> = []
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(args[1], png(out, w, h)?)?
+    std.sys.Stdio.write_out("${f.items.len()} things and ${f.many.len()} kinds of many, made in ${(ready - start) / 1000000} ms, drawn in ${(std.perf.now_ns() - ready) / 1000000} ms\n")?
+    if fast {
+        // What a game pays for each picture, with all pixels.
+        r.pace(1000000)
+        let took: Vec<u32> = []
+        for _ in 0u32..60 { took.push(r.live(f, w, h)?.took); std.time.sleep(std.time.nanos(4000000)) }
+        let late = took.slice(30, 60)
+        late.sort()
+        std.sys.Stdio.write_out("each picture ${late[15]} us on the card, slow ones ${late[28]}\n")?
+    }
+    r.close()
+}
+
+fn pictures(word: str, folder: str) needs { std.sys.Fs, std.sys.Stdio } fails { image.Error, std.sys.IoError } {
+    let kind = grow.kind_of(word) ?? core.PlantKind.Oak
+    let m = grow.dressed(core.Plant { kind }, grow.skins(kind))
+    for k in 0..m.pictures.len() {
+        let q = m.pictures[k]
+        std.sys.Fs.write("${folder}/${word}-${k}.png", image.png_encode(image.Image { w: q.w, h: q.h, pixels: q.rgba.clone() })?)?
+    }
+}
+
+fn numbers() needs { std.sys.Stdio } fails { std.sys.IoError } {
+    let words: [str; 15] = ["oak", "maple", "log", "birch", "pine", "palm", "dead", "bush", "fern", "flower", "cactus", "rock", "tuft", "litter", "moss"]
+    for word in words {
+        let kind = grow.kind_of(word) ?? core.PlantKind.Oak
+        let start = std.perf.now_ns()
+        let skins = grow.skins(kind)
+        let paint = std.perf.now_ns() - start
+        let bits: u64 = 0
+        for q in grow.dressed(core.Plant { kind }, skins).pictures { bits += q.rgba.len() }
+        let slow: u64 = 0
+        let all: u64 = 0
+        let bytes: u64 = 0
+        let leaves: u64 = 0
+        for seed in 0u32..8 {
+            let a = std.perf.now_ns()
+            let f = grow.plant_forms(core.Plant { kind, seed: seed.to_f32() }, skins)
+            let b = std.perf.now_ns()
+            all += b - a
+            bytes += f.vertices.len() / 12 * 28 + f.indices.len() * 4 + (f.leaves.len() + f.twigs.len()) * 32
+            leaves += f.leaves.len()
+            if b - a > slow { slow = b - a }
+        }
+        std.sys.Stdio.write_out("${word}: pictures ${paint / 1000} us and ${bits / 1024} KB, plant ${all / 8000} us, slowest ${slow / 1000}; ${bytes / 8192} KB on the card, ${leaves / 8} leaves\n")?
+    }
+}
+
+/// Only the time this thread was at work itself, whatever else the computer does.
+extern service Work { fn clock(id: i32) -> u64 = "clock_gettime_nsec_np" }
+const OWN: i32 = 16
+
+/// How long it takes until plants that grow beside the picture are there, and how long the picture waits for it, at 120 pictures a second.
+fn beside() needs { Work, render.Native, asset.Cook, std.sys.Stdio, std.sys.Clock, std.tasks.Tasks, std.sys.Threads } fails { render.Error, std.sys.IoError } {
+    let kinds = [core.PlantKind.Oak, .Birch, .Pine, .Palm, .Dead, .Bush, .Fern, .Flower, .Cactus, .Rock, .Tuft, .Litter, .Moss, .Maple]
+    let all: Vec<core.Plant> = []
+    for kind in kinds { for seed in 0u32..3 { all.push(core.Plant { kind, seed: seed.to_f32() }) } }
+    let a = std.perf.now_ns()
+    let _ = grow.grow_all(all)
+    std.sys.Stdio.write_out("${all.len()} plants of ${kinds.len()} kinds at once on all cores: ${(std.perf.now_ns() - a) / 1000000} ms\n")?
+    let r = render.Renderer.open()?
+    let n = grow.Nursery.new(4)
+    defer { grow.Nursery.close(move n) }
+    // First a whole scene, then one more oak while the window is open, and one of another height.
+    let one = core.Plant { kind: .Oak, seed: 9.0 }
+    let two = core.Plant { height: 14.0, ..one.clone() }
+    for (word, list) in [("a scene", all), ("one oak", [one]), ("another oak", [two])] {
+        let start = std.perf.now_ns()
+        for p in list { n.want(p.clone()) }
+        let (asked, card, cards, first, pictures) = (0u64, 0u64, 0u64, 0u64, 0u64)
+        let left = false
+        while n.open() > 0 || left {
+            let t = Work.clock(OWN)
+            let grown = n.ready()
+            asked = std.num.max(asked, Work.clock(OWN) - t)
+            for g in move grown {
+                if first == 0 { first = std.perf.now_ns() - start }
+                let grow.Grown { plant, packed } = move g
+                let k = n.skins_of(plant.kind) ?? grow.skins(plant.kind)
+                let _ = r.put_plant(grow.dressed(plant, k), move packed, render.ModelId { n: 0 }, 1000)?
+            }
+            // As much as a window sends for one picture.
+            let u = Work.clock(OWN)
+            left = r.send(1 << 22)?
+            let d = Work.clock(OWN) - u
+            card = std.num.max(card, d)
+            cards += d
+            pictures += 1
+            if n.open() > 0 || left { std.sys.Clock.sleep(std.time.millis(8)) }
+        }
+        std.sys.Stdio.write_out("${word}: first after ${first / 1000000} ms, all ${list.len()} after ${(std.perf.now_ns() - start) / 1000000} ms and ${pictures} pictures; own work: longest question ${asked / 1000} us, to the card at most ${card / 1000} us each, ${cards / 1000000} ms in all\n")?
+    }
+}

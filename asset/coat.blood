@@ -1,0 +1,123 @@
+/// How the built-in animals look: a picture of their skin, and one of tufts of hair.
+namespace asset
+
+/// An animal in its own colours: from the back over the sides to the belly, and dark and shining where nose, eyes and hooves are.
+fn animal(name: str, move d: bone.Doll) -> Model {
+    let coat: [(f32, [f32; 3]); 6] = if name == "wolf" {
+        [(0.0, [0.250, 0.232, 0.212]), (0.25, [0.420, 0.385, 0.338]), (0.50, [0.590, 0.540, 0.468]), (0.66, [0.730, 0.678, 0.595]), (0.80, [0.860, 0.825, 0.760]), (0.90, [0.860, 0.825, 0.760])]
+    } else if name == "dog" {
+        [(0.0, [0.390, 0.275, 0.175]), (0.25, [0.540, 0.395, 0.260]), (0.50, [0.680, 0.520, 0.360]), (0.66, [0.750, 0.585, 0.410]), (0.80, [0.880, 0.765, 0.600]), (0.90, [0.880, 0.765, 0.600])]
+    } else {
+        [(0.0, [0.360, 0.262, 0.182]), (0.25, [0.525, 0.392, 0.270]), (0.50, [0.635, 0.490, 0.350]), (0.62, [0.520, 0.425, 0.330]), (0.72, [0.790, 0.680, 0.560]), (0.90, [0.900, 0.850, 0.770])]
+    }
+    // Along x from the back to the belly, along y from hair to hair.
+    let (wide, high) = (256u64, 256u64)
+    let colors = Picture { w: wide.to_u32(), h: high.to_u32(), rgba: Vec.with_capacity(wide * high * 4) }
+    let surface = Picture { w: wide.to_u32(), h: high.to_u32(), rgba: Vec.with_capacity(wide * high * 4) }
+    let relief = Picture { w: wide.to_u32(), h: high.to_u32(), rgba: Vec.with_capacity(wide * high * 4) }
+    for y in 0..high { for x in 0..wide {
+        let u = (x.to_f32() + 0.5) / wide.to_f32()
+        if u > 0.93 { colors.rgba.append_copy([18u8, 15, 14, 255]); surface.rgba.append_copy([255u8, 45, 0, 255]); relief.rgba.append_copy([128u8, 128, 255, 255]); continue }
+        let h = hair(x, y, high)
+        let slope = (hair(x, y + 1, high) - hair(x, y + high - 1, high)) * 0.9
+        relief.rgba.append_copy([128u8, (std.num.clamp(0.5 - slope * 0.5, 0.0, 1.0) * 255.0).to_u8(), 225, 255])
+        u = std.num.clamp(u + (h - 0.5) * 0.10, 0.0, 0.92)
+        let light = 0.74 + 0.26 * h
+        let c = shade(coat, u, light)
+        colors.rgba.append_copy([c[0], c[1], c[2]])
+        colors.rgba.push(255)
+        surface.rgba.append_copy([(170.0 + 85.0 * h).to_u8(), (235.0 - 45.0 * h).to_u8(), 0, 255])
+    } }
+    // The renderer takes a cut-out sheet with two sides for a leaf that lets light through, unless it glows: so hair glows, a five-thousandth.
+    let tufts = tuft_picture(coat)
+    let m = Model { vertices: move d.vertices, indices: move d.indices, pictures: [move colors, move surface, move relief, move tufts], materials: [Material { name: "Coat", color_map: .Some(0), orm_map: .Some(1), normal_map: .Some(2) }, Material { name: "Hair", color_map: .Some(3), roughness: 0.82, cutoff: 0.42, glow: [0.0002, 0.0002, 0.0002], two_sided: true }], figure: .Some(move d.figure) }
+    let skin = if d.hair == 0 { m.indices.len().to_u32() } else { d.hair }
+    m.parts = [Part { first: 0, count: skin, material: 0 }]
+    if skin.to_u64() < m.indices.len() { m.parts.push(Part { first: skin, count: m.indices.len().to_u32() - skin, material: 1 }) }
+    measure(mut m)
+    m
+}
+
+/// How high the hair lies at a dot of that picture, from 0 to 1. It ends and begins anew along x, and goes around along y.
+priv fn hair(x: u64, y: u64, high: u64) -> f32 {
+    let sum: f32 = 0.0
+    for (long, many, much, seed) in [(6.0f32, 40u64, 0.36f32, 3u64), (4.0, 96, 0.36, 11), (3.0, 200, 0.28, 29)] {
+        let v = (y % high).to_f32() / high.to_f32() * many.to_f32()
+        let row = v.floor().to_u64()
+        let part = v - v.floor()
+        let s = part * part * (3.0 - 2.0 * part)
+        sum += much * (strand(row % many, x.to_f32() / long, seed) * (1.0 - s) + strand((row + 1) % many, x.to_f32() / long, seed) * s)
+    }
+    sum
+}
+
+/// The height of one hair along it.
+priv fn strand(k: u64, x: f32, seed: u64) -> f32 {
+    let at = x + dots(k * 7 + seed, seed) * 9.0
+    let n = at.floor().to_u64()
+    let q = at - at.floor()
+    let s = q * q * (3.0 - 2.0 * q)
+    dots(n, k * 31 + seed) * (1.0 - s) + dots(n + 1, k * 31 + seed) * s
+}
+
+/// Any number from 0 to 1.
+fn dots(a: u64, b: u64) -> f32 {
+    let h = (a.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ b.wrapping_mul(0xC2B2_AE3D_27D4_EB4F)).wrapping_mul(0x1656_67B1_9E37_79F9)
+    ((h >> 40) & 0xFFFF).to_f32() / 65535.0
+}
+
+/// The colour of the coat at `u`, from the back to the belly, as eight bits.
+priv fn shade(coat: [(f32, [f32; 3]); 6], u: f32, light: f32) -> [u8; 3] {
+    let k: u64 = 0
+    while k < 4 && coat[k + 1].0 < u { k += 1 }
+    let part = std.num.clamp((u - coat[k].0) / (coat[k + 1].0 - coat[k].0), 0.0, 1.0)
+    let out: [u8; 3] = [0, 0, 0]
+    for c in 0..3u64 { out[c] = (std.num.clamp((coat[k].1[c] + (coat[k + 1].1[c] - coat[k].1[c]) * part) * light, 0.0, 1.0) * 255.0).round().to_u8() }
+    out
+}
+
+/// Light that comes through a thin sheet takes on more of its colour, so hair has less of it from the start.
+priv fn dull(c: [u8; 3]) -> [u8; 3] {
+    let grey = c[0].to_f32() * 0.30 + c[1].to_f32() * 0.59 + c[2].to_f32() * 0.11
+    let out: [u8; 3] = [0, 0, 0]
+    for k in 0..3u64 { out[k] = std.num.clamp(grey + (c[k].to_f32() - grey) * 0.94 + 1.0, 0.0, 255.0).round().to_u8() }
+    out
+}
+
+/// Tufts of hair with holes between the hairs, their roots at the lower end: `bone.TINTS` colours side by side and `bone.TUFTS` kinds under each other.
+fn tuft_picture(coat: [(f32, [f32; 3]); 6]) -> Picture {
+    let (wide, high) = (64u64, 128u64)
+    let (w, h) = (wide * bone.TINTS, high * bone.TUFTS)
+    let out = Picture { w: w.to_u32(), h: h.to_u32(), rgba: Vec.filled<u8>(w * h * 4, 0) }
+    for kind in 0..bone.TUFTS { for tint in 0..bone.TINTS {
+        let u = (tint.to_f32() + 0.5) / bone.TINTS.to_f32()
+        // Where there is no hair stands the colour of the coat all the same, or the edges would get dark.
+        let plain = dull(shade(coat, u, 0.92))
+        for y in 0..high { for x in 0..wide { let at = ((kind * high + y) * w + tint * wide + x) * 4; out.rgba[at] = plain[0]; out.rgba[at + 1] = plain[1]; out.rgba[at + 2] = plain[2] } }
+        for n in 0..46u64 {
+            let root = 0.10 + 0.80 * dots(n * 13 + 1, kind * 71 + 5)
+            let tip = root + (dots(n * 13 + 1 + 1, kind * 71 + 5) - 0.5) * 0.30 + (root - 0.5) * 0.16
+            let bow = (dots(n * 13 + 2 + 1, kind * 71 + 5) - 0.5) * 0.14
+            // Those in the middle are longer.
+            let long = (0.55 + 0.45 * dots(n * 13 + 3 + 1, kind * 71 + 5)) * (1.0 - (root - 0.5).abs() * 0.75)
+            let light = 0.78 + 0.44 * dots(n * 13 + 4 + 1, kind * 71 + 5)
+            let own = std.num.clamp(u + (dots(n * 13 + 5 + 1, kind * 71 + 5) - 0.5) * 0.22, 0.02, 0.90)
+            for y in 0..high {
+                let k = 1.0 - (y.to_f32() + 0.5) / high.to_f32()
+                if k > long { continue }
+                let q = k / long
+                let middle = (root + (tip - root) * q + bow * q * (1.0 - q) * 4.0) * wide.to_f32()
+                let half = 1.35 * (1.0 - q * q * 0.78)
+                let c = dull(shade(coat, own, light * (0.80 + 0.24 * std.num.min(k * 1.6, 1.0))))
+                for x in std.num.max(middle - half - 1.0, 0.0).to_u64()..std.num.min((middle + half + 2.0).max(0.0).to_u64(), wide) {
+                    let much = std.num.clamp(half + 0.5 - (x.to_f32() + 0.5 - middle).abs(), 0.0, 1.0)
+                    if much <= 0.0 { continue }
+                    let at = ((kind * high + y) * w + tint * wide + x) * 4
+                    for i in 0..3u64 { out.rgba[at + i] = (out.rgba[at + i].to_f32() * (1.0 - much) + c[i].to_f32() * much).round().to_u8() }
+                    out.rgba[at + 3] = std.num.max(out.rgba[at + 3], (much * 255.0).round().to_u8())
+                }
+            }
+        }
+    } }
+    move out
+}

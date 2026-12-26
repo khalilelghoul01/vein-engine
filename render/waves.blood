@@ -1,0 +1,58 @@
+/// The waves of a sea or a lake: what they are like, as a few numbers, and later how high they are at some place, for what floats.
+namespace render
+
+/// Tiles of waves above each other, large to small. As in water_waves.metal.
+const LAYERS: u64 = 4
+const EARTH: f32 = 9.81
+/// The longest and the shortest wave of the two large layers fit into tiles of this many waves: so few that the processor can work them out too.
+const MODES: f32 = 31.0
+/// From one layer to the next the tiles get this much smaller, so that the longest wave of a tile fits into it six times.
+const SMALLER: [f32; 3] = [5.17, 5.17, 9.0]
+
+/// How a sea is, worked out from the height of its waves.
+@derive(Copy, Eq)
+pub struct Waves {
+    /// Metres of each layer's tile, how it is turned, and the wave numbers in it.
+    pub size: [f32; 4]
+    pub turn: [f32; 4]
+    pub low: [f32; 4]
+    pub high: [f32; 4]
+    /// How strong the short waves are, and the peak: in radians per second, and as a wave number.
+    pub strength: f32
+    pub peak: f32
+    pub peak_number: f32
+    /// Metres down to the ground.
+    pub deep: f32
+    /// How much the crests are pointed. 0 are round ones.
+    pub pointed: f32
+    /// The way the wind blows, in radians around y, 0 along x.
+    pub wind: f32
+    /// Metres per second, as a wind that has made these waves.
+    pub blows: f32
+    pub seed: u32
+}
+
+/// `height`: from the troughs to the crests of the higher waves, in metres, as sailors tell it.
+pub fn Waves.of(height: f32, deep: f32, wind: f32, seed: u32) -> Waves {
+    let h = std.f32.clamp(height, 0.01, 20.0)
+    // In a faint wind only a part of the small waves is there: water gets smooth.
+    // High waves are those of a gale that has not blown for long: shorter and steeper than old ones.
+    let gale = std.f32.clamp((h - 1.0) / 4.0, 0.0, 1.0)
+    let strength = 0.0081 * std.f32.pow((h / 0.15).min(1.0), 0.7) * (1.0 + 1.3 * gale)
+    // The peak that gives waves this high: the energy of all of them together is known from it.
+    let peak = std.f32.pow(1.52 * strength * EARTH * EARTH * 16.0 / (5.0 * h * h), 0.25)
+    let number = peak * peak / EARTH
+    let long = std.f32.TAU / number
+    let size: [f32; 4] = [std.f32.clamp(long * 20.0, 160.0, 4000.0), 0.0, 0.0, 0.0]
+    for k in 0u64..3 { size[k + 1] = size[k] / SMALLER[k] }
+    let high: [f32; 4] = [std.f32.TAU / size[0] * MODES, std.f32.TAU / size[1] * MODES, std.f32.TAU / size[3] * 6.0, std.f32.TAU / size[3] * 115.0]
+    Waves { size, turn: [0.0, 0.61, 1.37, 2.23], low: [0.0, high[0], high[1], high[2]], high, strength, peak, peak_number: number,
+        deep: deep.max(0.05), pointed: 1.05 + 0.2 * gale, wind, blows: 0.855 * EARTH / peak * (1.0 + 0.45 * gale), seed }
+}
+
+/// How much the surface tilts, as the sum of the squares of its slopes, by the waves of each layer.
+fn Waves.steep(w: Waves, layer: u64) -> f32 {
+    let from = w.low[layer].max(w.peak_number)
+    if w.high[layer] <= from { return w.strength * 0.05 }
+    w.strength * 0.5 * std.f32.ln(w.high[layer] / from) + w.strength * 0.05
+}

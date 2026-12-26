@@ -1,0 +1,461 @@
+/// Finding a way through a level, for `go_to`: around walls, through doors, up stairs and over gaps.
+namespace play
+
+/// The side of the squares the level is looked at in, a little more than one step of somebody.
+const SQUARE: f32 = 0.35
+/// More squares than this are not looked at in one go, so that a wide plain does not take seconds.
+const MANY: u64 = 20000
+const EIGHT: [(i64, i64); 8] = [(0, -1), (1, 0), (0, 1), (-1, 0), (1, -1), (1, 1), (-1, 1), (-1, -1)]
+
+/// A place on the way. `hop` says that it is reached with a jump from the one before.
+@derive(Copy)
+struct Spot { at: math.Vec3, hop: bool = false }
+
+@derive(Copy)
+struct Square { x: i64, z: i64, y: f32, from: u64, cost: f32, hop: bool, done: bool }
+
+/// The places to walk to one after the other, or none when it cannot be reached on foot from here.
+fn Game.route(g: Game, s: stage.Scene, trip: Trip, box: math.Aabb) -> Vec<Spot> {
+    let who = g.who(s)
+    let t = trip.clone()
+    t.shaky = g.shaky(s, t)
+    let start = g.walker.feet
+    let out: Vec<Spot> = []
+    let open = g.not_in_the_way(s)
+    let all: Vec<Square> = [Square { x: 0, z: 0, y: start.y, from: 0, cost: 0.0, hop: false, done: false }]
+    let known: std.Map<u64, u64> = std.Map.new()
+    known.insert(square_key(0, 0, 0.0), 0)
+    let queue: Vec<(f32, u64)> = [(0.0, 0)]
+    let high = who.jump * 0.85
+    let air = airtime(who.jump)
+    // It runs for a long jump, as anybody would.
+    let wide = std.num.max(who.speed * air * 0.8, std.num.min(who.speed * who.run * air * 0.65, 6.0))
+    let looked: u64 = 0
+    let found: Option<u64> = .None
+    while queue.len() > 0 && looked < MANY {
+        let (_, n) = pull(mut queue)
+        if all[n].done { continue }
+        all[n].done = true
+        looked += 1
+        let a = all[n]
+        let at = math.Vec3.new(start.x + a.x.to_f32() * SQUARE, a.y, start.z + a.z.to_f32() * SQUARE)
+        if at_goal(g, t, box, at) { found = .Some(n); break }
+        for (dx, dz) in EIGHT {
+            if who.view == .Side && dz != 0 { continue }
+            let long = std.f32.sqrt((dx * dx + dz * dz).to_f32()) * SQUARE
+            let way = math.Vec3.new(dx.to_f32() * SQUARE, 0.0, dz.to_f32() * SQUARE).scale(1.0 / long)
+            // On foot, down to where one can still jump back from at most.
+            if g.walk_on(s, t, at, way, long, 2.0, open) is .Some(y) {
+                // Falling down somewhere is not wrong, but steps are better.
+                let drop = std.num.max(at.y - y - 0.4, 0.0)
+                note(mut all, mut queue, mut known, SQUARE, t, start, n, a.x + dx, a.z + dz, y, a.cost + long + drop * 2.0 + g.dread(s, at.add(way.scale(long))), false)
+                continue
+            }
+            if who.jump <= 0.0 { continue }
+            for k in 1..20i64 {
+                let far = long * k.to_f32()
+                if far > wide { break }
+                let to = at.add(way.scale(far))
+                let .Some(y) = g.next_floor(s, t, at, to, high, 3.0, open) else { continue }
+                if !g.can_fly(s, t, at, way, far, high, open) { break }
+                if !g.world.room(math.Vec3.new(to.x, y + 0.03, to.z), g.walker.radius * 0.8, g.walker.height) { continue }
+                note(mut all, mut queue, mut known, SQUARE, t, start, n, a.x + dx * k, a.z + dz * k, y, a.cost + far * 1.5 + 1.0 + g.dread(s, to), true)
+                break
+            }
+        }
+    }
+    let .Some(n) = found else { return out }
+    while n != 0 {
+        let q = all[n]
+        out.push(Spot { at: math.Vec3.new(start.x + q.x.to_f32() * SQUARE, q.y, start.z + q.z.to_f32() * SQUARE), hop: q.hop })
+        n = q.from
+    }
+    out.push(Spot { at: start })
+    out.reverse()
+    g.shorter(s, t, out, open)
+}
+
+/// Seconds of a jump that ends as high as it began.
+fn airtime(jump: f32) -> f32 {
+    let high = std.num.max(jump, 0.0)
+    std.f32.sqrt(2.0 * GRAVITY * high) / GRAVITY + std.f32.sqrt(2.0 * high / (GRAVITY * (1.0 + HEAVIER)))
+}
+
+/// Leaves out the places that lie on a straight walk, which would make it zigzag along the squares.
+priv fn Game.shorter(g: Game, s: stage.Scene, t: Trip, all: Vec<Spot>, open: Vec<u32>) -> Vec<Spot> {
+    let out: Vec<Spot> = [all[0]]
+    let i: u64 = 0
+    while i + 1 < all.len() {
+        let best = i + 1
+        if !all[best].hop {
+            for k in i + 2..std.num.min(i + 24, all.len()) {
+                if all[k].hop || !g.straight(s, t, all[i].at, all[k].at, open) { break }
+                best = k
+            }
+        }
+        out.push(all[best])
+        i = best
+    }
+    out
+}
+
+/// Whether one can simply walk from one place to the other.
+priv fn Game.straight(g: Game, s: stage.Scene, t: Trip, a: math.Vec3, b: math.Vec3, open: Vec<u32>) -> bool {
+    let d = flat(b.sub(a))
+    let far = d.length()
+    if far < 0.01 { return true }
+    let way = d.scale(1.0 / far)
+    let many = std.f32.ceil(far / SQUARE)
+    let long = far / many
+    let at = a
+    for _i in 0..many.to_u64() {
+        let .Some(y) = g.walk_on(s, t, at, way, long, 0.6, open) else { return false }
+        at = at.add(way.scale(long))
+        at.y = y
+        // The way around something that hunts stays a way around.
+        if g.dread(s, at) > 0.0 { return false }
+    }
+    (at.y - b.y).abs() < 0.3
+}
+
+/// The height of the floor at `to`, seen from the height of `from`.
+priv fn Game.next_floor(g: Game, s: stage.Scene, t: Trip, from: math.Vec3, to: math.Vec3, up: f32, deep: f32, open: Vec<u32>) -> Option<f32> {
+    let .Some(hit) = g.world.cast(math.Vec3.new(to.x, from.y + up, to.z), math.Vec3.NEG_Y, up + deep, open) else { return .None }
+    if hit.normal.y < 0.65 || g.harmful(s, t, hit.point) { return .None }
+    for (first, end) in t.shaky { if hit.tag.to_u64() > first && hit.tag.to_u64() <= end { return .None } }
+    // A floor inside of something is none, except below a door, which will be open by then.
+    if !g.world.room(hit.point.add(math.Vec3.new(0.0, 0.03, 0.0)), 0.05, 0.25) && !g.in_door(s, hit.point) { return .None }
+    .Some(hit.point.y)
+}
+
+/// The height somebody gets to who walks from here to there, or nothing when it does not go. In two halves, as steep stairs rise twice.
+priv fn Game.walk_on(g: Game, s: stage.Scene, t: Trip, from: math.Vec3, way: math.Vec3, long: f32, deep: f32, open: Vec<u32>) -> Option<f32> {
+    let k = g.walker
+    let r = k.radius * 0.95
+    let at = from
+    for _i in 0..2 {
+        let to = at.add(way.scale(long * 0.5))
+        let .Some(y) = g.next_floor(s, t, at, to, k.step + 0.01, deep, open) else { return .None }
+        // From where the feet are: beside a stair the one after it is a wall already.
+        for h in [k.step + 0.02 + r, k.height - r + 0.02] {
+            if g.world.sweep_ball(math.Vec3.new(at.x, at.y + h, at.z), way, long * 0.5, r, open) is .Some { return .None }
+        }
+        at = math.Vec3.new(to.x, y, to.z)
+    }
+    .Some(at.y)
+}
+
+/// Whether nothing is in the way of a jump: up, and then over.
+priv fn Game.can_fly(g: Game, s: stage.Scene, t: Trip, at: math.Vec3, way: math.Vec3, far: f32, high: f32, open: Vec<u32>) -> bool {
+    let k = g.walker
+    let r = k.radius * 0.95
+    if g.world.sweep_ball(at.add(math.Vec3.Y.scale(k.height - r)), math.Vec3.Y, high, r, open) is .Some { return false }
+    for h in [high + r, high + k.height - r] {
+        if g.world.sweep_ball(at.add(math.Vec3.Y.scale(h)), way, far, r, open) is .Some { return false }
+    }
+    // Lava on the floor can be flown over, a blade or a gate cannot.
+    for n in 1..(far / 0.2).to_u64() + 1 {
+        if g.harmful(s, t, at.add(way.scale(n.to_f32() * 0.2)).add(math.Vec3.Y.scale(high * 0.5))) { return false }
+    }
+    true
+}
+
+/// What lets the player through, or opens when it comes.
+priv fn Game.not_in_the_way(g: Game, s: stage.Scene) -> Vec<u32> {
+    let out = g.unseen_ghosts()
+    for d in g.drivers {
+        if s.things[d.of].parts.mover is .Some(m) {
+            if m.starts == .Near { for i in d.of..s.end(d.of) { out.push(i.to_u32() + 1) } }
+        }
+    }
+    out
+}
+
+/// Whether standing here is as good as being there.
+priv fn at_goal(g: Game, t: Trip, box: math.Aabb, at: math.Vec3) -> bool {
+    if t.beside {
+        let edge = flat(at.sub(at.clamp(box.min, box.max))).length()
+        return edge > g.walker.radius + 0.1 && edge < 1.2 && (at.y - box.max.y).abs() < 1.0
+    }
+    if t.onto { return (at.y - box.max.y).abs() < 0.1 && flat(at.sub(at.clamp(box.min, box.max))).length() < 0.01 && flat(t.point.sub(at)).length() < std.num.max(std.num.min(box.max.x - box.min.x, box.max.z - box.min.z) * 0.25, SQUARE * 0.8) }
+    if t.thing is .None { return flat(t.point.sub(at)).length() < SQUARE * 0.8 && (t.point.y - at.y).abs() < 1.5 }
+    let edge = flat(at.sub(at.clamp(box.min, box.max))).length()
+    let half = std.num.min(box.max.x - box.min.x, box.max.z - box.min.z) * 0.5
+    // Something small is reached in its middle, or on top of it.
+    let near = if half < 0.5 { flat(t.point.sub(at)).length() < SQUARE * 0.8 + 0.1 || (edge < g.walker.radius + 0.1 && at.y < box.max.y - 0.2) } else { edge < g.walker.radius + 0.1 }
+    near && box.max.y > at.y - 0.4 && box.min.y < at.y + g.walker.height
+}
+
+priv fn square_key(x: i64, z: i64, y: f32) -> u64 {
+    let up = std.f32.round(y / 0.5).to_i64() + 0x8000
+    ((x + 0x8_0000).to_u64() << 40) | ((z + 0x8_0000).to_u64() << 18) | up.to_u64()
+}
+
+priv fn note(mut all: Vec<Square>, mut queue: Vec<(f32, u64)>, mut known: std.Map<u64, u64>, side: f32, t: Trip, start: math.Vec3, from: u64, x: i64, z: i64, y: f32, cost: f32, hop: bool) {
+    let key = square_key(x, z, y - start.y)
+    let n = all.len()
+    if (try known.get(key)) is .Ok(old) {
+        n = old.clone()
+        if all[n].done || all[n].cost <= cost { return }
+        all[n] = Square { x, z, y, from, cost, hop, done: false }
+    } else {
+        all.push(Square { x, z, y, from, cost, hop, done: false })
+        known.insert(key, n)
+    }
+    let left = t.point.sub(math.Vec3.new(start.x + x.to_f32() * side, y, start.z + z.to_f32() * side)).length()
+    // The nearest first, in a heap.
+    queue.push((cost + left, n))
+    let i = queue.len() - 1
+    while i > 0 {
+        let up = (i - 1) / 2
+        if !sooner(queue[i], queue[up]) { break }
+        let k = queue[i]; queue[i] = queue[up]; queue[up] = k
+        i = up
+    }
+}
+
+/// Of two that are equally good always the same one, so that the same game comes out.
+priv fn sooner(a: (f32, u64), b: (f32, u64)) -> bool { a.0 < b.0 || (a.0 == b.0 && a.1 < b.1) }
+
+priv fn pull(mut queue: Vec<(f32, u64)>) -> (f32, u64) {
+    let first = queue[0]
+    let last = queue[queue.len() - 1]
+    queue.truncate(queue.len() - 1)
+    if queue.len() == 0 { return first }
+    queue[0] = last
+    let i: u64 = 0
+    loop {
+        let least = i
+        for k in [2 * i + 1, 2 * i + 2] { if k < queue.len() && sooner(queue[k], queue[least]) { least = k } }
+        if least == i { break }
+        let x = queue[i]; queue[i] = queue[least]; queue[least] = x
+        i = least
+    }
+    first
+}
+
+/// The keys for the way that was found, or nothing when there is none, or it does not work out.
+fn Game.along(g: Game, s: stage.Scene, mut t: Trip, box: math.Aabb) -> Option<Input> {
+    let who = g.who(s)
+    let me = g.walker.feet
+    if !g.walker.on_ground {
+        if t.spots.len() == 0 || t.landing is .None { return .None }
+    } else {
+        t.age += 1
+        // Things move, so it looks again now and then. Without a way less often, since looking in vain takes longest.
+        let old = if t.lift is .Some { t.age > 20 } else { t.age > (if t.spots.len() > 0 { 90 } else { 45 * (1 + std.num.min(t.vain, 7)) }) }
+        if t.age == 1 || old || t.late > 50 || (t.age > 12 && t.vain == 0 && g.hunted(s)) {
+            t.spots = g.route(s, t, box)
+            t.lift = .None
+            t.boards = false
+            if t.spots.len() == 0 {
+                // The one that comes nearest, or else one that leads to it.
+                for n in g.lifts_to(s, box) {
+                    t.lift = .Some(n)
+                    if !g.stands_on(s, n) {
+                        let top = g.top_of(n)
+                        let first = Trip { thing: .Some(n), point: math.Vec3.new((top.min.x + top.max.x) * 0.5, top.max.y, (top.min.z + top.max.z) * 0.5), onto: true }
+                        t.spots = g.route(s, first, top)
+                        t.boards = t.spots.len() > 0
+                        t.first_on = t.spots.find_index { k => k.at.x > top.min.x - 0.2 && k.at.x < top.max.x + 0.2 && k.at.z > top.min.z - 0.2 && k.at.z < top.max.z + 0.2 && (k.at.y - top.max.y).abs() < 0.1 } ?? 0
+                        // It is away: to where it comes by, and not under it.
+                        if t.spots.len() == 0 { t.spots = g.route(s, Trip { thing: .Some(n), point: first.point, beside: true }, g.end_of(s, n)) }
+                        // A lift that cannot be reached either is no help, and waiting for it would hide what is really in the way.
+                        if t.spots.len() == 0 { t.lift = .None }
+                    }
+                    if t.lift is .Some { break }
+                }
+            }
+            t.vain = if t.spots.len() == 0 && t.lift is .None { t.vain + 1 } else { 0 }
+            t.next = 1
+            t.age = 1
+            t.late = 0
+            t.close = 1.0e9
+        }
+        t.landing = .None
+    }
+    if g.walker.on_ground && t.next + 1 < t.spots.len() {
+        let to = t.spots[t.next].at
+        if flat(to.sub(me)).length() < (if t.spots[t.next + 1].hop { 0.12 } else { 0.16 }) && (to.y - me.y).abs() < 0.2 {
+            t.next += 1
+            t.close = 1.0e9
+            t.late = 0
+        }
+    }
+    // It left, or is about to, before the step onto it: the next one comes.
+    if t.boards && g.walker.on_ground && t.lift is .Some(n) {
+        if !g.stands_on(s, n) {
+            let top = g.top_of(n)
+            let next = t.spots[std.num.min(t.next, t.spots.len() - 1)]
+            let to = next.at
+            let onto = t.next >= t.first_on
+            let gap = flat(me.sub(me.clamp(top.min, top.max))).length()
+            // A jump takes its time in the air, and the ferry has to be there still when it ends.
+            let need = 20 + (if next.hop { airtime(who.jump) * RATE.to_f32() } else { gap / std.num.max(who.speed, 0.5) * RATE.to_f32() }).to_u64()
+            let away = !t.spots.any { k => flat(k.at.sub(k.at.clamp(top.min, top.max))).length() < 0.2 && (k.at.y - top.max.y).abs() < 0.1 }
+            // Up to the edge of the water in any case, and no further.
+            let shore = if g.ground_at(s, t, me.add(flat(to.sub(me)).normalize_or_zero().scale(g.walker.radius + 0.25)), g.walker.step, 0.6) is .Some(x) { !(x.by.to_u64() > n && x.by.to_u64() <= s.end(n)) } else { false }
+            // It has to be here all the way: nobody steps into the water between the shore and a ferry that is still coming.
+            let whole = true
+            if !next.hop { for k in 1..5 { if g.ground_at(s, t, me.add(flat(to.sub(me)).normalize_or_zero().scale(k.to_f32() * 0.15)), g.walker.step, 0.6) is .None { whole = false } } }
+            if away || (onto && (next.hop || !shore) && !(whole && g.settled_at(s, n, need))) { t.spots = []; t.boards = false }
+        }
+    }
+    // Nobody steps off a ferry in the middle of the sea. What it carries can be walked to.
+    if g.walker.on_ground && t.next < t.spots.len() {
+        if g.ferry(s) is .Some(n) {
+            let of = g.drivers[n].of
+            let carried = if t.thing is .Some(i) { i >= of && i < s.end(of) } else { false }
+            let next = t.spots[t.next]
+            let need = 8 + (if next.hop { airtime(who.jump) } else { std.num.min(flat(next.at.sub(me)).length(), 1.0) / std.num.max(who.speed, 0.5) } * RATE.to_f32()).to_u64()
+            if !carried && !g.settled(s, n, need) { return .Some(g.ride(s, mut t, n)) }
+        }
+    }
+    if t.next >= t.spots.len() {
+        let .Some(n) = t.lift else { return .None }
+        if g.ferry(s) is .Some(on) { return .Some(g.ride(s, mut t, on)) }
+        // On it, or near where it comes by.
+        t.why = "${if g.stands_on(s, n) { "riding on" } else { "waiting for" }} ${g.label(s, n.to_u32() + 1)}"
+        // It is here: on with it, as some leave again at once.
+        let top = g.top_of(n)
+        if t.age > 7 && flat(me.sub(me.clamp(top.min, top.max))).length() < 1.5 && g.settled_at(s, n, 20) { t.age = 200 }
+        return .Some(Input {})
+    }
+    let to = t.spots[t.next]
+    let far = flat(to.at.sub(me)).length()
+    if far < t.close - 0.03 { t.close = far; t.late = 0 } else { t.late += 1 }
+    let out = Input { run: t.run }
+    let last = t.next + 1 == t.spots.len()
+    let aim = if last && !to.hop && t.thing is .Some && t.lift is .None { t.point } else { to.at }
+    let need = flat(aim.sub(me))
+    // Nobody strolls past something that hunts them.
+    if g.dread(s, me) > 0.0 { out.run = true }
+    // A long jump needs speed, also when it begins from standing.
+    if to.hop && flat(to.at.sub(t.spots[t.next - 1].at)).length() > who.speed * 0.45 { out.run = true }
+    if to.hop && g.walker.on_ground {
+        t.landing = .Some(to.at)
+        out.jump = true
+        t.why = "jumping"
+    } else { t.why = "" }
+    let speed = std.num.max(who.speed * (if out.run { who.run } else { 1.0 }), 0.1)
+    let how = if !g.walker.on_ground { std.num.clamp(far / (speed * 0.12), 0.0, 1.0) } else if to.hop || !last && t.spots[t.next + 1].hop { 1.0 } else { std.num.clamp(need.length() / (speed * 0.12), 0.25, 1.0) }
+    .Some(g.press(who, need.normalize_or_zero(), how, out))
+}
+
+/// Stands on a ferry where it is nearest to where it wants to go, but not on the edge.
+fn Game.ride(g: Game, s: stage.Scene, mut t: Trip, n: u64) -> Input {
+    let of = g.drivers[n].of
+    t.why = "riding on ${g.label(s, of.to_u32() + 1)}"
+    t.late = 0
+    if t.age > 7 { t.age = 200 }
+    let top = g.top_of(of)
+    let half = top.max.sub(top.min).scale(0.5)
+    let room = math.Vec3.new(std.num.max(half.x - 0.5, half.x * 0.3), 0.0, std.num.max(half.z - 0.5, half.z * 0.3))
+    let to = flat(t.point.clamp(top.center().sub(room), top.center().add(room)).sub(g.walker.feet))
+    if to.length() < 0.12 { return Input {} }
+    g.press(g.who(s), to.normalize_or_zero(), std.num.clamp(to.length() * 1.5, 0.2, 0.8), Input {})
+}
+
+/// Whether the player has its feet on this, or on something that belongs to it.
+priv fn Game.stands_on(g: Game, s: stage.Scene, n: u64) -> bool {
+    let .Some(hit) = g.world.cast(g.walker.feet.add(math.Vec3.new(0.0, 0.2, 0.0)), math.Vec3.NEG_Y, 0.5, g.unseen_ghosts()) else { return false }
+    let i = hit.tag.to_u64()
+    i > n && i <= s.end(n)
+}
+
+/// Whether the Mover of this one stays about where it is for so many steps.
+priv fn Game.settled_at(g: Game, s: stage.Scene, of: u64, steps: u64) -> bool { if g.role[of] is .Driven { n } { g.settled(s, n, steps) } else { true } }
+
+/// Around something that moves, where it is now.
+fn Game.top_of(g: Game, of: u64) -> math.Aabb {
+    for d in g.drivers {
+        if d.of != of { continue }
+        let moved = stage.origin(g.now[of]).sub(stage.origin(g.made_place(of)))
+        return math.Aabb.new(d.box.min.add(moved), d.box.max.add(moved))
+    }
+    math.Aabb.EMPTY
+}
+
+/// How far a Mover goes, in the world.
+fn Game.way_of(g: Game, s: stage.Scene, d: Driver) -> math.Vec3 {
+    let .Some(m) = s.things[d.of].parts.mover else { return math.Vec3.ZERO }
+    let by = math.Vec3.new(m.by.x, m.by.y, m.by.z).mul(d.measure)
+    if s.parent(d.of) is .Some(p) { g.made_place(p).transform_vector3(by) } else { by }
+}
+
+/// The end of its way that is nearer to the player.
+priv fn Game.end_of(g: Game, s: stage.Scene, of: u64) -> math.Aabb {
+    for d in g.drivers {
+        if d.of != of { continue }
+        let by = g.way_of(s, d)
+        let other = math.Aabb.new(d.box.min.add(by), d.box.max.add(by))
+        let me = g.walker.feet
+        return if me.distance(me.clamp(other.min, other.max)) < me.distance(me.clamp(d.box.min, d.box.max)) { other } else { d.box }
+    }
+    math.Aabb.EMPTY
+}
+
+/// How much longer a way seems that leads past something that hunts and hurts.
+priv fn Game.dread(g: Game, s: stage.Scene, at: math.Vec3) -> f32 {
+    let sum: f32 = 0.0
+    for h in g.hunters {
+        if !g.hunts(h) || s.things[h.of].parts.hazard is .None { continue }
+        let far = h.walker.feet.distance(at)
+        if far < 4.0 { sum += (4.0 - far) * (4.0 - far) }
+    }
+    sum
+}
+
+priv fn Game.in_door(g: Game, s: stage.Scene, p: math.Vec3) -> bool {
+    for d in g.drivers {
+        if s.things[d.of].parts.mover is .Some(m) {
+            if m.starts == .Near && p.distance(p.clamp(d.box.min, d.box.max)) < 0.1 { return true }
+        }
+    }
+    false
+}
+
+/// Whether something that hurts is after the player, and near.
+priv fn Game.hunted(g: Game, s: stage.Scene) -> bool {
+    for h in g.hunters {
+        if g.hunts(h) && s.things[h.of].parts.hazard is .Some && h.walker.feet.distance(g.walker.feet) < 6.0 { return true }
+    }
+    false
+}
+
+/// What moves near to a place that cannot be reached on foot, the nearest first, if it comes nearer to it than the player is.
+priv fn Game.lifts_to(g: Game, s: stage.Scene, box: math.Aabb) -> Vec<u64> {
+    let to = box.center()
+    let here = to.distance(g.walker.feet)
+    let all: Vec<(f32, u64)> = []
+    for n in 0..g.drivers.len() {
+        let d = g.drivers[n]
+        if !g.restless(s, n) { continue }
+        let best = here
+        let comes = false
+        for end in [math.Vec3.ZERO, g.way_of(s, d)] {
+            let (low, high) = (d.box.min.add(end), d.box.max.add(end))
+            // From the top of it, where somebody stands.
+            let far = to.distance(math.Vec3.new(std.num.clamp(to.x, low.x, high.x), high.y, std.num.clamp(to.z, low.z, high.z)))
+            if far < best || (g.stands_on(s, d.of) && far < best + 1.0) { best = far; comes = true }
+        }
+        if comes { all.push((best, d.of)) }
+    }
+    all.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => if sooner(a, b) { .Less } else if sooner(b, a) { .Greater } else { .Equal } }
+    all.truncate(3)
+    all.map { x => x.1 }
+}
+
+/// Something that would come nearer to a place than the player is, if it got its signal.
+fn Game.asleep_to(g: Game, s: stage.Scene, box: math.Aabb) -> Option<(u64, str)> {
+    let to = box.center()
+    for d in g.drivers {
+        if g.gone[d.of] { continue }
+        let .Some(m) = s.things[d.of].parts.mover else { continue }
+        if m.starts != .Signal || d.go.begun { continue }
+        let by = g.way_of(s, d)
+        let there = math.Aabb.new(d.box.min.add(by), d.box.max.add(by))
+        if to.distance(to.clamp(there.min, there.max)) < 4.0 || to.distance(to.clamp(d.box.min, d.box.max)) < 1.0 { return .Some((d.of, m.signal.clone())) }
+    }
+    .None
+}

@@ -1,0 +1,319 @@
+/// Lamps and their shadows: which lamp reaches which part of the picture, and from where each shadow is drawn.
+namespace render
+
+/// The picture is cut into tiles, and the depth into bins; each knows the lamps that reach it.
+const ACROSS: u32 = 32
+const DOWN: u32 = 18
+const BINS: u32 = 64
+const MOST: u64 = 64
+
+/// Sizes of the shadow pictures, as in gpu.c: four views of the sun, sixteen of lamps.
+const SUN_SIDE: f32 = 2048.0
+const LAMP_SIDE: f32 = 1024.0
+
+@derive(Copy)
+priv struct Lights {
+    suns: u32 = 0
+    others: u32 = 0
+    cascades: u32 = 0
+    /// Of the first sun.
+    sun: math.Vec3 = math.Vec3.ZERO
+    color: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+fn Plan.light(mut p: Plan, f: Frame, models: Vec<Option<Held>>, l: Lens) -> Lights {
+    let out = Lights {}
+    for x in f.lamps {
+        let good = x.kind is .Sun || (x.range > 0.0 && x.position.is_finite() && x.range.is_finite())
+        if good { write_lamp(mut p.lights, Lamp { now: 1.0, ..x }, x.direction.try_normalize() ?? math.Vec3.NEG_Y, if x.shadows { 1.0 } else { -1.0 }) }
+    }
+    p.masks = Vec.filled<u32>(((ACROSS * DOWN + BINS) * 2).to_u64(), 0)
+    // The first sun with shadows comes first, as its shadows are the ones that are drawn.
+    let best = f.lamps.find_index { x => x.kind is .Sun && x.shadows } ?? f.lamps.find_index { x => x.kind is .Sun } ?? f.lamps.len()
+    if best < f.lamps.len() {
+        let x = f.lamps[best]
+        out.sun = x.direction.try_normalize() ?? math.Vec3.NEG_Y
+        out.color = [x.color[0] * x.now, x.color[1] * x.now, x.color[2] * x.now]
+        out.suns = 1
+        if x.shadows { out.cascades = p.cascades(models, l, out.sun) }
+        write_lamp(mut p.lamps, x, out.sun, if x.shadows { 0.0 } else { -1.0 })
+        p.shows.push(x.air.max(0.0))
+        for k in 0..f.lamps.len() {
+            let y = f.lamps[k]
+            if k == best || !(y.kind is .Sun) || out.suns >= 4 { continue }
+            write_lamp(mut p.lamps, y, y.direction.try_normalize() ?? math.Vec3.NEG_Y, -1.0)
+            p.shows.push(y.air.max(0.0))
+            out.suns += 1
+        }
+    }
+    let s = sides(l.clip)
+    let free: u32 = 16
+    let soft: u32 = 0
+    let seen: Vec<(f32, u64)> = []
+    for k in 0..f.lamps.len() {
+        let x = f.lamps[k]
+        if x.kind is .Sun || x.range <= 0.0 || !x.position.is_finite() || !x.range.is_finite() { continue }
+        if outside(s, x.position, x.range) { continue }
+        seen.push((x.position.distance(l.eye) - x.range, k))
+    }
+    // With too many lamps, the nearest ones stay.
+    seen.sort_by { (a: (f32, u64), b: (f32, u64)) -> Ordering => a.0.cmp(b.0) }
+    seen.truncate(MOST)
+    for (_, k) in seen {
+        let x = f.lamps[k]
+        let dir = x.direction.try_normalize() ?? math.Vec3.NEG_Y
+        let need: u32 = if x.kind is .Point { 6 } else { 1 }
+        let shadow: f32 = -1.0
+        if x.shadows && need <= free {
+            shadow = (p.shadows.len() / 24).to_f32()
+            p.lamp_views(models, x, dir, 16 - free)
+            free -= need
+        }
+        write_lamp(mut p.lamps, x, dir, shadow)
+        p.shows.push(x.air.max(0.0))
+        // The first six shadows get a soft edge, see fs_shades.
+        if shadow >= 0.0 && soft < 6 {
+            soft += 1
+            p.lamps[p.lamps.len() - 2] = soft.to_f32()
+        }
+        p.reach(f, l, x, out.others)
+        out.others += 1
+    }
+    out
+}
+
+/// The angle that the sun fills in the sky.
+const REAL_SUN: f32 = 0.0093
+
+priv fn write_lamp(mut out: Vec<f32>, x: Lamp, dir: math.Vec3, shadow: f32) {
+    let kind: f32 = match x.kind { .Sun => 0.0, .Point => 1.0, .Spot => 2.0 }
+    let half = std.f32.clamp(x.angle * 0.5, 0.01, 1.57)
+    // The eye gets used to the colour of a light, a picture does not: so coloured light is a little paler than its number. Without that,
+    // a shadow from a blue light looks bright yellow where a warm lamp still reaches.
+    let now = if x.now.is_finite() { std.f32.clamp(x.now, 0.0, 10.0) } else { 1.0f32 }
+    let c: [f32; 3] = [x.color[0] * now, x.color[1] * now, x.color[2] * now]
+    let grey = c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722
+    let keep: f32 = 0.82
+    // Half the angle of a sun, as metres at a distance of one.
+    let size = if x.kind is .Sun { std.f32.tan(std.num.clamp(if x.size > 0.0 { x.size } else { REAL_SUN }, 0.0001, 0.5) * 0.5) } else { std.num.clamp(if x.size > 0.0 { x.size } else { std.num.clamp(x.range * 0.006, 0.02, 0.06) }, 0.001, 2.0) }
+    out.append_copy([
+        x.position.x, x.position.y, x.position.z, x.range,
+        grey + (c[0] - grey) * keep, grey + (c[1] - grey) * keep, grey + (c[2] - grey) * keep, kind,
+        dir.x, dir.y, dir.z, std.f32.cos(half), std.f32.cos(half * 0.75), shadow, 0.0, size,
+    ])
+}
+
+/// Marks the tiles and depth bins that a lamp's range touches.
+priv fn Plan.reach(mut p: Plan, f: Frame, l: Lens, x: Lamp, n: u32) {
+    let c = f.view_from.transform_point3(x.position)
+    let r = x.range
+    let word = (n / 32).to_u64()
+    let bit = 1u32 << n % 32
+    for b in bin(-c.z - r)..bin(-c.z + r) + 1 { p.masks[b.to_u64() * 2 + word] |= bit }
+    let low = math.Vec2.new(1.0, 1.0)
+    let high = math.Vec2.new(-1.0, -1.0)
+    if !l.flat && -c.z - r < l.near {
+        low = math.Vec2.new(-1.0, -1.0)
+        high = math.Vec2.new(1.0, 1.0)
+    } else {
+        for k in 0u32..8 {
+            let q = math.Vec4.new(c.x + if k & 1 == 0 { -r } else { r }, c.y + if k & 2 == 0 { -r } else { r }, c.z + if k & 4 == 0 { -r } else { r }, 1.0)
+            let s = f.projection.mul_vec4(q)
+            let at = math.Vec2.new(s.x / s.w, s.y / s.w)
+            low = low.min(at)
+            high = high.max(at)
+        }
+    }
+    let x0 = tile(low.x * 0.5 + 0.5, ACROSS)
+    let x1 = tile(high.x * 0.5 + 0.5, ACROSS)
+    let y0 = tile(0.5 - high.y * 0.5, DOWN)
+    let y1 = tile(0.5 - low.y * 0.5, DOWN)
+    for ty in y0..y1 + 1 {
+        for tx in x0..x1 + 1 { p.masks[(BINS + ty * ACROSS + tx).to_u64() * 2 + word] |= bit }
+    }
+}
+
+priv fn tile(at: f32, n: u32) -> u32 { std.f32.clamp(at * n.to_f32(), 0.0, n.to_f32() - 1.0).to_u32() }
+
+/// As in `shade` in shaders.metal.
+priv fn bin(depth: f32) -> u32 { std.f32.clamp(std.f32.log2(depth.max(0.1) * 10.0) * 4.5, 0.0, BINS.to_f32() - 1.0).to_u32() }
+
+fn Plan.shadow(mut p: Plan, models: Vec<Option<Held>>, m: math.Mat4, planes: u64, atlas: u32, slot: u32, texel: f32, deep: f32, dir: math.Vec3, lamp: Option<math.Vec4>) {
+    push_mat(mut p.shadows, m)
+    p.shadows.append_copy([0.5, 0.5, 0.5, 0.5, texel, slot.to_f32(), deep, 0.0])
+    let lookers = p.lookers.len()
+    let (first, count) = p.cast(models, Looker.light(sides(m), planes, texel, dir, lamp), lamp)
+    p.views.append_copy([atlas, slot, if atlas == 0 { SUN_SIDE.to_u32() } else { LAMP_SIDE.to_u32() }, if p.lookers.len() > lookers { (p.lookers.len() / 36).to_u32() } else { 0u32 }, first, count])
+}
+
+/// The sun's shadows: up to six pictures, each for a slice of what the camera sees, the near ones small and fine. Each covers a ball around its
+/// slice and moves in whole texels. Where a slice ends follows only from its number, never from what is in view, so the edges of shadows stay
+/// as they are while the camera moves and turns.
+priv fn Plan.cascades(mut p: Plan, models: Vec<Option<Held>>, l: Lens, dir: math.Vec3) -> u32 {
+    if p.sorted.len() == 0 && p.many_of.len() == 0 { return 0 }
+    let k2 = l.corner
+    let need: Vec<Ball> = []
+    if l.flat {
+        // A flat camera sees the same width everywhere: one picture for all depths would do, so the slices only split the depth.
+        // It starts and ends on steps, so that things coming into view do not move the edges.
+        let step = step_up(p.far - p.near) * 0.125
+        let start = std.f32.floor(p.near / step) * step
+        let from = start
+        for c in 0i32..4 {
+            let to = start + step * 2.25 * (c + 1).to_f32()
+            need.push(Ball { at: l.eye.add(l.forward.scale((from + to) * 0.5)), r: std.f32.sqrt(k2 + (to - from) * (to - from) * 0.25), dir, step: c })
+            from = to
+        }
+    } else {
+        let last = slice_of(p.far.min(400.0))
+        let first = std.num.clamp(slice_of(p.near.max(0.5)), last - 5, last)
+        for c in first..last + 1 {
+            let to = slice_end(c)
+            let from = if c == first { l.near } else { slice_end(c - 1) }
+            let mid = to
+            let r = to * std.f32.sqrt(k2)
+            if k2 * (to + from) < to - from {
+                mid = 0.5 * (to + from) * (1.0 + k2)
+                r = std.f32.sqrt((to - mid) * (to - mid) + to * to * k2)
+            }
+            need.push(Ball { at: l.eye.add(l.forward.scale(mid)), r, dir, step: c })
+        }
+    }
+    if p.hold { p.keep(mut need) }
+    let (right, top) = askew(dir)
+    let across = dir
+    for b in need {
+        if b.dir != across { across = b.dir; let (x, y) = askew(across); right = x; top = y }
+        let texel = 2.0 * b.r / SUN_SIDE
+        let x = std.f32.floor(b.at.dot(right) / texel) * texel
+        let y = std.f32.floor(b.at.dot(top) / texel) * texel
+        // What throws a shadow from farther away than `before` counts as being there.
+        let before = (b.r * 1.25).max(60.0)
+        let z = b.at.dot(b.dir) - before
+        let i = 1.0 / b.r
+        let deep = before + b.r * 1.25
+        let k = 1.0 / deep
+        let m = math.Mat4.from_cols(
+            math.Vec4.new(right.x * i, top.x * i, b.dir.x * k, 0.0),
+            math.Vec4.new(right.y * i, top.y * i, b.dir.y * k, 0.0),
+            math.Vec4.new(right.z * i, top.z * i, b.dir.z * k, 0.0),
+            math.Vec4.new(-x * i, -y * i, -z * k, 1.0),
+        )
+        // Things between the sun and the slice cast into it, so nothing is left out on that side. A slice keeps its picture when others come and go.
+        p.shadow(models, m, 5, 0, ((b.step + 600) % 6).to_u32(), texel, deep, b.dir, .None)
+    }
+    need.len().to_u32()
+}
+
+/// Two directions across the light, turned so that the edges of upright things run through the picture at a slant that the filter hides: an edge
+/// along the rows of a picture, or close to one step in two, shows as long steps.
+priv fn askew(dir: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let up = if dir.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+    let x = up.cross(dir).normalize_or_zero()
+    let y = dir.cross(x)
+    let best: f32 = 1.0e9
+    let right = x
+    let top = y
+    for k in 0u32..30 {
+        let c = std.f32.cos(k.to_f32() * 0.0523599)
+        let s = std.f32.sin(k.to_f32() * 0.0523599)
+        let a = x.scale(c).add(y.scale(s))
+        let b = y.scale(c).sub(x.scale(s))
+        let worst: f32 = 0.0
+        for way in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { worst = worst.max(steps_of(way.dot(a), way.dot(b))) }
+        if worst < best * 0.95 { best = worst; right = a; top = b }
+    }
+    (right, top)
+}
+
+/// How much of the steps of an edge that runs along (u, v) is left after the filter of 5 by 5 texels.
+priv fn steps_of(u: f32, v: f32) -> f32 {
+    let long = std.f32.sqrt(u * u + v * v)
+    // Seen from its end it is a point, and has no direction.
+    if long < 0.1 { return 0.0 }
+    let most: f32 = 0.0
+    let grids: [[f32; 2]; 8] = [[1.0, 0.0], [0.0, 1.0], [1.0, 1.0], [1.0, -1.0], [1.0, 2.0], [2.0, 1.0], [1.0, -2.0], [2.0, -1.0]]
+    for g in grids {
+        let slow = ((g[0] * u + g[1] * v) / long * 7.854).abs().max(0.001)
+        let part = std.f32.sin(slow) / slow
+        most = most.max(part * part / ((g[1] * u - g[0] * v) / long).abs().max(0.05))
+    }
+    most
+}
+
+/// The first slice that reaches as far as `x`, and how far a slice reaches.
+priv fn slice_of(x: f32) -> i32 { std.f32.ceil(std.f32.log2(x / 400.0) / 1.25 - 0.001).to_i32() }
+priv fn slice_end(n: i32) -> f32 { 400.0 * std.f32.exp2(n.to_f32() * 1.25) }
+
+/// A slice of what the camera sees, and the direction of the sun that shines on it.
+@derive(Copy)
+priv struct Ball { at: math.Vec3, r: f32, dir: math.Vec3, step: i32 }
+
+/// How much wider the sun's pictures are than they have to be while the camera moves.
+const SPARE: f32 = 1.15
+
+/// How far the light of a picture may be from that of the sun while the sun moves, as a part of the distance: 25 mm on 10 m.
+const SUN_LAG: f32 = 0.0025
+
+/// While the camera moves, each of the sun's pictures is a little wider than it has to be, and stays where it is until its slice sticks out:
+/// a picture that stays does not have to be drawn again. At most one is moved before it has to be, so that they do not all come at once.
+/// While the sun moves, which it does slowly, one picture follows it at a time, in the same way: the near ones more often, as there one sees it.
+priv fn Plan.keep(mut p: Plan, mut need: Vec<Ball>) {
+    let moved = false
+    let next = need.len()
+    let least: f32 = 0.06
+    let most: f32 = 0.0
+    let kept: Vec<Ball> = Vec.with_capacity(need.len())
+    for c in 0..need.len() {
+        let n = need[c]
+        let use = Ball { r: n.r * SPARE, ..n }
+        if p.kept.find({ (k: Ball) -> bool => k.step == n.step && k.dir.distance(n.dir) < SUN_LAG && k.r <= n.r * SPARE * 1.01 }) is .Some(k) {
+            let room = (k.r - n.at.distance(k.at)) / n.r - 1.0
+            let behind = k.dir.distance(n.dir) / (1.0 + c.to_f32())
+            if room >= 0.0 { use = k } else { moved = true }
+            if room >= 0.0 && behind > most { most = behind; next = c }
+            if room >= 0.0 && most == 0.0 && room < least { least = room; next = c }
+        } else { moved = true }
+        kept.push(use)
+    }
+    if !moved && next < need.len() { kept[next] = Ball { r: need[next].r * SPARE, ..need[next] } }
+    for c in 0..need.len() { need[c] = kept[c] }
+    p.kept = kept
+}
+
+/// Rounds up to a power of 1.5, so that the slices keep their size while the camera moves a little.
+priv fn step_up(x: f32) -> f32 {
+    let n = std.f32.ceil(std.f32.log2(x.max(0.001)) / 0.5849625)
+    std.f32.exp2(n * 0.5849625)
+}
+
+priv fn Plan.lamp_views(mut p: Plan, models: Vec<Option<Held>>, x: Lamp, dir: math.Vec3, slot: u32) {
+    // Things very close to the lamp do not cast, as if they were inside of it. See also `Plan.cast`.
+    let near = (x.range * 0.04).min(0.4)
+    let place: Option<math.Vec4> = .Some(x.position.extend(near))
+    if x.kind is .Spot {
+        let half = std.f32.clamp(x.angle * 0.5, 0.01, 1.45)
+        let tan = std.f32.tan(half) * 1.02
+        let up = if dir.y.abs() > 0.99 { math.Vec3.X } else { math.Vec3.Y }
+        let m = math.Mat4.perspective_rh_zo(2.0 * std.f32.atan(tan), 1.0, near, x.range).mul(math.Mat4.look_to_rh(x.position, dir, up))
+        p.shadow(models, m, 6, 1, slot, 2.0 * tan / LAMP_SIDE, 0.0, dir, place)
+        return
+    }
+    // A little wider than a sixth of the ball, so that the soft edge finds its neighbours.
+    let tan = LAMP_SIDE / (LAMP_SIDE - 10.0)
+    let lens = math.Mat4.perspective_rh_zo(2.0 * std.f32.atan(tan), 1.0, near, x.range)
+    let ways: [math.Vec3; 6] = [math.Vec3.X, math.Vec3.NEG_X, math.Vec3.Y, math.Vec3.NEG_Y, math.Vec3.Z, math.Vec3.NEG_Z]
+    for k in 0u32..6 {
+        let way = ways[k.to_u64()]
+        let up = if way.y.abs() > 0.5 { math.Vec3.Z } else { math.Vec3.Y }
+        p.shadow(models, lens.mul(math.Mat4.look_to_rh(x.position, way, up)), 6, 1, slot + k, 2.0 * tan / LAMP_SIDE, 0.0, way, place)
+    }
+}
+
+priv fn outside(s: [math.Vec4; 6], at: math.Vec3, r: f32) -> bool {
+    for q in s {
+        let n = q.truncate()
+        if n.dot(at) + q.w < -r * n.length() { return true }
+    }
+    false
+}

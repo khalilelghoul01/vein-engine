@@ -1,0 +1,66 @@
+/// Gravel: what lies on the bed of a stream and along its banks.
+namespace grow
+
+/// Two and a half metres of it, 1024 points wide, and it goes on at every side. Round stones from the size of a pea to that of a fist, that lie on
+/// each other: at every point the highest one is seen, and it is dark between them.
+pub fn gravel() -> Cover {
+    let w: u32 = 1024
+    let across = w.to_u64()
+    let big = clouds(w, w, 4, 4, 0.6, 311)
+    let fine = clouds(w, w, 128, 128, 0.8, 312)
+    let c = Chance { s: 313 }
+    let color: Vec<f32> = Vec.with_capacity(across * across * 3)
+    let high: Vec<f32> = Vec.with_capacity(across * across)
+    for i in 0..across * across {
+        let grain = c.one()
+        let light = 0.55 + 0.35 * grain + fine[i] * 0.1
+        color.append_copy([112.0 * light, 98.0 * light, 80.0 * light])
+        high.push(big[i] * 3.0 + fine[i] * 0.8 + grain * 0.5)
+    }
+    // How many, and how large in points of the picture. A fist is about 20 points from its middle to its edge.
+    for (count, small, large) in [(5200u32, 3.0f32, 5.5f32), (2300, 5.0, 10.0), (520, 9.0, 18.0), (70, 16.0, 30.0)] {
+        for _ in 0..count { pebble(mut color, mut high, mut c, big, fine, small, large) }
+    }
+    let rgba: Vec<u8> = Vec.with_capacity(across * across * 4)
+    let (least, most): (f32, f32) = (1.0e9, -1.0e9)
+    for x in high { least = least.min(x); most = most.max(x) }
+    for i in 0..across * across {
+        // What lies deep between the others gets less light.
+        let deep = std.f32.clamp((high[i] - least) / (most - least) * 2.2, 0.0, 1.0)
+        let light = 0.38 + 0.62 * deep
+        rgba.append_copy([byte(color[i * 3] * light), byte(color[i * 3 + 1] * light), byte(color[i * 3 + 2] * light), 255])
+        high[i] = (high[i] - least) / (most - least)
+    }
+    Cover { color: asset.Picture { w, h: w, rgba }, relief: relief_of(high, w, w, (most - least) * 0.9) }
+}
+
+/// One stone that the water has made round.
+fn pebble(mut color: Vec<f32>, mut high: Vec<f32>, mut c: Chance, big: Vec<f32>, fine: Vec<f32>, small: f32, large: f32) {
+    let (x, y) = (c.one() * 1024.0, c.one() * 1024.0)
+    let (s, k) = std.f32.sin_cos(c.one() * 6.2831855)
+    let long = small + (large - small) * c.one() * c.one()
+    let short = long * c.between(0.58, 0.95)
+    let (corners, turn) = (c.between(0.03, 0.12), c.one() * 6.28)
+    let kind = c.one()
+    let tone: [f32; 3] = if kind < 0.34 { [134.0, 130.0, 122.0] } else if kind < 0.56 { [106.0, 104.0, 102.0] } else if kind < 0.78 { [148.0, 126.0, 100.0] } else if kind < 0.9 { [178.0, 168.0, 150.0] } else { [134.0, 102.0, 82.0] }
+    let light = c.between(0.72, 1.12)
+    // Whitish veins in a few of them.
+    let vein = if c.one() > 0.86 { c.between(0.25, 0.5) } else { 0.0 }
+    let (near, thick) = (big[(y.to_u64() % 1024) * 1024 + x.to_u64() % 1024] * 3.0, short * c.between(0.42, 0.62))
+    let r = (long * 1.15).to_i32() + 1
+    for v in -r..r + 1 { for u in -r..r + 1 {
+        let (a, b) = ((u.to_f32() * k + v.to_f32() * s) / long, (v.to_f32() * k - u.to_f32() * s) / short)
+        let d = a * a + b * b
+        if d > 1.35 { continue }
+        let way = std.f32.atan2(b, a)
+        let q = d * (1.0 + corners * std.f32.sin(way * 3.0 + turn) + corners * 0.6 * std.f32.sin(way * 5.0 + turn * 2.3))
+        if q >= 1.0 { continue }
+        let i = (((y.to_i32() + v) & 1023) * 1024 + ((x.to_i32() + u) & 1023)).to_u64()
+        let up = near + thick * std.f32.sqrt(1.0 - q * q)
+        if up <= high[i] { continue }
+        high[i] = up
+        let line = std.f32.abs(a * 0.7 + b + turn * 0.1 - 0.3)
+        let shade = light * (0.9 + fine[i] * 0.14 + if line < 0.07 { vein } else { 0.0 })
+        for n in 0u64..3 { color[i * 3 + n] = tone[n] * shade }
+    } }
+}

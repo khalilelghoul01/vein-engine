@@ -1,0 +1,51 @@
+/// `engine ray`: a straight line through a scene, and what it meets.
+namespace terminal
+
+const HELP_RAY: str = """
+    engine ray from=WHAT (to=WHAT | way=X,Y,Z) [far=METRES] [most=10] [scene=NAME]
+
+    Follows a straight line through a scene and lists what it meets, the nearest first. WHAT is an object, or a point as 0,1.6,0.
+
+      engine ray from=Player to=Door         can one see the other?
+      engine ray from=Lamp way=0,-1,0        what is under the lamp, and how far down
+      engine ray from=0,1.6,0 to=Gate far=5  not farther than 5 metres
+    """
+
+const RAY_OPTIONS: [str; 6] = ["from", "to", "way", "far", "most", "scene"]
+
+fn ray(line: Line, rest: Vec<str>) -> u8 needs { std.sys.Host } fails { words.Misuse, Quiet } {
+    let args = stage.RayArgs { from: "" }
+    for (key, value) in words.pairs(rest.view_of(), "engine ray from=Player to=Door")? {
+        match key {
+            "from" => { args.from = value.clone() }
+            "to" => { args.to = value.clone() }
+            "way" => { args.way = value.clone() }
+            "scene" => { args.scene = value.clone() }
+            "far" => { args.far = std.num.parse_f32(value) catch { _ => fail words.Misuse { text: "`far` is a number of metres, not `${value}`." } } }
+            "most" => { args.most = std.num.parse_u32(value) catch { _ => fail words.Misuse { text: "`most` is a whole number, not `${value}`." } } }
+            _ => fail words.Misuse { text: "`ray` has no option called `${key}`. ${core.suggest(key, RAY_OPTIONS.to_vec())}" }
+        }
+    }
+    if args.from.len() == 0 { fail words.Misuse { text: "Say where the ray begins, as in engine ray from=Player to=Door." } }
+    let root = find(line)?
+    try {
+        let c = client.Connection.new(root, author(line), "human")
+        defer c.close()
+        let m = mirror.Mirror.new()
+        m.refresh(mut c)?
+        let got = stage.ray(m, root, args)?
+        if line.json { print("${std.json.encode(got)}\n")?; return 0 }
+        let page = words.Page { color: wants_color(1) }
+        page.line("${page.bold(got.scene)}, from ${comma(got.from)} to ${comma(got.to)}")
+        page.line(if got.hits.len() == 0 { "It meets nothing" } else if got.free { "The way is free" } else { "Something is in between" })
+        page.gap()
+        let rows: Vec<Vec<str>> = []
+        for h in got.hits { rows.push(["${h.far} m", h.name.clone(), h.id.clone(), "at ${comma(h.point)}", if h.normal[1] > 0.7 { "from above" } else if h.normal[1] < -0.7 { "from below" } else { "" }]) }
+        page.table(rows, [])
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}

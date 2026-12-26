@@ -1,0 +1,81 @@
+namespace editor
+
+/// Does what the loop does with the project, without a window or a host.
+fn round(mut e: Editor, mut p: command.Project) fails { core.Refused } {
+    for a in std.mem.replace<Vec<Ask>>(mut e.asks, []) { if a is .Apply { commands, .. } { do_here(mut p, commands)? } }
+    p.tree.slots.for_each_range(std.Bound<str>.Unbounded, std.Bound<str>.Unbounded, |k: str, s: doc.Slot| { e.copy.tree.write(k, s.value.clone()) })
+    e.scene = "scenes/a"
+    e.scenery = stage.Scene.of(e.copy, e.scene)
+    e.time_news()
+    e.now += 1_000_000_000
+    e.time_on()
+}
+
+fn do_here(mut p: command.Project, text: str) fails { core.Refused } {
+    let list = core.parse(text, "")?
+    let commands: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { commands.push(v.to_owned()) } }
+    let c = p.plan(commands, command.Who { name: "test", kind: "human" }, "", p.revision())?
+    p.settle(move c)
+}
+
+fn id_of(e: Editor, name: str) -> str { e.copy.tree.named(e.scene, name)[0].clone() }
+
+test "on the time line a changed value becomes a key, and while recording a moved thing gets its own movement" {
+    let p = command.Project.new(0)
+    do_here(mut p, r#"[{"do":"scene.create","scene":"scenes/a"},
+        {"do":"entity.create","scene":"scenes/a","name":"Lamp","components":{"Transform":{"position":[0,2,0]},"Light":{},"Animation":{"tracks":[
+            {"field":"Light.intensity","keys":[{"at":0,"value":[1]},{"at":2,"value":[5]}]}]}}},
+        {"do":"entity.create","scene":"scenes/a","name":"Eye","components":{"Transform":{},"Camera":{}}},
+        {"do":"entity.create","scene":"scenes/a","name":"Box","components":{"Transform":{"position":[1,0,0]}}},
+        {"do":"entity.create","scene":"scenes/a","name":"Film","components":{"Cutscene":{"signal":"go","shots":[{"camera":"Eye"},{"at":4,"camera":"Eye"}]}}}]"#)?
+    let e = blank("", "test")
+    e.dock = .Time
+    e.view_w = 1208.0
+    round(mut e, mut p)?
+    e.pick(id_of(e, "Lamp"), false)
+    e.time_on()
+    assert e.time.lanes.len() == 1 && e.time.long == 2.0 && !e.time.film
+    // The scene stands as it does at the line.
+    e.move_line(1.0)
+    e.time_on()
+    let lamp = e.scenery.find(id_of(e, "Lamp")) ?? 0
+    assert (e.scenery.things[lamp].parts.light ?? core.Light {}).intensity == 3.0
+    // A field with a track: a key there, and the value of the project stays as it was.
+    let before = e.value(id_of(e, "Lamp"), "Light", "intensity")
+    e.set("Light|intensity", "9")
+    round(mut e, mut p)?
+    let a = e.reel_of(id_of(e, "Lamp"))
+    assert a.tracks[0].keys.len() == 3 && a.tracks[0].keys[1].at == 1.0 && a.tracks[0].keys[1].value == [9.0f32].to_vec()
+    assert e.value(id_of(e, "Lamp"), "Light", "intensity") == before
+    // One without a track goes to the project as always.
+    e.set("Light|range", "7")
+    round(mut e, mut p)?
+    assert e.value(id_of(e, "Lamp"), "Light", "range") == "7" && e.reel_of(id_of(e, "Lamp")).tracks.len() == 1
+    // The middle key goes past the last one, and stays the one in the hand.
+    e.press_lane(0, e.point_of(1.0), 1)
+    e.pull_mark(e.point_of(3.0))
+    e.on_time(.Drop)
+    round(mut e, mut p)?
+    let b = e.reel_of(id_of(e, "Lamp"))
+    assert b.tracks[0].keys[2].at == 3.0 && b.tracks[0].keys[2].value == [9.0f32].to_vec() && e.time.chosen == Option.Some((0u64, 2u64))
+    e.on_time(.Erase)
+    round(mut e, mut p)?
+    assert e.reel_of(id_of(e, "Lamp")).tracks[0].keys.len() == 2
+    // In a film, moving something while recording gives it an Animation that runs with the film.
+    e.pick(id_of(e, "Film"), false)
+    e.time_on()
+    assert e.time.film && e.time.lanes.len() == 2 && e.time.long == 7.0
+    e.on_time(.Record)
+    e.move_line(2.0)
+    e.time_on()
+    e.pick(id_of(e, "Box"), false)
+    e.time_on()
+    assert e.time.film
+    e.set("Transform|position", "[1,3,0]")
+    round(mut e, mut p)?
+    let c = e.reel_of(id_of(e, "Box"))
+    assert c.signal == "go" && c.repeat == .Once && c.tracks.len() == 1 && c.tracks[0].keys.len() == 2
+    assert c.tracks[0].keys[0].value == [1.0f32, 0.0, 0.0].to_vec() && c.tracks[0].keys[1].at == 2.0
+    assert e.time.lanes.len() == 3 && e.value(id_of(e, "Box"), "Transform", "position") == "[1,0,0]"
+}

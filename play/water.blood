@@ -1,0 +1,351 @@
+/// Water in a game: who swims, what falls in and moves, and the waves that this makes. Everything is worked out from the same sums that the picture is drawn
+/// from, at the moment of the step, so nothing waits for the graphics card and a game goes the same way every time.
+namespace play
+
+/// Cubic metres of a player.
+const PLAYER_TAKES: f32 = 0.075
+/// In `Afloat.who`: from here on they are creatures, by their number in `hunters`, and below it falling things, by theirs in `fallers`.
+const CREATURES: u32 = 0x8000_0000
+
+/// A Water of the scene, as it is drawn at the moment of the latest step.
+struct Pond { of: u64, like: render.Water, basin: Option<render.Basin> = .None, run: Option<u64> = .None }
+
+/// What is in the water, or was one step ago: where it was, how wide it is, how much of it was under water, and how high the water stood there.
+/// `last` is the step in which it made the latest waves.
+@derive(Copy)
+struct Afloat { pond: u64, who: u32, place: math.Vec3, wide: f32, under: f32, level: f32, seen: u64, last: u64 = 0 }
+
+/// All water of a game.
+pub struct Waters {
+    ponds: Vec<Pond> = []
+    /// How rivers run, each with the number of its entity. Worked out before the game began.
+    runs: Vec<(u64, render.Run)> = []
+    /// The waves of the sea, and the breeze on all pools. Only worked out in a step in which something is near them.
+    sea: Option<render.Swell> = .None
+    breeze: Option<render.Swell> = .None
+    afloat: Vec<Afloat> = []
+    /// What moved in pools in the last seconds, for the picture.
+    stirs: Vec<render.Stir> = []
+    /// So many things of the scene have been looked through for water.
+    known: u64 = 0
+    /// What is in the water when a game begins has been there before, and makes no splash.
+    begun: bool = false
+}
+
+/// Takes over how the rivers of a scene run.
+fn Game.know_rivers(mut g: Game, s: stage.Scene, models: stage.Models) {
+    for i in 0..s.things.len() { if s.things[i].parts.water is .Some(w) { if w.kind == .River { if models.run_of(s.things[i].id) is .Some(r) { g.wets.runs.push((i, move r)) } } } }
+}
+
+fn moment(steps: u64) -> f64 { steps.to_f64() / RATE.to_f64() }
+
+/// Every Water there is now, and what each is like at this moment.
+fn Game.find_water(mut g: Game, s: stage.Scene) {
+    let count = g.wets.ponds.len()
+    for i in g.wets.known..s.things.len() {
+        if s.things[i].parts.water is .Some && !g.wets.ponds.any({ p => p.of == i }) { g.wets.ponds.push(Pond { of: i, like: render.Water {} }) }
+    }
+    g.wets.known = s.things.len()
+    g.wets.ponds.retain { p => p.of < s.things.len() && s.things[p.of].parts.water is .Some }
+    if g.wets.ponds.len() == 0 { return }
+    if g.wets.ponds.len() != count {
+        // The first one counts as in the picture, and that goes by the order in the scene.
+        g.wets.ponds.sort_by({ a, b => a.of.cmp(b.of) })
+        g.wets.afloat.clear()
+        g.wets.begun = false
+    }
+    for n in 0..g.wets.ponds.len() {
+        let of = g.wets.ponds[n].of
+        let .Some(w) = s.things[of].parts.water else { continue }
+        let (was, now) = (g.wets.ponds[n].like, stage.water(w, g.now[of], of.to_u32() + 1, moment(g.steps)))
+        if was.width != now.width || was.length != now.length || was.deep != now.deep || was.kind != now.kind { g.wets.ponds[n].basin = .None }
+        g.wets.ponds[n].like = now
+        g.wets.ponds[n].run = g.wets.runs.find_index { r => r.0 == of }
+    }
+}
+
+/// The Water that is drawn first of its kind, a sea or a pool: the picture takes the waves of all others from it.
+priv fn Game.first_water(g: Game, sea: bool) -> Option<u64> {
+    g.wets.ponds.find_index { p => (p.like.kind == .Sea) == sea && !g.gone[p.of] }
+}
+
+/// Makes the waves of this moment, of the sea or on pools.
+priv fn Game.raise(mut g: Game, sea: bool) {
+    let .Some(n) = g.first_water(sea) else { return }
+    let like = g.wets.ponds[n].like
+    let own = if sea { move g.wets.sea.take() } else { move g.wets.breeze.take() }
+    let swell = if move own is .Some(old) { if old.fits(like) { old } else { render.Swell.of(like) } } else { render.Swell.of(like) }
+    swell.set(like.time)
+    if sea { g.wets.sea = .Some(swell) } else { g.wets.breeze = .Some(swell) }
+}
+
+/// Whether water may be here, without a look at its waves: `far` is how much room there is around the place.
+priv fn Game.near_water(g: Game, n: u64, at: math.Vec3, far: f32) -> bool {
+    let p: view Pond = g.wets.ponds[n]
+    let (low, high) = if p.run is .Some(k) { (g.wets.runs[k].1.low - 1.0, g.wets.runs[k].1.high + p.like.waves) } else { (0.0f32, 0.0f32) }
+    if at.y - far > p.like.place.y + high + p.like.waves * 1.3 + 0.3 || at.y + far < p.like.place.y + low - p.like.deep { return false }
+    if p.like.kind == .Sea { return true }
+    let (x, z) = p.like.own(at)
+    x.abs() < p.like.width * 0.5 + far && z.abs() < p.like.length * 0.5 + far
+}
+
+/// How high the water stands here, in the world.
+fn Game.level(g: Game, n: u64, x: f32, z: f32) -> f32 {
+    let like = g.wets.ponds[n].like
+    let high = like.place.y
+    if g.wets.ponds[n].run is .Some(k) {
+        let (a, c) = like.own(math.Vec3.new(x, 0.0, z))
+        let q = g.wets.runs[k].1.at(a, c)
+        return high + q.level + if g.wets.breeze is .Some(w) { if like.waves > 0.0 { w.above(x, z) * w.share(like) * q.stands() } else { 0.0 } } else { 0.0 }
+    }
+    if like.kind == .Sea { if g.wets.sea is .Some(w) { high += w.above(x, z) } } else if g.wets.breeze is .Some(w) { if like.waves > 0.0 { high += w.above(x, z) * w.share(like) } }
+    if g.wets.ponds[n].basin is .Some(b) {
+        let (a, c) = like.own(math.Vec3.new(x, 0.0, z))
+        high += b.above(a + like.width * 0.5, c + like.length * 0.5)
+    }
+    high
+}
+
+/// How fast the water itself goes at a place where it stands so high: along in a river, and to and fro under the waves of the sea.
+fn Game.stream(g: Game, n: u64, x: f32, z: f32, high: f32) -> math.Vec3 {
+    let like = g.wets.ponds[n].like
+    if like.kind == .Sea { return if g.wets.sea is .Some(w) { w.drift(high - like.place.y) } else { math.Vec3.ZERO } }
+    if like.kind != .River { return math.Vec3.ZERO }
+    if g.wets.ponds[n].run is .Some(k) {
+        let (a, c) = like.own(math.Vec3.new(x, 0.0, z))
+        let q = g.wets.runs[k].1.at(a, c)
+        // Game code may let it run faster or slower than it did when that was worked out.
+        let now = std.num.clamp(like.flow / std.num.max(g.wets.runs[k].1.flow, 0.01), 0.0, 4.0)
+        return math.Quat.from_rotation_y(like.turn).mul_vec3(math.Vec3.new(q.over * now, 0.0, q.down * now))
+    }
+    math.Quat.from_rotation_y(like.turn).mul_vec3(math.Vec3.new(0.0, 0.0, 0.0 - like.flow))
+}
+
+/// The water that a place is in or right above, with the height of its surface there. The highest one counts.
+fn Game.water_at(g: Game, p: math.Vec3) -> Option<(u64, f32)> {
+    let best: Option<(u64, f32)> = .None
+    for n in 0..g.wets.ponds.len() {
+        if g.gone[g.wets.ponds[n].of] || !g.near_water(n, p, 0.0) { continue }
+        if g.wets.ponds[n].like.kind == .Sea && g.first_water(true) != .Some(n) { continue }
+        let high = g.level(n, p.x, p.z)
+        if best is .Some((_, other)) { if other >= high { continue } }
+        best = .Some((n, high))
+    }
+    best
+}
+
+/// Everything that is in the water moves it. Runs before the world of physics makes its step, with the places from the step before.
+fn Game.wade(mut g: Game, s: stage.Scene) {
+    g.find_water(s)
+    let now = moment(g.steps)
+    if g.wets.stirs.len() > 0 { g.wets.stirs.retain { x => now - x.at < render.REMEMBERS } }
+    if g.wets.ponds.len() == 0 { g.wets.afloat.clear(); return }
+    for n in 0..g.wets.ponds.len() { if move g.wets.ponds[n].basin.take() is .Some(b) { b.pass(DT); if g.steps % 60 == 0 { b.rest() }; g.wets.ponds[n].basin = .Some(b) } }
+
+    // Who is near any water. Only then the waves of this moment are worked out.
+    let near: Vec<(u32, u64, math.Vec3, math.Vec3)> = []
+    let (sea, pool) = (false, false)
+    let half = g.walker.height * 0.5
+    let mine = g.walker.feet.add(math.Vec3.Y.scale(half))
+    for n in 0..g.wets.ponds.len() {
+        if g.gone[g.wets.ponds[n].of] { continue }
+        if g.seat is .None && g.near_water(n, mine, half) {
+            near.push((PLAYER, n, g.walker.feet.sub(math.Vec3.new(0.25, 0.0, 0.25)), g.walker.feet.add(math.Vec3.new(0.25, g.walker.height, 0.25))))
+            if g.wets.ponds[n].like.kind == .Sea { sea = true } else { pool = true }
+        }
+        for k in 0..g.fallers.len() {
+            if g.fallers[k].lost || g.gone[g.fallers[k].of] || !g.near_water(n, g.fallers[k].pose.place, 2.0) { continue }
+            let .Some((low, high)) = g.world.around(g.fallers[k].body) else { continue }
+            if !g.near_water(n, low.add(high).scale(0.5), high.sub(low).length() * 0.5) { continue }
+            near.push((k.to_u32(), n, low, high))
+            if g.wets.ponds[n].like.kind == .Sea { sea = true } else { pool = true }
+        }
+        // Creatures make waves in pools. Ghosts leave the water alone.
+        if g.wets.ponds[n].like.kind == .Sea || g.wets.ponds[n].run is .Some { continue }
+        for k in 0..g.hunters.len() {
+            if g.hunters[k].ghost || !g.hunts(g.hunters[k]) { continue }
+            let (feet, tall, wide) = (g.hunters[k].walker.feet, g.hunters[k].walker.height, g.hunters[k].walker.radius)
+            if !g.near_water(n, feet.add(math.Vec3.Y.scale(tall * 0.5)), tall * 0.5) { continue }
+            near.push((CREATURES + k.to_u32(), n, feet.sub(math.Vec3.new(wide, 0.0, wide)), feet.add(math.Vec3.new(wide, tall, wide))))
+            pool = true
+        }
+    }
+    if sea { g.raise(true) }
+    if pool { g.raise(false) }
+    for (who, n, low, high) in near { g.stir(who, n, low, high, now) }
+
+    // What has left the water, or is gone, takes nothing any more.
+    let step = g.steps
+    for a in g.wets.afloat.clone() { if a.seen != step && a.under > 0.0 && a.pond < g.wets.ponds.len() { g.push_aside(a, a.place, 0.0, now, 0.0) } }
+    g.wets.afloat.retain { a => a.seen == step }
+    g.wets.begun = true
+}
+
+/// The water lifts a thing and slows it down. Says how many cubic metres of it are under water.
+priv fn Game.buoy(mut g: Game, n: u64, body: physics.BodyId, before: Option<Afloat>, middle: f32) -> f32 {
+    let calm = g.wets.ponds[n].like.kind != .Sea && g.wets.ponds[n].run is .None && !(if g.wets.ponds[n].basin is .Some(b) { b.awake } else { false }) && g.wets.ponds[n].like.waves <= 0.0
+    // Under something that lies still the water may still have moved away.
+    let rises: f32 = 0.0
+    if before is .Some(a) {
+        if g.world.asleep(body) { if (middle - a.level).abs() > 0.01 { g.world.push(body, math.Vec3.ZERO, g.world.place(body).0) } else if calm { return a.under } }
+        rises = std.num.clamp((middle - a.level) / DT, -8.0, 8.0)
+    }
+    let at: Vec<math.Vec3> = Vec.with_capacity(8)
+    g.world.float_points(body, mut at)
+    let water: Vec<physics.Wet> = Vec.with_capacity(at.len())
+    let like = g.wets.ponds[n].like
+    for p in at {
+        let (x, z) = like.own(p)
+        if like.kind != .Sea && (x.abs() > like.width * 0.5 || z.abs() > like.length * 0.5) { water.push(physics.Wet {}); continue }
+        let height = g.level(n, p.x, p.z)
+        let flow = g.stream(n, p.x, p.z, height)
+        flow.y += rises
+        water.push(physics.Wet { height, flow })
+    }
+    g.world.float(body, water, DT)
+}
+
+/// One thing in one water: how much of it is under the surface now, against one step ago.
+priv fn Game.stir(mut g: Game, who: u32, n: u64, low: math.Vec3, high: math.Vec3, now: f64) {
+    let (middle, size) = (low.add(high).scale(0.5), high.sub(low))
+    let surface = g.level(n, middle.x, middle.z)
+    let found = g.wets.afloat.find_index { a => a.who == who && a.pond == n }
+    let before: Option<Afloat> = if found is .Some(k) { .Some(g.wets.afloat[k]) } else { .None }
+    let walks = who >= CREATURES
+    let under = if walks { std.f32.smoothstep(0.0, 1.0, std.num.clamp((surface - low.y) / std.num.max(size.y, 0.01), 0.0, 1.0)) * (if who == PLAYER { PLAYER_TAKES } else { size.x * size.y * size.z * 0.4 }) }
+        else { g.buoy(n, g.fallers[who.to_u64()].body, before, surface) }
+    if found is .None && under <= 0.0 { return }
+    let a = before ?? Afloat { pond: n, who, place: middle, wide: std.num.max((size.x + size.z) * 0.27, 0.05), under: if g.wets.begun { 0.0 } else { under }, level: surface, seen: 0 }
+    if found is .None && g.wets.begun && !walks {
+        let (v, _) = g.world.velocity(g.fallers[who.to_u64()].body)
+        if v.y < -1.0 { g.whisper("splashed", g.fallers[who.to_u64()].of, math.Vec3.new(middle.x, surface, middle.z), 0.0 - v.y) }
+    }
+    // On the sea everything goes up and down all the time. Only what goes somewhere leaves a wake there, or what falls in.
+    let goes = if g.wets.ponds[n].like.kind == .Sea {
+        let (x, z) = (middle.x - a.place.x, middle.z - a.place.z)
+        x * x + z * z > a.wide * a.wide * 0.25 || (under - a.under).abs() > a.wide * a.wide * a.wide * 1.6
+    } else { a.place.distance(middle) > 0.0005 || (under - a.under).abs() > a.wide * a.wide * a.wide * 0.001 }
+    if goes {
+        let fast = if walks { if a.last > 0 { a.place.distance(middle) / (std.num.max(g.steps - a.last, 1).to_f32() * DT) } else { 0.0 } } else { g.world.velocity(g.fallers[who.to_u64()].body).0.length() }
+        if g.wets.ponds[n].like.kind == .Sea { g.plough(a, middle, size, under, now, fast) } else { g.push_aside(a, middle, under, now, fast) }
+        a.last = g.steps
+        a.place = middle
+        a.under = under
+    }
+    a.level = surface
+    a.seen = g.steps
+    if found is .Some(k) { g.wets.afloat[k] = a } else { g.wets.afloat.push(a) }
+}
+
+/// What goes through the sea points where it goes. It pushes the water aside in a row of places from bow to stern, each as wide as the hull, and most of that flows
+/// around it: only a part piles up into the waves that one sees.
+priv fn Game.plough(mut g: Game, a: Afloat, now_at: math.Vec3, size: math.Vec3, takes: f32, now: f64, fast: f32) {
+    let (x, z) = (now_at.x - a.place.x, now_at.z - a.place.z)
+    let far = std.f32.sqrt(x * x + z * z)
+    let (dx, dz): (f32, f32) = if far > 0.02 { (x / far, z / far) } else { (1.0, 0.0) }
+    // How long and how wide it is, from the box around it, which is only that when it lies along an axis.
+    let (all, skew) = ((size.x + size.z) / (dx.abs() + dz.abs()), dx.abs() - dz.abs())
+    let more: f32 = if skew.abs() > 0.25 { (size.x - size.z) / skew } else { all * 0.4 }
+    let (long, wide) = (std.num.max((all + more) * 0.5, 0.1), std.num.max((all - more) * 0.5, std.num.max(all * 0.12, 0.1)))
+    let count: f32 = if far > 0.02 { std.num.clamp((long / wide).round(), 1.0, 4.0) } else { 1.0 }
+    let share = 0.4 / count
+    let tag = g.wets.ponds[a.pond].like.tag
+    for k in 0..count.to_u64() {
+        let along = ((k.to_f32() + 0.5) / count - 0.5) * long
+        let off = math.Vec3.new(dx * along, 0.0, dz * along)
+        g.wets.stirs.push(render.Stir { water: tag, now: now_at.add(off), was: a.place.add(off), wide: if count > 1.0 { wide * 0.5 } else { a.wide }, took: a.under * share, takes: takes * share, at: now, fast })
+    }
+    // The bow throws drops out to both sides in turn, one small burst in every six steps at most: a boat has fifteen of them at a time, and leaves room for other effects.
+    if fast > 3.0 && takes > 0.0 && g.steps / 6 != a.last / 6 {
+        let hard = std.num.min((fast - 3.0) / 7.0, 1.0)
+        let side: f32 = if g.steps / 6 % 2 == 0 { 1.0 } else { -1.0 }
+        let (ox, oz) = (0.0 - dz * side, dx * side)
+        let bow = math.Vec3.new(now_at.x + dx * long * 0.5 + ox * wide * 0.55, a.level, now_at.z + dz * long * 0.5 + oz * wide * 0.55)
+        // Its y is the way they fly: up, out, and ahead with the boat.
+        let up = math.Vec3.new(ox * 0.75 + dx * 0.6, 0.8, oz * 0.75 + dz * 0.6).normalize_or_zero()
+        let x = up.cross(math.Vec3.new(dx, 0.0, dz)).normalize_or_zero()
+        let z = x.cross(up)
+        let world = math.Mat4.from_cols(math.Vec4.new(x.x, x.y, x.z, 0.0), math.Vec4.new(up.x, up.y, up.z, 0.0), math.Vec4.new(z.x, z.y, z.z, 0.0), math.Vec4.new(bow.x, bow.y, bow.z, 1.0))
+        g.begin_effect(Effect { kind: .Splash, world, amount: 0.3 + 0.9 * hard, size: std.num.clamp(wide * 0.5, 0.15, 1.5), speed: 0.5 + 0.7 * hard, ends: 0.12, lasts: 90 })
+    }
+}
+
+/// Water comes back where something was, and is pushed aside where it is.
+priv fn Game.push_aside(mut g: Game, a: Afloat, now_at: math.Vec3, takes: f32, now: f64, fast: f32) {
+    let like = g.wets.ponds[a.pond].like
+    // The waves of a pool are none of a stream: it carries everything away.
+    if g.wets.ponds[a.pond].run is .Some { return }
+    if like.kind == .Sea { g.wets.stirs.push(render.Stir { water: like.tag, now: now_at, was: a.place, wide: a.wide, took: a.under * 0.4, takes: takes * 0.4, at: now, fast }); return }
+    let b = if move g.wets.ponds[a.pond].basin.take() is .Some(old) { old } else { render.Basin.of(like) }
+    let ((x, z), (from_x, from_z)) = (like.own(now_at), like.own(a.place))
+    let (w, l) = (like.width * 0.5, like.length * 0.5)
+    b.stir(x + w, z + l, from_x + w, from_z + l, a.wide, a.under, takes)
+    g.wets.ponds[a.pond].basin = .Some(b)
+    g.wets.stirs.push(render.Stir { water: like.tag, now: now_at, was: a.place, wide: a.wide, took: a.under, takes, at: now })
+}
+
+/// What moved in the water in the last seconds, for `render.Frame.stirs`.
+pub fn Game.stirs(g: Game) -> Vec<render.Stir> { g.wets.stirs.clone() }
+
+/// The Water that the player swims in, with its chest here. Once in it, it stays until it is well above the surface, so that a wave does not drop it.
+fn Game.swims_in(g: Game, chest: math.Vec3) -> Option<u64> {
+    let more = if g.wet > 0 && g.steps - g.wet < 3 { 0.25 } else { 0.0 }
+    let .Some((n, high)) = g.water_at(chest.sub(math.Vec3.Y.scale(more))) else { return .None }
+    if chest.y - more < high { .Some(g.wets.ponds[n].of) } else { .None }
+}
+
+/// How the water bears a swimmer that wants to go up or down this fast: up to the surface when it is close to it and does nothing, along with the waves, and with the stream.
+fn Game.borne(g: Game, wants: f32) -> (f32, math.Vec3) {
+    let chest = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6))
+    let .Some((n, high)) = g.water_at(chest.sub(math.Vec3.Y.scale(0.25))) else { return (wants, math.Vec3.ZERO) }
+    let deep = high - chest.y
+    // At the surface only the head and the shoulders look out. Whoever has dived deeper hangs still there and can look around.
+    let floats = std.num.clamp((deep - 0.08) * 3.0, -1.2, 1.2) * (1.0 - std.f32.smoothstep(1.6, 2.6, deep))
+    (if wants != 0.0 { wants } else { floats }, g.stream(n, chest.x, chest.z, high))
+}
+
+/// Something that is in the water, in a saved game. Nobody's name is the player's.
+@derive(Eq, std.Json)
+pub struct SavedAfloat { pub water: str = "", @std.Json(omit_empty: true) pub who: str = "", pub at: core.Vec3 = core.Vec3 {}, pub wide: f32 = 0.0, pub under: f32 = 0.0, pub level: f32 = 0.0 }
+
+/// The waves of a pool: none when it is calm.
+@derive(Eq, std.Json)
+pub struct SavedPond { pub id: str = "", pub waves: Vec<f32> = [] }
+
+/// All water in a saved game. The finest ripples are only for the eye and begin anew.
+@derive(Eq, std.Json)
+pub struct SavedWater {
+    @std.Json(omit_empty: true) pub ponds: Vec<SavedPond> = []
+    @std.Json(omit_empty: true) pub afloat: Vec<SavedAfloat> = []
+}
+
+fn Game.kept_water(g: Game) -> Option<SavedWater> {
+    if g.wets.ponds.len() == 0 { return .None }
+    let out = SavedWater {}
+    for p in g.wets.ponds { if p.basin is .Some(b) { if b.awake { out.ponds.push(SavedPond { id: g.id_of(p.of), waves: b.numbers() }) } } }
+    for a in g.wets.afloat {
+        out.afloat.push(SavedAfloat { water: g.id_of(g.wets.ponds[a.pond].of), who: if a.who == PLAYER { "" } else { g.id_of(if a.who >= CREATURES { g.hunters[(a.who - CREATURES).to_u64()].of } else { g.fallers[a.who.to_u64()].of }) }, at: put3(a.place), wide: a.wide, under: a.under, level: a.level })
+    }
+    .Some(out)
+}
+
+fn Game.water_again(mut g: Game, s: stage.Scene, k: SavedWater, at: Map<str, u64>) {
+    g.find_water(s)
+    g.wets.begun = true
+    for x in k.ponds {
+        let .Some(of) = at.get_cloned(x.id) else { continue }
+        let .Some(n) = g.wets.ponds.find_index({ p => p.of == of }) else { continue }
+        let b = render.Basin.of(g.wets.ponds[n].like)
+        if b.go_on(x.waves) { g.wets.ponds[n].basin = .Some(b) }
+    }
+    for x in k.afloat {
+        let .Some(of) = at.get_cloned(x.water) else { continue }
+        let .Some(pond) = g.wets.ponds.find_index({ p => p.of == of }) else { continue }
+        let who = PLAYER
+        if x.who.len() > 0 {
+            let .Some(i) = at.get_cloned(x.who) else { continue }
+            who = if g.fallers.find_index({ f => f.of == i }) is .Some(f) { f.to_u32() } else if g.hunters.find_index({ h => h.of == i }) is .Some(h) { CREATURES + h.to_u32() } else { continue }
+        }
+        g.wets.afloat.push(Afloat { pond, who, place: get3(x.at), wide: std.num.clamp(sound_number(x.wide), 0.05, 100.0), under: std.num.clamp(sound_number(x.under), 0.0, 100000.0), level: sound_number(x.level), seen: g.steps })
+    }
+}

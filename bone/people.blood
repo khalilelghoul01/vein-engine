@@ -1,0 +1,553 @@
+/// The built-in people: a head with a face, hands, hair, and clothes that are pieces of their own over the same bones as the doll. A number makes each one another.
+namespace bone
+
+/// The pieces of a person, in this order. The first four are those whose colour differs most from one to the next.
+pub const PIECES: [str; 7] = ["Shirt", "Trousers", "Skin", "Locks", "Shoes", "Eyes", "Hair"]
+
+/// How one of them is built. All lengths are for somebody of 1.75 metres; `tall` makes the whole person larger or smaller.
+@derive(Copy)
+pub struct Person {
+    pub woman: bool = false
+    pub tall: f32 = 1.0
+    /// Around the trunk and the limbs, and how far the shoulders are apart. 1 is the usual.
+    pub stout: f32 = 1.0
+    pub shoulders: f32 = 1.0
+    pub short_sleeves: bool = false
+    /// 0 short, 1 a little longer, 2 to the shoulders, 3 tied at the back.
+    pub hair: u64 = 0
+    /// Any number, for everything small.
+    pub seed: u64 = 0
+}
+
+pub fn person_names() -> Vec<str> { ["man", "woman"] }
+
+/// `man`, `woman`, and the same with a number: `man-12`.
+pub fn person_of(name: str) -> Option<Person> {
+    let (kind, rest): (str, u64) = if name == "man" || std.text.starts_with(name, "man-") { ("man", 3) } else if name == "woman" || std.text.starts_with(name, "woman-") { ("woman", 5) } else { return .None }
+    let seed: u64 = 0
+    if name.len() > rest { seed = std.num.parse_u64(name[rest + 1..name.len()]) ?? return .None }
+    let woman = kind == "woman"
+    let p = Person { woman, seed, tall: if woman { 0.945 } else { 1.02 }, shoulders: if woman { 0.885 } else { 1.0 }, stout: if woman { 0.90 } else { 1.0 }, hair: if woman { 2 } else { 0 } }
+    if seed > 0 {
+        let k = seed.to_f32()
+        p.tall += chance(k + 0.13) * 0.045
+        p.stout += (chance(k + 0.29) + 0.35) * 0.085
+        p.shoulders += chance(k + 0.41) * 0.035
+        p.short_sleeves = chance(k + 0.57) > 0.1
+        p.hair = if woman { if chance(k + 0.71) > 0.35 { 3 } else if chance(k + 0.83) > -0.6 { 2 } else { 1 } } else if chance(k + 0.71) > 0.2 { 1 } else { 0 }
+    }
+    .Some(p)
+}
+
+/// How somebody of this build differs from the doll: a place of the doll, moved.
+priv fn Person.moved(p: Person, at: math.Vec3) -> math.Vec3 {
+    // Below the shoulders everything of an arm moves with them.
+    let x = if at.y > 0.94 && at.x.abs() > 0.12 { at.x + std.f32.copysign(0.178 * (p.shoulders - 1.0), at.x) } else { at.x }
+    v3(x, at.y, at.z)
+}
+
+/// Makes one. The picture's place on the skin is where one sees it from ahead, for `asset.people` to paint a face there.
+pub fn person_doll(p: Person) -> Doll {
+    let list = joints_of()
+    let out = Doll { parts: Vec.filled<u32>(PARTS, NONE) }
+    let at: Vec<math.Vec3> = Vec.from_fn(list.len(), { k => p.moved(list[k].2) })
+    for k in 0..list.len() {
+        let (part, above, _place) = list[k]
+        out.parts[part] = k.to_u32()
+        out.figure.joints.push(Joint { name: part_name(part), above, rest: Local { place: (if above == NONE { at[k] } else { at[k].sub(at[above.to_u64()]) }).scale(p.tall) } })
+        out.figure.holds.push(Hold { joint: k.to_u32(), back: math.Mat4.from_translation(at[k].scale(-p.tall)) })
+    }
+    // All pieces hang on the bones of the body under them, so that none slides over another.
+    let body = p.body(at, out.parts, 0.0)
+    let near = Vec.from_fn(at.len(), { k => near_to(out.figure, k.to_u32()) })
+    let (low, high) = (v3(-0.66, -0.024, -0.30), v3(0.66, 1.84, 0.26))
+    p.piece(mut out, p.shirt(at, out.parts), v3(-0.60, 0.82, -0.26), v3(0.60, 1.56, 0.24), body, near)
+    out.weave(0, 0, at)
+    let (cloth, corner) = (out.indices.len(), out.vertices.len() / STRIDE)
+    p.piece(mut out, p.trousers(at, out.parts), v3(-0.30, 0.02, -0.24), v3(0.30, 1.05, 0.24), body, near)
+    out.weave(cloth, corner, at)
+    let (first, face) = (out.indices.len(), out.vertices.len() / STRIDE)
+    p.piece(mut out, p.head(out.parts), v3(-0.13, 1.40, -0.15), v3(0.13, 1.80, 0.13), body, near)
+    let hands = out.vertices.len() / STRIDE
+    for c in face..hands {
+        let q = out.spot(c)
+        // From behind nothing of the face may be seen.
+        let x = if q.z > 0.0 { std.f32.copysign(std.num.max(q.x.abs(), 0.076), q.x) } else { q.x }
+        let (u, v) = face_place(x, q.y)
+        out.vertices[c * STRIDE + 6] = u
+        out.vertices[c * STRIDE + 7] = v
+    }
+    p.piece(mut out, p.hands(at, out.parts), low, v3(high.x, 1.40, 0.24), body, near)
+    for c in hands..out.vertices.len() / STRIDE { out.vertices[c * STRIDE + 6] = 0.015; out.vertices[c * STRIDE + 7] = 0.985 }
+    // Head and hands are one piece.
+    out.pieces = [out.pieces[0], out.pieces[1]]
+    out.pieces.push((first.to_u32(), (out.indices.len() - first).to_u32()))
+    p.piece(mut out, p.locks(out.parts), v3(-0.17, 1.30, -0.16), v3(0.17, 1.84, 0.22), body, near)
+    let shoes = out.vertices.len() / STRIDE
+    p.piece(mut out, p.shoes(at, out.parts), v3(-0.20, -0.02, -0.22), v3(0.20, 0.16, 0.12), body, near)
+    // Under a half it is sole.
+    for c in shoes..out.vertices.len() / STRIDE { out.vertices[c * STRIDE + 6] = std.num.clamp(0.5 + (out.vertices[c * STRIDE + 1] - 0.021) * 30.0, 0.02, 0.98) }
+    let eyes = out.indices.len()
+    for s in [-1.0f32, 1.0] { out.eye(v3(EYE.x * s, EYE.y, EYE.z), EYE_R, out.parts[HEAD]) }
+    out.pieces.push((eyes.to_u32(), (out.indices.len() - eyes).to_u32()))
+    out.hair = p.comb(mut out)
+    out.pieces.push((out.hair, out.indices.len().to_u32() - out.hair))
+    for c in 0..out.vertices.len() / STRIDE { for k in 0..3u64 { out.vertices[c * STRIDE + k] *= p.tall } }
+    out
+}
+
+/// Where a place of the face, seen from ahead, lies in the picture of the skin. It shows 24 by 32 cm. The lower left corner is for plain skin.
+pub fn face_place(x: f32, y: f32) -> (f32, f32) { (std.num.clamp((x + 0.12) / 0.24, 0.004, 0.996), std.num.clamp((1.78 - y) / 0.32, 0.004, 0.996)) }
+/// The place of the face at a dot of that picture.
+pub fn face_spot(u: f32, v: f32) -> (f32, f32) { (u * 0.24 - 0.12, 1.78 - v * 0.32) }
+
+/// The middle of the left eye and how large it is.
+pub const EYE: math.Vec3 = math.Vec3 { x: 0.0315, y: 1.6400, z: -0.0690 }
+pub const EYE_R: f32 = 0.0125
+
+/// One more skin, with its corners bound to the bones.
+priv fn Person.piece(p: Person, mut out: Doll, form: Form, low: math.Vec3, high: math.Vec3, body: Vec<Lump>, near: Vec<Vec<bool>>) {
+    let (first, begin) = (out.vertices.len() / STRIDE, out.indices.len())
+    skin(mut out, form, low, high)
+    for c in first..out.vertices.len() / STRIDE {
+        let (on, by) = held_in(body, near, Vec.filled<bool>(near.len(), true), 0.016, out.spot(c))
+        out.figure.on.push(on)
+        out.figure.by.push(by)
+    }
+    out.pieces.push((begin.to_u32(), (out.indices.len() - begin).to_u32()))
+}
+
+/// The line a piece of cloth goes around: how often the picture repeats around it, and where the picture begins.
+@derive(Copy)
+struct Axis { a: math.Vec3, way: math.Vec3, times: f32, start: f32 }
+
+/// Cloth repeats after so many metres.
+const TILE: f32 = 0.10
+
+/// Lays a picture of cloth around trunk, arms and legs from the index `begin` on. Where two runs of it meet a corner gets a double.
+priv fn Doll.weave(mut out: Doll, begin: u64, first: u64, at: Vec<math.Vec3>) {
+    let trunk = Axis { a: v3(0.0, 1.0, 0.0), way: math.Vec3.NEG_Y, times: 9.0, start: 0.0 }
+    let axes = Vec.filled<Axis>(at.len(), trunk)
+    let of = Vec.filled<u64>(at.len(), 0)
+    for side in [0u64, 4] { for (part, next, times) in [(COLLAR + 1, COLLAR + 2, 4.0f32), (COLLAR + 2, COLLAR + 3, 3.0), (LEG, LEG + 1, 5.0), (LEG + 1, LEG + 2, 4.0)] {
+        let j = out.parts[part + side].to_u64()
+        let (a, b) = (at[j], at[out.parts[next + side].to_u64()])
+        axes[j] = Axis { a, way: b.sub(a).normalize_or_zero(), times, start: if part == COLLAR + 2 || part == LEG + 1 { a.sub(at[out.parts[part + side - 1].to_u64()]).length() / TILE } else { 0.0 } }
+        of[j] = j
+        if part == LEG + 1 { for k in [LEG + 2, LEG + 3] { let f = out.parts[k + side].to_u64(); axes[f] = axes[j]; of[f] = j } }
+    } }
+    let count = out.vertices.len() / STRIDE - first
+    // What a corner is taken for already, and its doubles.
+    let taken = Vec.filled<u64>(count, 0)
+    let doubles: std.Map<u64, u32> = std.Map.new()
+    for t in begin / 3..out.indices.len() / 3 {
+        let j = of[main_joint(out.figure.on[out.indices[t * 3]], out.figure.by[out.indices[t * 3]]).to_u64()]
+        // Where a limb begins its line comes out of the skin, and there would be a knot.
+        if j > 0 && out.spot(out.indices[t * 3].to_u64()).sub(axes[j].a).dot(axes[j].way) < 0.035 && axes[j].start == 0.0 { j = 0 }
+        let x = axes[j]
+        let begins: f32 = 0.0
+        for k in 0..3u64 {
+            let c = out.indices[t * 3 + k].to_u64()
+            let (u, v, run) = x.around(out.spot(c))
+            if k == 0 { begins = u }
+            let turn = ((begins - u) / x.times).round()
+            u += turn * x.times
+            let key = (c * 256 + j * 4) + (turn + 2.0).to_u64()
+            if taken[c - first] == key { continue }
+            let at_c = c
+            if taken[c - first] == 0 { taken[c - first] = key } else {
+                if doubles.get_cloned(key) is .Some(d) { out.indices[t * 3 + k] = d; continue }
+                at_c = out.vertices.len() / STRIDE
+                for n in 0..STRIDE { out.vertices.push(out.vertices[c * STRIDE + n]) }
+                out.figure.on.push(out.figure.on[c])
+                out.figure.by.push(out.figure.by[c])
+                doubles.insert(key, at_c.to_u32())
+                out.indices[t * 3 + k] = at_c.to_u32()
+            }
+            let n = out.ahead(at_c, 3)
+            run = run.sub(n.scale(run.dot(n))).normalize_or_zero()
+            out.vertices[at_c * STRIDE + 6] = u
+            out.vertices[at_c * STRIDE + 7] = v
+            if run != math.Vec3.ZERO { out.vertices[at_c * STRIDE + 8] = run.x; out.vertices[at_c * STRIDE + 9] = run.y; out.vertices[at_c * STRIDE + 10] = run.z }
+        }
+    }
+}
+
+/// The place in the picture, and the way along which it runs.
+priv fn Axis.around(x: Axis, p: math.Vec3) -> (f32, f32, math.Vec3) {
+    let front = v3(0.0, 0.0, -1.0).sub(x.way.scale(-x.way.z)).normalize_or_zero()
+    let side = x.way.cross(front)
+    let q = p.sub(x.a)
+    let (c, s) = (q.dot(front), q.dot(side))
+    let a = std.f32.atan2(s, c)
+    // Over the shoulders it runs outwards.
+    let out = if x.times > 8.0 { std.f32.sqrt(c * c + s * s) * 0.9 } else { 0.0 }
+    (a / ROUND * x.times, (q.dot(x.way) + out) / TILE + x.start, side.scale(std.f32.cos(a)).sub(front.scale(std.f32.sin(a))))
+}
+
+/// The bone that counts most for a corner.
+priv fn main_joint(on: u32, by: u32) -> u32 {
+    let (best, most): (u32, u32) = (0, 0)
+    for k in 0u32..4 { let w = (by >> (k * 8)) & 255; if w > most { most = w; best = (on >> (k * 8)) & 255 } }
+    best
+}
+
+/// The body, `more` thicker all around.
+priv fn Person.body(p: Person, at: Vec<math.Vec3>, of: Vec<u32>, more: f32) -> Vec<Lump> {
+    let out: Vec<Lump> = []
+    p.trunk(mut out, of, more)
+    out.push(Lump { a: v3(0.0, 1.43, 0.022), b: v3(0.0, 1.55, 0.004), from: 0.054 * p.neck(), to: 0.049 * p.neck(), joint: of[NECK], soft: 0.035 })
+    out.push(Lump { a: v3(0.0, 1.668, 0.012), b: v3(0.0, 1.600, -0.040), from: 0.086, to: 0.05, joint: of[HEAD], soft: 0.04 })
+    for side in [0u64, 4] { p.arm(mut out, at, of, side, more, 0.0); hand(mut out, at, of, side); p.leg(mut out, at, of, side, more, more); foot_of(mut out, at, of, side, 0.0) }
+    move out
+}
+
+priv fn Person.neck(p: Person) -> f32 { if p.woman { 0.86 } else { 1.0 } }
+
+priv fn Person.trunk(p: Person, mut out: Vec<Lump>, of: Vec<u32>, more: f32) {
+    let k = p.stout
+    let w = p.shoulders
+    if p.woman {
+        out.push(Lump { a: v3(-0.074, 0.930, 0.010), b: v3(0.074, 0.930, 0.010), from: 0.109 * k + more, to: 0.109 * k + more, joint: of[HIPS], flat: 0.92, soft: 0.06 })
+        out.push(Lump { a: v3(0.0, 1.05, 0.004), b: v3(0.0, 1.17, 0.0), from: 0.132 * k + more, to: 0.123 * k + more, joint: of[WAIST], flat: 0.76, soft: 0.07 })
+        out.push(Lump { a: v3(-0.044, 1.262, 0.006), b: v3(0.044, 1.262, 0.006), from: 0.103 * k + more, to: 0.103 * k + more, joint: of[CHEST], flat: 0.84, soft: 0.06 })
+        for s in [-1.0f32, 1.0] { out.push(Lump { a: v3(0.056 * s, 1.300, -0.040), b: v3(0.060 * s, 1.262, -0.062), from: 0.046 * k + more, to: 0.056 * k + more, joint: of[CHEST], soft: 0.05 }) }
+    } else {
+        out.push(Lump { a: v3(-0.062, 0.940, 0.006), b: v3(0.062, 0.940, 0.006), from: 0.107 * k + more, to: 0.107 * k + more, joint: of[HIPS], flat: 0.92, soft: 0.05 })
+        out.push(Lump { a: v3(0.0, 1.03, 0.002), b: v3(0.0, 1.17, -0.002), from: 0.136 * k + more, to: 0.140 * k + more, joint: of[WAIST], flat: 0.76, soft: 0.07 })
+        out.push(Lump { a: v3(-0.056, 1.262, 0.004), b: v3(0.056, 1.262, 0.004), from: 0.112 * k + more, to: 0.112 * k + more, joint: of[CHEST], flat: 0.86, soft: 0.06 })
+        for s in [-1.0f32, 1.0] { out.push(Lump { a: v3(0.068 * s, 1.335, -0.052), b: v3(0.052 * s, 1.300, -0.056), from: 0.052 + more, to: 0.052 + more, joint: of[CHEST], soft: 0.06 }) }
+    }
+    out.push(Lump { a: v3(-0.082 * w, 1.355, 0.010), b: v3(0.082 * w, 1.355, 0.010), from: 0.088 * w * k + more, to: 0.088 * w * k + more, joint: of[CHEST], flat: 0.94, soft: 0.05 })
+}
+
+/// `end` is how far it reaches down from the elbow, 1 to the wrist. Below 0 it ends before the elbow.
+priv fn Person.arm(p: Person, mut out: Vec<Lump>, at: Vec<math.Vec3>, of: Vec<u32>, side: u64, more: f32, wide: f32) {
+    let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+    let (arm, elbow, hand) = (at[of[COLLAR + 1 + side].to_u64()], at[of[COLLAR + 2 + side].to_u64()], at[of[COLLAR + 3 + side].to_u64()])
+    let (ja, je) = (of[COLLAR + 1 + side], of[COLLAR + 2 + side])
+    let k = p.stout * if p.woman { 0.90 } else { 1.0 }
+    out.push(Lump { a: v3(0.026 * s, 1.500, 0.024), b: v3(0.112 * p.shoulders * s, 1.424, 0.018), from: 0.030 + more * 0.5, to: 0.032 + more * 0.6, joint: of[COLLAR + side], soft: 0.04 })
+    out.push(Lump { a: v3(0.030 * s, 1.440, 0.022), b: arm.add(v3(-0.030 * s, -0.006, 0.004)), from: 0.046 + more * 0.6, to: 0.043 + more * 0.8, joint: of[COLLAR + side], soft: 0.05 })
+    out.push(Lump { a: arm.add(v3(-0.006 * s, -0.018, 0.0)), b: arm.lerp(elbow, 0.42), from: 0.051 * k + more, to: 0.045 * k + more + wide * 0.5, joint: ja, soft: 0.035 })
+    out.push(Lump { a: arm.lerp(elbow, 0.42), b: elbow, from: 0.045 * k + more + wide * 0.5, to: 0.036 * k + more + wide, joint: ja, soft: 0.025 })
+    out.push(Lump { a: elbow, b: elbow.lerp(hand, 0.30), from: 0.036 * k + more + wide, to: 0.038 * k + more + wide * 0.6, joint: je, soft: 0.02 })
+    out.push(Lump { a: elbow.lerp(hand, 0.30), b: hand, from: 0.038 * k + more + wide * 0.6, to: 0.026 * k + more, joint: je, soft: 0.025 })
+}
+
+priv fn hand(mut out: Vec<Lump>, at: Vec<math.Vec3>, of: Vec<u32>, side: u64) {
+    let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+    let (elbow, hand, jh) = (at[of[COLLAR + 2 + side].to_u64()], at[of[COLLAR + 3 + side].to_u64()], of[COLLAR + 3 + side])
+    // The palm looks at the thigh, the thumb ahead.
+    let down = hand.sub(elbow).normalize_or_zero()
+    let front = v3(0.0, 0.0, -1.0).sub(down.scale(-down.z)).normalize_or_zero()
+    let inwards = down.cross(front).scale(s).normalize_or_zero()
+    if inwards.x * s > 0.0 { inwards = inwards.neg() }
+    let knuckles = hand.add(down.scale(0.082))
+    out.push(Lump { a: hand.add(down.scale(-0.012)), b: hand.add(down.scale(0.020)), from: 0.024, to: 0.026, joint: jh, soft: 0.02 })
+    for k in 0..4u64 {
+        let aside = front.scale(0.0255 - 0.0170 * k.to_f32())
+        let long: f32 = if k == 0 { 0.068 } else if k == 1 { 0.078 } else if k == 2 { 0.072 } else { 0.056 }
+        let root = knuckles.add(aside).add(down.scale(if k == 0 { -0.002 } else if k == 3 { -0.010 } else { 0.0 }))
+        // A finger bends a little at each of its joints.
+        let one = root.add(down.scale(long * 0.46)).add(inwards.scale(long * 0.10)).sub(aside.scale(0.02))
+        let two = one.add(down.scale(long * 0.30)).add(inwards.scale(long * 0.18)).sub(aside.scale(0.04))
+        let three = two.add(down.scale(long * 0.20)).add(inwards.scale(long * 0.18)).sub(aside.scale(0.04))
+        out.push(Lump { a: hand.add(down.scale(0.022)).add(aside.scale(0.62)), b: root, from: 0.0165, to: 0.0128, joint: jh, soft: 0.012 })
+        out.push(Lump { a: root, b: one, from: 0.0100, to: 0.0088, joint: jh, soft: 0.004 })
+        out.push(Lump { a: one, b: two, from: 0.0092, to: 0.0078, joint: jh, soft: 0.003 })
+        out.push(Lump { a: two, b: three, from: 0.0080, to: 0.0066, joint: jh, soft: 0.003 })
+    }
+    let root = hand.add(down.scale(0.024)).add(front.scale(0.020)).add(inwards.scale(0.004))
+    let bend = root.add(down.scale(0.030)).add(front.scale(0.026)).add(inwards.scale(0.008))
+    let end = bend.add(down.scale(0.026)).add(front.scale(0.006)).add(inwards.scale(0.003))
+    out.push(Lump { a: root, b: bend, from: 0.0170, to: 0.0112, joint: jh, soft: 0.014 })
+    out.push(Lump { a: bend, b: end, from: 0.0108, to: 0.0078, joint: jh, soft: 0.004 })
+}
+
+/// `more` is how much wider the thigh is, `wide` the shin.
+priv fn Person.leg(p: Person, mut out: Vec<Lump>, at: Vec<math.Vec3>, of: Vec<u32>, side: u64, more: f32, wide: f32) {
+    let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+    let (leg, knee, foot) = (at[of[LEG + side].to_u64()], at[of[LEG + 1 + side].to_u64()], at[of[LEG + 2 + side].to_u64()])
+    let (jl, jk) = (of[LEG + side], of[LEG + 1 + side])
+    let k = p.stout
+    let h: f32 = if p.woman { 1.04 } else { 1.0 }
+    out.push(Lump { a: v3(0.062 * s, 0.915, 0.042), b: v3(0.068 * s, 0.880, 0.046), from: 0.082 * k * h + more, to: 0.080 * k * h + more, joint: of[HIPS], soft: 0.05 })
+    out.push(Lump { a: leg.add(v3(0.004 * s, -0.02, -0.002)), b: leg.lerp(knee, 0.50).add(v3(-0.004 * s, 0.0, 0.0)), from: 0.087 * k * h + more, to: 0.072 * k * h + more, joint: jl, thin: 0.96, soft: 0.035 })
+    out.push(Lump { a: leg.lerp(knee, 0.50).add(v3(-0.004 * s, 0.0, 0.0)), b: knee.add(v3(0.0, 0.01, 0.0)), from: 0.072 * k * h + more, to: 0.052 * k + wide, joint: jl, soft: 0.03 })
+    out.push(Lump { a: knee.add(v3(0.0, 0.0, -0.004)), b: knee.lerp(foot, 0.28).add(v3(0.0, 0.0, 0.012)), from: 0.051 * k + wide, to: 0.055 * k + wide, joint: jk, soft: 0.02 })
+    out.push(Lump { a: knee.lerp(foot, 0.28).add(v3(0.0, 0.0, 0.012)), b: foot.add(v3(0.0, 0.02, 0.0)), from: 0.055 * k + wide, to: 0.036 + wide, joint: jk, soft: 0.03 })
+}
+
+priv fn foot_of(mut out: Vec<Lump>, at: Vec<math.Vec3>, of: Vec<u32>, side: u64, more: f32) {
+    let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+    let (foot, toes, jf, jt) = (at[of[LEG + 2 + side].to_u64()], at[of[LEG + 3 + side].to_u64()], of[LEG + 2 + side], of[LEG + 3 + side])
+    out.push(Lump { a: foot.add(v3(0.0, 0.020, 0.006)), b: v3(foot.x, 0.034, foot.z + 0.030), from: 0.036 + more, to: 0.035 + more, joint: jf, soft: 0.02 })
+    out.push(Lump { a: v3(foot.x, 0.060, foot.z - 0.004), b: v3(toes.x - 0.002 * s, 0.034, toes.z + 0.012), from: 0.040 + more, to: 0.033 + more, joint: jf, soft: 0.03 })
+    out.push(Lump { a: v3(foot.x + 0.004 * s, 0.028, foot.z + 0.020), b: v3(toes.x + 0.012 * s, 0.024, toes.z + 0.004), from: 0.033 + more, to: 0.036 + more, joint: jf, soft: 0.02 })
+    out.push(Lump { a: v3(toes.x - 0.010 * s, 0.027, toes.z), b: v3(toes.x - 0.008 * s, 0.022, toes.z - 0.050), from: 0.032 + more, to: 0.024 + more, joint: jt, soft: 0.02 })
+    out.push(Lump { a: v3(toes.x + 0.014 * s, 0.024, toes.z + 0.004), b: v3(toes.x + 0.010 * s, 0.020, toes.z - 0.036), from: 0.030 + more, to: 0.023 + more, joint: jt, soft: 0.02 })
+}
+
+priv fn Person.shirt(p: Person, at: Vec<math.Vec3>, of: Vec<u32>) -> Form {
+    let f = Form { cell: 0.0105 }
+    let seed = p.seed.to_f32() * 1.7
+    p.trunk(mut f.lumps, of, 0.010)
+    // Around the neck, and loose over the belt.
+    f.lumps.push(Lump { a: v3(0.0, 1.40, 0.020), b: v3(0.0, 1.51, 0.010), from: 0.066 * p.neck(), to: 0.0615 * p.neck(), joint: of[NECK], soft: 0.05 })
+    let k = p.stout
+    f.lumps.push(Lump { a: v3(-0.066, 0.90, 0.010), b: v3(0.066, 0.90, 0.010), from: 0.112 * k + 0.008, to: 0.112 * k + 0.008, joint: of[HIPS], flat: 0.95, soft: 0.06 })
+    let hang: f32 = if p.woman { 0.130 } else { 0.157 }
+    f.lumps.push(Lump { a: v3(0.0, 1.20, 0.002), b: v3(0.0, 0.93, 0.006), from: hang * k, to: (hang + 0.012) * k, joint: of[WAIST], flat: 0.74, soft: 0.05 })
+    // It covers the seat of the trousers.
+    for s in [-1.0f32, 1.0] { f.lumps.push(Lump { a: v3(0.062 * s, 0.930, 0.042), b: v3(0.066 * s, 0.870, 0.046), from: 0.084 * k + 0.016, to: 0.088 * k + 0.016, joint: of[HIPS], soft: 0.05 }) }
+    f.cuts.push(Cut { at: v3(0.0, 0.888, 0.0), way: v3(0.0, -1.0, 0.0), round: 0.006 })
+    // The opening for the neck, with a band around it.
+    let (open, up) = (v3(0.0, 1.488, 0.006), v3(0.0, 0.92, -0.392))
+    f.cuts.push(Cut { at: open, way: up, reach: 0.16, round: 0.006 })
+    let (r, aside) = (0.0645 * p.neck(), up.cross(math.Vec3.X))
+    let last = open.sub(up.scale(0.007)).add(math.Vec3.X.scale(r))
+    for n in 1..13u64 {
+        let a = n.to_f32() / 12.0 * ROUND
+        let next = open.sub(up.scale(0.007)).add(math.Vec3.X.scale(std.f32.cos(a) * r)).add(aside.scale(std.f32.sin(a) * r * 1.05))
+        f.lumps.push(Lump { a: last, b: next, from: 0.0085, to: 0.0085, joint: of[NECK], soft: 0.006 })
+        last = next
+    }
+    f.folds.push(Fold { a: v3(0.0, 0.88, 0.0), b: v3(0.0, 1.22, 0.0), many: 3.0, deep: 0.0040, wide: 0.24, seed })
+    for side in [0u64, 4] {
+        p.arm(mut f.lumps, at, of, side, 0.007, 0.003)
+        let (arm, elbow, hand) = (at[of[COLLAR + 1 + side].to_u64()], at[of[COLLAR + 2 + side].to_u64()], at[of[COLLAR + 3 + side].to_u64()])
+        let q = seed + side.to_f32()
+        if p.short_sleeves {
+            let way = elbow.sub(arm).normalize_or_zero()
+            // Nothing below the middle of the upper arm.
+            f.lumps.truncate(f.lumps.len() - 3)
+            f.lumps.push(Lump { a: arm.lerp(elbow, 0.25), b: arm.lerp(elbow, 0.62), from: 0.064 * k, to: 0.066 * k, joint: of[COLLAR + 1 + side], soft: 0.03 })
+            f.cuts.push(Cut { at: arm.lerp(elbow, 0.60), way, reach: 0.12, round: 0.006 })
+            f.folds.push(Fold { a: arm.lerp(elbow, -0.1), b: arm.lerp(elbow, 0.62), many: 2.0, deep: 0.004, wide: 0.11, seed: q })
+        } else {
+            let way = hand.sub(elbow).normalize_or_zero()
+            f.lumps.push(Lump { a: elbow.lerp(hand, 0.80), b: hand, from: 0.0385, to: 0.0345, joint: of[COLLAR + 2 + side], soft: 0.02 })
+            f.cuts.push(Cut { at: hand.sub(way.scale(0.004)), way, reach: 0.15, round: 0.006 })
+            f.folds.push(Fold { a: arm.lerp(elbow, 0.55), b: elbow.lerp(hand, 0.35), many: 3.0, deep: 0.0034, wide: 0.09, seed: q })
+            f.folds.push(Fold { a: elbow.lerp(hand, 0.40), b: elbow.lerp(hand, 0.98), many: 3.0, deep: 0.0022, wide: 0.08, seed: q + 2.0 })
+        }
+    }
+    move f
+}
+
+priv fn Person.trousers(p: Person, at: Vec<math.Vec3>, of: Vec<u32>) -> Form {
+    let f = Form { cell: 0.0105 }
+    let seed = p.seed.to_f32() * 2.3
+    let all: Vec<Lump> = []
+    p.trunk(mut all, of, 0.004)
+    f.lumps.push(all[0])
+    f.lumps.push(all[1])
+    f.lumps.push(Lump { a: v3(0.0, 0.884, -0.012), b: v3(0.0, 0.868, 0.034), from: 0.052, to: 0.052, joint: of[HIPS], soft: 0.05 })
+    f.cuts.push(Cut { at: v3(0.0, 1.00, 0.0), way: math.Vec3.Y })
+    for side in [0u64, 4] {
+        p.leg(mut f.lumps, at, of, side, if p.woman { 0.005 } else { 0.009 }, if p.woman { 0.009 } else { 0.017 })
+        let (leg, knee, foot) = (at[of[LEG + side].to_u64()], at[of[LEG + 1 + side].to_u64()], at[of[LEG + 2 + side].to_u64()])
+        let q = seed + side.to_f32() * 0.7
+        f.lumps.push(Lump { a: knee.lerp(foot, 0.55), b: v3(foot.x, 0.035, foot.z + 0.004), from: 0.058, to: 0.058, joint: of[LEG + 1 + side], soft: 0.03 })
+        f.folds.push(Fold { a: leg.lerp(knee, 0.70), b: knee.lerp(foot, 0.35), many: 3.0, deep: 0.0034, wide: 0.12, seed: q })
+        f.folds.push(Fold { a: knee.lerp(foot, 0.62), b: v3(foot.x, 0.02, foot.z), many: 3.0, deep: 0.0044, wide: 0.12, seed: q + 1.0 })
+        f.folds.push(Fold { a: v3(leg.x, 0.93, 0.0), b: leg.lerp(knee, 0.45), many: 1.6, deep: 0.0034, wide: 0.13, seed: q + 3.0 })
+    }
+    f.cuts.push(Cut { at: v3(0.0, 0.052, 0.0), way: v3(0.0, -0.98, 0.20), reach: 0.40, round: 0.006 })
+    move f
+}
+
+priv fn Person.shoes(p: Person, at: Vec<math.Vec3>, of: Vec<u32>) -> Form {
+    let f = Form { cell: 0.0075 }
+    for side in [0u64, 4] {
+        foot_of(mut f.lumps, at, of, side, 0.006)
+        // The sole stands out a little all around.
+        let s: f32 = if side == 0 { -1.0 } else { 1.0 }
+        let (foot, toes) = (at[of[LEG + 2 + side].to_u64()], at[of[LEG + 3 + side].to_u64()])
+        f.lumps.push(Lump { a: v3(foot.x, 0.012, foot.z + 0.026), b: v3(toes.x + 0.002 * s, 0.012, toes.z + 0.010), from: 0.040, to: 0.047, joint: of[LEG + 2 + side], soft: 0.004 })
+        f.lumps.push(Lump { a: v3(toes.x + 0.002 * s, 0.012, toes.z + 0.010), b: v3(toes.x, 0.012, toes.z - 0.040), from: 0.047, to: 0.036, joint: of[LEG + 3 + side], soft: 0.004 })
+    }
+    f.cuts.push(Cut { at: v3(0.0, 0.0, 0.0), way: v3(0.0, -1.0, 0.0), round: 0.004 })
+    f.cuts.push(Cut { at: v3(0.0, 0.118, 0.0), way: math.Vec3.Y })
+    move f
+}
+
+/// Lower arms and hands, or only the hands.
+priv fn Person.hands(p: Person, at: Vec<math.Vec3>, of: Vec<u32>) -> Form {
+    let f = Form { cell: 0.0058 }
+    for side in [0u64, 4] {
+        let (arm, elbow, wrist) = (at[of[COLLAR + 1 + side].to_u64()], at[of[COLLAR + 2 + side].to_u64()], at[of[COLLAR + 3 + side].to_u64()])
+        if p.short_sleeves {
+            let all: Vec<Lump> = []
+            p.arm(mut all, at, of, side, 0.0, 0.0)
+            f.lumps.append_copy(all.slice(2, 6))
+            f.cuts.push(Cut { at: arm.lerp(elbow, 0.40), way: arm.sub(elbow).normalize_or_zero(), reach: 0.30 })
+        } else { f.lumps.push(Lump { a: elbow.lerp(wrist, 0.72), b: wrist, from: 0.027, to: 0.0245, joint: of[COLLAR + 2 + side], soft: 0.02 }) }
+        hand(mut f.lumps, at, of, side)
+    }
+    move f
+}
+
+/// Head and neck.
+priv fn Person.head(p: Person, of: Vec<u32>) -> Form {
+    let j = of[HEAD]
+    let f = Form { cell: 0.0038 }
+    let she: f32 = if p.woman { 1.0 } else { 0.0 }
+    let own = Vec.from_fn(8, { k => if p.seed == 0 { 0.0f32 } else { chance(p.seed.to_f32() * 3.1 + k.to_f32() * 0.77) } })
+    let n = p.neck()
+    out_of(mut f, 0.0, 1.40, 0.026, 0.0, 1.540, 0.010, 0.056 * n, 0.051 * n, of[NECK], 1.0, 0.035)
+    // Skull, back of the head, forehead.
+    out_of(mut f, 0.0, 1.676, 0.020, 0.0, 1.672, -0.012, 0.0830, 0.0800, j, 0.85, 0.04)
+    out_of(mut f, 0.0, 1.655, 0.044, 0.0, 1.650, 0.030, 0.0640, 0.0660, j, 0.96, 0.05)
+    out_of(mut f, -0.022, 1.692, -0.040, 0.022, 1.692, -0.040, 0.0480, 0.0480, j, 1.0, 0.04)
+    // The face down to the chin.
+    out_of(mut f, 0.0, 1.640, -0.036, 0.0, 1.594, -0.044, 0.0560, 0.0400, j, 0.98, 0.03)
+    out_of(mut f, 0.0, 1.564 + own[0] * 0.003, -0.066, 0.0, 1.557 + own[0] * 0.003, -0.068, 0.0205 - she * 0.0025, 0.0190 - she * 0.0025, j, 1.0, 0.018)
+    // The throat under it.
+    out_of(mut f, 0.0, 1.578, -0.020, 0.0, 1.530, 0.000, 0.0400, 0.0420, of[NECK], 1.0, 0.03)
+    for s in [-1.0f32, 1.0] {
+        // The lower jaw from the ear to the chin, cheek bones, cheeks, the bone over the eye.
+        out_of(mut f, (0.0535 - she * 0.005) * s, 1.612, 0.000, 0.016 * s, 1.562, -0.058, 0.0190, 0.0165 - she * 0.002, j, 1.0, 0.026)
+        out_of(mut f, 0.0445 * s, 1.6190, -0.048, 0.0560 * s, 1.6240, -0.020, 0.0185 + own[1] * 0.0010, 0.0170, j, 1.0, 0.026)
+        out_of(mut f, 0.0280 * s, 1.5980, -0.056, 0.0340 * s, 1.5900, -0.044, 0.0200 + p.stout * 0.0010, 0.0210, j, 1.0, 0.026)
+        out_of(mut f, 0.0140 * s, 1.6590, -0.0815 + she * 0.003, 0.0460 * s, 1.6570, -0.0650, 0.0088, 0.0085, j, 1.0, 0.018)
+        // Wings of the nose.
+        out_of(mut f, (0.0092 + own[2] * 0.0010) * s, 1.6065, -0.0930, 0.0098 * s, 1.6075, -0.0860, 0.0068, 0.0066, j, 1.0, 0.007)
+        // Lips, thin at the corners.
+        out_of(mut f, 0.0060 * s, 1.5868, -0.0908, 0.0205 * s, 1.5828, -0.0800, 0.0044 + she * 0.0014, 0.0028, j, 1.0, 0.005)
+        out_of(mut f, 0.0040 * s, 1.5772, -0.0885, 0.0190 * s, 1.5808, -0.0800, 0.0050 + she * 0.0016, 0.0030, j, 1.0, 0.005)
+        // The lids: a shell around the eye with a slit.
+        out_of(mut f, EYE.x * s, EYE.y, EYE.z, EYE.x * s, EYE.y, EYE.z + 0.002, EYE_R + 0.0021, EYE_R + 0.0021, j, 1.0, 0.004)
+        // Ears.
+        f.lumps.push(Lump { a: v3(0.0775 * s, 1.6500, 0.0130), b: v3(0.0720 * s, 1.6110, 0.0030), from: 0.0190, to: 0.0100, joint: j, thin: 0.42, soft: 0.008 })
+        f.lumps.push(Lump { a: v3(0.0850 * s, 1.6580, 0.0235), b: v3(0.0825 * s, 1.6300, 0.0220), from: 0.0070, to: 0.0055, joint: j, thin: 0.60, soft: 0.006 })
+    }
+    out_of(mut f, 0.0, 1.5920, -0.0720, 0.0, 1.5740, -0.0710, 0.0190, 0.0160, j, 1.0, 0.016)
+    // The bridge and the tip of the nose.
+    let (long, high) = (own[3] * 0.0025 - she * 0.0025, own[4] * 0.0015)
+    out_of(mut f, 0.0, 1.6500, -0.0840, 0.0, 1.6110 + high, -0.1040 - long, 0.0072 - she * 0.0010, 0.0092 - she * 0.0012, j, 1.0, 0.012)
+    out_of(mut f, 0.0, 1.6085 + high, -0.1000 - long, 0.0, 1.6050 + high, -0.0920, 0.0086 - she * 0.0010, 0.0070, j, 1.0, 0.006)
+    for s in [-1.0f32, 1.0] {
+        // Hollows: the slit between the lids, a nostril, the ear.
+        for (x, y, r, z) in [(-0.0108f32, -0.0010f32, 0.0024f32, 0.0085f32), (-0.0070, -0.0002, 0.0042, 0.006), (0.0, 0.0002, 0.0054, 0.004), (0.0068, 0.0004, 0.0044, 0.006), (0.0108, 0.0008, 0.0026, 0.0085)] {
+            f.cuts.push(Cut { at: math.Vec3.ZERO, round: 0.0014, hole: .Some(Lump { a: v3((EYE.x + x) * s, EYE.y + y, EYE.z - z), b: v3((EYE.x + x) * s, EYE.y + y, EYE.z - 0.040), from: r, to: r, joint: j }) })
+        }
+        f.cuts.push(Cut { at: math.Vec3.ZERO, round: 0.0030, hole: .Some(Lump { a: v3(0.0056 * s, 1.5985, -0.0960), b: v3(0.0060 * s, 1.6040, -0.0940), from: 0.0030, to: 0.0020, joint: j }) })
+        f.cuts.push(Cut { at: math.Vec3.ZERO, round: 0.0060, hole: .Some(Lump { a: v3(0.0910 * s, 1.6460, 0.0120), b: v3(0.0890 * s, 1.6340, 0.0080), from: 0.0095, to: 0.0070, joint: j }) })
+    }
+    f.cuts.push(Cut { at: v3(0.0, 1.405, 0.0), way: v3(0.0, -1.0, 0.0) })
+    move f
+}
+
+priv fn out_of(mut f: Form, ax: f32, ay: f32, az: f32, bx: f32, by: f32, bz: f32, from: f32, to: f32, joint: u32, thin: f32, soft: f32) {
+    f.lumps.push(Lump { a: v3(ax, ay, az), b: v3(bx, by, bz), from, to, joint, thin, soft })
+}
+
+/// Hair as one body, under its strands.
+priv fn Person.locks(p: Person, of: Vec<u32>) -> Form {
+    let j = of[HEAD]
+    let f = Form { cell: 0.0070 }
+    let more: f32 = if p.hair == 0 { 0.006 } else if p.hair == 1 { 0.013 } else { 0.012 }
+    out_of(mut f, 0.0, 1.678, 0.020, 0.0, 1.674, -0.012, 0.0830 + more, 0.0800 + more, j, 0.89, 0.04)
+    out_of(mut f, 0.0, 1.655, 0.044, 0.0, 1.640, 0.034, 0.0640 + more, 0.0640 + more, j, 0.97, 0.05)
+    out_of(mut f, -0.022, 1.694, -0.040, 0.022, 1.694, -0.040, 0.0480 + more, 0.0480 + more, j, 1.0, 0.04)
+    if p.hair == 2 {
+        // Down to the shoulders, behind the ears and over the neck.
+        out_of(mut f, -0.030, 1.62, 0.062, -0.034, 1.40, 0.082, 0.056, 0.040, j, 1.0, 0.05)
+        out_of(mut f, 0.030, 1.62, 0.062, 0.034, 1.40, 0.082, 0.056, 0.040, j, 1.0, 0.05)
+        for s in [-1.0f32, 1.0] { out_of(mut f, 0.072 * s, 1.66, 0.012, 0.088 * s, 1.43, 0.040, 0.026, 0.023, j, 1.0, 0.03) }
+    }
+    if p.hair == 3 {
+        out_of(mut f, 0.0, 1.700, 0.118, 0.0, 1.690, 0.122, 0.037, 0.036, j, 1.0, 0.012)
+    }
+    // Where it begins over the face, and at the nape.
+    let line = v3(0.0, 1.7120, -0.0780)
+    f.cuts.push(Cut { at: line, way: v3(0.0, -0.60, -0.80), round: 0.010 })
+    if p.hair != 2 { f.cuts.push(Cut { at: v3(0.0, 1.590, 0.060), way: v3(0.0, -0.94, -0.34), round: 0.012 }) }
+    for s in [-1.0f32, 1.0] { if p.hair != 2 { f.cuts.push(Cut { at: math.Vec3.ZERO, round: 0.008, hole: .Some(Lump { a: v3(0.092 * s, 1.640, 0.010), b: v3(0.092 * s, 1.600, 0.000), from: 0.027, to: 0.034, joint: j }) }) } }
+    move f
+}
+
+/// An eye. The picture goes from the middle of the pupil outwards.
+priv fn Doll.eye(mut out: Doll, middle: math.Vec3, r: f32, joint: u32) {
+    let first = (out.vertices.len() / STRIDE).to_u32()
+    let (rings, around): (u32, u32) = (14, 20)
+    for y in 0..rings + 1 { for x in 0..around + 1 {
+        let (a, b) = (y.to_f32() / rings.to_f32() * std.f32.PI, x.to_f32() / around.to_f32() * ROUND)
+        let n = v3(std.f32.sin(a) * std.f32.cos(b), std.f32.sin(a) * std.f32.sin(b), -std.f32.cos(a))
+        // The clear skin over the iris stands out a little.
+        let q = middle.add(n.scale(r * (1.0 + 0.035 * smooth((0.52 - a) / 0.30))))
+        out.vertices.append_copy([q.x, q.y, q.z, n.x, n.y, n.z, y.to_f32() / rings.to_f32(), x.to_f32() / around.to_f32(), std.f32.cos(a) * std.f32.cos(b), std.f32.cos(a) * std.f32.sin(b), std.f32.sin(a), 1.0])
+        out.figure.on.push(joint)
+        out.figure.by.push(255)
+    } }
+    for y in 0..rings { for x in 0..around {
+        let i = first + y * (around + 1) + x
+        out.indices.append_copy([i, i + 1, i + around + 2, i, i + around + 2, i + around + 1])
+    } }
+}
+
+/// The way hair lies there, from the crown.
+priv fn Person.grain(p: Person, q: math.Vec3) -> math.Vec3 {
+    let crown = v3(0.012, 1.765, 0.035)
+    let away = q.sub(crown)
+    if p.hair == 3 { return if q.z > 0.085 { v3(-(q.y - 1.695), q.x, 0.2) } else { v3(0.0, 1.700, 0.118).sub(q) } }
+    if p.hair == 2 {
+        if q.y < 1.655 { return v3(0.0, -1.0, 0.06) }
+        // From the parting to both sides and back.
+        let side = std.num.clamp(((q.x - 0.014).abs() - 0.02) / 0.05, 0.0, 1.0)
+        return v3(std.f32.copysign(0.85 * (1.0 - side), q.x - 0.014), -0.35 - 0.65 * side, if q.z > 0.03 { 0.50 } else { 0.22 })
+    }
+    // Short hair falls to one side over the forehead.
+    if q.z < -0.01 && q.y > 1.70 { v3(0.055 + away.x * 0.6, away.y, -0.055) } else { v3(away.x, away.y - 0.02, away.z) }
+}
+
+/// Strands over the hair, as on an animal. Answers with the first of their indices.
+priv fn Person.comb(p: Person, mut out: Doll) -> u32 {
+    let (from, many) = out.pieces[3]
+    let begin = out.indices.len().to_u32()
+    let (long, wide, up): (f32, f32, f32) = if p.hair == 0 { (0.024, 0.012, 0.22) } else if p.hair == 1 { (0.042, 0.015, 0.26) } else if p.hair == 2 { (0.075, 0.017, 0.07) } else { (0.050, 0.015, 0.05) }
+    let owed: f32 = 0.5
+    let seed: f32 = p.seed.to_f32() + 0.5
+    for t in (from / 3).to_u64()..((from + many) / 3).to_u64() {
+        let c: [u64; 3] = [out.indices[t * 3].to_u64(), out.indices[t * 3 + 1].to_u64(), out.indices[t * 3 + 2].to_u64()]
+        let (p0, p1, p2) = (out.spot(c[0]), out.spot(c[1]), out.spot(c[2]))
+        let half = p1.sub(p0).cross(p2.sub(p0)).length() * 0.5
+        // What lies against the head is not seen.
+        if out.ahead(c[0], 3).y < -0.75 { continue }
+        owed += half / (long * wide) * if p.hair == 2 { 7.0 } else { 5.4 }
+        while owed >= 1.0 {
+            owed -= 1.0
+            seed += 1.0
+            let (r1, r2) = (0.5 + 0.5 * chance(seed), 0.5 + 0.5 * chance(seed + 0.37))
+            if r1 + r2 > 1.0 { r1 = 1.0 - r1; r2 = 1.0 - r2 }
+            let q = p0.scale(1.0 - r1 - r2).add(p1.scale(r1)).add(p2.scale(r2))
+            let n = out.ahead(c[0], 3)
+            let way = p.grain(q)
+            way = way.sub(n.scale(way.dot(n))).normalize_or_zero()
+            if way == math.Vec3.ZERO { continue }
+            way = math.Quat.from_axis_angle(n, chance(seed + 0.61) * if p.hair < 2 { 0.34 } else { 0.12 }).mul_vec3(way)
+            let across = n.cross(way)
+            // Long hair lies in short pieces over the round of the head, or it would go into it or stand off.
+            let l = long * (1.0 + 0.30 * chance(seed + 0.83)) * if p.hair == 2 && q.y > 1.60 { 0.55 } else { 1.0 }
+            let round = if q.y > 1.60 { l * l * if p.hair < 2 { 2.0 } else { 2.9 } } else { 0.0 }
+            let tip = q.add(way.scale(l * std.f32.cos(up))).add(n.scale(l * std.f32.sin(up) * (1.0 + 0.5 * chance(seed + 0.19)) - round))
+            let root = q.sub(n.scale(0.002))
+            let aside = across.scale(wide * 0.5)
+            let k = std.num.min(((0.5 + 0.5 * chance(seed + 0.47)) * TINTS.to_f32()).to_u64(), TINTS - 1).to_f32()
+            let row = std.num.min(((chance(seed + 0.29) * 0.5 + 0.5) * TUFTS.to_f32()).to_u64(), TUFTS - 1).to_f32()
+            let (u0, u1) = ((k + 0.03) / TINTS.to_f32(), (k + 0.97) / TINTS.to_f32())
+            let (v0, v1) = ((row + 0.985) / TUFTS.to_f32(), (row + 0.015) / TUFTS.to_f32())
+            let first = (out.vertices.len() / STRIDE).to_u32()
+            for (e, s, x, y) in [(root, 1.0f32, u1, v0), (root, -1.0, u0, v0), (tip, -1.0, u0, v1), (tip, 1.0, u1, v1)] {
+                let (at, m) = (e.add(aside.scale(s)), n.add(across.scale(s * 0.12)).normalize_or_zero())
+                out.vertices.append_copy([at.x, at.y, at.z, m.x, m.y, m.z, x, y, across.x, across.y, across.z, 1.0])
+                out.figure.on.push(out.figure.on[c[0]])
+                out.figure.by.push(out.figure.by[c[0]])
+            }
+            out.indices.append_copy([first, first + 1, first + 2, first, first + 2, first + 3])
+        }
+    }
+    begin
+}

@@ -1,0 +1,180 @@
+namespace water_demo
+
+fn names() -> Vec<str> { ["eye", "above", "sun", "storm", "calm", "shore", "lagoon", "high", "flat", "dusk", "pool", "edge", "below", "window", "glass", "within", "fifty", "dry", "land", "none"] }
+
+struct Kit { land: render.ModelId, stone: render.ModelId, cube: render.ModelId, sphere: render.ModelId, tiles: render.ModelId }
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native, asset.Cook } fails { render.Error } {
+    Kit { land: r.put(land())?, stone: r.put(asset.shape("sphere") ?? asset.Model {})?, cube: r.put(asset.shape("cube") ?? asset.Model {})?, sphere: r.put(asset.shape("sphere") ?? asset.Model {})?, tiles: r.put(tiles())? }
+}
+
+fn rough(x: f32, z: f32) -> f32 {
+    std.f32.sin(x * 0.21 + z * 0.13) * 0.5 + std.f32.sin(x * 0.47 - z * 0.39 + 1.3) * 0.28 + std.f32.sin(x * 1.13 + z * 0.91 + 2.1) * 0.12 + std.f32.sin(x * 2.3 - z * 2.7) * 0.05
+}
+/// A sandy coast that falls into the water along x, with a hill behind.
+fn height(x: f32, z: f32) -> f32 {
+    let along = x + std.f32.sin(z * 0.045) * 9.0 + std.f32.sin(z * 0.017 + 1.0) * 14.0
+    let beach = -along * 0.075
+    let hill = std.f32.clamp((-along - 22.0) / 45.0, 0.0, 1.0)
+    beach.max(-9.0) + hill * hill * 13.0 + rough(x, z) * (0.12 + hill * 2.6 + std.f32.clamp((along - 10.0) / 30.0, 0.0, 1.0) * 0.8)
+}
+fn land() -> asset.Model {
+    let m = asset.Model { materials: [asset.Material { color: [0.52, 0.42, 0.28, 1.0], roughness: 0.95 }] }
+    let n: u32 = 240
+    for j in 0..n + 1 {
+        for i in 0..n + 1 {
+            let x = (i.to_f32() / n.to_f32() - 0.5) * 240.0
+            let z = (j.to_f32() / n.to_f32() - 0.5) * 240.0
+            let d = math.Vec3.new(height(x - 0.3, z) - height(x + 0.3, z), 0.6, height(x, z - 0.3) - height(x, z + 0.3)).normalize_or_zero()
+            m.vertices.append_copy([x, height(x, z), z, d.x, d.y, d.z, x, z, 1.0, 0.0, 0.0, 1.0])
+            if i < n && j < n { let a = j * (n + 1) + i; m.indices.append_copy([a, a + n + 1, a + 1, a + 1, a + n + 1, a + n + 2]) }
+        }
+    }
+    m.parts = [asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 }]
+    asset.measure(mut m)
+    m
+}
+
+/// One metre of tiles in three shades, lying flat, with light joints between them.
+fn tiles() -> asset.Model {
+    let m = asset.Model { materials: [
+        asset.Material { color: [0.62, 0.66, 0.66, 1.0], roughness: 0.8 }, asset.Material { color: [0.10, 0.34, 0.44, 1.0], roughness: 0.15 }
+        asset.Material { color: [0.13, 0.40, 0.50, 1.0], roughness: 0.15 }, asset.Material { color: [0.08, 0.29, 0.40, 1.0], roughness: 0.15 }
+    ] }
+    for shade in 0u32..4 {
+        let first = m.indices.len().to_u32()
+        for k in 0u32..if shade == 0 { 1 } else { 64 } {
+            if shade > 0 && (k * 37 + k / 8 * 11 + 5) % 7 % 3 != shade - 1 { continue }
+            let (x, z) = ((k % 8).to_f32() / 8.0 - 0.5, (k / 8).to_f32() / 8.0 - 0.5)
+            let low: f32 = if shade == 0 { 0.0 } else { 0.006 }
+            let high: f32 = if shade == 0 { 1.0 } else { 0.119 }
+            let y: f32 = if shade == 0 { 0.0 } else { 0.002 }
+            let a = m.vertices.len().to_u32() / 12
+            for (i, j) in [(low, low), (low, high), (high, low), (high, high)] { m.vertices.append_copy([x + i, y, z + j, 0.0, 1.0, 0.0, i, j, 1.0, 0.0, 0.0, 1.0]) }
+            m.indices.append_copy([a, a + 1, a + 2, a + 2, a + 1, a + 3])
+        }
+        m.parts.push(asset.Part { first, count: m.indices.len().to_u32() - first, material: shade })
+    }
+    asset.measure(mut m)
+    m
+}
+
+/// Where ball `k` is, how large it is, and how much of it is under water.
+fn ball(k: u32, t: f32, many: bool) -> (math.Vec3, f32, f32) {
+    let q = k.to_f32()
+    let r: f32 = if many { 0.16 + 0.10 * (std.f32.sin(q * 5.1) + 1.0) } else if k == 0 { 0.28 } else { 0.20 + 0.03 * q % 0.12 }
+    let p = math.Vec3.new(std.f32.sin(q * 12.9) * 6.4, 0.05 + 0.05 * std.f32.sin(t * 3.0 + q), std.f32.sin(q * 7.7 + 1.0) * 3.4)
+    if many {
+        p.x += std.f32.sin(t * 0.9 + q) * 0.9
+        p.z += std.f32.cos(t * 0.7 + q * 2.0) * 0.8
+    } else if k == 0 {
+        // Swims up and down the pool.
+        p = math.Vec3.new(std.f32.sin(t * 0.32 - 1.2) * 6.0, -0.02, 1.4)
+    } else if k == 1 {
+        // Thrown in from the side: it dives, comes up, and stays.
+        let fall = t - 2.6
+        p = math.Vec3.new(-1.0, if fall < 0.0 { 0.2 - 5.5 * fall - 2.0 * fall * fall } else { 0.04 - 0.9 * std.f32.sin(fall * 5.2) * std.f32.exp(-fall * 1.9) }, -1.2)
+        r = 0.34
+    }
+    let under = std.f32.clamp((r - p.y) / (2.0 * r), 0.0, 1.0)
+    (p, r, under * under * (3.0 - 2.0 * under) * 4.18879 * r * r * r)
+}
+fn balls(mut f: render.Frame, kit: Kit, t: f64, many: bool) {
+    let count: u32 = if many { 50 } else { 9 }
+    let now = (t * 60.0).floor()
+    for n in 0..360u32 {
+        let at = (now - 359.0 + n.to_f64()) / 60.0
+        for k in 0..count {
+            let (a, r, took) = ball(k, (at - 1.0 / 60.0).to_f32(), many)
+            let (b, _, takes) = ball(k, at.to_f32(), many)
+            if took + takes > 0.0 { f.stirs.push(render.Stir { water: 7, was: a, now: b, wide: r * 1.1, took, takes, at }) }
+        }
+    }
+    for k in 0..count {
+        let (p, r, _) = ball(k, t.to_f32(), many)
+        f.items.push(render.Item { model: kit.sphere, tag: 30 + k, color: match k % 4 { 0 => [0.80, 0.10, 0.04], 1 => [0.90, 0.86, 0.78], 2 => [0.85, 0.52, 0.04], _ => [0.05, 0.22, 0.55] }, roughness: 0.35,
+            world: math.Mat4.from_translation(p).mul(math.Mat4.from_scale(math.Vec3.new(r * 2.0, r * 2.0, r * 2.0))) })
+    }
+}
+fn lay(mut f: render.Frame, kit: Kit, tag: u32, at: math.Vec3, turn: math.Mat4) { f.items.push(render.Item { model: kit.tiles, tag, world: math.Mat4.from_translation(at).mul(turn) }) }
+fn basin(mut f: render.Frame, kit: Kit, wide: f32, long: f32, deep: f32) {
+    let quarter = std.f32.TAU / 4.0
+    for x in 0..wide.to_u32() { for z in 0..long.to_u32() { lay(mut f, kit, 1, math.Vec3.new(x.to_f32() + 0.5 - wide / 2.0, 0.0 - deep, z.to_f32() + 0.5 - long / 2.0), math.Mat4.IDENTITY) } }
+    for y in 0..deep.to_u32() + 1 {
+        let up = 0.0 - deep + 0.5 + y.to_f32()
+        if up > 0.6 { continue }
+        for x in 0..wide.to_u32() {
+            lay(mut f, kit, 2, math.Vec3.new(x.to_f32() + 0.5 - wide / 2.0, up, 0.0 - long / 2.0), math.Mat4.from_rotation_x(quarter))
+            lay(mut f, kit, 2, math.Vec3.new(x.to_f32() + 0.5 - wide / 2.0, up, long / 2.0), math.Mat4.from_rotation_x(0.0 - quarter))
+        }
+        for z in 0..long.to_u32() {
+            lay(mut f, kit, 2, math.Vec3.new(0.0 - wide / 2.0, up, z.to_f32() + 0.5 - long / 2.0), math.Mat4.from_rotation_z(0.0 - quarter))
+            lay(mut f, kit, 2, math.Vec3.new(wide / 2.0, up, z.to_f32() + 0.5 - long / 2.0), math.Mat4.from_rotation_z(quarter))
+        }
+    }
+    // A rim of stone, and the ground around it.
+    let rims: Vec<(f32, f32, f32, f32)> = [(0.0, long / 2.0 + 3.0, wide + 12.0, 6.0), (0.0, 0.0 - long / 2.0 - 3.0, wide + 12.0, 6.0), (wide / 2.0 + 3.0, 0.0, 6.0, long), (0.0 - wide / 2.0 - 3.0, 0.0, 6.0, long)]
+    for (x, z, w, l) in rims {
+        f.items.push(render.Item { model: kit.cube, tag: 3, color: [0.50, 0.46, 0.40], roughness: 0.85, world: math.Mat4.from_translation(math.Vec3.new(x, -0.9, z)).mul(math.Mat4.from_scale(math.Vec3.new(w, 2.2, l))) })
+    }
+}
+
+/// `t`: seconds. `walk`: how far the camera has moved on, for `live`.
+fn build(scene: str, kit: Kit, aspect: f32, t: f64, walk: f32) -> render.Frame {
+    let eye = math.Vec3.new(walk * 1.4, 1.7, 0.0)
+    let to = math.Vec3.new(30.0, 0.6, 8.0)
+    let water = render.Water { kind: .Sea, waves: 0.8, color: [0.012, 0.075, 0.10], clear: 9.0, deep: 60.0, time: t, tag: 7, wind: 2.6 }
+    let sun = math.Vec3.new(-0.45, -0.62, -0.35)
+    let light: [f32; 3] = [3.1, 2.9, 2.6]
+    let around = render.Surroundings {}
+    let wide: f32 = 1.05
+    match scene {
+        "above" => { eye = math.Vec3.new(walk * 5.0, 28.0, 0.0); to = math.Vec3.new(30.0, 0.0, 6.0) }
+        "high" => { eye = math.Vec3.new(walk * 30.0, 400.0, 0.0); to = math.Vec3.new(900.0, 0.0, 200.0) }
+        "sun" => { sun = math.Vec3.new(-0.90, -0.30, -0.25); light = [3.0, 2.5, 1.9]; around.horizon = [0.72, 0.68, 0.62] }
+        "dusk" => { sun = math.Vec3.new(-0.95, -0.075, -0.28); light = [2.6, 1.15, 0.42]; around.top = [0.06, 0.10, 0.24]; around.horizon = [0.62, 0.34, 0.20]; water.waves = 0.35 }
+        "storm" => { eye.y = 5.0; water.waves = 6.0; water.clear = 3.0; water.color = [0.02, 0.06, 0.065]; sun = math.Vec3.new(-0.8, -0.35, -0.5); light = [1.5, 1.45, 1.3]; around.top = [0.10, 0.125, 0.16]; around.horizon = [0.40, 0.43, 0.45]; around.fog = 2500.0; to = math.Vec3.new(40.0, 4.0, 10.0) }
+        "calm" => { water.waves = 0.08 }
+        "shore" => { eye = math.Vec3.new(-9.0 + walk, 2.6, 26.0); to = math.Vec3.new(12.0, -1.0, -14.0); water.waves = 0.35; water.color = [0.015, 0.13, 0.16]; water.clear = 6.0; water.deep = 6.0 }
+        "pool" => { eye = math.Vec3.new(-6.0 + walk * 0.5, 2.6, 8.0); to = math.Vec3.new(0.5, -0.8, -0.6); sun = math.Vec3.new(0.35, -0.8, 0.45) }
+        "dry" => { eye = math.Vec3.new(-7.0 + walk * 0.5, 5.0, 9.0); to = math.Vec3.new(0.5, -0.8, -0.6); sun = math.Vec3.new(0.35, -0.8, 0.45) }
+        "edge" => { eye = math.Vec3.new(7.0 - walk * 0.4, 1.0, 5.2); to = math.Vec3.new(-2.0, -0.3, -1.4); sun = math.Vec3.new(0.35, -0.8, 0.45) }
+        "fifty" => { eye = math.Vec3.new(-7.0 + walk * 0.5, 5.0, 9.0); to = math.Vec3.new(0.5, -0.8, -0.6); sun = math.Vec3.new(0.35, -0.8, 0.45) }
+        "below" => { eye = math.Vec3.new(16.0 + walk * 0.6, -1.9, 22.0); to = math.Vec3.new(24.0, -1.75, 4.0); sun = math.Vec3.new(-0.35, -0.72, 0.55); water.waves = 0.3; water.color = [0.02, 0.20, 0.24]; water.clear = 14.0; water.deep = 9.0 }
+        "window" => { eye = math.Vec3.new(16.0 + walk * 0.6, -3.2, 22.0); to = math.Vec3.new(20.0, 1.5, 15.0); sun = math.Vec3.new(-0.35, -0.72, 0.55); water.waves = 0.3; water.color = [0.02, 0.20, 0.24]; water.clear = 14.0; water.deep = 9.0 }
+        "glass" => { eye = math.Vec3.new(16.0 + walk * 0.6, 0.02, 22.0); to = math.Vec3.new(24.0, 0.0, 4.0); sun = math.Vec3.new(-0.35, -0.72, 0.55); water.waves = 0.3; water.color = [0.02, 0.20, 0.24]; water.clear = 14.0; water.deep = 9.0 }
+        "within" => { eye = math.Vec3.new(-6.0 + walk * 0.5, -1.0, 2.6); to = math.Vec3.new(0.5, -0.75, -0.6); sun = math.Vec3.new(0.35, -0.8, 0.45) }
+        "lagoon" | "land" => { eye = math.Vec3.new(2.0 + walk, 9.0, 34.0); to = math.Vec3.new(10.0, -1.0, 0.0); water.waves = 0.15; water.color = [0.02, 0.20, 0.24]; water.clear = 14.0; water.deep = 6.0 }
+        _ => {}
+    }
+    let far: f32 = 2000.0
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(wide / 1.3, aspect, 0.1, far), eye, around }
+    if scene == "flat" {
+        eye = math.Vec3.new(0.0, 60.0, 0.0)
+        f = render.Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.new(20.0, 0.0, 20.0), math.Vec3.Y), projection: math.Mat4.orthographic_rh_zo(-40.0 * aspect, 40.0 * aspect, -40.0, 40.0, 0.1, 300.0), eye, around }
+    }
+    f.lamps.push(render.Lamp { kind: .Sun, direction: sun.normalize_or_zero(), color: light, shadows: true })
+    if scene != "none" { f.waters.push(water) }
+    if scene == "pool" || scene == "within" || scene == "edge" || scene == "fifty" || scene == "dry" {
+        f.waters = [render.Water { kind: .Pool, place: math.Vec3.ZERO, width: 16.0, length: 9.0, deep: 2.0, waves: 0.012, clear: 14.0, color: [0.02, 0.20, 0.25], time: t, tag: 7 }]
+        basin(mut f, kit, 16.0, 9.0, 2.0)
+        balls(mut f, kit, t, scene == "fifty" || scene == "dry")
+        if scene == "dry" { f.waters = [] }
+    } else if scene == "shore" || scene == "lagoon" || scene == "land" || scene == "below" || scene == "window" || scene == "glass" {
+        f.items.push(render.Item { model: kit.land, world: math.Mat4.IDENTITY, tag: 1 })
+        for k in 0u32..14 {
+            let q = k.to_f32()
+            let x = 3.0 + std.f32.sin(q * 12.9) * 7.0 + q * 0.7
+            let z = std.f32.sin(q * 7.7 + 1.0) * 22.0
+            let s = 0.7 + (std.f32.sin(q * 3.1) + 1.0) * 1.1
+            f.items.push(render.Item { model: kit.stone, tag: 2 + k, color: [0.20, 0.18, 0.16], roughness: 0.8,
+                world: math.Mat4.from_translation(math.Vec3.new(x, height(x, z) + s * 0.1, z)).mul(math.Mat4.from_rotation_y(q)).mul(math.Mat4.from_scale(math.Vec3.new(s * 1.5, s, s * 1.2))) })
+        }
+        if scene == "land" { f.waters = [] }
+    } else if scene != "none" && scene != "high" {
+        f.items.push(render.Item { model: kit.cube, tag: 20, color: [0.75, 0.14, 0.05], roughness: 0.5, world: math.Mat4.from_translation(math.Vec3.new(16.0, 0.3, 1.0)).mul(math.Mat4.from_rotation_y(0.5)).mul(math.Mat4.from_scale(math.Vec3.new(1.2, 1.6, 1.2))) })
+        f.items.push(render.Item { model: kit.sphere, tag: 21, color: [0.9, 0.9, 0.88], roughness: 0.35, world: math.Mat4.from_translation(math.Vec3.new(9.0, 0.1, 5.5)).mul(math.Mat4.from_scale(math.Vec3.new(0.9, 0.9, 0.9))) })
+        f.items.push(render.Item { model: kit.cube, tag: 22, color: [0.13, 0.15, 0.17], roughness: 0.6, world: math.Mat4.from_translation(math.Vec3.new(420.0, 6.0, 40.0)).mul(math.Mat4.from_rotation_y(0.3)).mul(math.Mat4.from_scale(math.Vec3.new(20.0, 14.0, 90.0))) })
+    }
+    f
+}

@@ -1,0 +1,323 @@
+namespace physics
+
+priv fn earth() -> World { World.new(math.Vec3.new(0.0, -9.81, 0.0)) }
+priv fn box_at(x: f32, y: f32, z: f32, half: f32) -> Body { Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(half) }, place: math.Vec3.new(x, y, z) } }
+/// A floor of `n` times `n` squares of a metre, two triangles each, around the middle, at height 0.
+priv fn tiles(n: u32) -> Body {
+    let points: Vec<f32> = []
+    let corners: Vec<u32> = []
+    for i in 0..n + 1 { for j in 0..n + 1 { points.push(i.to_f32() - n.to_f32() * 0.5); points.push(0.0); points.push(j.to_f32() - n.to_f32() * 0.5) } }
+    for i in 0..n { for j in 0..n {
+        let a = i * (n + 1) + j
+        for k in [a, a + 1, a + n + 1, a + 1, a + n + 2, a + n + 1] { corners.push(k) }
+    } }
+    Body { shape: .Surface { points, corners } }
+}
+priv fn run(mut w: World, steps: u64) { for _ in 0..steps { w.step(1.0 / 60.0) } }
+priv fn y(w: World, i: BodyId) -> f32 { w.place(i).0.y }
+priv fn close(a: f32, b: f32, by: f32) -> bool { (a - b).abs() <= by }
+
+test "everything falls and rests where it should" {
+    for ground in 0..2 {
+        let w = earth()
+        if ground == 0 { let _ = w.add(tiles(12)) }
+        else { let _ = w.add(Body { shape: .Box { half: math.Vec3.new(6.0, 0.5, 6.0) }, place: math.Vec3.new(0.0, -0.5, 0.0) }) }
+        let a = w.add(box_at(0.2, 1.5, 0.1, 0.25))
+        let b = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.2 }, place: math.Vec3.new(2.0, 1.0, 0.3) })
+        let c = w.add(Body { kind: .Falling, shape: .Capsule { radius: 0.2, half: 0.3 }, place: math.Vec3.new(-2.0, 1.0, 0.3), turn: math.Quat.from_rotation_z(1.5) })
+        let d = w.add(Body { kind: .Falling, shape: .Cylinder { radius: 0.3, half: 0.4 }, place: math.Vec3.new(0.0, 1.0, 3.0) })
+        let e = w.add(Body { kind: .Falling, shape: .Cylinder { radius: 0.3, half: 0.4 }, place: math.Vec3.new(0.0, 1.0, -3.0), turn: math.Quat.from_rotation_x(1.5707964) })
+        run(mut w, 300)
+        assert close(y(w, a), 0.25, 0.005)
+        assert close(y(w, b), 0.2, 0.005)
+        assert close(y(w, c), 0.2, 0.005)
+        assert close(y(w, d), 0.4, 0.005)
+        assert close(y(w, e), 0.3, 0.005)
+        for i in [a, b, c, d, e] { assert w.asleep(i) }
+    }
+}
+
+test "ten boxes on each other stand still and go to sleep" {
+    let w = earth()
+    let _ = w.add(tiles(12))
+    let ids: Vec<BodyId> = []
+    for i in 0..10 { ids.push(w.add(box_at(0.3, 0.25 + i.to_f32() * 0.5, 0.2, 0.25))) }
+    run(mut w, 300)
+    for i in 0..10u64 {
+        let p = w.place(ids[i]).0
+        assert close(p.y, 0.25 + i.to_f32() * 0.5, 0.03)
+        assert close(p.x, 0.3, 0.005) && close(p.z, 0.2, 0.005)
+        assert w.asleep(ids[i])
+    }
+}
+
+priv fn block(x: f32, y: f32, z: f32, hx: f32, hy: f32, hz: f32) -> Body { Body { shape: .Box { half: math.Vec3.new(hx, hy, hz) }, place: math.Vec3.new(x, y, z) } }
+priv fn go(mut w: World, mut k: Walker, x: f32, z: f32, steps: u64) {
+    for _ in 0..steps {
+        w.walk(mut k, math.Vec3.new(x, 0.0, z), 0.0, 1.0 / 60.0)
+        w.step(1.0 / 60.0)
+    }
+}
+
+test "a walker goes up and down stairs, and along a wall into a corner without shaking" {
+    let w = earth()
+    let _ = w.add(tiles(30))
+    // Ten steps of 0.18 m, 0.3 m deep, up to a landing, and down again on the other side.
+    for i in 0..10 { let h = 0.09 * (i.to_f32() + 1.0); let _ = w.add(block(2.0 + 0.3 * i.to_f32(), h, 0.0, 0.15, h, 1.0)); let _ = w.add(block(9.0 - 0.3 * i.to_f32(), h, 0.0, 0.15, h, 1.0)) }
+    let _ = w.add(block(5.5, 0.9, 0.0, 0.8, 0.9, 1.0))
+    let k = Walker { feet: math.Vec3.new(0.0, 0.0, 0.0), tag: 7 }
+    go(mut w, mut k, 0.0, 0.0, 5)
+    assert k.on_ground && close(k.feet.y, 0.0, 0.002)
+    let top: f32 = 0.0
+    for _ in 0..200 {
+        let before = k.feet
+        go(mut w, mut k, 3.0, 0.0, 1)
+        assert k.on_ground
+        assert close(k.feet.x - before.x, 0.05, 0.02)
+        top = high(top, k.feet.y)
+    }
+    assert close(top, 1.8, 0.01)
+    assert close(k.feet.x, 10.0, 0.2) && close(k.feet.y, 0.0, 0.002)
+
+    let _ = w.add(block(-3.0, 1.0, 0.0, 0.05, 1.0, 5.0))
+    let _ = w.add(block(0.0, 1.0, -4.0, 5.0, 1.0, 0.05))
+    k.feet = math.Vec3.new(-1.0, 0.0, 0.0)
+    go(mut w, mut k, -3.0, -3.0, 200)
+    let rest_at = k.feet
+    assert close(rest_at.x, -3.0 + 0.05 + 0.3, 0.02) && close(rest_at.z, -4.0 + 0.05 + 0.3, 0.02)
+    for _ in 0..30 {
+        go(mut w, mut k, -3.0, -3.0, 1)
+        assert k.feet.distance(rest_at) < 0.0001
+    }
+}
+
+test "a lift carries a walker up, a turning floor carries them round" {
+    let w = earth()
+    let _ = w.add(block(0.0, -0.5, 0.0, 10.0, 0.5, 10.0))
+    let lift = w.add(Body { kind: .Carried, shape: .Box { half: math.Vec3.new(1.0, 0.1, 1.0) }, place: math.Vec3.new(0.0, 0.1, 0.0) })
+    let k = Walker { feet: math.Vec3.new(0.5, 0.2, 0.0), tag: 7 }
+    let dt: f32 = 1.0 / 60.0
+    for i in 0..121 {
+        w.carry(lift, math.Vec3.new(i.to_f32() * 0.01, 0.1 + i.to_f32() * 0.02, 0.0), math.Quat.from_rotation_y(i.to_f32() / 120.0 * 1.5707964))
+        w.walk(mut k, math.Vec3.ZERO, 0.0, dt)
+        w.step(dt)
+        assert k.on_ground && k.under == lift
+    }
+    assert close(k.feet.y, 0.2 + 2.4, 0.003)
+    assert close(k.feet.x, 1.2, 0.02) && close(k.feet.z, -0.5, 0.02)
+}
+
+test "friction holds on a gentle slope and lets go on a steep one" {
+    // 0.6 holds up to 31 degrees.
+    for deg in [25.0f32, 40.0] {
+        let w = earth()
+        let turn = math.Quat.from_rotation_z(deg * 0.0174533)
+        let _ = w.add(Body { shape: .Box { half: math.Vec3.new(20.0, 0.5, 5.0) }, place: turn.mul_vec3(math.Vec3.new(0.0, -0.5, 0.0)), turn })
+        let from = turn.mul_vec3(math.Vec3.new(0.0, 0.25, 0.0))
+        let b = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(0.25) }, place: from, turn })
+        run(mut w, 60)
+        // Half of g times (sin - 0.6 cos), after one second.
+        let far = if deg > 31.0 { 4.905 * (0.6427876 - 0.6 * 0.7660444) } else { 0.0 }
+        assert close(w.place(b).0.distance(from), far, 0.05)
+    }
+}
+
+test "a ball bounces as high as it should" {
+    let w = earth()
+    let _ = w.add(tiles(4))
+    let b = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.1 }, place: math.Vec3.new(0.1, 2.1, 0.2), bounce: 0.7 })
+    let fell = false
+    let top: f32 = 0.0
+    for _ in 0..100 {
+        run(mut w, 1)
+        if w.velocity(b).0.y > 0.0 { fell = true }
+        if fell { top = high(top, y(w, b) - 0.1) }
+    }
+    assert close(top, 2.0 * 0.49, 0.08)
+}
+
+test "nothing fast goes through a wall, not even through a single sheet" {
+    let sheet = Body { shape: .Surface { points: [-10.0, -10.0, 0.0, 10.0, -10.0, 0.0, 10.0, 10.0, 0.0, -10.0, 10.0, 0.0], corners: [0, 1, 2, 0, 2, 3] } }
+    let shapes: Vec<Shape> = [.Ball { radius: 0.05 }, .Box { half: math.Vec3.new(0.4, 0.4, 0.01) }, .Capsule { radius: 0.05, half: 0.3 }, .Cylinder { radius: 0.2, half: 0.02 }]
+    for wall in 0..2 { for n in 0..shapes.len() { for k in 0..5 {
+        let w = earth()
+        let _ = if wall == 0 { w.add(sheet) } else { w.add(block(0.0, 0.0, 0.0, 10.0, 10.0, 0.01)) }
+        let turn = math.Quat.from_euler(.Yxz, k.to_f32() * 0.7, k.to_f32() * 0.4, 0.3)
+        let b = w.add(Body { kind: .Falling, shape: shapes[n].clone(), place: math.Vec3.new(0.0, 3.0, 2.0 + k.to_f32() * 0.07), turn })
+        w.set_velocity(b, math.Vec3.new(1.0, 0.0, -20.0), math.Vec3.new(k.to_f32() - 2.0, 3.0, 0.0))
+        for _ in 0..40 {
+            run(mut w, 1)
+            assert w.place(b).0.z > 0.0
+        }
+    } } }
+}
+
+test "a box slides over the seams of a floor as over a smooth one" {
+    let w = earth()
+    let _ = w.add(tiles(40))
+    let b = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(0.25) }, place: math.Vec3.new(-15.0, 0.25, 0.03), friction: 0.2 })
+    w.set_velocity(b, math.Vec3.new(6.0, 0.0, 0.0), math.Vec3.ZERO)
+    let speed: f32 = 6.0
+    for _ in 0..180 {
+        run(mut w, 1)
+        let v = w.velocity(b).0
+        assert v.x <= speed + 0.001 && speed - v.x < 0.1
+        assert close(y(w, b), 0.25, 0.002)
+        speed = v.x
+    }
+}
+
+test "the same run twice gives the same bits" {
+    let ends: Vec<Vec<u32>> = []
+    for _ in 0..2 {
+        let w = earth()
+        let _ = w.add(tiles(8))
+        let ids: Vec<BodyId> = []
+        for i in 0..24 {
+            let k = i.to_f32()
+            let shape: Shape = match i % 4 { 0 => .Box { half: math.Vec3.new(0.2, 0.1, 0.3) }, 1 => .Ball { radius: 0.2 }, 2 => .Capsule { radius: 0.1, half: 0.2 }, _ => .Cylinder { radius: 0.2, half: 0.15 } }
+            ids.push(w.add(Body { kind: .Falling, shape, place: math.Vec3.new((i % 3).to_f32() * 0.4, 0.5 + k * 0.3, k * 0.01), turn: math.Quat.from_euler(.Yxz, k, k * 0.37, 0.1) }))
+        }
+        let k = Walker { feet: math.Vec3.new(-2.0, 0.0, 0.0), tag: 7 }
+        go(mut w, mut k, 1.0, 0.1, 150)
+        w.remove(ids[3])
+        go(mut w, mut k, -1.0, 0.1, 50)
+        let bits: Vec<u32> = [k.feet.x.to_bits(), k.feet.y.to_bits(), k.feet.z.to_bits()]
+        for i in ids { let (p, q) = w.place(i); for f in [p.x, p.y, p.z, q.x, q.y, q.z, q.w] { bits.push(f.to_bits()) } }
+        ends.push(bits)
+    }
+    assert ends[0] == ends[1]
+}
+
+test "a walker stops at what is too high or too steep, bumps its head, and is not pushed through a wall" {
+    let dt: f32 = 1.0 / 60.0
+    let w = earth()
+    let _ = w.add(tiles(30))
+    let _ = w.add(block(2.0, 0.2, 0.0, 1.0, 0.2, 1.0))
+    let turn = math.Quat.from_rotation_z(-55.0 * 0.0174533)
+    let _ = w.add(Body { shape: .Box { half: math.Vec3.new(5.0, 0.1, 1.0) }, place: math.Vec3.new(-2.0, 0.0, 0.0).add(turn.mul_vec3(math.Vec3.new(-5.0, -0.1, 0.0))), turn })
+    let k = Walker { feet: math.Vec3.ZERO, tag: 7 }
+    go(mut w, mut k, 3.0, 0.0, 60)
+    assert k.feet.x < 0.8 && close(k.feet.y, 0.0, 0.002)
+    for _ in 0..120 { go(mut w, mut k, -3.0, 0.0, 1); assert k.feet.y < 0.1 }
+
+    let _ = w.add(block(0.0, 2.1, 8.0, 2.0, 0.1, 2.0))
+    k.feet = math.Vec3.new(0.0, 0.0, 8.0)
+    go(mut w, mut k, 0.0, 0.0, 2)
+    let top: f32 = 0.0
+    for i in 0..60 { w.walk(mut k, math.Vec3.ZERO, if i == 0 { 5.0 } else { 0.0 }, dt); w.step(dt); top = high(top, k.feet.y) }
+    assert top > 0.2 && top <= 0.25 && k.on_ground
+
+    let _ = w.add(block(2.0, 1.0, -8.0, 0.01, 1.0, 2.0))
+    let ram = w.add(Body { kind: .Carried, shape: .Box { half: math.Vec3.new(0.5, 1.0, 1.0) }, place: math.Vec3.new(-2.0, 1.0, -8.0) })
+    k.feet = math.Vec3.new(1.0, 0.0, -8.0)
+    for i in 0..60 {
+        w.carry(ram, math.Vec3.new(low(-2.0 + i.to_f32() * 0.1, 1.6), 1.0, -8.0), math.Quat.IDENTITY)
+        go(mut w, mut k, 0.0, 0.0, 1)
+        assert k.feet.x < 1.8 && k.feet.y > -0.01
+    }
+}
+
+test "ghosts let through and tell, rays and flying balls meet what is there" {
+    let w = earth()
+    let ground = tiles(12)
+    ground.tag = 1
+    let _ = w.add(ground)
+    let gate = w.add(Body { shape: .Box { half: math.Vec3.new(0.5, 1.0, 0.5) }, place: math.Vec3.new(2.0, 1.0, 0.0), ghost: true, tag: 2 })
+    let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.2 }, place: math.Vec3.new(2.0, 4.0, 0.0), bounce: 0.0, tag: 3 })
+    let k = Walker { feet: math.Vec3.ZERO, tag: 7 }
+    run(mut w, 1)
+    assert !w.touches().contains(Touch { a: 2, b: 3 })
+    for _ in 0..120 { go(mut w, mut k, 0.0, 0.0, 1) }
+    assert close(y(w, ball), 0.2, 0.005)
+    assert w.touches().contains(Touch { a: 2, b: 3 }) && w.touches().contains(Touch { a: 1, b: 3 })
+    w.remove(ball)
+    assert w.count() == 2
+    for _ in 0..40 { go(mut w, mut k, 3.0, 0.0, 1) }
+    assert close(k.feet.x, 2.0, 0.01)
+    assert w.touches().contains(Touch { a: 2, b: 7 }) && !w.touches().contains(Touch { a: 2, b: 3 })
+    w.remove(gate)
+
+    let wall = block(5.0, 1.0, 0.0, 0.5, 1.0, 1.0)
+    wall.tag = 4
+    let _ = w.add(wall)
+    let eye = math.Vec3.new(-3.0, 1.0, 0.0)
+    let .Some(h) = w.cast(eye, math.Vec3.X, 20.0, []) else { assert false; return }
+    assert h.tag == 7 && close(h.far, 4.7, 0.01)
+    let .Some(h) = w.cast(eye, math.Vec3.X, 20.0, [7]) else { assert false; return }
+    assert h.tag == 4 && close(h.far, 7.5, 0.001) && close(h.point.x, 4.5, 0.001) && close(h.normal.x, -1.0, 0.001)
+    let .Some(h) = w.sweep_ball(eye, math.Vec3.X, 20.0, 0.2, [7]) else { assert false; return }
+    assert h.tag == 4 && close(h.far, 7.3, 0.01)
+    let .Some(h) = w.cast(eye, math.Vec3.NEG_Y, 20.0, []) else { assert false; return }
+    assert h.tag == 1 && close(h.far, 1.0, 0.001) && h.normal.y > 0.99
+    assert w.cast(eye, math.Vec3.X, 7.0, [7]) is .None
+    // Behind the wall something of a group of its own.
+    let _ = w.add(Body { shape: .Ball { radius: 0.5 }, place: math.Vec3.new(8.0, 1.0, 0.0), tag: 5, group: 3 })
+    // And two that let everything through, one of them around the eye.
+    let _ = w.add(Body { shape: .Ball { radius: 0.5 }, place: math.Vec3.new(3.0, 1.0, 0.0), tag: 6, ghost: true })
+    let _ = w.add(Body { shape: .Ball { radius: 0.5 }, place: eye, tag: 8, ghost: true })
+    let ghosts = w.ghosts_along(eye, math.Vec3.X, 20.0, [], 10)
+    assert ghosts.len() == 1 && ghosts[0].tag == 6 && close(ghosts[0].far, 5.5, 0.001)
+    let all = w.cast_all(eye, math.Vec3.X, 20.0, 0.0, 0, [], 10)
+    assert all.len() == 3 && all[0].tag == 7 && all[1].tag == 4 && all[2].tag == 5
+    assert w.cast_all(eye, math.Vec3.X, 20.0, 0.0, 0, [7], 1).len() == 1
+    let .Some(h) = w.cast_only(eye, math.Vec3.X, 20.0, 0.0, bit_of(3), []) else { assert false; return }
+    assert h.tag == 5 && close(h.far, 10.5, 0.001)
+    assert w.room(math.Vec3.new(0.0, 0.01, 0.0), 0.3, 1.75) && !w.room(math.Vec3.new(4.3, 0.01, 0.0), 0.3, 1.75)
+}
+
+test "somebody who runs among dense, slanted and turning surfaces is never in one" {
+    // A bar of 960 triangles.
+    let points: Vec<f32> = []
+    let corners: Vec<u32> = []
+    for side in 0..4u32 { for i in 0..21 { for j in 0..7 {
+        let x = i.to_f32() * 0.1 - 1.0
+        let u = j.to_f32() * 0.1 - 0.3
+        let (y, z) = match side { 0 => (0.3f32, u), 1 => (-u, 0.3f32), 2 => (-0.3f32, -u), _ => (u, -0.3f32) }
+        points.push(x); points.push(y); points.push(z)
+        if i < 20 && j < 6 { let a = side * 147 + (i * 7 + j).to_u32(); for k in [a, a + 1, a + 7, a + 1, a + 8, a + 7] { corners.push(k) } }
+    } } }
+    let bar: Shape = .Surface { points, corners }
+    let w = earth()
+    let _ = w.add(tiles(20))
+    for i in 0..3 { let _ = w.add(Body { shape: bar.clone(), place: math.Vec3.new(i.to_f32() * 2.4 - 2.4, 0.2, 2.0), turn: math.Quat.from_euler(.Yxz, i.to_f32(), 0.3, 0.2 * i.to_f32()) }) }
+    let arm = w.add(Body { kind: .Carried, shape: bar.clone(), place: math.Vec3.new(0.0, 0.3, 0.0) })
+    let k = Walker { feet: math.Vec3.new(0.0, 0.0, 0.9), tag: 7 }
+    for s in 0..1500 {
+        let (sn, cs) = std.f32.sin_cos((s / 50).to_f32() * 2.4)
+        w.carry(arm, math.Vec3.new(0.0, 0.3, 0.0), math.Quat.from_rotation_y(s.to_f32() * 0.013))
+        go(mut w, mut k, cs * 3.0 - k.feet.x * 0.6, sn * 3.0 + (1.0 - k.feet.z) * 0.6, 1)
+        assert k.feet.y > -0.001 && w.room(k.feet, k.radius - 0.01, k.height)
+    }
+}
+
+priv fn flat_box(x: f32, y: f32, turned: f32) -> Body {
+    Body { kind: .Falling, shape: .Box { half: math.Vec3.new(0.3, 0.2, 0.2) }, place: math.Vec3.new(x, y, 0.5), turn: math.Quat.from_rotation_z(turned), flat: true, tag: 1 }
+}
+
+test "what is flat stays in its plane, whatever leans on it, hits it or holds it" {
+    let w = earth()
+    let _ = w.add(Body { kind: .Still, shape: .Box { half: math.Vec3.new(20.0, 1.0, 20.0) }, place: math.Vec3.new(0.0, -1.0, 0.0), turn: math.Quat.from_rotation_x(0.3) })
+    let slides = w.add(flat_box(0.0, 1.5, 0.4))
+    let hangs = w.add(flat_box(4.0, 4.0, 0.0))
+    let post = w.add(block(5.0, 4.0, 0.0, 0.1, 0.1, 0.1))
+    assert w.join(Joint { kind: .Ball, body: hangs, to: post, at: math.Vec3.new(5.0, 4.0, 0.5) }).n != 0
+    let ball = w.add(Body { kind: .Falling, shape: .Ball { radius: 0.4 }, place: math.Vec3.new(0.2, 1.0, 4.0), mass: 50.0 })
+    w.set_velocity(ball, math.Vec3.new(0.0, 0.0, -12.0), math.Vec3.ZERO)
+    let lowest: f32 = 4.0
+    for k in 0..240u32 {
+        if k == 30 {
+            w.push(slides, math.Vec3.new(0.0, 0.0, 30.0), math.Vec3.new(0.1, 0.5, 0.6))
+            w.set_velocity(hangs, math.Vec3.new(0.0, -1.0, 9.0), math.Vec3.new(5.0, 5.0, 0.0))
+        }
+        if k == 60 { let _ = w.blast(math.Vec3.new(-0.5, 0.0, 1.5), 5.0, 9.0) }
+        w.step(DT)
+        for id in [slides, hangs] {
+            let (at, turn) = w.place(id)
+            assert at.z == 0.5 && turn.x.abs() < 1.0e-5 && turn.y.abs() < 1.0e-5
+        }
+        lowest = low(lowest, y(w, hangs))
+    }
+    // It swung all the same.
+    assert lowest < 3.2
+}

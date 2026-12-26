@@ -1,0 +1,136 @@
+/// What somebody could stand on or bump into, as triangles: for a map of where one can walk.
+namespace physics
+
+/// A solid body, as such a map needs to know it.
+@derive(Copy)
+pub struct Lump {
+    pub id: BodyId
+    pub tag: u32
+    pub kind: Kind
+    pub asleep: bool
+    pub group: u32
+    /// Around it, in the world.
+    pub lo: math.Vec3
+    pub hi: math.Vec3
+    /// Filled up, as a ball or a box. A `Surface` may be a room.
+    pub full: bool
+}
+
+/// All solid bodies that reach into a box, always in the same order. Ghosts and walkers are not among them. `out` is emptied first.
+pub fn World.lumps(w: World, lo: math.Vec3, hi: math.Vec3, mut out: Vec<Lump>) {
+    out.clear()
+    let ids: Vec<u32> = []
+    around(w, Span { lo, hi }, mut ids)
+    ids.sort()
+    for i in ids {
+        let t: view Thing = w.all[i.to_u64()]
+        if t.ghost || t.walker { continue }
+        out.push(Lump { id: id_of(i.to_u64(), t.age), tag: t.tag, kind: t.kind, asleep: t.asleep, group: t.clan, lo: t.span.lo, hi: t.span.hi, full: t.form != .Surface || t.hull != 0 })
+    }
+}
+
+/// Around everything solid that is there, or nothing in an empty world.
+pub fn World.extent(w: World) -> Option<(math.Vec3, math.Vec3)> {
+    let all: Option<Span> = .None
+    for t in w.all {
+        if !t.alive || t.ghost || t.walker { continue }
+        all = .Some(if all is .Some(a) { both(a, t.span) } else { t.span })
+    }
+    if all is .Some(a) { .Some((a.lo, a.hi)) } else { .None }
+}
+
+/// The triangles of a body that reach into a box, three corners each, in the world. Those of a filled body look outwards. Round things have few of them.
+/// They are added to `out`.
+pub fn World.faces(w: World, id: BodyId, lo: math.Vec3, hi: math.Vec3, mut out: Vec<math.Vec3>) {
+    let .Some(i) = find(w, id) else { return }
+    let t: view Thing = w.all[i]
+    match t.form {
+        .Surface => {
+            let net: view Net = w.nets[t.net.to_u64()]
+            let near: Vec<u32> = []
+            tree_find(net.tree, span_into(t.place, t.ax, Span { lo, hi }), mut near)
+            for k in near {
+                let f = net.tris[k.to_u64()]
+                out.push(plus(t.place, out_of(t.ax, f.a))); out.push(plus(t.place, out_of(t.ax, f.b))); out.push(plus(t.place, out_of(t.ax, f.c)))
+            }
+        }
+        .Ball => rounds(t, [-1.0, -0.71, 0.0, 0.71, 1.0], [0.0, 0.71, 1.0, 0.71, 0.0], t.round, 0.0, mut out)
+        .Capsule => rounds(t, [-1.0, -0.71, 0.0, 0.71, 1.0], [0.0, 0.71, 1.0, 0.71, 0.0], t.round, t.half.y, mut out)
+        .Cylinder => {
+            // Rings that lie on each other make the flat ends.
+            let h = t.half.y
+            rounds(t, [0.0, 0.0, 0.0, 0.0, 0.0], [0.0, 1.0, 1.0, 1.0, 0.0], t.half.x, h, mut out)
+        }
+        _ => {
+            for (n, u, v) in [(t.ax.x, t.ax.y, t.ax.z), (t.ax.y, t.ax.z, t.ax.x), (t.ax.z, t.ax.x, t.ax.y)] {
+                let (ln, lu, lv) = if n == t.ax.x { (t.half.x, t.half.y, t.half.z) } else if n == t.ax.y { (t.half.y, t.half.z, t.half.x) } else { (t.half.z, t.half.x, t.half.y) }
+                for side in [1.0f32, -1.0] {
+                    let m = along(t.place, n, ln * side)
+                    let a = times(u, lu); let b = times(v, lv * side)
+                    let p = minus(minus(m, a), b); let q = minus(plus(m, a), b); let r = plus(plus(m, a), b); let s = plus(minus(m, a), b)
+                    out.push(p); out.push(q); out.push(r)
+                    out.push(p); out.push(r); out.push(s)
+                }
+            }
+        }
+    }
+}
+
+/// Five rings of eight corners around y: `ups` times the radius high, `wides` times as wide, the upper ones lifted by `half` and the lower ones lowered.
+priv fn rounds(t: Thing, ups: [f32; 5], wides: [f32; 5], radius: f32, half: f32, mut out: Vec<math.Vec3>) {
+    let at: [math.Vec3; 40] = [math.Vec3.ZERO; 40]
+    for k in 0..5u64 {
+        let lift = if k < 2 { -half } else if k > 2 { half } else { 0.0 }
+        for n in 0..8u64 {
+            let (s, c) = std.f32.sin_cos(n.to_f32() * 0.78539816)
+            // A little wider, so that the flat sides are where the round one is in the middle.
+            let r = radius * wides[k] * 1.04
+            at[k * 8 + n] = plus(t.place, out_of(t.ax, math.Vec3 { x: c * r, y: ups[k] * radius + lift, z: s * r }))
+        }
+    }
+    for k in 0..4u64 {
+        for n in 0..8u64 {
+            let m = (n + 1) % 8
+            let a = at[k * 8 + n]; let b = at[k * 8 + m]; let c = at[k * 8 + 8 + n]; let d = at[k * 8 + 8 + m]
+            out.push(a); out.push(c); out.push(d)
+            out.push(a); out.push(d); out.push(b)
+        }
+    }
+}
+
+/// Moves somebody who knows from a map that there is room, without looking at the world: a tenth of the work of `walk`. For everybody else the body goes along.
+/// `close` when something is near that could touch it. Otherwise the body follows in jumps of 30 cm, which nobody can tell from afar.
+pub fn World.stroll(mut w: World, mut k: Walker, feet: math.Vec3, close: bool, dt: f32) {
+    if !(dt > 0.0) || !feet.is_finite() { return }
+    let who = person_of(mut w, k)
+    let i = w.people[who].body.to_u64()
+    let by = minus(feet, k.feet)
+    k.velocity = math.Vec3 { x: by.x / dt, y: 0.0, z: by.z / dt }
+    k.feet = feet
+    k.on_ground = true
+    k.under = BodyId {}
+    w.people[who].on = NOBODY
+    w.people[who].drift = math.Vec3.ZERO
+    w.all[i].clan = k.group
+    w.all[i].skips = k.ignores
+    let (p, q) = spine(k, feet)
+    let mid = middle(p, q)
+    let far = mid.distance_sq(w.all[i].place)
+    if close && far < 4.0 { w.all[i].round = k.radius; w.all[i].half.y = (q.y - p.y) * 0.5; send(mut w, i, mid, math.Quat.IDENTITY); return }
+    if far < 0.09 && !w.all[i].sent { return }
+    w.all[i].round = k.radius
+    w.all[i].half.y = (q.y - p.y) * 0.5
+    w.all[i].place = mid
+    w.all[i].goal = mid
+    w.all[i].sent = false
+    w.all[i].linear = math.Vec3.ZERO
+    moved(mut w, i)
+}
+
+/// Its place in the list of all bodies: small, and given out again when it is gone.
+pub fn BodyId.index(b: BodyId) -> u64 { let n = (b.n & 0x3f_ffff).to_u64(); if n == 0 { 0 } else { n - 1 } }
+
+/// The box around a body, or nothing when it is gone.
+pub fn World.around(w: World, id: BodyId) -> Option<(math.Vec3, math.Vec3)> { if find(w, id) is .Some(i) { .Some((w.all[i].span.lo, w.all[i].span.hi)) } else { .None } }
+
+pub fn World.is_ghost(w: World, id: BodyId) -> bool { if find(w, id) is .Some(i) { w.all[i].ghost } else { false } }

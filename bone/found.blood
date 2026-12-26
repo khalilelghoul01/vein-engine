@@ -1,0 +1,530 @@
+/// Finds the bones of a person in a model that has none, from the shape of its inside: where it ends (head, hands, feet), where legs and arms leave
+/// the trunk, and where it is thin. What cannot be seen, as legs under a robe, is placed as most people are built, and said.
+namespace bone
+
+pub struct Found {
+    pub figure: Figure = Figure {}
+    /// For each part its joint, as `Figure.body_of` wants it.
+    pub parts: Vec<u32> = []
+    /// What was only guessed, in words for whoever looks at the model.
+    pub guessed: Vec<str> = []
+}
+
+/// `set` are places that somebody has given by hand, by the names of `part_name`.
+pub fn found(vertices: Vec<f32>, indices: Vec<u32>, set: Vec<(str, math.Vec3)>) -> Option<Found> {
+    let fine: u64 = 96
+    while true {
+        let g = inside_of(vertices, indices, fine)?
+        let from = g.ways([g.heart()], Vec.filled<bool>(g.cells.len(), true))
+        let main: u64 = 0
+        for d in from { if d != FAR { main += 1 } }
+        // A model of loose pieces grows together when the cubes are larger.
+        if main * 10 >= g.cells.len() * 9 || fine < 32 { return .Some(person(g, from.map { d => d != FAR }, vertices, indices, set)) }
+        fine = fine * 2 / 3
+    }
+    .None
+}
+
+fn Inside.heart(g: Inside) -> u32 {
+    let sum = math.Vec3.ZERO
+    for c in 0..g.cells.len() { sum = sum.add(g.middle(c.to_u32())) }
+    let k = g.near(sum.scale(1.0 / g.cells.len().to_f32()), 40)
+    if k == NONE { 0 } else { k }
+}
+
+/// Cells between two heights.
+priv struct Slice { middle: math.Vec3, count: u64, wide: f32 }
+
+priv struct Look { g: Inside, open: Vec<bool>, ground: f32, tall: f32, right: math.Vec3, ahead: math.Vec3 }
+
+/// A quarter turn to the left of `right`, which is ahead.
+priv fn Look.ahead_of(l: Look, right: math.Vec3) -> math.Vec3 { math.Vec3.Y.cross(right) }
+
+priv fn Look.high(l: Look, part: f32) -> f32 { l.ground + l.tall * part }
+
+/// What `pick` takes of the cells between two heights, given as parts of the whole height. `wide` is how far they reach to each side of their middle.
+priv fn Look.slice(l: Look, from: f32, to: f32, pick: |u64| -> bool) -> Slice {
+    let sum = math.Vec3.ZERO
+    let n: u64 = 0
+    let (least, most): (f32, f32) = (1.0e30, -1.0e30)
+    let first = std.num.max(((l.high(from) - l.g.low.y) / l.g.cell).floor(), 0.0).to_u64()
+    let last = std.num.max(((l.high(to) - l.g.low.y) / l.g.cell).ceil(), 0.0).to_u64()
+    for c in 0..l.g.cells.len() {
+        let y = l.g.cells[c][1].to_u64()
+        if y < first || y >= std.num.max(last, first + 1) || !l.open[c] { continue }
+        if !pick(c) { continue }
+        let p = l.g.middle(c.to_u32())
+        let a = p.dot(l.right)
+        sum = sum.add(p)
+        n += 1
+        least = std.num.min(least, a)
+        most = std.num.max(most, a)
+    }
+    if n == 0 { return Slice { middle: math.Vec3.ZERO, count: 0, wide: 0.0 } }
+    Slice { middle: sum.scale(1.0 / n.to_f32()), count: n, wide: (most - least) * 0.5 + l.g.cell * 0.5 }
+}
+
+/// An arm as it is seen from its finger tips: rings of cells that are equally far on the way through the inside.
+priv struct Arm { far: Vec<u32>, middles: Vec<math.Vec3>, areas: Vec<f32>, step: f32, root: f32 }
+
+priv fn Arm.at(a: Arm, s: f32) -> math.Vec3 {
+    let x = std.num.clamp(s / a.step - 0.5, 0.0, (a.middles.len() - 1).to_f32())
+    let k = std.num.min(x.floor().to_u64(), a.middles.len() - 1)
+    a.middles[k].lerp(a.middles[std.num.min(k + 1, a.middles.len() - 1)], x - k.to_f32())
+}
+
+priv const TENTHS: u32 = 15
+
+priv fn arm_from(l: Look, tip: u32) -> Arm {
+    let far = l.g.ways([tip], l.open)
+    let step = l.g.cell * TENTHS.to_f32() / 10.0
+    let count = std.num.max((l.tall * 0.75 / step).to_u64(), 8)
+    let (sums, n) = (Vec.filled<math.Vec3>(count, math.Vec3.ZERO), Vec.filled<f32>(count, 0.0))
+    for c in 0..far.len() {
+        if far[c] == FAR { continue }
+        let k = (far[c] / TENTHS).to_u64()
+        if k < count { sums[k] = sums[k].add(l.g.middle(c.to_u32())); n[k] += 1.0 }
+    }
+    let middles: Vec<math.Vec3> = Vec.from_fn(count, { k => if n[k] > 0.0 { sums[k].scale(1.0 / n[k]) } else { l.g.middle(tip) } })
+    // How thick an arm of this one is, and where that ends.
+    let usual = n.clone()
+    let (a, b) = ((l.tall * 0.12 / step).to_u64(), (l.tall * 0.25 / step).to_u64())
+    let some: Vec<f32> = Vec.from_fn(b - a, { k => usual[a + k] })
+    some.sort_by { x, y => if x < y { .Less } else if x > y { .Greater } else { .Equal } }
+    let thick = some[some.len() / 2]
+    let root: f32 = 0.0
+    for k in 1..count - 3 {
+        if n[k] > thick * 2.7 && n[k + 1] > thick * 2.8 && n[k + 2] > thick * 2.9 && k.to_f32() * step > l.tall * 0.12 { root = k.to_f32() * step; break }
+    }
+    Arm { far: move far, middles: move middles, areas: move n, step, root }
+}
+
+/// Where the thinnest place is between two ways from the tip, near `usual`.
+priv fn Arm.thin(a: Arm, from: f32, to: f32, usual: f32) -> f32 {
+    let (best, least): (f32, f32) = (usual, 1.0e30)
+    for k in (from / a.step).to_u64()..std.num.min((to / a.step).to_u64() + 1, a.areas.len()) {
+        let s = (k.to_f32() + 0.5) * a.step
+        let off = (s - usual) / (to - from)
+        let w = a.areas[k] * (1.0 + off * off * 6.0)
+        if w < least { least = w; best = s }
+    }
+    best
+}
+
+/// The place of `list` that bends away most from the straight way, or its middle when it hardly bends.
+priv fn bend_of(list: Vec<math.Vec3>, half: math.Vec3) -> math.Vec3 {
+    let (a, b) = (list[0], list[list.len() - 1])
+    let way = b.sub(a)
+    let long = way.length()
+    if long < 1.0e-6 { return half }
+    let (best, most) = (half, long * 0.10)
+    for k in list.len() / 4..list.len() * 3 / 4 {
+        let p = list[k].sub(a)
+        let off = p.sub(way.scale(p.dot(way) / (long * long))).length()
+        if off > most { most = off; best = list[k] }
+    }
+    best
+}
+
+priv fn person(g: Inside, move open: Vec<bool>, vertices: Vec<f32>, indices: Vec<u32>, set: Vec<(str, math.Vec3)>) -> Found {
+    let (low, high): (f32, f32) = (1.0e30, -1.0e30)
+    for c in 0..g.cells.len() { if open[c] { let y = g.middle(c.to_u32()).y; low = std.num.min(low, y); high = std.num.max(high, y) } }
+    let l = Look { g: Inside { low: g.low, cell: g.cell, n: g.n, of: g.of.clone(), cells: g.cells.clone() }, open, ground: low - g.cell * 0.5, tall: high - low + g.cell, right: math.Vec3.X, ahead: math.Vec3.NEG_Z }
+    let h = l.tall
+    let guessed: Vec<str> = []
+    // The places that are farthest from everything else: among them head, hands and feet.
+    let heart = g.heart()
+    let center = g.middle(heart)
+    let from: Vec<u32> = [heart]
+    let tips: Vec<u32> = []
+    for _ in 0..9u64 {
+        let d = g.ways(from, l.open)
+        let best: u64 = 0
+        let far: u32 = 0
+        for c in 0..d.len() { if d[c] != FAR && d[c] > far { far = d[c]; best = c } }
+        tips.push(best.to_u32())
+        from.push(best.to_u32())
+    }
+    let at: Vec<math.Vec3> = tips.map { t => g.middle(t) }
+    let up: Vec<f32> = at.map { p => (p.y - l.ground) / h }
+    let head: u64 = 0
+    let least: f32 = 1.0e30
+    for k in 0..tips.len() {
+        let w = flat(at[k].sub(center)).length() / h + if up[k] > 0.72 { 0.0 } else { 9.0 - up[k] }
+        if w < least { least = w; head = k }
+    }
+    // Hands are the two that are farthest apart, feet the two with the longest way from one to the other.
+    let hands: [u64; 2] = [head, head]
+    let wide: f32 = 0.0
+    for a in 0..tips.len() { for b in 0..a {
+        if a == head || b == head || up[a] < 0.2 || up[b] < 0.2 { continue }
+        let d = flat(at[a].sub(at[b])).length()
+        // Both sides count: a hand is not on the other side of the head.
+        let even = (flat(at[a].sub(center)).length() - flat(at[b].sub(center)).length()).abs()
+        if d - even > wide { wide = d - even; hands = [a, b] }
+    } }
+    let feet: [u64; 2] = [head, head]
+    let long: u32 = 0
+    for a in 0..tips.len() {
+        if up[a] > 0.2 { continue }
+        let d = g.ways([tips[a]], l.open)
+        for b in 0..a { if up[b] < 0.2 && d[tips[b].to_u64()] != FAR && d[tips[b].to_u64()] > long { long = d[tips[b].to_u64()]; feet = [a, b] } }
+    }
+    let legs = feet[0] != feet[1] && flat(at[feet[0]].sub(at[feet[1]])).length() > h * 0.02
+    if wide > h * 0.2 { l.right = flat(at[hands[0]].sub(at[hands[1]])).normalize_or_zero() }
+    else if legs { l.right = flat(at[feet[0]].sub(at[feet[1]])).normalize_or_zero() }
+    // Pieces of their own.
+    let (piece, count) = pieces_of(vertices, indices)
+    let parts: Vec<Piece> = Vec.filled(count, Piece { low: math.Vec3.new(1.0e30, 1.0e30, 1.0e30), high: math.Vec3.new(-1.0e30, -1.0e30, -1.0e30) })
+    let side = l.ahead_of(l.right)
+    for c in 0..piece.len() {
+        let p = corner(vertices, c)
+        let q = math.Vec3.new(p.sub(center).dot(l.right), p.y, p.sub(center).dot(side))
+        let k = piece[c].to_u64()
+        parts[k] = Piece { low: parts[k].low.min(q), high: parts[k].high.max(q) }
+    }
+    let limbs = limbs_of(parts, l.ground, h)
+    // Which cells belong to which leg, and where the two meet.
+    let (one, two) = (g.ways([tips[feet[0]]], l.open), g.ways([tips[feet[1]]], l.open))
+    let meet = Vec.filled<u32>(g.n[1], 0)
+    for c in 0..g.cells.len() {
+        if !l.open[c] || one[c] > two[c] { continue }
+        let k = g.cells[c]
+        let (x, y, z) = (k[0].to_i64(), k[1].to_i64(), k[2].to_i64())
+        for (dx, dz) in [(1i64, 0i64), (-1, 0), (0, 1), (0, -1)] {
+            let to = g.id(x + dx, y, z + dz)
+            if to != NONE { if one[to.to_u64()] > two[to.to_u64()] { meet[k[1].to_u64()] += 1 } }
+        }
+    }
+    let crotch: f32 = 0.0
+    for y in 0..g.n[1] - 4 { if meet[y] > 1 && meet[y + 1] > 1 && meet[y + 2] > 1 && meet[y + 3] > 1 { crotch = (g.low.y + g.cell * y.to_f32() - l.ground) / h; break } }
+    let blocks = limbs[2] != NONE
+    let hidden = blocks || !legs || crotch < 0.25
+    if hidden && !blocks { guessed.push("its legs, which cannot be told apart") }
+    if blocks { crotch = (std.num.min(parts[limbs[2].to_u64()].high.y, parts[limbs[3].to_u64()].high.y) - l.ground) / h } else { crotch = std.num.clamp(if hidden { 0.47 } else { crotch }, 0.30, 0.56) }
+    // Ahead is where the feet point.
+    let shins = l.slice(0.07, 0.11, { _ => true })
+    let soles = l.slice(0.0, 0.035, { _ => true })
+    let first_right = l.right
+    l.ahead = l.ahead_of(l.right)
+    let points = soles.middle.sub(shins.middle).dot(l.ahead)
+    if points < 0.0 { l.ahead = l.ahead.neg() }
+    if points.abs() < h * 0.004 {
+        // As the files of most programs have it.
+        if l.ahead.z < 0.0 { l.ahead = l.ahead.neg() }
+        guessed.push("which way it looks, because its feet do not show it")
+    }
+    l.right = l.ahead.cross(math.Vec3.Y)
+    let turned = first_right.dot(l.right) < 0.0
+    let first_is_right = if legs { at[feet[0]].sub(at[feet[1]]).dot(l.right) > 0.0 } else { false }
+    // Of the pieces that are limbs: middle, half the width and the heights.
+    let block: Vec<(math.Vec3, f32, f32, f32)> = Vec.from_fn(4, { k =>
+        let p = if limbs[k] == NONE { Piece { low: math.Vec3.ZERO, high: math.Vec3.ZERO } } else { parts[limbs[k].to_u64()] }
+        let m = p.low.lerp(p.high, 0.5)
+        (center.add(first_right.scale(m.x)).add(side.scale(m.z)), p.low.y, p.high.y, std.num.max(p.high.x - p.low.x, p.high.z - p.low.z) * 0.5)
+    })
+
+    let places = Vec.filled<math.Vec3>(PARTS, math.Vec3.ZERO)
+    let ends = Vec.filled<math.Vec3>(2, math.Vec3.ZERO)
+    let toes = Vec.filled<math.Vec3>(2, math.Vec3.ZERO)
+    let arms: Vec<Arm> = []
+    let body = l.slice(crotch, crotch + 0.05, { _ => true })
+    for s in 0..2u64 {
+        let out = if s == 0 { l.right.neg() } else { l.right }
+        let p = LEG + s * 4
+        // The leg from below: ankle, knee, hip.
+        let is_first = first_is_right == (s == 1)
+        let own: Vec<bool> = Vec.from_fn(g.cells.len(), { c => if hidden { l.g.middle(c.to_u32()).sub(body.middle).dot(out) > 0.0 } else { (one[c] <= two[c]) == is_first } })
+        let line: Vec<math.Vec3> = []
+        let n = std.num.max(((crotch - 0.10) / 0.02).to_u64(), 4)
+        for k in 0..n {
+            let y = 0.065 + (crotch - 0.03 - 0.065) * k.to_f32() / (n - 1).to_f32()
+            let q = l.slice(y, y + 0.02, { c => own[c] })
+            if q.count > 0 { line.push(q.middle) }
+        }
+        if blocks {
+            let (m, from, to, half) = block[2 + if turned { 1 - s } else { s }]
+            line = [math.Vec3.new(m.x, from, m.z), math.Vec3.new(m.x, from + (to - from) * 0.4, m.z), math.Vec3.new(m.x, to - half * 0.4, m.z)]
+        } else if hidden || line.len() < 4 {
+            line = [l.ankle_like(body.middle, out, 0.065), l.ankle_like(body.middle, out, 0.2), l.ankle_like(body.middle, out, 0.3), l.ankle_like(body.middle, out, crotch - 0.03)]
+        }
+        let top = line[line.len() - 1]
+        let ankle = math.Vec3.new(line[0].x, l.high(0.0486), line[0].z)
+        let hip = math.Vec3.new(top.x, if blocks { top.y } else { l.high(crotch + 0.072) }, top.z)
+        line[0] = ankle
+        line.push(hip)
+        let half = l.middle_way(line, (ankle.y + hip.y) * 0.5)
+        places[p] = hip
+        places[p + 1] = bend_of(line, half)
+        places[p + 2] = ankle
+        // The foot.
+        let tip: f32 = 0.0
+        for c in 0..g.cells.len() {
+            if !l.open[c] || !own[c] { continue }
+            let q = g.middle(c.to_u32())
+            if q.y < l.high(0.05) { tip = std.num.max(tip, q.sub(ankle).dot(l.ahead)) }
+        }
+        tip = std.num.clamp(tip, h * 0.03, h * 0.2)
+        places[p + 3] = math.Vec3.new(ankle.x, l.high(0.0143), ankle.z).add(l.ahead.scale(tip * 0.63))
+        toes[s] = math.Vec3.new(ankle.x, l.high(0.0114), ankle.z).add(l.ahead.scale(tip * 0.92))
+    }
+    // The arms, from the tips of the fingers to where they grow thick.
+    let shoulder_high: f32 = 0.0
+    for s in 0..2u64 {
+        let out = if s == 0 { l.right.neg() } else { l.right }
+        let mine = if at[hands[0]].sub(at[hands[1]]).dot(out) > 0.0 { hands[0] } else { hands[1] }
+        let a = arm_from(l, tips[mine])
+        let p = COLLAR + s * 4
+        if limbs[0] != NONE {
+            let (m, from, to, half) = block[if turned { 1 - s } else { s }]
+            let shoulder = math.Vec3.new(m.x, to - half * 0.8, m.z)
+            places[p + 1] = shoulder
+            places[p + 2] = math.Vec3.new(m.x, shoulder.y + (from - shoulder.y) * 0.44, m.z)
+            places[p + 3] = math.Vec3.new(m.x, shoulder.y + (from - shoulder.y) * 0.80, m.z)
+            ends[s] = math.Vec3.new(m.x, from, m.z)
+            a.root = 0.0
+        } else if hands[0] == hands[1] || a.root < h * 0.24 || a.root > h * 0.62 {
+            guessed.push(if s == 0 { "its left arm, which lies against the body" } else { "its right arm, which lies against the body" })
+            let chest = l.slice(0.68, 0.72, { _ => true })
+            let away = std.num.max(chest.wide - h * 0.028, h * 0.09)
+            let up = chest.middle.sub(math.Vec3.Y.scale(chest.middle.y))
+            places[p + 1] = up.add(out.scale(std.num.max(away - h * 0.02, h * 0.05))).add(math.Vec3.Y.scale(l.high(0.80)))
+            places[p + 2] = up.add(out.scale(away)).add(math.Vec3.Y.scale(l.high(0.64)))
+            places[p + 3] = up.add(out.scale(away)).add(math.Vec3.Y.scale(l.high(0.50)))
+            ends[s] = up.add(out.scale(away)).add(math.Vec3.Y.scale(l.high(0.41)))
+            a.root = 0.0
+        } else {
+            let thick = std.f32.sqrt(a.areas[(a.root * 0.75 / a.step).to_u64()] / TENTHS.to_f32() * 10.0 / 3.1416) * g.cell
+            let edge = a.at(a.root - a.step)
+            let way = edge.sub(a.at(a.root * 0.75)).normalize_or_zero()
+            // Under a hanging arm the body begins below the shoulder, beside a stretched one it begins at the shoulder.
+            let shoulder = edge.add(way.scale(a.step + thick * std.num.max(way.y, 0.0) * 1.9))
+            let long = a.root - a.step + shoulder.sub(edge).length()
+            let wrist = a.thin(long * 0.17, long * 0.31, long * 0.235)
+            let line: Vec<math.Vec3> = [a.at(wrist)]
+            for k in 1..12u64 { line.push(a.at(wrist + (a.root - a.step - wrist) * k.to_f32() / 11.0)) }
+            line.push(shoulder)
+            places[p + 1] = shoulder
+            places[p + 2] = bend_of(line, a.at(wrist + (long - wrist) * 0.465))
+            places[p + 3] = line[0]
+            ends[s] = a.at(a.step)
+        }
+        shoulder_high += (places[p + 1].y - l.ground) / h * 0.5
+        arms.push(move a)
+    }
+    // Regions, so that a hand beside the hip does not pull at it: 0 trunk, 1 and 2 arms, 3 and 4 legs, 5 cloth around both legs.
+    let regions: Vec<u8> = Vec.from_fn(g.cells.len(), { c =>
+        for s in 0..2u64 { if arms[s].far[c] != FAR && arms[s].far[c].to_f32() * 0.1 * g.cell < arms[s].root - g.cell { return (s + 1).to_u8() } }
+        let p = g.middle(c.to_u32())
+        if hidden && !blocks && p.y < l.high(crotch + 0.04) && p.y > l.high(0.045) { return 5 }
+        if p.y < l.high(crotch) {
+            let right = if hidden { p.sub(body.middle).dot(l.right) > 0.0 } else { (one[c] <= two[c]) == first_is_right }
+            return if right { 4 } else { 3 }
+        }
+        0
+    })
+    // The neck: the thinnest place between shoulders and crown.
+    let crown = math.Vec3.new(at[head].x, l.ground + l.tall, at[head].z)
+    let (thin, least): (f32, f32) = (shoulder_high + 0.075, 1.0e30)
+    let slim: Vec<(f32, f32)> = []
+    let y = shoulder_high + 0.02
+    while y < shoulder_high + (1.0 - shoulder_high) * 0.55 {
+        let q = l.slice(y, y + 0.015, { c => regions[c] == 0 && flat(l.g.middle(c.to_u32()).sub(crown)).length() < h * 0.2 })
+        let off = y - (shoulder_high + 0.07)
+        let w = q.count.to_f32() * (1.0 + off * off * 60.0)
+        if q.count > 0 { slim.push((y, w)) }
+        if q.count > 0 && w < least { least = w; thin = y }
+        y += 0.01
+    }
+    // The middle of the neck, which is as thin for a while.
+    let (from, to) = (thin, thin)
+    for (y, w) in slim { if w < least * 1.25 && (y - thin).abs() < 0.045 { from = std.num.min(from, y); to = std.num.max(to, y) } }
+    thin = (from + to) * 0.5
+    let throat = l.slice(thin, thin + 0.015, { c => regions[c] == 0 && flat(l.g.middle(c.to_u32()).sub(crown)).length() < h * 0.2 })
+    let hips = places[LEG].lerp(places[LEG + 4], 0.5).add(math.Vec3.Y.scale(h * 0.02))
+    let nape = math.Vec3.new(throat.middle.x, l.high(shoulder_high + (thin - shoulder_high) * 0.6), throat.middle.z)
+    let rise = nape.y - hips.y
+    places[HIPS] = hips
+    for (part, t) in [(WAIST, 0.235f32), (CHEST, 0.505)] {
+        let y = (hips.y + rise * t - l.ground) / h
+        let q = l.slice(y - 0.01, y + 0.01, { c => regions[c] == 0 })
+        let p = hips.lerp(nape, t)
+        places[part] = if q.count == 0 { p } else { math.Vec3.new((p.x + q.middle.x) * 0.5, p.y, (p.z + q.middle.z) * 0.5) }
+    }
+    places[NECK] = nape
+    places[HEAD] = math.Vec3.new(throat.middle.x, l.high(thin + 0.028), throat.middle.z)
+    for s in 0..2u64 {
+        let p = COLLAR + s * 4
+        let middle = nape.add(math.Vec3.Y.scale(places[p + 1].y - nape.y))
+        places[p] = middle.lerp(places[p + 1], 0.17)
+    }
+    l.even(mut places, mut ends, mut toes)
+    for (name, p) in set { if part_of(name) is .Some(k) { places[k] = p } }
+    let lumps = l.lumps(places, ends, toes, regions, crown)
+    let out = Found { parts: Vec.filled<u32>(PARTS, NONE), guessed: move guessed }
+    let order: Vec<(u64, u64)> = [(HIPS, PARTS), (WAIST, HIPS), (CHEST, WAIST), (NECK, CHEST), (HEAD, NECK)]
+    for s in [0u64, 4] {
+        order.push((COLLAR + s, CHEST)); order.push((COLLAR + 1 + s, COLLAR + s)); order.push((COLLAR + 2 + s, COLLAR + 1 + s)); order.push((COLLAR + 3 + s, COLLAR + 2 + s))
+        order.push((LEG + s, HIPS)); order.push((LEG + 1 + s, LEG + s)); order.push((LEG + 2 + s, LEG + 1 + s)); order.push((LEG + 3 + s, LEG + 2 + s))
+    }
+    for (p, above) in order {
+        let up = if above == PARTS { math.Vec3.ZERO } else { places[above] }
+        let j = out.figure.joints.len().to_u32()
+        out.parts[p] = j
+        out.figure.joints.push(Joint { name: part_name(p), above: if above == PARTS { NONE } else { out.parts[above] }, rest: Local { place: places[p].sub(up) } })
+        out.figure.holds.push(Hold { joint: j, back: math.Mat4.from_translation(places[p].neg()) })
+    }
+    // A piece that is a limb hangs on nothing else, and in one part when it has no corners to bend at.
+    let own: Vec<(u8, u32)> = Vec.filled(count, (0, NONE))
+    for k in 0..4u64 {
+        if limbs[k] == NONE { continue }
+        let s = if turned { 1 - k % 2 } else { k % 2 }
+        let p = parts[limbs[k].to_u64()]
+        let bends = false
+        for c in 0..piece.len() {
+            if piece[c] != limbs[k] { continue }
+            let t = (vertices[c * STRIDE + 1] - p.low.y) / (p.high.y - p.low.y)
+            if t > 0.3 && t < 0.7 { bends = true; break }
+        }
+        own[limbs[k].to_u64()] = ((k / 2 * 2 + s + 1).to_u8(), if bends { NONE } else { out.parts[(if k < 2 { COLLAR + 1 } else { LEG }) + s * 4] })
+    }
+    l.hang(mut out, lumps, regions, piece.map { k => own[k.to_u64()] }, vertices)
+    move out
+}
+
+priv fn Look.ankle_like(l: Look, middle: math.Vec3, out: math.Vec3, part: f32) -> math.Vec3 { math.Vec3.new(middle.x, l.high(part), middle.z).add(out.scale(l.tall * 0.056)) }
+
+/// Where a line of places going up passes a height.
+priv fn Look.middle_way(l: Look, line: Vec<math.Vec3>, y: f32) -> math.Vec3 {
+    for k in 1..line.len() {
+        if line[k].y >= y && line[k].y > line[k - 1].y { return line[k - 1].lerp(line[k], std.num.clamp((y - line[k - 1].y) / (line[k].y - line[k - 1].y), 0.0, 1.0)) }
+    }
+    line[line.len() / 2]
+}
+
+/// What is nearly the same on both sides becomes the same, because cubes are coarse and people are even.
+priv fn Look.even(l: Look, mut places: Vec<math.Vec3>, mut ends: Vec<math.Vec3>, mut toes: Vec<math.Vec3>) {
+    let middle = places[HIPS]
+    let near = l.tall * 0.035
+    for p in COLLAR..COLLAR + 4 { let (a, b) = (places[p], places[p + 4]); if a.distance(l.other(middle, b)) < near { places[p] = a.lerp(l.other(middle, b), 0.5); places[p + 4] = b.lerp(l.other(middle, a), 0.5) } }
+    for p in LEG..LEG + 4 { let (a, b) = (places[p], places[p + 4]); if a.distance(l.other(middle, b)) < near { places[p] = a.lerp(l.other(middle, b), 0.5); places[p + 4] = b.lerp(l.other(middle, a), 0.5) } }
+    for p in [WAIST, CHEST, NECK, HEAD] { let a = places[p]; if a.distance(l.other(middle, a)) < near { places[p] = a.lerp(l.other(middle, a), 0.5) } }
+    if ends[0].distance(l.other(middle, ends[1])) < near * 2.0 { let a = ends[0]; ends[0] = a.lerp(l.other(middle, ends[1]), 0.5); ends[1] = ends[1].lerp(l.other(middle, a), 0.5) }
+    if toes[0].distance(l.other(middle, toes[1])) < near { let a = toes[0]; toes[0] = a.lerp(l.other(middle, toes[1]), 0.5); toes[1] = toes[1].lerp(l.other(middle, a), 0.5) }
+}
+
+priv fn Look.other(l: Look, middle: math.Vec3, p: math.Vec3) -> math.Vec3 { p.sub(l.right.scale(p.sub(middle).dot(l.right) * 2.0)) }
+
+/// The flesh around the bones, as thick as the model is there. The skin hangs on what it is nearest to.
+priv fn Look.lumps(l: Look, places: Vec<math.Vec3>, ends: Vec<math.Vec3>, toes: Vec<math.Vec3>, regions: Vec<u8>, crown: math.Vec3) -> Vec<Lump> {
+    let g: view Inside = l.g
+    let edge: Vec<u32> = []
+    for c in 0..g.cells.len() {
+        let k = g.cells[c]
+        let (x, y, z) = (k[0].to_i64(), k[1].to_i64(), k[2].to_i64())
+        if g.id(x + 1, y, z) == NONE || g.id(x - 1, y, z) == NONE || g.id(x, y + 1, z) == NONE || g.id(x, y - 1, z) == NONE || g.id(x, y, z + 1) == NONE || g.id(x, y, z - 1) == NONE { edge.push(c.to_u32()) }
+    }
+    let deep = g.ways(edge, Vec.filled<bool>(g.cells.len(), true))
+    let out: Vec<Lump> = []
+    let soft = l.tall * 0.02
+    out.push(l.bar(deep, regions, places[HIPS], HIPS, 1.0))
+    out.push(l.bar(deep, regions, places[WAIST].lerp(places[CHEST], 0.15), WAIST, 1.0))
+    out.push(l.bar(deep, regions, places[WAIST].lerp(places[CHEST], 0.7), WAIST, 1.0))
+    out.push(l.bar(deep, regions, places[CHEST].lerp(places[NECK], 0.2), CHEST, 1.0))
+    let wide = places[COLLAR + 5].sub(places[COLLAR + 1]).length() * 0.5 / std.num.max(l.tall * 0.2, 1.0e-6)
+    out.push(l.bar(deep, regions, places[CHEST].lerp(places[NECK], 0.55), CHEST, std.num.min(wide * 1.5, 0.9)))
+    let throat = g.thick(deep, places[NECK].lerp(places[HEAD], 0.7))
+    out.push(Lump { a: places[NECK], b: places[HEAD], from: throat, to: throat, joint: NECK.to_u32(), soft })
+    let skull = places[HEAD].lerp(math.Vec3.new(places[HEAD].x, crown.y, places[HEAD].z), 0.55)
+    let around = g.thick(deep, skull)
+    out.push(Lump { a: places[HEAD].lerp(skull, 0.5), b: skull, from: around * 0.8, to: around, joint: HEAD.to_u32(), soft })
+    for s in 0..2u64 {
+        let p = COLLAR + s * 4
+        let r = g.thick(deep, places[p + 1].lerp(places[p + 2], 0.3))
+        out.push(Lump { a: places[p], b: places[p + 1].lerp(places[p], 0.3), from: r * 0.9, to: r * 0.9, joint: p.to_u32(), soft })
+        out.push(g.limb(deep, places[p + 1], places[p + 2], p + 1))
+        out.push(g.limb(deep, places[p + 2], places[p + 3], p + 2))
+        out.push(g.limb(deep, places[p + 3], ends[s], p + 3))
+        let q = LEG + s * 4
+        out.push(g.limb(deep, places[q], places[q + 1], q))
+        out.push(g.limb(deep, places[q + 1], places[q + 2], q + 1))
+        out.push(g.limb(deep, places[q + 2], places[q + 3], q + 2))
+        out.push(g.limb(deep, places[q + 3], toes[s], q + 3))
+    }
+    move out
+}
+
+/// How far it is from a place inside to the skin.
+priv fn Inside.thick(g: Inside, deep: Vec<u32>, p: math.Vec3) -> f32 {
+    let c = g.near(p, 3)
+    if c == NONE { g.cell } else { (deep[c.to_u64()].to_f32() * 0.1 + 0.6) * g.cell }
+}
+
+/// The trunk is wider than deep: a bar from side to side.
+priv fn Look.bar(l: Look, deep: Vec<u32>, regions: Vec<u8>, p: math.Vec3, part: u64, share: f32) -> Lump {
+    let y = (p.y - l.ground) / l.tall
+    let q = l.slice(y - 0.01, y + 0.01, { c => regions[c] == 0 || regions[c] > 2 })
+    let r = l.g.thick(deep, p)
+    let w = std.num.max(q.wide * share - r, 0.0)
+    Lump { a: p.sub(l.right.scale(w)), b: p.add(l.right.scale(w)), from: r, to: r, joint: part.to_u32() }
+}
+
+priv fn Inside.limb(g: Inside, deep: Vec<u32>, a: math.Vec3, b: math.Vec3, part: u64) -> Lump {
+    Lump { a, b, from: g.thick(deep, a.lerp(b, 0.3)), to: g.thick(deep, a.lerp(b, 0.9)), joint: part.to_u32() }
+}
+
+/// Cloth around both legs follows the nearer one more, and both less than a leg would.
+priv fn Look.draped(l: Look, f: Found, p: math.Vec3) -> (u32, u32) {
+    let hip = origin_of(f, LEG).lerp(origin_of(f, LEG + 4), 0.5)
+    let knee = origin_of(f, LEG + 1).y
+    let right = soft_step(p.sub(hip).dot(l.right) / (l.tall * 0.20) + 0.5)
+    let below = soft_step((hip.y + l.tall * 0.02 - p.y) / (l.tall * 0.12))
+    let shin = soft_step((knee - p.y) / (l.tall * 0.16) + 0.5)
+    // In the middle the cloth is stretched between the legs.
+    let loose = below * (0.72 + 0.28 * (right * 2.0 - 1.0).abs())
+    let all = [(HIPS, 1.0 - loose), (LEG, (1.0 - right) * (1.0 - shin) * loose), (LEG + 1, (1.0 - right) * shin * loose), (LEG + 4, right * (1.0 - shin) * loose), (LEG + 5, right * shin * loose)]
+    // Four of them count, without the least.
+    let least: u64 = 0
+    for k in 1..5u64 { if all[k].1 < all[least].1 { least = k } }
+    let (ids, much): ([u32; 4], [f32; 4]) = ([0, 0, 0, 0], [0.0, 0.0, 0.0, 0.0])
+    let n: u64 = 0
+    for k in 0..5u64 { if k != least { ids[n] = f.parts[all[k].0]; much[n] = all[k].1; n += 1 } }
+    packed(ids, much)
+}
+
+priv fn soft_step(x: f32) -> f32 { let t = std.num.clamp(x, 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+priv fn origin_of(f: Found, part: u64) -> math.Vec3 {
+    let h = f.figure.holds[f.parts[part].to_u64()]
+    math.Vec3.new(-h.back.w_axis.x, -h.back.w_axis.y, -h.back.w_axis.z)
+}
+
+/// Every corner on up to four joints.
+priv fn Look.hang(l: Look, mut out: Found, lumps: Vec<Lump>, regions: Vec<u8>, own: Vec<(u8, u32)>, vertices: Vec<f32>) {
+    let near = Vec.from_fn(PARTS, { p => near_to(out.figure, out.parts[p]) })
+    let list = lumps.map { x => let y = x; y.joint = out.parts[x.joint.to_u64()]; y }
+    let by_joint: Vec<Vec<bool>> = Vec.filled(PARTS, [])
+    for p in 0..PARTS { by_joint[out.parts[p].to_u64()] = near[p].clone() }
+    // Which joints a region may hang on.
+    let may: Vec<Vec<bool>> = Vec.from_fn(6, { r => Vec.from_fn(PARTS, { j =>
+        let p = out.parts.index_of(j.to_u32()) ?? 0
+        match r {
+            1 => p >= COLLAR && p < COLLAR + 4
+            2 => p >= COLLAR + 4 && p < LEG
+            3 => p == HIPS || p >= LEG && p < LEG + 4
+            4 => p == HIPS || p >= LEG + 4
+            _ => p < COLLAR + 2 || p == COLLAR + 4 || p == COLLAR + 5 || p == LEG || p == LEG + 4
+        }
+    }) })
+    let soft = l.tall * 0.0092
+    for c in 0..vertices.len() / STRIDE {
+        if own[c].1 != NONE { out.figure.on.push(own[c].1); out.figure.by.push(255); continue }
+        let p = corner(vertices, c)
+        let n = math.Vec3.new(vertices[c * STRIDE + 3], vertices[c * STRIDE + 4], vertices[c * STRIDE + 5])
+        let k = l.g.near(p.sub(n.scale(l.g.cell * 0.7)), 6)
+        let r: u64 = if own[c].0 != 0 { own[c].0.to_u64() } else if k == NONE { 0 } else { regions[k.to_u64()].to_u64() }
+        let (on, by) = if r == 5 { l.draped(out, p) } else { held_in(list, by_joint, may[r], soft, p) }
+        out.figure.on.push(on)
+        out.figure.by.push(by)
+    }
+}

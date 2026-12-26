@@ -1,0 +1,308 @@
+/// What stands at things in the world: a key in a dark round, and what it does. No box, nothing that blinks, one thing at a time.
+namespace face
+
+/// Something that asks for a key, or that would if the player came nearer.
+pub struct Ask {
+    /// Its number in the scene.
+    pub of: u32
+    /// Around it, seen from its own place and turned with it, in metres.
+    pub low: math.Vec3
+    pub high: math.Vec3
+    /// Metres above it. 0 finds a place.
+    pub above: f32 = 0.0
+    pub title: str = ""
+    pub note: str = ""
+    /// What the player can answer. Without any it is only a small point.
+    pub answers: Vec<Answer> = []
+}
+
+pub struct Answer {
+    /// The letter as the scene has it. The picture shows what the person's keyboard has there.
+    pub key: str
+    pub words: str
+    /// How long it has been held already, from 0 to 1. None is a short press.
+    pub held: Option<f32> = .None
+    /// What is missing, for somebody to read. Empty is nothing.
+    pub lock: str = ""
+}
+
+/// An Ask on its way in or out.
+struct Float {
+    ask: Ask
+    /// The answers it had when it still had some, so that they can go away.
+    kept: Vec<Answer> = []
+    /// How much of the key is to be seen, and of the point.
+    t: f32 = 0.0
+    dot: f32 = 0.0
+    /// It is over things that are low, and in front of those that are high. From 0 to 1.
+    front: f32 = -1.0
+    goal: f32 = 0.0
+    there: bool = true
+    /// Refuses, and has just been answered: 1 when it happens, then down to 0.
+    no: f32 = 0.0
+    yes: f32 = 0.0
+    /// How far it was moved to stay in the picture, in hundredths, and whether that was ever worked out.
+    x: f32 = 0.0
+    y: f32 = 0.0
+    laid: bool = false
+    /// Pixels it reaches above the thing, for what else stands there.
+    rise: f32 = 0.0
+}
+
+/// Seconds to come and to go.
+const COMES: f32 = 0.15
+
+/// After a step: which are new, which are gone, and what they say now.
+fn Face.gather(mut f: Face, m: Moment) {
+    for n in 0..f.floats.len() { f.floats[n].there = false }
+    if m.state != .Playing { return }
+    for a in m.asks {
+        let n = f.floats.find_index({ x => x.ask.of == a.of }) ?? f.floats.len()
+        if n == f.floats.len() { f.floats.push(Float { ask: a.clone() }) }
+        f.floats[n].there = true
+        f.floats[n].ask = a.clone()
+        if a.answers.len() > 0 { f.floats[n].kept = a.answers.clone() }
+    }
+    for e in m.news {
+        if e.what != "answered" && e.what != "switched" && e.what != "held" { continue }
+        for n in 0..f.floats.len() { if f.floats[n].t > 0.5 { f.floats[n].yes = 1.0 } }
+    }
+}
+
+/// A key is missing: the lock shakes its head. `false` when nothing asks now, so that it has to be said in another way.
+fn Face.refuse(mut f: Face) -> bool {
+    for n in 0..f.floats.len() { if f.floats[n].kept.len() > 0 && f.floats[n].t > 0.3 { f.floats[n].no = 1.0; return true } }
+    false
+}
+
+/// Moves them on.
+fn Face.come(mut f: Face, dt: f32) {
+    let busy = f.at_board()
+    for one in mut f.floats {
+        // The key belongs to the screen that is looked at.
+        let open = one.there && one.ask.answers.len() > 0 && !busy
+        one.t = toward(one.t, if open { 1.0 } else { 0.0 }, dt / COMES)
+        one.dot = toward(one.dot, if one.there && !open { 1.0 } else { 0.0 }, dt / 0.25)
+        one.front = toward(one.front, one.goal, dt / 0.3)
+        one.no = toward(one.no, 0.0, dt / 0.4)
+        one.yes = toward(one.yes, 0.0, dt / 0.35)
+    }
+    for h in mut f.hung { if h.t >= 0.0 { h.t = toward(h.t, h.goal, dt / 0.2) } }
+    f.dot_t = toward(f.dot_t, if f.m.dot is .Some(_) && !f.at_board() { 1.0 } else { 0.0 }, dt / 0.3)
+    f.dot_on = toward(f.dot_on, if f.m.dot == Option.Some(true) { 1.0 } else { 0.0 }, dt / COMES)
+    f.floats.retain { x => x.there || x.t > 0.0 || x.dot > 0.0 }
+}
+
+/// Its own axes with a length of 1, half of what it takes up in the world, and its middle.
+fn around(m: math.Mat4, low: math.Vec3, high: math.Vec3) -> (math.Mat3, math.Vec3, math.Vec3) {
+    let (x, y, z) = (m.x_axis.truncate().normalize_or_zero(), m.y_axis.truncate().normalize_or_zero(), m.z_axis.truncate().normalize_or_zero())
+    let turn = math.Mat3.from_cols(x, y, z)
+    let h = high.sub(low).scale(0.5)
+    let half = math.Vec3.new(x.x.abs() * h.x + y.x.abs() * h.y + z.x.abs() * h.z, x.y.abs() * h.x + y.y.abs() * h.y + z.y.abs() * h.z, x.z.abs() * h.x + y.z.abs() * h.y + z.z.abs() * h.z)
+    (turn, half, stage.origin(m).add(turn.mul_vec3(low.add(high).scale(0.5))))
+}
+
+/// Where it stands in the world, and how much of itself lies above that place: 1 stands on it, 0.5 has it in its middle.
+fn Float.place(o: Float, m: math.Mat4, eye: math.Vec3, feet: math.Vec3, tall: f32, hand: f32) -> (math.Vec3, f32) {
+    let (turn, half, middle) = around(m, o.ask.low, o.ask.high)
+    let top = middle.y + half.y
+    let over = math.Vec3.new(middle.x, top + (if o.ask.above > 0.0 { o.ask.above } else { 0.12 }), middle.z)
+    let k = std.num.clamp(o.front, 0.0, 1.0)
+    if k <= 0.0 { return (over, 1.0) }
+    // In front of it, at the height of a hand, and along a wide gate where the player is.
+    let h = o.ask.high.sub(o.ask.low).scale(0.5)
+    let me = turn.transpose().mul_vec3(eye.sub(middle))
+    let reach = math.Vec3.new(std.num.max(h.x - 0.6, 0.0), h.y, std.num.max(h.z - 0.6, 0.0))
+    let near = me.clamp(reach.scale(-1.0), reach)
+    // Out of the side that is nearest to the eyes.
+    if (me.x.abs() - h.x) > (me.z.abs() - h.z) { near.x = (if me.x < 0.0 { -1.0 } else { 1.0 }) * (h.x + 0.04) } else { near.z = (if me.z < 0.0 { -1.0 } else { 1.0 }) * (h.z + 0.04) }
+    let at = middle.add(turn.mul_vec3(near))
+    at.y = std.num.clamp(feet.y + tall * hand, middle.y - half.y + 0.1, std.num.max(top - 0.15, middle.y))
+    let s = k * k * (3.0 - 2.0 * k)
+    (over.lerp(at, s), 1.0 - 0.5 * s)
+}
+
+/// Seen from above, the far edge of a thing is higher in the picture than its middle. A round measure, so that something that spins does not make it tremble.
+fn Float.free_of(o: Float, m: math.Mat4, v: stage.View, y: f32) -> f32 {
+    if o.ask.above > 0.0 || o.front > 0.0 { return y }
+    let (_, half, middle) = around(m, o.ask.low, o.ask.high)
+    let h = o.ask.high.sub(o.ask.low).scale(0.5)
+    let away = middle.sub(v.eye)
+    away.y = 0.0
+    let back = middle.add(away.normalize_or_zero().scale(std.f32.sqrt(h.x * h.x + h.z * h.z) * 0.8))
+    back.y = middle.y + half.y
+    let c = v.clip.mul_vec4(back.extend(1.0))
+    if c.w > 0.05 { std.num.min(y, (0.5 - c.y / c.w * 0.5) * v.h) } else { y }
+}
+
+/// Draws them, the small points first.
+fn Face.at_things(mut f: Face, v: stage.View, places: Vec<math.Mat4>, mut l: List) needs { Native } {
+    let dt = std.num.clamp(f.age - f.drawn, 0.0, 0.1)
+    f.drawn = f.age
+    if f.calm <= 0.0 { return }
+    f.middle_point(v, mut l)
+    // On a phone they are read from as near, but the picture is narrow.
+    let u = unit(v.w, v.h) * (if v.h > v.w { 1.3 } else { 1.0 })
+    for round in 0..2u64 {
+        for n in 0..f.floats.len() {
+            let i = f.floats[n].ask.of.to_u64()
+            if i >= places.len() { continue }
+            if round == 0 {
+                // A door asks where the hand would be, a chest above its lid.
+                let (_, half, middle) = around(places[i], f.floats[n].ask.low, f.floats[n].ask.high)
+                let high = middle.y + half.y > f.m.feet.y + f.m.tall * (if f.m.eyes { 0.9 } else { 1.5 })
+                f.floats[n].goal = if f.floats[n].ask.above <= 0.0 && high { 1.0 } else { 0.0 }
+                if f.floats[n].front < 0.0 { f.floats[n].front = f.floats[n].goal }
+            }
+            let (at, stands) = f.floats[n].place(places[i], v.eye, f.m.feet, f.m.tall, if f.m.eyes { 0.74 } else { 1.1 })
+            let c = v.clip.mul_vec4(at.extend(1.0))
+            let x = if c.w > 0.05 { (c.x / c.w * 0.5 + 0.5) * v.w } else { 0.0 }
+            let y = if c.w > 0.05 { f.floats[n].free_of(places[i], v, (0.5 - c.y / c.w * 0.5) * v.h) - 1.3 * u * std.num.clamp(stands * 2.0 - 1.0, 0.0, 1.0) } else { 0.0 }
+            if round == 0 {
+                let a = f.floats[n].dot * f.calm
+                if a <= 0.0 || c.w <= 0.05 { continue }
+                let r = 0.42 * u
+                l.box(Area { x: x - r, y: y - r - 0.6 * u, w: r * 2.0, h: r * 2.0 }.grown(0.28 * u), NIGHT, 0.5 * a, 10.0 * u, 0.5 * u)
+                l.box(Area { x: x - r, y: y - r - 0.6 * u, w: r * 2.0, h: r * 2.0 }, PALE, 0.9 * a, r, 0.0)
+            } else if f.floats[n].t > 0.0 {
+                let side: Option<(f32, f32)> = .None
+                if c.w <= 0.05 {
+                    // Behind the back: at the side to turn to.
+                    let d = at.sub(v.eye)
+                    side = .Some((if d.dot(v.right) < 0.0 { -v.w } else { v.w * 2.0 }, v.h * 0.55))
+                }
+                let (px, py) = side ?? (x, y)
+                f.show_ask(n, px, py, stands, dt, v, u, mut l)
+            }
+        }
+    }
+}
+
+/// Where somebody looks. It says no more than that, and grows a little on what can be used.
+fn Face.middle_point(f: Face, v: stage.View, mut l: List) {
+    let a = f.dot_t * f.calm * (if f.talk is .Some || f.m.state != .Playing { 0.0 } else { 1.0 })
+    if a <= 0.0 { return }
+    let on = f.dot_on * f.dot_on * (3.0 - 2.0 * f.dot_on)
+    let u = unit(v.w, v.h)
+    let r = std.num.max((0.2 + 0.2 * on) * u, 1.5)
+    let area = Area { x: v.w * 0.5 - r, y: v.h * 0.5 - r, w: r * 2.0, h: r * 2.0 }
+    l.box(area.grown(0.16 * u), NIGHT, (0.3 + 0.2 * on) * a, r * 2.0, 0.4 * u)
+    l.box(area, PALE, (0.55 + 0.4 * on) * a, r, 0.0)
+}
+
+/// Whether the pointer is on something of the interface that can be pressed, in pixels of the picture.
+pub fn Face.at_button(f: Face, x: f32, y: f32) -> bool { f.spots.any({ s => s.key != NONE && s.area.holds(x, y) }) }
+
+/// The card, and under it one line for each answer. `x` and `y` are where it stands, before it is moved into the picture.
+fn Face.show_ask(mut f: Face, n: u64, x: f32, y: f32, stands: f32, dt: f32, v: stage.View, u: f32, mut l: List) needs { Native } {
+    let o: view Float = f.floats[n]
+    let soft = o.t * o.t * (3.0 - 2.0 * o.t)
+    let alpha = soft * f.calm
+    let wide = std.num.min(46.0 * u, v.w - margin(v) * 2.0)
+    let r = 1.95 * u
+    let gap = 1.15 * u
+    // Everything is laid out first, so that the middle is known.
+    let title = if o.ask.title.len() > 0 { lay_words(o.ask.title, 2.25 * u, SEMIBOLD, wide, 0.5) } else { Line {} }
+    let note = if o.ask.note.len() > 0 { lay_words(o.ask.note, std.num.max(1.4 * u, LEAST_PIXELS * 1.1), MEDIUM, wide, 0.5) } else { Line {} }
+    let rows: Vec<(Line, f32)> = []
+    let most: f32 = 0.0
+    for a in o.kept {
+        let line = lay_words(if a.lock.len() > 0 { a.lock } else { a.words }, std.num.max(1.75 * u, LEAST_PIXELS * 1.2), MEDIUM, wide - r * 2.0 - gap, 0.0)
+        let w = r * 2.0 + (if line.w > 0.0 { gap + line.w } else { 0.0 })
+        rows.push((line, w))
+        most = std.num.max(most, w)
+    }
+    let step = r * 2.0 + 0.9 * u
+    let tall = step * rows.len().to_f32() - 0.9 * u
+    let head = title.h + (if note.h > 0.0 { note.h + (if title.h > 0.0 { 1.25 * u } else { 0.0 }) } else { 0.0 })
+    if head > 0.0 { tall += head + 1.9 * u }
+    let w = std.num.max(most, std.num.max(title.w, note.w))
+    // Inside of the picture, and it glides there.
+    let safe = margin(v)
+    let (left, top) = (x - w * 0.5, y - tall * stands - f.above_head(x, y + tall * (1.0 - stands), w, tall, v, u))
+    let to_x = std.num.clamp(left, safe, std.num.max(v.w - safe - w, safe)) - left
+    let low = std.num.max(std.num.min(v.h - safe, f.floor * v.h - 1.6 * u) - tall, safe)
+    let to_y = std.num.clamp(top, safe, low) - top
+    let (mx, my) = (to_x, to_y)
+    if o.laid && dt < 0.09 {
+        // Pushed by the edge it has to be there at once, and only the way back into the free is slow.
+        mx = settle_shift(o.x * u, to_x, left, safe, v.w - safe - w, dt)
+        my = settle_shift(o.y * u, to_y, top, safe, low, dt)
+    }
+    let shake = std.f32.sin(o.no * 18.85) * o.no * 1.1 * u
+    let cx = left + mx + w * 0.5 + shake
+    let at = top + my + (1.0 - soft) * 0.8 * u
+    // It gets darker behind the words, without an edge anywhere, so that thin letters can be read on snow and sand too.
+    let veil = Area { x: cx - w * 0.5, y: at, w, h: tall }
+    l.box(veil.grown(0.6 * u), NIGHT, 0.2 * alpha, veil.h, 6.5 * u)
+    if head > 0.0 { let wide = std.num.max(title.w, note.w); l.box(Area { x: cx - wide * 0.5, y: at, w: wide, h: head }, NIGHT, 0.24 * alpha, head, 3.2 * u) }
+    if title.h > 0.0 { l.put(title, cx - title.w * 0.5, at, Ink { alpha, shade: 0.9 }); at += title.h + (if note.h > 0.0 { 1.25 * u } else { 0.0 }); l.read(o.ask.title) }
+    if note.h > 0.0 { l.put(note, cx - note.w * 0.5, at, Ink { alpha: 0.95 * alpha, shade: 1.0 }); at += note.h; l.read(o.ask.note) }
+    if head > 0.0 { at += 1.9 * u }
+    // Several answers begin at the same place, one alone stands in the middle.
+    for i in 0..rows.len() {
+        let a: view Answer = o.kept[i]
+        let (line, _) = rows[i]
+        let bx = cx - most * 0.5
+        let mid = at + r
+        l.round_key(f.letter_of(a.key), a.lock.len() > 0, bx + r, mid, r, u, alpha, a.held, if a.lock.len() > 0 { 0.0 } else { o.yes })
+        l.put(line, bx + r * 2.0 + gap, mid - line.h * 0.5, Ink { alpha: (if a.lock.len() > 0 { 0.88 } else { 1.0 }) * alpha, shade: 0.9 })
+        if o.there { l.read(if a.lock.len() > 0 { "${a.words}: ${a.lock}" } else { "${if a.held is .Some { "hold " } else { "" }}${f.letter_of(a.key)}: ${a.words}" }) }
+        at += step
+    }
+    f.floats[n].x = mx / u
+    f.floats[n].y = my / u
+    f.floats[n].laid = true
+    f.floats[n].rise = if stands > 0.99 { y - top - my + 2.6 * u } else { 0.0 }
+}
+
+/// How many pixels up something has to go so that it does not lie on the player's own figure, where that can be seen.
+fn Face.above_head(f: Face, x: f32, low: f32, w: f32, tall: f32, v: stage.View, u: f32) -> f32 {
+    if f.m.eyes { return 0.0 }
+    let (head, foot) = (v.clip.mul_vec4(f.m.feet.add(math.Vec3.Y.scale(f.m.tall * 1.06)).extend(1.0)), v.clip.mul_vec4(f.m.feet.extend(1.0)))
+    if head.w <= 0.05 || foot.w <= 0.05 { return 0.0 }
+    let (hx, hy, fy) = ((head.x / head.w * 0.5 + 0.5) * v.w, (0.5 - head.y / head.w * 0.5) * v.h - 1.2 * u, (0.5 - foot.y / foot.w * 0.5) * v.h)
+    // Aside it may stay where it is, and in between it rises bit by bit.
+    let room = w * 0.5 + (fy - hy).abs() * 0.22
+    let aside = std.num.clamp(((x - hx).abs() - room) / (3.0 * u), 0.0, 1.0)
+    if low <= hy || low - tall >= fy { 0.0 } else { (low - hy) * (1.0 - aside) }
+}
+
+/// The shift that holds something inside of the picture comes back to nothing softly, but never leaves it outside.
+fn settle_shift(was: f32, want: f32, at: f32, low: f32, high: f32, dt: f32) -> f32 {
+    let r = ease(was, want, 14.0, dt)
+    let now = at + r
+    if now < low { low - at } else if now > high && high > low { high - at } else { r }
+}
+
+/// The letter that is printed there.
+fn Face.letter_of(f: Face, key: str) -> str {
+    let k = std.text.upper(key.trim())
+    if k.len() == 1 && f.letters.len() == 26 { let n = k.byte(0); if n >= 'A' && n <= 'Z' { return f.letters[(n - 'A').to_u64()].clone() } }
+    if k == "E" { f.use_key.clone() } else { k }
+}
+
+/// A key in a dark round. `held` draws the ring that fills.
+fn List.round_key(mut l: List, letter: str, shut: bool, x: f32, y: f32, r: f32, u: f32, alpha: f32, held: Option<f32>, yes: f32) needs { Native } {
+    let area = Area { x: x - r, y: y - r, w: r * 2.0, h: r * 2.0 }
+    // Answered: a ring goes out from it, and that is all.
+    if yes > 0.0 && yes < 1.0 {
+        let k = 1.0 - yes * yes
+        let big = r * (1.0 + 0.55 * k)
+        l.pieces.push(Piece { kind: .Ring, x: x - big, y: y - big, w: big * 2.0, h: big * 2.0, color: tint(PALE, alpha * yes * 0.7), more: [0.22 * u, 0.0, 0.0, 0.0] })
+    }
+    l.box(area.grown(0.1 * u), NIGHT, 0.34 * alpha, r, 0.9 * u)
+    l.box(area, NIGHT, 0.86 * alpha, r, 0.0)
+    if held is .Some(h) {
+        let w = std.num.max(0.3 * u, 1.5)
+        l.pieces.push(Piece { kind: .Ring, x: area.x, y: area.y, w: area.w, h: area.h, color: tint(PALE, 0.26 * alpha), more: [w, 0.0, 0.0, 0.0] })
+        if h > 0.004 { l.pieces.push(Piece { kind: .Ring, x: area.x, y: area.y, w: area.w, h: area.h, color: tint(PALE, alpha), more: [w, std.num.min(h, 0.9999), 0.0, 0.0] }) }
+    }
+    if shut {
+        let s = r * 0.56
+        l.pieces.push(Piece { kind: .Sign, x: x - s, y: y - s, w: s * 2.0, h: s * 2.0, color: tint(PALE, alpha), more: [symbol("lock").to_f32(), 0.0, 0.0, 0.0], other: tint(NIGHT, 0.0) })
+        return
+    }
+    let line = lay_words(letter, 1.5 * u, SEMIBOLD, 0.0, 0.5)
+    l.put(line, x - line.w * 0.5, y - line.h * 0.5, Ink { alpha, shade: 0.0 })
+}

@@ -1,0 +1,85 @@
+/// The coat of an animal: small sheets with a tuft of hair on each, that lie over each other like the tiles of a roof. They hang on the same bones as the skin.
+namespace bone
+
+/// How many colours the picture of tufts has next to each other, from the back to the belly, and how many kinds of tuft under each other.
+pub const TINTS: u64 = 8
+pub const TUFTS: u64 = 4
+
+/// Adds them behind the skin and answers with the first of their indices. Four corners and two triangles each, always in this order: `asset.thin_forms` counts on it.
+fn Doll.grow_hair(mut out: Doll, b: Build, back: f32, hoofed: bool) -> u32 {
+    let skin = out.indices.len()
+    let owed: f32 = 0.5
+    let seed: f32 = 0.0
+    for t in 0..skin / 3 {
+        let c: [u64; 3] = [out.indices[t * 3].to_u64(), out.indices[t * 3 + 1].to_u64(), out.indices[t * 3 + 2].to_u64()]
+        // Nose, eyes, hooves and antlers have none.
+        let u = out.vertices[c[0] * STRIDE + 6]
+        if u > 0.90 { continue }
+        let (p0, p1, p2) = (out.spot(c[0]), out.spot(c[1]), out.spot(c[2]))
+        let middle = p0.add(p1).add(p2).scale(1.0 / 3.0)
+        let (long, wide, up) = b.hair(middle, back, hoofed)
+        if long == 0.0 { continue }
+        owed += p1.sub(p0).cross(p2.sub(p0)).length() * 0.5 / (long * wide) * 4.4
+        while owed >= 1.0 {
+            owed -= 1.0
+            seed += 1.0
+            let (r1, r2) = (0.5 + 0.5 * chance(seed), 0.5 + 0.5 * chance(seed + 0.37))
+            if r1 + r2 > 1.0 { r1 = 1.0 - r1; r2 = 1.0 - r2 }
+            let r0 = 1.0 - r1 - r2
+            let p = p0.scale(r0).add(p1.scale(r1)).add(p2.scale(r2))
+            let n = out.ahead(c[0], 3).scale(r0).add(out.ahead(c[1], 3).scale(r1)).add(out.ahead(c[2], 3).scale(r2)).normalize_or_zero()
+            let way = b.grain(p, back)
+            way = way.sub(n.scale(way.dot(n))).normalize_or_zero()
+            if way == math.Vec3.ZERO { continue }
+            // None lies quite like the next one.
+            let (a, e, g) = (chance(seed + 0.61) * 0.24, chance(seed + 0.83), chance(seed + 0.19))
+            way = math.Quat.from_axis_angle(n, a).mul_vec3(way)
+            let across = n.cross(way)
+            let l = long * (1.0 + 0.28 * e)
+            let tip = p.add(way.scale(l * std.f32.cos(up))).add(n.scale(l * std.f32.sin(up) * (1.0 + 0.4 * g)))
+            let root = p.sub(n.scale(0.002))
+            let half = across.scale(wide * 0.5)
+            // Its colour is that of the skin under it, one of eight.
+            let k = std.num.min(((u + chance(seed + 0.47) * 0.09).max(0.0) * TINTS.to_f32()).to_u64(), TINTS - 1).to_f32()
+            let row = std.num.min(((chance(seed + 0.29) * 0.5 + 0.5) * TUFTS.to_f32()).to_u64(), TUFTS - 1).to_f32()
+            let (u0, u1) = ((k + 0.03) / TINTS.to_f32(), (k + 0.97) / TINTS.to_f32())
+            let (v0, v1) = ((row + 0.985) / TUFTS.to_f32(), (row + 0.015) / TUFTS.to_f32())
+            // Lit like the skin it lies on, a little rounder.
+            let first = (out.vertices.len() / STRIDE).to_u32()
+            for (q, s, x, y) in [(root, 1.0f32, u1, v0), (root, -1.0, u0, v0), (tip, -1.0, u0, v1), (tip, 1.0, u1, v1)] {
+                let (at, m) = (q.add(half.scale(s)), n.add(across.scale(s * 0.10)).normalize_or_zero())
+                out.vertices.append_copy([at.x, at.y, at.z, m.x, m.y, m.z, x, y, across.x, across.y, across.z, 1.0])
+                let of = if r0 > r1 && r0 > r2 { c[0] } else if r1 > r2 { c[1] } else { c[2] }
+                out.figure.on.push(out.figure.on[of])
+                out.figure.by.push(out.figure.by[of])
+            }
+            out.indices.append_copy([first, first + 1, first + 2, first, first + 2, first + 3])
+        }
+    }
+    skin.to_u32()
+}
+
+fn Doll.spot(d: Doll, c: u64) -> math.Vec3 { v3(d.vertices[c * STRIDE], d.vertices[c * STRIDE + 1], d.vertices[c * STRIDE + 2]) }
+fn Doll.ahead(d: Doll, c: u64, at: u64) -> math.Vec3 { v3(d.vertices[c * STRIDE + at], d.vertices[c * STRIDE + at + 1], d.vertices[c * STRIDE + at + 2]) }
+
+/// Length and width of a tuft there, and how far it stands off, in radians. Length 0 is bare skin.
+fn Build.hair(b: Build, p: math.Vec3, back: f32, hoofed: bool) -> (f32, f32, f32) {
+    let ears = p.y > b.ear.0.1 + 0.015 && p.z < b.back[SKULL].1 + 0.05
+    if hoofed {
+        if b.antlers && p.y > b.back[SKULL].0 + 0.14 && p.x.abs() < 0.60 && p.z > b.back[SKULL].1 - 0.10 { return (0.0, 0.0, 0.0) }
+        if p.y < 0.07 { return (0.0, 0.0, 0.0) }
+        if ears { return (0.014, 0.012, 0.10) }
+        if p.z > b.back[TAIL].1 + 0.02 { return (0.050, 0.026, 0.30) }
+        if p.z < b.back[SKULL].1 { return (0.014, 0.014, 0.10) }
+        if p.y < back * 0.50 { return (0.018, 0.015, 0.10) }
+        return (0.030, 0.022, 0.13)
+    }
+    if ears { return (0.012, 0.011, 0.08) }
+    // One goes over into the next, or a line would show.
+    let head = smooth((b.back[SKULL].1 + 0.03 - p.z) / 0.13)
+    let leg = 1.0 - smooth((p.y - back * 0.16) / (back * 0.45))
+    let ruff = smooth((b.back[BREAST].1 + 0.08 - p.z) / 0.16)
+    let tail = smooth((p.z - b.back[TAIL].1) / 0.05)
+    let short = std.num.max(head, leg)
+    (blend(blend(blend(0.046, 0.062, ruff), 0.072, tail), 0.0135, short), blend(blend(0.0160, 0.0185, tail), 0.0110, short), blend(blend(blend(0.13, 0.21, ruff), 0.26, tail), 0.09, short))
+}

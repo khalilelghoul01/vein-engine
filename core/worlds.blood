@@ -1,0 +1,296 @@
+/// Components for large things: worlds that are loaded while one walks, worlds made of blocks, cities, vehicles, things that break, and
+/// for telling a story in them. They work together: a car can drive through a city of blocks and break its walls.
+namespace core
+
+/// One material of a Voxels world.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Block {
+    pub name: str = "stone"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    /// An image file for its sides, and another for its top. Empty is the plain colour.
+    pub picture: str = ""
+    pub top: str = ""
+    pub glow: f32 = 0.0
+    /// 1 is solid, 0.5 is like glass.
+    pub opacity: f32 = 1.0
+    /// Seconds the player needs to dig it out. 0 is at once, below 0 never.
+    pub hard: f32 = 0.5
+    /// Falls down when nothing is under it, as sand does.
+    pub falls: bool = false
+    /// Flows, as water does.
+    pub flows: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum VoxelsMade { Hills, Islands, Caves, Flat, City, Model, Empty }
+
+/// A world, or a thing, made of small blocks that can be dug out and built with. It has no end when `reach` is 0, is made while the player
+/// walks, and only what was changed is kept.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Voxels {
+    /// `model` turns the Mesh of this entity into blocks, `empty` is for building and for code.
+    pub made: VoxelsMade = .Hills
+    /// How wide one block is, in metres: 1 as in a building game, 0.1 for fine things that crumble.
+    pub block: f32 = 1.0
+    /// Metres from the middle to the edge. 0 is without an end.
+    pub reach: f32 = 0.0
+    /// From the lowest to the highest place, in metres.
+    pub height: f32 = 40.0
+    /// The first is the ground, the second lies on top, the third below, the fourth is water. More are for building.
+    pub blocks: Vec<Block> = []
+    /// Round and smooth like real ground instead of blocks.
+    pub smooth: bool = false
+    /// The player digs and builds: a click takes a block out, a right click puts one there.
+    pub build: bool = true
+    /// Parts that hang on nothing fall down as a piece.
+    pub collapse: bool = false
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum BreaksLike { Stone, Glass, Wood, Metal, Dust }
+
+/// Breaks into pieces that fall, roll and hurt. Where it is hit it breaks smallest, and what still stands keeps standing.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Breakable {
+    /// `stone` in lumps, `glass` in long splinters from the place of the hit, `wood` along its length, `metal` bends before it tears.
+    pub like: BreaksLike = .Stone
+    /// How hard a hit has to be, in metres per second for something as heavy as itself. 0 breaks at a touch.
+    pub strength: f32 = 4.0
+    /// About how many pieces it falls into.
+    pub pieces: f32 = 24.0
+    /// Pieces that break again, how many times.
+    pub again: f32 = 1.0
+    /// Its lowest part is fast to the ground, as a wall or a pillar. What it carried falls when it is gone.
+    pub stands: bool = true
+    /// Seconds until the pieces are cleared away. 0 is never.
+    pub lasts: f32 = 20.0
+    /// Colour inside, where it broke. Red, green and blue from 0 to 1.
+    pub inside: Vec3 = Vec3 { x: 0.45, y: 0.42, z: 0.4 }
+    /// The signal it sends when it breaks, and the one that breaks it.
+    pub sends: str = ""
+    pub signal: str = ""
+}
+
+/// An explosion: it throws, breaks, hurts, and digs into Voxels.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Blast {
+    /// Metres to its edge.
+    pub reach: f32 = 5.0
+    /// How fast it throws a thing next to it, in metres per second.
+    pub force: f32 = 12.0
+    /// Points of Health it takes in the middle.
+    pub harm: f32 = 50.0
+    /// Goes off with this signal, or `after` seconds later. Empty is when something hits it, or `after` seconds. What stands still goes off at a touch, as a mine.
+    pub signal: str = ""
+    /// Seconds after the start, or after a Holdable was thrown, as a hand grenade. 0 is not by time.
+    pub after: f32 = 0.0
+    /// Flash, fire and smoke.
+    pub shows: bool = true
+}
+
+/// What fills a World: one kind of thing, spread by rules.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Filling {
+    /// A prefab, a model file or a built-in shape.
+    pub model: str = "cube"
+    /// About how many on 100 by 100 metres.
+    pub many: f32 = 20.0
+    /// Only on ground this many degrees steep, at most.
+    pub steep: f32 = 30.0
+    /// Only between these heights, in metres.
+    pub low: f32 = -1000.0
+    pub high: f32 = 1000.0
+    /// From 0, evenly spread, to 1, in dense groups with empty places between.
+    pub groups: f32 = 0.4
+    pub scale: f32 = 1.0
+    pub differs: f32 = 0.3
+    /// Follows the slope instead of standing upright.
+    pub leans: bool = false
+}
+
+/// A world as large as wanted, up to 1,000 km. Only what is near is in memory, everything far away is drawn in a simple form, down to the
+/// horizon. Entities that lie in it are loaded with their part.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct World {
+    /// Kilometres from its middle to its edge.
+    pub reach: f32 = 4.0
+    /// Metres of one part that is loaded and left as a whole.
+    pub part: f32 = 256.0
+    /// Metres around the player in which everything is there and moves.
+    pub near: f32 = 400.0
+    /// What grows and stands in it, besides the entities placed by hand. It goes on the Terrain or the Voxels of the scene.
+    pub fill: Vec<Filling> = []
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+/// Streets with houses, pavements, lamps and trees, laid out by rules. Houses can be entered when their prefab has rooms.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct City {
+    /// Metres from its middle to its edge.
+    pub reach: f32 = 400.0
+    /// Metres from one street to the next.
+    pub streets: f32 = 80.0
+    /// From 0, a grid, to 1, an old town.
+    pub crooked: f32 = 0.2
+    /// Metres of the highest houses, in the middle.
+    pub high: f32 = 60.0
+    /// Prefabs or models of houses. Empty takes built-in ones with windows that are lit at night.
+    pub houses: Vec<str> = []
+    /// From 0, no cars and people, to 1, a full street.
+    pub busy: f32 = 0.5
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum VehicleKind { Car, Bike, Boat, Plane, Helicopter, Tank }
+
+/// Can be driven. The player gets in with the use key and out again, others drive it along streets by themselves.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Vehicle {
+    pub kind: VehicleKind = .Car
+    /// Kilometres per hour at most.
+    pub fast: f32 = 140.0
+    /// Seconds to 100 km/h.
+    pub pull: f32 = 7.0
+    /// From 0, ice, to 1, a race car.
+    pub grip: f32 = 0.7
+    /// From 0, soft, to 1, hard springs.
+    pub hard: f32 = 0.4
+    /// Names of the wheels under it. Empty finds everything whose name has `wheel` in it.
+    pub wheels: str = ""
+    /// Who sits in it: `player` when the game starts, `nobody`, or `itself` drives along the streets.
+    pub driver: str = "nobody"
+    /// It gets dents and loses parts.
+    pub dents: bool = true
+}
+
+/// People, animals or cars that live around the player: as many as wanted are thought of, those that are near walk, look, talk and get out of
+/// the way.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Crowd {
+    /// Prefabs or models they are chosen from. Empty takes built-in figures.
+    pub models: Vec<str> = []
+    pub count: f32 = 100.0
+    /// Metres within which they live. 0 is the whole World.
+    pub around: f32 = 0.0
+    /// Metres per second.
+    pub speed: f32 = 1.4
+    /// They run away from danger.
+    pub afraid: bool = true
+    pub seed: f32 = 1.0
+}
+
+/// The hour of the day, which moves the sun, the moon, the stars and the colour of the sky, and lights lamps at night. While it runs every full hour is a
+/// signal, such as `hour 8`, and `sunrise` (6), `noon`, `sunset` (18) and `midnight` as well.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Daytime {
+    /// The hour at the start, from 0 to 24.
+    pub hour: f32 = 10.0
+    /// Minutes that a whole day takes. 0 is standing still.
+    pub minutes: f32 = 0.0
+    /// From 0, clear, to 1, storm with rain.
+    pub weather: f32 = 0.1
+}
+
+/// Moves more slowly than the camera, as things far away do: for layers behind each other in a 2D game. Everything under this entity goes with it. When the camera is
+/// where it begins, all is where you put it. It shows in the game and through a Camera, not while you look around freely.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Parallax {
+    /// From 0, stands still in the scene, to 1, goes with the camera as the sky.
+    pub by: f32 = 0.5
+    /// Repeats its pictures sideways without an end, those of this entity and of all under it. One is as wide as the Sprite here, or else as all of them together.
+    pub repeat: bool = false
+}
+
+/// One picture of a Cutscene: which camera, and for how long.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Shot {
+    /// Seconds after the start of the cut scene.
+    pub at: f32 = 0.0
+    /// The name of an entity with a Camera.
+    pub camera: str = ""
+    /// Seconds it glides there from the camera before. 0 cuts.
+    pub glide: f32 = 0.0
+    /// The name of what it keeps in the picture. Empty looks where the camera looks.
+    pub looks: str = ""
+    /// From 0, steady, to 1, held by hand.
+    pub shakes: f32 = 0.0
+    /// What is said, and by whom. The name of an entity there turns its head and moves its lips.
+    pub says: str = ""
+    pub who: str = ""
+    /// A sound file or a built-in sound.
+    pub sound: str = ""
+    /// A signal it sends, for doors, lights and an Animation.
+    pub sends: str = ""
+}
+
+/// A little film inside the game: cameras, words, sounds and movements, one after the other. Things move by an Animation with the same signal.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Cutscene {
+    pub shots: Vec<Shot> = []
+    /// Seconds in all. 0 ends with the last shot, 3 seconds after its beginning.
+    pub seconds: f32 = 0.0
+    /// Starts with this signal. Empty starts with the scene.
+    pub signal: str = ""
+    /// The signal at its end, also when it was skipped.
+    pub sends: str = ""
+    /// Black bars above and below, as in the cinema.
+    pub bars: bool = true
+    /// The person can skip it.
+    pub skip: bool = true
+}
+
+/// One bone of a Rig.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Bone {
+    pub name: str = ""
+    /// The name of the bone it hangs on. Empty is the root.
+    pub on: str = ""
+    /// Where it begins, in metres along the model's x, y and z.
+    pub at: Vec3 = Vec3 {}
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum RigLike { Person, Animal, Bird, Snake, Own }
+
+/// Puts a skeleton into a model that has none, so that it can walk and be posed. The engine finds the joints by itself and works out how the
+/// skin follows them. Everything found can be corrected.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Rig {
+    pub like: RigLike = .Person
+    /// Bones that are set by hand. They take the place of those that were found with the same name.
+    pub bones: Vec<Bone> = []
+    /// Falls like a doll when it loses its Health or is hit hard.
+    pub limp: bool = true
+    /// Hands and feet reach for these: `left hand: Wheel, right hand: Door handle`, by the names of entities.
+    pub reach: str = ""
+}
+
+fn worlds() -> Vec<ComponentType> { [
+    built_in("Voxels", Voxels {}), built_in("Breakable", Breakable {}), built_in("Blast", Blast {}), built_in("World", World {})
+    built_in("City", City {}), built_in("Vehicle", Vehicle {}), built_in("Crowd", Crowd {}), built_in("Daytime", Daytime {})
+    built_in("Parallax", Parallax {}), built_in("Cutscene", Cutscene {}), built_in("Rig", Rig {}),
+] }

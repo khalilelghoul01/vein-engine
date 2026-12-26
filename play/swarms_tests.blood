@@ -1,0 +1,128 @@
+namespace play
+
+priv fn brush_of(of: u64, count: u32) -> render.Touch { render.Touch { tag: of.to_u32() + 1, member: 0, count, place: math.Vec3.new(1.0, 1.0, 0.0) } }
+
+test "members of a swarm give points and hurt, wait for their signal, and a saved game remembers who came" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{},"Health":{"points":5}}"#), ("coins", r#"{"Swarm":{"count":10,"points":2}}"#), ("bees", r#"{"Swarm":{"count":20,"harm":1,"signal":"wake"}}"#)])
+    let models = provide { std.sys.Host } { models_of(s) }
+    let g = Game.start(s, models)
+    let (coins, bees) = (s.find("coins") ?? 0, s.find("bees") ?? 0)
+    assert g.most == 20.0 && g.touchy() && g.swarms_called().len() == 0
+    // Three at once are one piece of news. A number that is no Swarm is nobody.
+    g.brushed([brush_of(coins, 1), brush_of(coins, 2), brush_of(s.find("floor") ?? 0, 1), brush_of(900, 1)])
+    g.step(Input {})
+    assert g.points == 6.0 && count(g, "collected") == 1
+    g.step(Input {})
+    assert g.points == 6.0
+    g.brushed([brush_of(bees, 1)])
+    g.step(Input {})
+    assert g.life[g.played ?? 0] == 4.0 && g.points == 6.0
+    g.call(s, "wake", .None)
+    go(mut g, 0.1, Input {})
+    assert g.swarms_called() == [bees.to_u32()]
+    let n = Game.start(s, models)
+    let lost = provide { std.sys.Host } { n.take_back(g.kept(), models)? }
+    assert lost.len() == 0 && n.points == 6.0 && n.swarms_called() == [bees.to_u32()]
+}
+
+test "who stings first does not hang on the order in which the graphics card tells it" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{},"Health":{"points":5}}"#), ("bees", r#"{"Transform":{"position":[0,1,-4]},"Swarm":{"count":300,"harm":1}}"#)])
+    let models = provide { std.sys.Host } { models_of(s) }
+    let bees = (s.find("bees") ?? 0).to_u32() + 1
+    let left = render.Touch { tag: bees, member: 4, count: 1, place: math.Vec3.new(-1.0, 1.0, 0.0) }
+    let right = render.Touch { tag: bees, member: 9, count: 1, place: math.Vec3.new(1.0, 1.0, 0.0) }
+    let rest = render.Touch { tag: bees, member: u32.MAX, count: 70, place: math.Vec3.ZERO }
+    let ends: Vec<math.Vec3> = []
+    let orders: Vec<Vec<render.Touch>> = [[left, right], [right, left], [left, right, rest], [rest, right, left]]
+    for told in orders {
+        let g = Game.start(s, models)
+        go(mut g, 0.2, Input {})
+        g.brushed(told)
+        go(mut g, 0.3, Input {})
+        ends.push(stage.origin(g.now[g.played ?? 0]))
+    }
+    // Pushed to the right by the one on the left. With too many to name all, away from the middle of the Swarm.
+    assert ends[0] == ends[1] && ends[0].x > 0.1
+    assert ends[2] == ends[3] && ends[2].z > 0.1
+}
+
+test "flocks hear a shot and s.scare for a tenth of a second, no steps, and nobody hears anything without a Swarm" {
+    let s = scene([("floor", FLOOR), ("birds", r#"{"Swarm":{"count":300,"model":"starling","moves":"flock"}}"#)])
+    let bare = scene([("floor", FLOOR)])
+    let (models, none) = provide { std.sys.Host } { (models_of(s), models_of(bare)) }
+    let at = math.Vec3.new(1.0, 2.0, 3.0)
+    let g = Game.start(s, models)
+    g.step(Input {})
+    assert g.noises().len() == 0
+    g.ask([.Scare { at, far: 20.0 }])
+    g.step(Input {})
+    let all = g.noises()
+    assert all.len() == 1 && all[0].noise && all[0].far == 20.0 && all[0].place == at
+    go(mut g, 0.2, Input {})
+    assert g.noises().len() == 0
+    g.whisper("shot", 0, at, 1.0)
+    g.whisper("stepped", 0, at, 3.0)
+    g.startle_all(s)
+    assert g.noises().len() == 1 && g.noises()[0].far == 45.0
+    let n = Game.start(bare, none)
+    n.ask([.Scare { at, far: 20.0 }])
+    n.step(Input {})
+    assert n.noises().len() == 0
+}
+
+test "a flock is told by the number of its Swarm" {
+    let s = scene([("floor", FLOOR), ("birds", r#"{"Swarm":{"count":300,"model":"starling","moves":"flock"}}"#)])
+    let models = provide { std.sys.Host } { models_of(s) }
+    let birds = (s.find("birds") ?? 0).to_u32()
+    let g = Game.start(s, models)
+    assert g.flock_of(birds) is .None
+    g.flocked([render.FlockNow { tag: birds + 1, count: 300, place: math.Vec3.new(0.0, 9.0, 0.0), near: 4, nearest: 2.5, startled: 7 }])
+    assert g.flock_of(birds) is .Some
+    assert (g.flock_of(birds) ?? render.FlockNow { tag: 0, count: 0, place: math.Vec3.ZERO, near: 0, nearest: 0.0, startled: 0 }).startled == 7
+    assert g.flock_of(birds + 1) is .None
+}
+
+/// Whether the flock flies although nobody looks, when `other` is in the scene as well.
+priv fn flies_unseen(other: str) -> bool needs { std.sys.Host } {
+    let s = scene([("floor", FLOOR), ("doves", r#"{"Swarm":{"count":300,"model":"starling","moves":"flock"}}"#), ("other", other.clone())])
+    let g = Game.start(s, models_of(s))
+    go(mut g, 0.5, Input {})
+    g.touchy()
+}
+
+test "flocks fly without a window only for a game that depends on them" {
+    provide { std.sys.Host } {
+        assert !flies_unseen("{}") && !flies_unseen(r#"{"Creature":{}}"#)
+        assert flies_unseen(r#"{"Creature":{"foes":"doves"}}"#) && flies_unseen(r#"{"Harm":{}}"#)
+    }
+}
+
+test "a Creature hunts the flock it is told to, and what it catches is news" {
+    let s = scene([("floor", FLOOR), ("cat", r#"{"Transform":{"position":[0,0,0]},"Creature":{"foes":"doves","angle":360,"sees":30}}"#),
+        ("doves", r#"{"Transform":{"position":[0,1,-9]},"Swarm":{"count":300,"model":"starling","moves":"flock","around":4}}"#)])
+    let models = provide { std.sys.Host } { models_of(s) }
+    let (cat, doves) = (s.find("cat") ?? 0, s.find("doves") ?? 0)
+    let now = render.FlockNow { tag: doves.to_u32() + 1, count: 300, place: math.Vec3.new(6.0, 0.5, 0.0), near: 0, nearest: 9.0, startled: 0 }
+    let g = Game.start(s, models)
+    go(mut g, 1.0, Input {})
+    // The cat is after them, so they fly although nobody looks. Nobody has told yet where they are.
+    assert g.touchy()
+    assert g.bangs.len() == 0 && stage.origin(g.now[cat]).x.abs() < 3.0
+    // They are far above it, and it runs along the ground below them, without a bite.
+    let bites: u64 = 0
+    for _ in 0..180 {
+        g.flocked([render.FlockNow { place: math.Vec3.new(6.0, 4.5, 0.0), ..now }])
+        g.step(Input {})
+        bites += g.noises().filter({ x => x.takes > 0.0 }).len()
+    }
+    assert bites == 0 && stage.origin(g.now[cat]).x > 2.0
+    for _ in 0..180 {
+        g.flocked([now])
+        g.step(Input {})
+        bites += g.noises().filter({ x => x.takes > 0.0 }).len()
+    }
+    assert bites > 0 && stage.origin(g.now[cat]).x > 2.0
+    g.flocked([render.FlockNow { count: 297, ..now }])
+    g.step(Input {})
+    assert count(g, "caught") == 1 && (g.flock_of(doves.to_u32()) ?? now).count == 297
+}

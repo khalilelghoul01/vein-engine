@@ -1,0 +1,151 @@
+namespace play
+
+/// The floor of `FLOOR`, a wall of 12 m across it at z = -5, somebody who walks by itself behind it, and the player.
+priv fn walled(how: str) -> Vec<(str, str)> {
+    [("floor", FLOOR), ("wall", r#"{"Transform":{"position":[0,1.5,-5],"scale":[12,3,0.4]},"Mesh":{"model":"cube"}}"#), ("me", ME)
+        ("dog", "{\"Transform\":{\"position\":[0,0.85,-10],\"scale\":[0.7,1.7,0.7]},\"Mesh\":{\"model\":\"cube\"},\"Creature\":{${how}}}")]
+}
+
+test "code gets ways around walls, also where nobody lives" {
+    provide { std.sys.Host } {
+        let g = start([walled("")[0].clone(), walled("")[1].clone(), ("me", ME)])
+        go(mut g, 0.2, Input {})
+        let (from, to) = (math.Vec3.new(0.0, 0.0, -10.0), math.Vec3.new(0.0, 0.0, 2.0))
+        let way = g.path(from, to)
+        assert way.len() >= 2 && way[way.len() - 1].distance(to) < 0.6
+        let at = from
+        for p in way {
+            // Nowhere through the wall.
+            for k in 0..=50u64 { let q = at.lerp(p, k.to_f32() / 50.0); assert (q.z + 5.0).abs() > 0.2 || q.x.abs() > 6.0 }
+            at = p
+        }
+        // Outside of everything there is nothing to walk on.
+        assert g.path(from, math.Vec3.new(500.0, 0.0, 0.0)).len() == 0
+    }
+}
+
+test "code sends a creature somewhere, also through a saved game, and frightens it" {
+    provide { std.sys.Host } {
+        let g = start(walled(r#""mind":"calm","foes":"","angle":360,"home":1"#))
+        go(mut g, 0.5, Input {})
+        let dog = g.brains[0].of.to_u32()
+        let me = (g.played ?? 0).to_u32()
+        assert !g.notices(dog, me)
+        g.ask([.SendTo { of: dog, place: math.Vec3.new(3.0, 0.0, -1.0) }])
+        go(mut g, 1.0, Input {})
+        assert g.brains[0].sent is .Some && g.minds_now(5)[0].rule == "sent" && count(g, "arrived") == 0
+        let n = next_day(g)?
+        same_after(mut g, mut n, 2.0, Input {})
+        assert n.brains[0].sent is .Some
+        while count(g, "arrived") == 0 && g.steps < 3600 { g.step(Input {}) }
+        assert count(g, "arrived") == 1 && g.brains[0].sent is .None && level(g.hunters[0].walker.feet.sub(math.Vec3.new(3.0, 0.0, -1.0))) < 0.6
+        assert g.notices(dog, me)
+        let feet = g.hunters[0].walker.feet
+        let bang = feet.add(math.Vec3.new(1.0, 0.0, 0.0))
+        g.ask([.Scare { at: bang, far: 5.0 }])
+        go(mut g, 1.5, Input {})
+        assert g.hunters[0].walker.feet.distance(bang) > 4.0 && g.minds_now(5)[0].rule == "scared"
+        // To a place nobody can walk to.
+        go(mut g, 8.0, Input {})
+        g.ask([.SendTo { of: dog, place: math.Vec3.new(500.0, 0.0, 0.0) }])
+        go(mut g, 2.0, Input {})
+        assert count(g, "lost_way") == 1 && g.brains[0].sent is .None
+    }
+}
+
+test "ten hunters come round what hurts and stand all around the player" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str)> = [("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,3]},"Player":{},"Health":{"points":100000}}"#)
+            ("fire", r#"{"Transform":{"position":[0,0.1,-4],"scale":[9,0.4,2]},"Mesh":{"model":"cube"},"Body":{"kind":"ghost"},"Hazard":{}}"#)]
+        for i in 0..10u64 { all.push(("wolf${i}", "{\"Transform\":{\"position\":[${(i % 5).to_f32() * 1.6 - 3.2},0.85,${-9.0 - (i / 5).to_f32() * 1.6}],\"scale\":[0.7,1.7,0.7]},\"Mesh\":{\"model\":\"cube\"},\"Creature\":{\"angle\":360,\"sees\":40,\"harm\":0.01}}")) }
+        let g = start(all)
+        for _ in 0..steps_of(12.0) {
+            g.step(Input {})
+            for h in g.hunters { assert h.walker.feet.x.abs() > 4.5 || (h.walker.feet.z + 4.0).abs() > 1.0 }
+        }
+        // Each looks at the player from another side, and none stands in another.
+        let turns: Vec<f32> = []
+        for h in g.hunters {
+            assert !g.gone[h.of] && level(h.walker.feet.sub(g.walker.feet)) < 5.0
+            turns.push(std.f32.atan2(h.walker.feet.x - g.walker.feet.x, h.walker.feet.z - g.walker.feet.z) / TURN)
+            for o in g.hunters { assert o.of == h.of || level(o.walker.feet.sub(h.walker.feet)) > 0.55 }
+        }
+        turns.sort_by({ a, b => if a < b { .Less } else if a > b { .Greater } else { .Equal } })
+        let widest = turns[0] + 360.0 - turns[9]
+        for k in 1..10u64 { widest = std.num.max(widest, turns[k] - turns[k - 1]) }
+        assert widest < 120.0
+    }
+}
+
+test "it faces whom it bites, everybody can be hurt, and after a lost life the player has a moment" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,3]},"Player":{"lives":3},"Health":{"points":4}}"#)
+            ("wolf", "{\"Transform\":{\"position\":[3,0.85,-3],\"scale\":[0.7,1.7,0.7]},\"Mesh\":{\"model\":\"cube\"},\"Creature\":{\"angle\":360}}")])
+        // It has a Health, though the scene says nothing of one.
+        assert g.life[g.brains[0].of] == 3.0
+        let bites: u64 = 0
+        while count(g, "died") == 0 && g.steps < 3000 {
+            g.step(Input {})
+            if !(g.fresh.any({ n => n.what == "hurt" })) { continue }
+            bites += 1
+            assert g.news[g.news.len() - 1].word == "wolf" || count(g, "died") > 0
+            if count(g, "died") > 0 { break }
+            let h: view Hunter = g.hunters[0]
+            let yaw = (yaw_of(h.start) + h.turned) * TURN
+            let d = g.walker.feet.sub(h.walker.feet)
+            assert (-d.x * std.f32.sin(yaw) - d.z * std.f32.cos(yaw)) / level(d) > 0.94
+        }
+        assert bites == 4 && g.lives == 2.0
+        let died = g.steps
+        // Also the one that bit last has forgotten.
+        for _ in 0..60 { g.step(Input {}) }
+        assert g.brains[0].eyes.len() > 0 && g.brains[0].eyes.all({ e => e.seen == 0 })
+        while g.life[g.played ?? 0] == 4.0 && g.steps < died + 3000 { g.step(Input {}) }
+        assert g.steps > died + 720 && g.steps < died + 1500
+    }
+}
+
+priv fn leg(by: str) -> str { "{\"Transform\":{\"position\":[0,-0.3,0]},\"Mesh\":{\"model\":\"cube\"},\"Swing\":{\"by\":[${by},0,0],\"seconds\":0.5,\"starts\":\"walks\"}}" }
+priv fn lean(g: Game, id: str) -> f32 { let m = g.now[of(g, id).to_u64()]; m.y_axis.z / m.y_axis.y }
+
+test "legs swing while their creature walks, and hang still when it stands" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", "{\"Transform\":{\"position\":[0,0.8,0]},\"Mesh\":{\"model\":\"sphere\"},\"Player\":{}}"), ("me/arm", leg("40"))
+            ("dog", box_at(4.0, 0.5, 0.0, ",\"Creature\":{\"mind\":\"calm\",\"home\":0}")), ("dog/one", leg("50")), ("dog/two", leg("-50"))])
+        go(mut g, 1.0, Input {})
+        // It stands on its leg, not on its body, which ends 0.3 metres higher.
+        assert lean(g, "arm") == 0.0 && g.drivers.len() == 0 && std.f32.abs(stage.origin(g.now[of(g, "me").to_u64()]).y - 0.8) < 0.02
+        let (most, least): (f32, f32) = (0.0, 0.0)
+        for _n in 0..180 { g.step(Input { forward: 1.0 }); most = std.num.max(most, lean(g, "arm")); least = std.num.min(least, lean(g, "arm")) }
+        assert most > 0.3 && least < -0.3
+        go(mut g, 2.0, Input {})
+        assert std.f32.abs(lean(g, "arm")) < 0.001
+        g.send_to(of(g, "dog").to_u64(), math.Vec3.new(4.0, 0.0, 6.0))
+        let apart: f32 = 0.0
+        for _n in 0..180 { g.step(Input {}); assert std.f32.abs(lean(g, "one") + lean(g, "two")) < 0.01; apart = std.num.max(apart, lean(g, "one")) }
+        assert apart > 0.2
+    }
+}
+
+priv fn high(s: stage.Scene, m: stage.Models, places: Vec<math.Mat4>, x: f32, z: f32) -> f32 { if stage.ground_at(s, m, places, x, z) is .Some((y, _)) { y } else { -99.0 } }
+
+test "a creature finds its way over hills, on the ground and never in it" {
+    provide { std.sys.Host } {
+        let s = scene([("hills", r#"{"Transform":{},"Terrain":{"size":120,"height":14,"hills":34,"seed":4}}"#), ("me", r#"{"Transform":{"position":[-40,30,-40]},"Player":{}}"#)
+            ("dog", box_at(0.0, 20.0, 0.0, ",\"Creature\":{\"mind\":\"calm\",\"foes\":\"\",\"home\":0,\"speed\":4}"))])
+        let models = models_of(s)
+        let places = s.places([])
+        let g = Game.start(s, models)
+        go(mut g, 4.0, Input {})
+        g.send_to(of(g, "dog").to_u64(), math.Vec3.new(25.0, high(s, models, places, 25.0, 18.0), 18.0))
+        let (low, top): (f32, f32) = (0.0, 0.0)
+        while count(g, "arrived") + count(g, "lost_way") == 0 && g.steps < 2400 {
+            g.step(Input {})
+            let p = g.hunters[0].walker.feet
+            let off = p.y - high(s, models, places, p.x, p.z)
+            low = std.num.min(low, off)
+            top = std.num.max(top, off)
+        }
+        assert count(g, "arrived") == 1 && low > -0.25 && top < 0.5
+    }
+}

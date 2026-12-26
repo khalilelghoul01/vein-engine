@@ -1,0 +1,47 @@
+namespace shade
+
+const SMALL: str = """
+    /// Warm rock.
+
+    /// How fast it flows. From 0 to 5.
+    speed: 0.5
+    /// Its crust.
+    crust: #ff8000   // orange
+    up: [0, 1, 0]
+    wet: true
+
+    // opacity is only in a remark
+    Look surface(Look s, Place p, Settings my) {
+        s.glow = my.crust * sin(p.time * my.speed);
+        return s;
+    }
+    """
+
+test "a shader file says what it is, and what is set reaches the renderer in the right place" {
+    let s = read("shaders/rock.shader", SMALL)?
+    assert s.about == "Warm rock." && s.settings.len() == 4 && s.settings[0].note == "How fast it flows. From 0 to 5." && s.settings[0].high == 5.0
+    assert s.moves && !s.bends && !s.through && !s.holes
+    // The line numbers are those of the file.
+    assert s.code.contains("#line 11 \"shaders/rock.shader\"\nLook surface(")
+    let n = s.numbers(std.json.Value.parse("{\"speed\":2,\"crust\":\"nonsense\"}")?)
+    assert n.len() == 16 && n[0] == 2.0 && n[4] == 1.0 && n[5] > 0.21 && n[5] < 0.22 && n[9] == 1.0 && n[12] == 1.0
+    assert s.check(std.json.Value.parse("{\"sped\":2,\"wet\":1}")?, "Mesh.settings").len() == 2
+}
+
+test "a material that is changed and written is read back the same, with only what differs in the file" {
+    let m = read_material("materials/x.material.json", "{\"color\":[1,0.5,0],\"metallic\":1,\"shader\":\"shaders/a.shader\",\"settings\":{\"speed\":2,\"wet\":true}}")?
+    let n = m.with("settings.speed", .Null)?.with("roughness", std.json.Value.parse("0.25")?)?
+    assert n.settings == "{\"wet\":true}" && n.roughness == 0.25 && n.metallic == 1.0
+    assert read_material("materials/x.material.json", n.text())? == n
+    assert !n.text().contains("opacity") && !n.text().contains("glow")
+    assert n.with("shader", std.json.Value.parse("\"shaders/b.shader\"")?)?.settings == "{}"
+    assert (try n.with("metallic", std.json.Value.parse("\"much\"")?)) is .Err(_)
+}
+
+test "mistakes are at their own line" {
+    let s = read("shaders/rock.shader", SMALL)?
+    let all = s.wrong("Creating failed: shaders/rock.shader:12:14: error: use of undeclared identifier 'mz'\n  s.glow = mz;\nprogram_source:3:1: warning: unused\n")
+    assert all.len() == 1 && all[0].at == "shaders/rock.shader:12:14" && all[0].reason == "use of undeclared identifier `mz`"
+    let bad = match try read("shaders/x.shader", "speed: fast\nfloat f() { return 1; }\n") { .Ok(_) => "", .Err(e) => e.text() }
+    assert bad.contains("shaders/x.shader:1: `fast` is not a value") && bad.contains("has no function `surface`")
+}

@@ -1,0 +1,373 @@
+/// What the console understands. The words of the terminal work here too, without `engine` before them, and every object, component
+/// and field by name: `Door`, `Door.position`, `Lamp.intensity = 3`.
+namespace editor
+
+/// A suggestion: the whole box after taking it, and what is shown of it.
+struct Offered { whole: str, shown: str, note: str }
+
+/// A word, an example with it, and what it does.
+fn console_words() -> Vec<(str, str, str)> {
+    [
+        ("help", "help", "What can be typed here"),
+        ("play", "play", "Start the game from the beginning"),
+        ("stop", "stop", "Stop it, and put everything back"),
+        ("pause", "pause", "Hold the game, or go on"),
+        ("sound", "sound off", "Make the game silent, or sound on again"),
+        ("step", "step 10", "One step of a sixtieth of a second, or several"),
+        ("speed", "speed 0.25", "How fast time runs. 1 is normal, 0.25 is slow motion"),
+        ("show", "show numbers", "Something for finding faults, in the view"),
+        ("hide", "hide numbers", "Not any more. hide all clears the view"),
+        ("ray", "ray Player Door", "What is between two things. ray Player down, ray 0,1,0 Door, or alone from the camera"),
+        ("watch", "watch Player.position", "Keep a value in sight"),
+        ("unwatch", "unwatch all", "Not any more"),
+        ("select", "select Door", "Select an object"),
+        ("look", "look Door", "Bring an object into view"),
+        ("save", "save 1", "Save the game while it plays, in a slot of its own"),
+        ("load", "load 1", "Go back to a saved game. Alone it is the newest"),
+        ("saves", "saves", "The saved games of this project"),
+        ("forget", "forget 1", "Delete a saved game"),
+        ("password", "password three good words", "For a game that is saved with a password. It is not written down here"),
+        ("code", "code", "The files of the game's code, and how they are. code guard says what is wrong with one"),
+        ("clear", "clear", "Empty the console"),
+        ("query", "query component=Light", "Find objects"),
+        ("describe", "describe Light", "Everything about a component or a command"),
+        ("overview", "overview", "What is in the project"),
+        ("history", "history", "Who changed what"),
+        ("undo", "undo", "Take back your latest change"),
+        ("redo", "redo", "Bring it back"),
+        ("do", "do entity.create name=Lamp", "Any command that changes the project"),
+    ]
+}
+
+/// What the box could become, the best first.
+fn Editor.offered(e: Editor) -> Vec<Offered> {
+    let out: Vec<Offered> = []
+    let text = e.console.typed.clone()
+    if text.trim().len() == 0 || std.text.contains(text, "=") { return out }
+    let cut = place_in(text, " ")
+    if cut is .None {
+        let low = std.text.lower(text)
+        for w in console_words() { if std.text.starts_with(w.0, low) && w.0 != low { out.push(Offered { whole: if w.1 == w.0 { w.0.clone() } else { "${w.0} " }, shown: w.1.clone(), note: w.2.clone() }) } }
+    }
+    let first = std.text.lower(if cut is .Some(i) { text[0..i] } else { text })
+    let rest = if cut is .Some(i) { text[i + 1..text.len()].clone() } else { "" }
+    if cut is .Some(_) && (first == "show" || first == "hide") {
+        for w in debug_words() { if std.text.starts_with(w.0, std.text.lower(rest)) && w.0 != rest { out.push(Offered { whole: "${first} ${w.0}", shown: w.0.clone(), note: w.1.clone() }) } }
+    } else if cut is .Some(_) && first == "code" {
+        for f in e.mind.files { let n = name_of_file(f.path); if std.text.starts_with(std.text.lower(n), std.text.lower(rest)) && n != rest { out.push(Offered { whole: "code ${n}", shown: n, note: std.text.join(f.components, ", ") }) } }
+    } else if cut is .Some(_) && first == "do" && !std.text.contains(rest, " ") {
+        for h in command.all() { if std.text.contains(h.name, std.text.lower(rest)) && h.name != rest { out.push(Offered { whole: "do ${h.name} ", shown: h.name.clone(), note: deed_name(h.name) }) } }
+    } else if cut is .Some(_) && (first == "describe" || first == "help") {
+        for t in e.copy.types.list { if !core.is_coming(t.name) && std.text.starts_with(std.text.lower(t.name), std.text.lower(rest)) && t.name != rest { out.push(Offered { whole: "${first} ${t.name}", shown: t.name.clone(), note: kind_note(t) }) } }
+    } else {
+        // Behind these words stands an object, and with watch a value. Everything else begins with the object itself.
+        let before = if cut is .Some(_) && (first == "select" || first == "look" || first == "ray" || first == "watch") { "${first} " } else { "" }
+        let part = if before.len() > 0 { rest } else { text }
+        e.offer_names(before, part, before.len() == 0 || first == "watch", mut out)
+    }
+    if out.len() > 7 { out.truncate(7) }
+    out
+}
+
+/// Objects whose names begin with `part`, or the fields of one after its dot.
+fn Editor.offer_names(e: Editor, before: str, part: str, values: bool, mut out: Vec<Offered>) {
+    if e.meant(part) is .Some((id, rest)) {
+        if !values || !std.text.starts_with(rest, ".") { return }
+        let low = std.text.lower(rest[1..rest.len()])
+        let stem = part[0..part.len() - rest.len()].clone()
+        for kind in e.kinds_of(id) {
+            let given = std.text.lower("${kind}.")
+            for (field, value) in core.members(e.copy.tree.full(e.copy.types, e.scene, id, kind)) ?? [] {
+                if core.is_coming("${kind}.${field}") { continue }
+                let long = std.text.starts_with(low, given)
+                let name = if long || e.twice(id, field) { "${kind}.${field}" } else { field.clone() }
+                if (std.text.starts_with(std.text.lower(name), low) || std.text.starts_with(field, low)) && std.text.lower(name) != low { out.push(Offered { whole: "${before}${stem}.${name}", shown: "${stem}.${name}", note: "${spaced(kind)}, ${words.plain(value)}" }) }
+            }
+        }
+        return
+    }
+    let low = std.text.lower(part)
+    let seen: Vec<str> = []
+    for begin in [true, false] {
+        for t in e.scenery.things {
+            let name = std.text.lower(t.name)
+            if name == low || seen.contains(name) || std.text.starts_with(name, low) != begin || !std.text.contains(name, low) || out.len() > 7 { continue }
+            seen.push(name)
+            out.push(Offered { whole: "${before}${t.name}", shown: t.name.clone(), note: "Object" })
+        }
+    }
+}
+
+fn Editor.kinds_of(e: Editor, id: str) -> Vec<str> {
+    let all = e.copy.tree.components(e.scene, id)
+    let out: Vec<str> = if all.contains("Transform") { ["Transform"] } else { [] }
+    out.append_move(all.filter { k => k != "Transform" })
+    out
+}
+
+/// Whether more than one component of an object has a field of this name.
+fn Editor.twice(e: Editor, id: str, field: str) -> bool {
+    let n: u64 = 0
+    for kind in e.kinds_of(id) { if e.copy.tree.full(e.copy.types, e.scene, id, kind).get_view(field) is .Some(_) { n += 1 } }
+    n > 1
+}
+
+/// Whether a name can end here.
+fn ends(low: str, n: u64) -> bool { n == low.len() || low.byte(n) == '.' || low.byte(n) == ' ' || low.byte(n) == '=' }
+
+fn place_in(text: str, what: str) -> Option<u64> { match try std.text.find(text, what) { .Ok(i) => .Some(i), .Err(_) => .None } }
+
+/// The object a text begins with, and what follows it. The longest name wins, so `Coin 10` is not Coin 1. `it` is what is selected.
+fn Editor.meant(e: Editor, text: str) -> Option<(str, str)> {
+    let low = std.text.lower(text)
+    if std.text.starts_with(low, "it") && ends(low, 2) && e.picked.len() > 0 { return .Some((e.last_picked(), text[2..text.len()].clone())) }
+    let best: Option<(str, str)> = .None
+    let long: u64 = 0
+    for t in e.scenery.things {
+        let n = t.name.len()
+        if n > long && n <= low.len() && ends(low, n) && std.text.starts_with(low, std.text.lower(t.name)) { long = n; best = .Some((t.id.clone(), text[n..text.len()].clone())) }
+    }
+    best
+}
+
+/// A field of an object, and which number of it.
+struct Aim { id: str, kind: str, field: str, part: Option<u64> }
+
+/// `.position`, `.Light.intensity` or `.position.y` of an object.
+fn Editor.aimed(e: Editor, id: str, rest: str) -> Option<Aim> {
+    let parts = std.text.split(rest.trim(), ".").filter { p => p.len() > 0 }
+    if parts.len() == 0 { return .None }
+    let kinds = e.kinds_of(id)
+    let at: u64 = 0
+    if kinds.find_index({ k => std.text.lower(k) == std.text.lower(parts[0]) }) is .Some(i) { if parts.len() > 1 { kinds = [kinds[i].clone()]; at = 1 } }
+    for kind in kinds {
+        for (field, _) in core.members(e.copy.tree.full(e.copy.types, e.scene, id, kind)) ?? [] {
+            if std.text.lower(field) != std.text.lower(parts[at]) { continue }
+            let part: Option<u64> = if at + 1 < parts.len() { match std.text.lower(parts[at + 1]) { "x" | "r" | "0" => .Some(0), "y" | "g" | "1" => .Some(1), "z" | "b" | "2" => .Some(2), _ => return .None } } else { .None }
+            return .Some(Aim { id: id.clone(), kind: kind.clone(), field: field.clone(), part })
+        }
+    }
+    .None
+}
+
+/// The value now: where the running game has it, or as the project says.
+fn Editor.aimed_value(e: Editor, a: Aim) -> std.json.Value {
+    let v = std.json.Value.parse(e.value(a.id, a.kind, a.field)) ?? .Null
+    if a.kind == "Transform" { if e.run is .Some(r) { if e.scenery.find(a.id) is .Some(i) {
+        let t = stage.transform(r.game.places(1.0)[i])
+        let now = match a.field { "position" => t.position, "rotation" => t.rotation, _ => t.scale }
+        v = std.json.Value.parse(vector([mm(now.x), mm(now.y), mm(now.z)])) ?? .Null
+    } } }
+    if a.part is .Some(n) { if v.at_view(n) is .Some(one) { return one.to_owned() } }
+    v
+}
+
+/// What a watched text is now. Empty when there is no such thing.
+fn Editor.value_text(e: Editor, what: str) -> str {
+    match std.text.lower(what.trim()) {
+        "time" => return if e.run is .Some(r) { "${number((r.game.seconds() * 10.0).floor().to_f64() / 10.0)} s" } else { "" }
+        "points" => return if e.run is .Some(r) { number(r.game.points.to_f64()) } else { "" }
+        _ => ()
+    }
+    let .Some((id, rest)) = e.meant(what.trim()) else { return "" }
+    let .Some(a) = e.aimed(id, rest) else { return "" }
+    words.plain(e.aimed_value(a))
+}
+
+fn Editor.bad(mut e: Editor, text: str) { e.tell(.Error, text, "") }
+
+/// Does what was typed, line by line. What the project has to answer is asked for, and the next line waits until it did.
+fn Editor.do_typed(mut e: Editor, mut b: code.Runner) needs { std.sys.Host } {
+    while !e.is_asking() {
+        let .Some(text) = (try e.console.asks.remove(0)).ok() else { return }
+        // A password does not stand there for the next one to read.
+        let secret = std.text.starts_with(std.text.lower(text.trim()), "password ")
+        e.tell(.Typed, if secret { "password" } else { text }, "")
+        if secret { let all = text.trim(); e.wish(.Unlock { word: all[9..all.len()].trim().clone() }); continue }
+        let line = try { words.split_line(text)? } catch { words.Misuse { text } => { e.bad(text); continue } }
+        if line.len() == 0 { continue }
+        let first = std.text.lower(line[0])
+        let rest = text.trim()[line[0].len()..text.trim().len()].trim().clone()
+        // `show 12` is a change in the history, as in the terminal.
+        let change: Option<u64> = try std.num.parse_u64(rest)
+        let changes = change is .Some(_)
+        // An object called Play is still reached as `select Play`.
+        match first {
+            "help" => if e.help_word(rest) { () } else if rest.len() > 0 { e.ask_engine("describe", line.slice(1, line.len())) } else { e.help_typed() }
+            "code" => e.code_typed(rest)
+            "save" => e.wish(.Save { slot: if rest.len() == 0 { "auto" } else { std.text.lower(rest) } })
+            "load" => e.wish(.Load { slot: std.text.lower(rest) })
+            "saves" => e.wish(.Show)
+            "forget" => if rest.len() == 0 { e.bad("Say which one, as in forget 1. saves shows them") } else { e.wish(.Forget { slot: std.text.lower(rest) }) }
+            "password" => e.bad("Type the password after it, as in password three good words")
+            "clear" => { e.console.lines = []; e.console.stale = true }
+            "play" | "restart" => e.start_playing()
+            "stop" => if e.run is .Some(_) { e.stop_playing() } else { e.bad("Nothing is playing") }
+            "pause" => if move e.run.take() is .Some(r) { r.paused = !r.paused; let now = r.paused; e.run = .Some(r); e.tell(.Answer, if now { "Paused" } else { "Going on" }, "") } else { e.bad("Nothing is playing") }
+            "step" => if move e.run.take() is .Some(r) {
+                r.paused = true
+                let n = std.num.clamp(std.num.parse_u64(rest) ?? 1, 1, 6000)
+                if e.mind.again { e.mind.again = false; b.again() }
+                let until = std.sys.Clock.now() + 1_000_000_000
+                while b.holds() && b.busy() && std.sys.Clock.now() < until { let _ = b.look(); std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+                let from = r.told.len()
+                let done: u64 = 0
+                while done < n { if !one_step(mut b, mut r, play.Input {}, code.PATIENCE_NS) { break }; done += 1 }
+                // All at once is no sound anybody wants to hear, only the last of it.
+                if done > 1 { r.told = r.told.slice(from + done - 1, r.told.len()) }
+                let short = done < n
+                e.stale = true
+                let now = r.game.seconds()
+                e.run = .Some(r)
+                e.tell(.Answer, "Paused at ${number((now * 100.0).round().to_f64() / 100.0)} s", "")
+                if short { e.bad("The code of the game holds it up. Type code to see why") }
+            } else { e.bad("Nothing is playing. Type play first") }
+            "sound" => {
+                if rest != "on" && rest != "off" { e.bad("Type sound on or sound off") } else {
+                    e.sizes.quiet = rest == "off"
+                    e.tell(.Answer, if e.sizes.quiet { "The game is silent" } else { "The game can be heard" }, "")
+                }
+            }
+            "speed" | "slow" => match try std.num.parse_f32(rest) {
+                .Ok(n) if n >= 0.01 && n <= 8.0 => { e.debug.speed = n; e.tell(.Answer, if n == 1.0 { "Time runs normally" } else { "Time runs at ${number(n.to_f64())}" }, "") }
+                _ => e.bad("speed takes a number from 0.01 to 8, as in speed 0.25")
+            }
+            "show" => if changes { e.ask_engine(first, line.slice(1, line.len())) } else { e.show_typed(true, rest) }
+            "hide" => e.show_typed(false, rest)
+            "ray" => e.ray_typed(rest)
+            "watch" => if rest.len() == 0 { e.bad("Say which value, as in watch Player.position") } else if e.value_text(rest).len() == 0 && std.text.lower(rest) != "time" && std.text.lower(rest) != "points" { e.bad("There is no value called ${rest}. ${e.near_name(rest)}") } else if !e.debug.watched.contains(rest) { e.debug.watched.push(rest) }
+            "unwatch" => if rest == "all" || rest.len() == 0 { e.debug.watched = [] } else { e.debug.watched = e.debug.watched.filter { w => std.text.lower(w) != std.text.lower(rest) } }
+            "select" => if e.object_of(rest) is .Some(id) { e.pick(id, false) }
+            "look" => if e.object_of(rest) is .Some(id) { e.pick(id, false); e.look("picked") }
+            "overview" | "describe" | "query" | "history" | "undo" | "redo" | "compare" | "do" => e.ask_engine(first, line.slice(1, line.len()))
+            _ => {
+                if command.all().find_index({ h => h.name == line[0] }) is .Some(_) { e.ask_engine("do", line) }
+                else if e.meant(text.trim()) is .Some((id, after)) { e.value_typed(id, after) }
+                else { e.bad("There is no command and no object called ${line[0]}. ${e.near_name(line[0])}") }
+            }
+        }
+    }
+}
+
+/// A word or an object with almost this name.
+fn Editor.near_name(e: Editor, name: str) -> str {
+    let known = console_words().map { w => w.0.clone() }
+    for t in e.scenery.things { known.push(t.name.clone()) }
+    let near = core.suggest(name, known)
+    // With nothing alike it would name them all.
+    if near.len() < 90 { near } else { "Type help to see what can be typed" }
+}
+
+fn Editor.object_of(mut e: Editor, name: str) -> Option<str> {
+    if e.meant(name) is .Some((id, rest)) { if rest.trim().len() == 0 { return .Some(id) } }
+    if name.len() == 0 { e.bad("Say which object") } else { e.bad("There is no object called ${name}. ${e.near_name(name)}") }
+    .None
+}
+
+fn Editor.help_typed(mut e: Editor) {
+    let page = words.Page {}
+    page.table(console_words().map { w => [w.1.clone(), w.2.clone()] }, [])
+    page.table([["Door", "All values of an object. Also Door.position and Door.position.y"], ["Lamp.intensity = 3", "Change one, also while the game runs"]], [])
+    e.console.answer(page.text)
+}
+
+/// Help about one word of the console. Everything else the project knows.
+fn Editor.help_word(mut e: Editor, word: str) -> bool {
+    for w in console_words() {
+        if w.0 != word { continue }
+        let page = words.Page {}
+        page.table([[w.1.clone(), w.2.clone()]], [])
+        if word == "show" || word == "hide" { page.table(debug_words().map { d => [d.0.clone(), d.1.clone()] }, []) }
+        e.console.answer(page.text)
+        return true
+    }
+    false
+}
+
+/// Asks the project, with the words of the terminal.
+fn Editor.ask_engine(mut e: Editor, verb: str, given: Vec<str>) {
+    let rest = given.clone()
+    if verb == "do" && rest.len() > 0 { e.fill_in(mut rest) }
+    let (method, params, _) = try { words.request(verb, rest, "", false)? } catch { words.Misuse { text } => { e.bad(std.text.replace(text, "engine ", "")); return } }
+    e.queue.push(Question { method, params, then: .Console { verb: verb.clone() } })
+}
+
+/// A command typed here means the open scene, and objects in it.
+fn Editor.fill_in(e: Editor, mut line: Vec<str>) {
+    let all = command.all()
+    let .Some(i) = all.find_index({ h => h.name == line[0] }) else { return }
+    if all[i].schema.get_view("properties") is .Some(p) {
+        if p.get_view("scene") is .Some(_) && line[0] == "entity.create" && line.find_index({ w => std.text.starts_with(w, "scene=") || std.text.starts_with(w, "parent=") }) is .None { line.push("scene=${e.scene}") }
+    }
+    for n in 1..line.len() { if std.text.starts_with(line[n], "entity=") { if e.meant(line[n][7..line[n].len()]) is .Some((id, after)) { if after.len() == 0 { line[n] = "entity=${e.full(id)}" } } } }
+}
+
+/// `Door`, `Door.position` or `Door.position = 0 1 0`.
+fn Editor.value_typed(mut e: Editor, id: str, after: str) {
+    let cut = place_in(after, "=")
+    let place = (if cut is .Some(i) { after[0..i] } else { after }).trim().clone()
+    if place.len() == 0 && cut is .None {
+        e.pick(id, false)
+        let page = words.Page {}
+        for kind in e.kinds_of(id) {
+            let rows: Vec<Vec<str>> = []
+            for (field, value) in core.members(e.copy.tree.full(e.copy.types, e.scene, id, kind)) ?? [] {
+                if core.is_coming("${kind}.${field}") { continue }
+                let now = if kind == "Transform" { e.aimed_value(Aim { id: id.clone(), kind: kind.clone(), field: field.clone(), part: .None }) } else { value.clone() }
+                rows.push([if rows.len() == 0 { kind.clone() } else { "" }, field.clone(), words.plain(now)])
+            }
+            page.table(rows, [])
+        }
+        e.console.answer(page.text)
+        return
+    }
+    let .Some(a) = e.aimed(id, place) else { e.bad("${place} is not a value it has. Type its name alone to see all"); return }
+    let .Some(i) = cut else { e.tell(.Answer, words.plain(e.aimed_value(a)), id); return }
+    let said = after[i + 1..after.len()].trim().clone()
+    let old = std.json.Value.parse(e.value(a.id, a.kind, a.field)) ?? .Null
+    let new = said.clone()
+    if a.part is .Some(n) {
+        let all = numbers(old)
+        let .Some(x) = calculate(said) else { e.bad("${said} is not a number"); return }
+        if n >= all.len() { e.bad("It has no such part"); return }
+        all[n] = x
+        new = vector(all)
+    } else if old.is_array() && old.len() == 3 {
+        if unhex(said) is .Some(rgb) { new = vector(rgb) } else if stage.point_in(std.text.replace(std.text.replace(said, "[", ""), "]", "")) is .Some(p) { new = vector([mm(p.x), mm(p.y), mm(p.z)]) }
+    }
+    let value = std.json.Value.encode(if old.is_str() { core.text(core.unquoted(new) ?? new) } else { words.value_of(new) })
+    let has = e.copy.tree.has(e.scene, a.id, a.kind)
+    let one = "{\"do\":\"component.${if has { "set" } else { "add" }}\",\"entity\":${core.quoted(e.full(a.id))},\"type\":${core.quoted(a.kind)},\"set\":{${core.quoted(a.field)}:${value}}}"
+    e.queue.push(Question { method: "apply", params: "{\"commands\":[${one}]}", then: .Typed { at: a } })
+}
+
+fn ray_way(s: str) -> str { match std.text.lower(s.trim()) { "down" => "0,-1,0", "up" => "0,1,0", _ => "" } }
+/// Whether a ray can begin or end there.
+fn Editor.knows(e: Editor, s: str) -> bool { ray_way(s).len() > 0 || stage.point_in(s) is .Some(_) || (if e.meant(s.trim()) is .Some((_, after)) { after.trim().len() == 0 } else { false }) }
+
+/// `ray`, `ray Door`, `ray Player Door`, `ray Player down`, `ray 0,1,0 Door`.
+fn Editor.ray_typed(mut e: Editor, text: str) {
+    let ends: Option<(str, str)> = .None
+    // Names can have spaces, so every place to cut is tried.
+    for i in 0..text.len() { if text.byte(i) == ' ' && ends is .None { if e.knows(text[0..i]) && e.knows(text[i..text.len()]) { ends = .Some((text[0..i].trim().clone(), text[i..text.len()].trim().clone())) } } }
+    let args = stage.RayArgs { from: "", scene: e.scene.clone() }
+    if ends is .Some((a, b)) {
+        args.from = a
+        if ray_way(b).len() > 0 { args.way = ray_way(b) } else { args.to = b }
+    } else {
+        let eye = if e.run is .Some(r) { r.game.view(1.0, e.view_w, e.view_h) } else { e.eye.view(e.view_w, e.view_h) }
+        args.from = "${eye.eye.x},${eye.eye.y},${eye.eye.z}"
+        if text.len() == 0 { args.way = "${eye.forward.x},${eye.forward.y},${eye.forward.z}" }
+        else if e.knows(text) && ray_way(text).len() == 0 { args.to = text.clone() }
+        else { e.bad("Say two objects or points, as in ray Player Door. ${e.near_name(text)}"); return }
+    }
+    if args.to.len() > 0 { if e.meant(args.to) is .Some((id, _)) { args.to = id } }
+    if e.meant(args.from) is .Some((id, _)) { args.from = id }
+    let got = try { if e.run is .Some(r) { stage.cast(e.scenery, e.forms, e.play_frame(r), args)? } else { stage.cast(e.scenery, e.forms, e.shown, args)? } } catch { core.Refused { problems } => { for p in problems { e.bad("${p.at} ${p.reason}") }; return } }
+    if got.free { e.tell(.Answer, if got.hits.len() > 0 { "The way is free, ${metres(got.hits[0].far)} m" } else { "It meets nothing" }, "") }
+    for h in got.hits { e.tell(.Answer, "${metres(h.far)} m  ${h.name}, at ${metres(h.point[0])}, ${metres(h.point[1])}, ${metres(h.point[2])}${if h.normal[1] > 0.7 { ", from above" } else if h.normal[1] < -0.7 { ", from below" } else { "" }}", h.id) }
+    e.debug.beams.push(Beam { from: point_of(got.from), to: point_of(got.to), hits: got.hits.map { h => (point_of(h.point), point_of(h.normal)) }, until: e.now + 12_000_000_000 })
+    e.stale = true
+}
+
+fn point_of(p: Vec<f32>) -> math.Vec3 { math.Vec3.new(p[0], p[1], p[2]) }

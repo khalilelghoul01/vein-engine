@@ -1,0 +1,35 @@
+/// The code of a project from somebody else does not run before the person agreed once. This is remembered for the person, outside of the
+/// project, so that a project cannot say it about itself.
+namespace code
+
+pub fn agreed(root: str) -> bool needs { std.sys.Host } { agreements().contains(root) }
+
+fn agreements() -> Vec<str> needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text("${own_folder()}/agreed")? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+    let out: Vec<str> = []
+    for l in std.text.lines(text) { if l.len() > 0 { out.push(l.clone()) } }
+    out
+}
+
+/// The person agreed, or the code was begun here. One at a time: whoever reads the list while somebody else adds to it would write it back
+/// without that line, and then the person is asked again.
+pub fn agree(root: str) needs { std.sys.Host } fails { core.Refused } {
+    if agreed(root) { return }
+    let path = "${own_folder()}/agreed"
+    try {
+        std.sys.Fs.make_dir_all(own_folder())?
+        let lock = std.sys.Fs.open("${path}.lock", .ReadWriteCreate)?
+        let done = try {
+            std.sys.Fs.lock(lock, .Exclusive)?
+            let all = agreements()
+            if !all.contains(root) { all.push(root.clone()); std.sys.write_text(path, "${std.text.join(all, "\n")}\n")? }
+        }
+        std.sys.close_quiet(move lock)
+        if done is .Err(e) { fail e.clone() }
+    } catch { std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be written: ${kind.message()}", "") }
+}
+
+/// Refused when nobody agreed to run the code of this project.
+fn must_be_agreed(root: str) needs { std.sys.Host } fails { core.Refused } {
+    if !agreed(root) { fail core.Refused.one("src", "this project brings code, and nobody on this Mac has agreed to run it yet", "Whoever sits at this Mac decides that, not an agent. Look through src, then: engine code agree") }
+}

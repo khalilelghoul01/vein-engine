@@ -1,0 +1,110 @@
+/// Chance that is the same on every computer, and a smooth noise that repeats, for the pictures.
+namespace grow
+
+struct Chance { s: u32 }
+
+fn Chance.of(seed: f32, salt: u32) -> Chance { Chance { s: mix(seed.to_bits() ^ mix(salt)) } }
+
+fn mix(a: u32) -> u32 {
+    let x = a ^ (a >> 16)
+    x = x.wrapping_mul(0x7feb352d)
+    x = x ^ (x >> 15)
+    x = x.wrapping_mul(0x846ca68b)
+    x ^ (x >> 16)
+}
+
+/// From 0 up to 1.
+fn Chance.one(mut c: Chance) -> f32 {
+    c.s = c.s.wrapping_add(0x9e3779b9)
+    (mix(c.s) >> 8).to_f32() * 0.000000059604645
+}
+
+fn Chance.between(mut c: Chance, a: f32, b: f32) -> f32 { a + (b - a) * c.one() }
+
+/// From -1 to 1, near 0 more often.
+fn Chance.about(mut c: Chance) -> f32 { c.one() + c.one() - 1.0 }
+
+/// 1 m long, any way.
+fn Chance.way(mut c: Chance) -> math.Vec3 {
+    let y = c.one() * 2.0 - 1.0
+    let (s, k) = std.f32.sin_cos(c.one() * std.f32.TAU)
+    let r = std.f32.sqrt((1.0 - y * y).max(0.0))
+    math.Vec3.new(k * r, y, s * r)
+}
+
+/// Chance for one thing of many, from 0 up to 1, which every form of a plant finds again.
+fn odd(seed: u32, i: u32) -> f32 { (mix(seed.wrapping_add(i.wrapping_mul(0x9e3779b9))) >> 8).to_f32() * 0.000000059604645 }
+
+/// Random heights on a square of 64 by 64 points, smooth between them.
+struct Noise { v: Vec<f32> }
+
+fn Noise.new(salt: u32) -> Noise {
+    let v: Vec<f32> = Vec.with_capacity(4096)
+    for i in 0u32..4096 { v.push((mix(i ^ mix(salt)) >> 8).to_f32() * 0.000000059604645) }
+    Noise { v }
+}
+
+/// From 0 to 1. It repeats after `across` and `up` points, which are powers of two up to 64. `x` and `y` are at least -64.
+fn Noise.at(n: Noise, x: f32, y: f32, across: u32, up: u32) -> f32 {
+    let ax = x + 64.0
+    let ay = y + 64.0
+    let ix = ax.to_u32()
+    let iy = ay.to_u32()
+    let fx = ax - ix.to_f32()
+    let fy = ay - iy.to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let x0 = ix & (across - 1)
+    let x1 = (ix + 1) & (across - 1)
+    let y0 = (iy & (up - 1)) * 64
+    let y1 = ((iy + 1) & (up - 1)) * 64
+    let a = n.v[(y0 + x0).to_u64()]
+    let b = n.v[(y0 + x1).to_u64()]
+    let c = n.v[(y1 + x0).to_u64()]
+    let d = n.v[(y1 + x1).to_u64()]
+    let low = a + (b - a) * sx
+    low + (c + (d - c) * sx - low) * sy
+}
+
+/// The same for a place in space, from about -30 to 30. Nothing repeats that one would see.
+fn Noise.solid(n: Noise, p: math.Vec3) -> f32 {
+    let x = p.x + 32.0
+    let y = p.y + 32.0
+    let z = p.z + 32.0
+    let ix = x.to_u32()
+    let iy = y.to_u32()
+    let iz = z.to_u32()
+    let fx = x - ix.to_f32()
+    let fy = y - iy.to_f32()
+    let fz = z - iz.to_f32()
+    let sx = fx * fx * (3.0 - 2.0 * fx)
+    let sy = fy * fy * (3.0 - 2.0 * fy)
+    let sz = fz * fz * (3.0 - 2.0 * fz)
+    let out: f32 = 0.0
+    for k in 0u32..2 {
+        let at = ix + iy * 71 + (iz + k) * 1301
+        let a = n.v[(at & 4095).to_u64()]
+        let b = n.v[((at + 1) & 4095).to_u64()]
+        let c = n.v[((at + 71) & 4095).to_u64()]
+        let d = n.v[((at + 72) & 4095).to_u64()]
+        let low = a + (b - a) * sx
+        out += (low + (c + (d - c) * sx - low) * sy) * (if k == 0 { 1.0 - sz } else { sz })
+    }
+    out
+}
+
+/// 0 below `a`, 1 above `b`, smooth between.
+fn step(a: f32, b: f32, x: f32) -> f32 {
+    let t = std.f32.clamp((x - a) / (b - a), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+fn blend(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// `Vec3.length` also gets numbers right that do not fit when squared. Here none are.
+fn long(v: math.Vec3) -> f32 { std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) }
+fn unit(v: math.Vec3, other: math.Vec3) -> math.Vec3 {
+    let l = long(v)
+    if l > 0.000001 { v.scale(1.0 / l) } else { other }
+}
+/// Some way that is square to `v`.
+fn aside(v: math.Vec3) -> math.Vec3 { unit(v.cross(if v.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }), math.Vec3.X) }

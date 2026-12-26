@@ -1,0 +1,270 @@
+/// Plants. Each form is grown once, for Scatters and for everybody with a Plant, and the renderer gets it once.
+///
+/// A window does not wait for them: forms grow beside the picture (`Models.tend`), and until a new one is there, the old one stays. Whoever makes a
+/// single picture, or only asks how large something is, waits for all of them.
+namespace stage
+
+/// What an entity with a Plant shows, and which form it waits for: names in `Models.seedlings`, or empty. `seen`: in which round it was there last.
+struct Stand { scene: str, plant: core.Plant, shows: str = "", grows: str = "", seen: u32 = 0 }
+
+/// The name of a form: `oak 1` for one as Scatter has them too, and all its numbers behind it for any other.
+fn name_of(p: core.Plant) -> str {
+    let plain = core.Plant {}
+    let word = grow.word_of(p.kind)
+    if p.height == plain.height && p.leaves == plain.leaves && p.crooked == plain.crooked && p.seed >= 0.0 && p.seed < 1.0e6 && p.seed.floor() == p.seed { return "${word} ${p.seed.to_u32()}" }
+    "${word} ${p.seed.to_bits()} ${p.height.to_bits()} ${p.leaves.to_bits()} ${p.crooked.to_bits()}"
+}
+
+/// Only what its form depends on.
+fn form_only(p: core.Plant) -> core.Plant { core.Plant { kind: p.kind, height: p.height, leaves: p.leaves, crooked: p.crooked, seed: p.seed } }
+
+/// Asks for a form. Until it has grown, only that is known of it which follows from its numbers, and its box is empty.
+fn Models.want_plant(mut m: Models, name: str, p: core.Plant) {
+    if m.seedlings.contains(name) { return }
+    m.seedlings.insert(name.clone(), Seedling { of: .Plant(form_only(p)), box: math.Aabb.EMPTY, foot: std.num.max(grow.foot(p), 0.05), root: grow.root(p) })
+    m.asked.push(form_only(p))
+}
+
+/// Asks for the forms of everybody with a Plant, and forgets those that nobody uses any more.
+fn Models.settle_plants(mut m: Models, s: Scene) {
+    m.round = m.round.wrapping_add(1)
+    let changed = false
+    for t in s.things { if t.parts.plant is .Some(p) { if m.stand(s.doc, t.id, p) { changed = true } } }
+    // What may be made while it plays grows before that.
+    for k in s.kits { for t in k.things { if t.parts.plant is .Some(p) { if m.stand(s.doc, "${k.name}/${t.id}", p) { changed = true } } } }
+    let gone: Vec<str> = []
+    for (id, x) in m.stands.entries() { if x.scene == s.doc && x.seen != m.round { gone.push(id.clone()) } }
+    for id in gone { let _ = m.stands.remove(id) }
+    if changed || gone.len() > 0 { m.forget_plants() }
+}
+
+/// One entity gets one new form at a time: while somebody drags a number, one after the other shows, and none grows in vain. `true` when it shows
+/// another one now.
+fn Models.stand(mut m: Models, scene: str, id: str, p: core.Plant) -> bool {
+    let old: Option<Stand> = .None
+    if m.stands.index_of_str_opt(id) is .Some(i) {
+        let all = m.stands.values_view_mut()
+        all[i].seen = m.round
+        if all[i].grows.len() == 0 && all[i].scene == scene && same_form(all[i].plant, p) { return false }
+        old = .Some(all[i].clone())
+    }
+    let x = old ?? Stand { scene: scene.clone(), plant: form_only(p), seen: m.round }
+    x.scene = scene.clone()
+    x.plant = form_only(p)
+    let before = x.shows.clone()
+    if x.grows.len() > 0 && m.has_plant(x.grows) { x.shows = x.grows.clone(); x.grows = "" }
+    let name = name_of(p)
+    if x.shows != name && m.has_plant(name) { x.shows = name.clone(); x.grows = "" }
+    if x.shows != name && x.grows.len() == 0 { m.want_plant(name, p); x.grows = name }
+    let other = x.shows != before
+    m.stands.insert(id.clone(), move x)
+    other
+}
+fn same_form(a: core.Plant, b: core.Plant) -> bool { a.kind == b.kind && a.height == b.height && a.leaves == b.leaves && a.crooked == b.crooked && a.seed == b.seed }
+
+/// Whether a form can be shown: the renderer has it, or without one, it has grown.
+fn Models.has_plant(m: Models, name: str) -> bool {
+    let .Some(q) = m.seedlings.get_view(name) else { return false }
+    if m.beside { q.id.n != 0 } else { !q.box.is_empty() }
+}
+
+/// Grows everything that was asked for, one after the other. A window lets `tend` do it.
+fn Models.grow_asked(mut m: Models) {
+    if m.beside { return }
+    for p in std.mem.take(mut m.asked) {
+        let word = grow.word_of(p.kind)
+        if !m.skins.contains(word) { m.skins.insert(word.clone(), grow.skins(p.kind)) }
+        let grown = if m.skins.get_view(word) is .Some(k) { asset.packed(grow.plant_forms(p, k)) } else { continue }
+        m.has_grown(p, move grown)
+    }
+}
+
+fn Models.has_grown(mut m: Models, p: core.Plant, move f: asset.Packed) {
+    let name = name_of(p)
+    // Forgotten meanwhile, or already there.
+    let .Some(i) = m.seedlings.index_of_str_opt(name) else { return }
+    let all = m.seedlings.values_view_mut()
+    if !all[i].box.is_empty() { return }
+    all[i].box = math.Aabb.new(f.low, f.high)
+    all[i].packed = .Some(move f)
+}
+
+/// Lets plants grow beside the picture, for a window that said `beside`. Once for every picture. `true` when `prepare` has something new to do.
+pub fn Models.tend(mut m: Models, mut n: Beside) -> bool needs { std.sys.Threads } {
+    for p in std.mem.take(mut m.asked) { n.plants.want(p.clone()) }
+    for name in std.mem.take(mut m.bodies) { n.plants.want_body(name) }
+    for b in move n.plants.made() { m.has_body(move b); m.unsent = true }
+    m.tend_lands(mut n)
+    for g in move n.plants.ready() {
+        let grow.Grown { plant, packed } = move g
+        let word = grow.word_of(plant.kind)
+        if !m.owners.contains(word) && !m.skins.contains(word) { if n.plants.skins_of(plant.kind) is .Some(k) { m.skins.insert(word, k.to_owned()) } }
+        m.has_grown(plant, move packed)
+        m.unsent = true
+    }
+    m.unsent
+}
+
+/// Whether anything is still being made that somebody asked for. For one scene, ask `lacks`.
+pub fn Models.growing(m: Models) -> bool {
+    for name in m.known.keys_view() { if is_slow(name) && !m.is_there(name) { return true } }
+    // By number, as `for` would copy each with all its triangles.
+    let all = m.seedlings.values_view()
+    for i in 0..all.len() { if all[i].of is .Plant(_) { if all[i].id.n == 0 { return true } } }
+    false
+}
+
+/// Drops the forms that nobody uses any more.
+fn Models.forget_plants(mut m: Models) {
+    let used: Map<str, bool> = Map.new()
+    for x in m.stands.values_view() { used.insert(x.shows.clone(), true); used.insert(x.grows.clone(), true) }
+    for x in m.sown.values_view() { for r in x.rows { used.insert(r.model.clone(), true) } }
+    let idle: Vec<str> = []
+    let kinds: Map<str, bool> = Map.new()
+    let (names, all) = (m.seedlings.keys_view(), m.seedlings.values_view())
+    for i in 0..all.len() {
+        let .Plant(p) = all[i].of else { continue }
+        if used.contains(names[i]) { kinds.insert(grow.word_of(p.kind), true) } else { idle.push(names[i].clone()) }
+    }
+    for name in idle {
+        let .Some(q) = m.seedlings.get_view(name) else { continue }
+        let .Plant(p) = q.of else { continue }
+        let word = grow.word_of(p.kind)
+        // The first one of a kind has the pictures of all the others, and goes last.
+        if m.owners.get_cloned(word) is .Some(own) { if own == name { if kinds.contains(word) { continue }; let _ = m.owners.remove(word) } }
+        if q.id.n != 0 { m.old.push(q.id) }
+        if q.coming.n != 0 { m.old.push(q.coming) }
+        let _ = m.seedlings.remove(name)
+    }
+}
+
+/// So many bytes of plants go to the graphics card in one picture of a window. It takes about a millisecond.
+const SLICE: u64 = 1 << 22
+
+/// Gives the renderer the plants that have grown. A window sends them in slices, and each shows once all of it is there.
+fn Models.send_plants(mut m: Models, mut r: render.Renderer, room: u32) needs { render.Native } fails { render.Error } {
+    let ready: Vec<str> = []
+    let (names, grown) = (m.seedlings.keys_view(), m.seedlings.values_view())
+    for i in 0..grown.len() { if grown[i].packed.is_some() { ready.push(names[i].clone()) } }
+    ready.sort()
+    let later = false
+    for name in ready {
+        if later { break }
+        let .Some(at) = m.seedlings.index_of_str_opt(name) else { continue }
+        let all = m.seedlings.values_view_mut()
+        let p = match all[at].of { .Plant(p) => p.clone(), _ => { continue } }
+        // Taken out, never copied: they are some megabytes.
+        let f = match std.mem.replace(mut all[at].packed, .None) { .Some(f) => move f, .None => { continue } }
+        let word = grow.word_of(p.kind)
+        let like = render.ModelId {}
+        if m.owners.get_cloned(word) is .Some(own) { if m.seedlings.get_view(own) is .Some(x) { like = if x.id.n != 0 { x.id } else { x.coming } } }
+        let model = if like.n != 0 { grow.undressed(p) } else if m.skins.get_view(word) is .Some(k) { grow.dressed(p, k) } else { grow.dressed(p, grow.skins(p.kind)) }
+        let id = r.put_plant(move model, move f, like, room)?
+        // Its pictures were copied just now, and that is enough for one picture of a window.
+        if like.n == 0 { m.owners.insert(word, name.clone()); later = m.beside }
+        let now = m.seedlings.values_view_mut()
+        now[at].coming = id
+    }
+    // Pictures of bark and leaves are large, and all that needed them have them now.
+    if !later && ready.len() > 0 { m.skins.clear() }
+    let left = r.send(if m.beside { SLICE } else { 0 })?
+    let now = m.seedlings.values_view_mut()
+    for i in 0..now.len() { if r.has(now[i].coming) { now[i].id = now[i].coming; now[i].coming = render.ModelId {} } }
+    m.unsent = left || later
+}
+
+/// The form that an entity shows now. One that was made while it plays has the form of its prefab.
+fn Models.plant_of(m: Models, s: Scene, id: str, p: core.Plant) -> Option<view Seedling> {
+    if m.stands.get_view(id) is .Some(x) { if x.scene == s.doc { return m.seedlings.get_view(x.shows) } }
+    m.seedlings.get_view(name_of(p))
+}
+
+/// The box around it, also while its first form still grows.
+fn Models.plant_box(m: Models, s: Scene, id: str, p: core.Plant) -> math.Aabb {
+    if m.plant_of(s, id, p) is .Some(q) { if !q.box.is_empty() { return q.box } }
+    let h = if p.height > 0.0 { p.height } else { grow.usual_height(p.kind) }
+    math.Aabb.new(math.Vec3.new(h * -0.35, 0.0, h * -0.35), math.Vec3.new(h * 0.35, h, h * 0.35))
+}
+
+/// Puts one that stands alone into a picture: upright, with the turn and the size of its entity.
+fn Models.show_plant(m: Models, s: Scene, id: str, p: core.Plant, place: math.Mat4, tag: u32, mark: u32, seconds: f64, mut f: render.Frame) {
+    let .Some(q) = m.plant_of(s, id, p) else { return }
+    if q.id.n == 0 { return }
+    f.plants.push(render.Alone { model: q.id, place: origin(place), yaw: yaw_of(place), size: tall_of(place), color: grow.tint(p.kind, linear(p.color)), wind: p.wind, time: seconds, tag, mark })
+}
+
+fn yaw_of(place: math.Mat4) -> f32 { let front = place.transform_vector3(math.Vec3.Z); front.x.atan2(front.z) }
+fn tall_of(place: math.Mat4) -> f32 { place.transform_vector3(math.Vec3.Y).length() }
+
+/// The trunk of a Plant, or its rock, where nothing else can stand.
+@derive(Copy)
+struct Trunk { at: math.Vec3, wide: f32, tall: f32 }
+
+/// All of a scene that stay where they are. In steps of 5 cm, so that not everything around makes room anew for every step of a number that is dragged.
+fn trunks_in(s: Scene, places: Vec<math.Mat4>) -> Vec<Trunk> {
+    let out: Vec<Trunk> = []
+    if !s.things.any({ t => t.parts.plant is .Some }) { return out }
+    let moves: Vec<bool> = Vec.filled(s.things.len(), false)
+    for i in 0..s.things.len() {
+        let t: view Thing = s.things[i]
+        moves[i] = goes(t.parts) || if s.parent(i) is .Some(up) { moves[up] } else { false }
+        if moves[i] { continue }
+        let .Some(p) = t.parts.plant else { continue }
+        let (b, size) = (grow.bump(p), tall_of(places[i]))
+        if !(b.half.x * size > 0.0) || !places[i].is_finite() { continue }
+        // What lies on the ground is long: things grow right beside it, so it makes room in several circles along its length.
+        let wide = if b.half.x > b.half.z * 2.0 { b.half.z } else { b.half.x }
+        let steps = std.num.clamp((b.half.x / wide).ceil().to_u32(), 1, 64)
+        for k in 0..steps {
+            let along = (b.half.x - wide) * (if steps == 1 { 0.0 } else { 2.0 * k.to_f32() / (steps - 1).to_f32() - 1.0 })
+            out.push(Trunk { at: origin(places[i]).add(places[i].transform_vector3(math.Vec3.X).scale(along)), wide: (wide * size * 20.0).ceil() / 20.0, tall: b.half.y * 2.0 * size })
+        }
+    }
+    out
+}
+
+/// Takes those members out that stand in a trunk or closer to it than `clear`, and brings those back that need not make room any more.
+fn Sown.make_room(mut x: Sown, trunks: Vec<Trunk>, k: core.Scatter) {
+    let clear = std.num.clamp(k.clear, 0.0, 100.0)
+    let near: Vec<Trunk> = []
+    let key = Key {}
+    for q in trunks {
+        let (dx, dz, far) = (q.at.x - x.place.x, q.at.z - x.place.z, k.around + q.wide + clear)
+        if dx * dx + dz * dz > far * far { continue }
+        near.push(q)
+        for v in [q.at.x, q.at.y, q.at.z, q.wide, q.tall] { key.add(v.to_bits()) }
+    }
+    let now = if near.len() > 0 { key.done() } else { 0 }
+    if now == x.trunks_key { return }
+    x.trunks_key = now
+    // Squares of the ground that a trunk reaches. All others need no closer look.
+    let side = std.num.max(k.around, 1.0) / 64.0
+    let full: Vec<bool> = Vec.filled(128 * 128, false)
+    for q in near {
+        let (dx, dz, far) = (q.at.x - x.place.x, q.at.z - x.place.z, q.wide + clear)
+        for a in square(dz - far, side)..=square(dz + far, side) { for b in square(dx - far, side)..=square(dx + far, side) { full[a * 128 + b] = true } }
+    }
+    for r in 0..x.rows.len() {
+        let had = x.rows[r].members.len()
+        let all = if x.rows[r].all.len() > 0 { std.mem.take(mut x.rows[r].all) } else { std.mem.take(mut x.rows[r].members) }
+        let left: Vec<render.Planted> = Vec.with_capacity(all.len())
+        for p in all {
+            if full[square(p.place.z, side) * 128 + square(p.place.x, side)] {
+                let at = x.place.add(p.place)
+                if near.any({ q => in_the_way(q, at, clear) }) { continue }
+            }
+            left.push(p)
+        }
+        // As many as before are nearly always the same ones, but a trunk may have moved.
+        if left.len() != had || left.len() != all.len() { x.rows[r].waits = true }
+        if left.len() != all.len() { x.rows[r].all = move all }
+        x.rows[r].members = move left
+    }
+}
+
+fn square(v: f32, side: f32) -> u64 { std.num.clamp(v / side + 64.0, 0.0, 127.0).to_u64() }
+
+fn in_the_way(q: Trunk, at: math.Vec3, clear: f32) -> bool {
+    let (dx, dz) = (at.x - q.at.x, at.z - q.at.z)
+    dx * dx + dz * dz < (q.wide + clear) * (q.wide + clear) && at.y > q.at.y - 2.0 && at.y < q.at.y + q.tall
+}

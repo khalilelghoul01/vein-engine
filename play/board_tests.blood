@@ -1,0 +1,52 @@
+namespace play
+
+/// Plays the steps in front of a screen with one button that opens a gate. True when the gate is open at the end.
+priv fn opens(more: Vec<(str, str)>, steps: Vec<Step>) -> bool needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    let all: Vec<(str, str)> = [("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{"view":"first","height":1.75}}"#)
+        ("screen", r#"{"Transform":{"position":[0,1.6,-1.5],"scale":[1,0.6,1]},"Panel":{"place":"world"}}"#), ("screen/go", r#"{"Button":{"text":"Open","sends":"gate","size":9}}"#)
+        ("gate", r#"{"Transform":{"position":[8,0,0]},"Mesh":{"model":"cube"},"Mover":{"by":[0,3,0],"seconds":0.2,"pause":60,"starts":"signal","signal":"gate"}}"#)]
+    for x in more { all.push(x.clone()) }
+    for (id, text) in all { put(mut m, id, text) }
+    let r = match try begin(m, "", PlayArgs { scene: "scenes/s", steps: steps.clone() }, []) { .Ok(r) => r, .Err(_) => { assert false; return false } }
+    while r.next(m) {}
+    r.game.now[r.game.copy.find("gate") ?? 0].w_axis.y > 2.0
+}
+
+test "a button on a screen in the scene is pressed by looking at it, from nearby, and not through a wall" {
+    provide { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+        let use: Vec<Step> = [Step { seconds: .Some(0.3) }, Step { use: true, seconds: .Some(1.0) }]
+        assert opens([], use)
+        assert !opens([], [Step { turn: 60.0, seconds: .Some(0.3) }, Step { use: true, seconds: .Some(1.0) }])
+        assert !opens([("wall", box_at(0.0, 1.6, -0.95, ",\"Body\":{\"kind\":\"still\"}"))], use)
+        assert opens([], [Step { press: "Open", seconds: .Some(1.0) }])
+        assert !opens([], [Step { forward: -1.0, seconds: .Some(1.5) }, Step { use: true, seconds: .Some(1.0) }])
+    }
+}
+
+/// Plays the steps, and answers with what an agent is told.
+priv fn tried(m: mirror.Mirror, steps: Vec<Step>) -> Played needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+    let none = Played { scene: "", state: "", points: 0.0, of_points: 0.0, seconds: 0.0, player: Standing { at: [], looks: [], on_ground: false } }
+    let r = match try begin(m, "", PlayArgs { scene: "scenes/s", steps: steps.clone() }, []) { .Ok(r) => r, .Err(_) => { assert false; return none } }
+    while r.next(m) {}
+    r.done().0
+}
+
+/// What agents do with a scene that asks for something: they are told which key, press it, and click on things.
+test "a player that is played answers what the scene asks for, and clicks on what is not behind something" {
+    provide { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+        let m = mirror.Mirror.new()
+        m.tree.write("scenes/s", .Some("true"))
+        for (id, text) in [("floor", FLOOR), ("me", ME), ("chest", thing(0.0, 0.5, -2.0, ",\"Prompt\":{\"words\":\"Open\",\"key\":\"r\",\"hold\":0.5,\"sends\":\"chest\"}"))
+            ("safe", thing(2.4, 0.5, -3.0, ",\"Body\":{\"kind\":\"still\"},\"Prompt\":{\"when\":\"click\",\"words\":\"Turn\",\"sends\":\"safe\"}"))
+            ("wall", r#"{"Transform":{"position":[-3,1,-3],"scale":[3,2,0.2]},"Mesh":{"model":"cube"},"Body":{"kind":"still"}}"#), ("lamp", thing(-3.0, 0.5, -4.5, ",\"Body\":{\"kind\":\"still\"}"))] { put(mut m, id, text) }
+        let asked = tried(m, [Step { seconds: .Some(0.3) }])
+        assert asked.asks.len() == 1 && asked.asks[0].id == "chest" && asked.asks[0].key == "R" && asked.asks[0].hold is .Some
+        assert tried(m, [Step { seconds: .Some(0.3) }, Step { key: "r", seconds: .Some(0.2) }]).asks.len() == 1
+        assert tried(m, [Step { seconds: .Some(0.3) }, Step { key: "r" }]).asks.len() == 0
+        let on = tried(m, [Step { click: .Some(Target { name: "safe" }), seconds: .Some(0.2) }])
+        assert on.ways[0].ok && on.asks.any { a => a.id == "safe" && a.key == "E" }
+        assert !tried(m, [Step { click: .Some(Target { name: "lamp" }) }]).ways[0].ok
+    }
+}

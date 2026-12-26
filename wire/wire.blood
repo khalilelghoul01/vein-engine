@@ -1,0 +1,72 @@
+/// What travels between a client and the host: one JSON object per line, both ways.
+namespace wire
+
+pub const PROTOCOL: u64 = 1
+
+@derive(std.Json)
+pub struct Request {
+    pub id: u64
+    pub method: str
+    @std.Json(raw: true) pub params: str = "{}"
+    /// The client's own random id for a change, so that asking again after a crash changes things once.
+    pub request: str = ""
+}
+
+@derive(std.Json)
+pub struct Reply {
+    pub id: u64
+    pub ok: bool
+    /// The project's revision now. The session counts as knowing it.
+    pub revision: u64
+    @std.Json(raw: true) pub result: str = "null"
+    pub problems: Vec<core.Problem> = []
+    /// What others changed since the session's previous answer, as `command.Project.news` writes it.
+    @std.Json(raw: true) pub news: str = "[]"
+}
+
+/// The first request of every connection.
+@derive(std.Json)
+pub struct Hello {
+    pub protocol: u64
+    pub name: str
+    /// `human`, `agent` or `script`.
+    pub kind: str
+    /// After a reconnection: the revision the client knew. Otherwise it starts from the current one.
+    pub base: Option<u64> = .None
+}
+
+/// Where the sockets are: `$VEIN_RUN`, or `~/.vein-engine/run`.
+pub fn run_dir() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_RUN") is .Some(d) { if d.len() > 0 { return d } }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/.vein-engine/run"
+}
+
+/// When the program file that is running was made, in nanoseconds since 1970, or 0. Both sides read it as they start:
+/// a newer program replaces a host of an older one, which would not know its components.
+pub fn program_date() -> i64 needs { std.sys.Fs, std.sys.Process } {
+    try { std.sys.Fs.stat(std.sys.Process.self_path()?)?.modified.ns } catch { std.sys.IoError { .. } => 0 }
+}
+
+/// What the host answers to `hello`. A host from before 25 December 2026 says no `program`.
+@derive(std.Json)
+pub struct Welcome { pub program: i64 = 0 }
+
+/// The socket of the project whose folder is `root`, an absolute path without links (`std.sys.Fs.resolve`).
+pub fn socket_path(root: str) -> str needs { std.sys.Env } {
+    let hash = std.hash.blake3(std.bytes.of_str(root))
+    let digits = "0123456789abcdef"
+    let name = ""
+    for i in 0..8 {
+        let b = hash[i].to_u64()
+        name.push(digits[b / 16..b / 16 + 1])
+        name.push(digits[b % 16..b % 16 + 1])
+    }
+    "${run_dir()}/${name}.sock"
+}
+
+test "a request and a reply survive the line" {
+    let r = std.json.decode<Reply>(r#"{"id":3,"ok":true,"revision":7,"result":{"a":[1,2]}}"#)?
+    assert r.result == r#"{"a":[1,2]}"# && r.news == "[]"
+    let q = std.json.decode<Request>(std.json.encode(Request { id: 1, method: "hello", params: "{\"name\":\"x\"}" }))?
+    assert q.params == "{\"name\":\"x\"}" && q.request == ""
+}

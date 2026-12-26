@@ -1,0 +1,154 @@
+/// Coarser forms of a figure with bones, for when it is small in the picture. Each has its own corners, so that fewer have to follow the bones.
+///
+/// Corners that are close together, hang on the same bone and face the same way become one. So two legs that touch never grow together, and
+/// neither do the two sides of a finger. Where a picture has a seam there stay two corners in one place, so that nothing opens.
+namespace asset
+
+pub struct Thin {
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub parts: Vec<(u32, u32)> = []
+    /// As in `bone.Figure`.
+    pub on: Vec<u32> = []
+    pub by: Vec<u32> = []
+    /// How many indices are not of hair.
+    skin: u64 = 0
+}
+
+/// Below this many triangles a figure is as it is.
+priv const LIGHT: u64 = 2500
+
+/// About a quarter and a sixteenth of the triangles, the finer first. Empty when it is light already.
+pub fn thin_forms(vertices: Vec<f32>, indices: Vec<u32>, parts: Vec<(u32, u32)>, hair: Vec<bool>, f: bone.Figure) -> Vec<Thin> {
+    let out: Vec<Thin> = []
+    let count: u64 = 0
+    for p in 0..parts.len() { if !(hair.get_cloned(p) ?? false) { count += (parts[p].1 / 3).to_u64() } }
+    if count < LIGHT || f.on.len() * STRIDE != vertices.len() { return out }
+    let from: view Vec<f32> = if f.plain.len() > 0 { f.plain } else { vertices }
+    let area: f32 = 0.0
+    for p in 0..parts.len() { if !(hair.get_cloned(p) ?? false) { for t in (parts[p].0 / 3).to_u64()..((parts[p].0 + parts[p].1) / 3).to_u64() {
+        let (a, b, c) = (spot_of(from, indices[t * 3]), spot_of(from, indices[t * 3 + 1]), spot_of(from, indices[t * 3 + 2]))
+        area += b.sub(a).cross(c.sub(a)).length() * 0.5
+    } } }
+    for share in [4u64, 16] {
+        let goal = std.num.max(count / share, 600).to_f32()
+        // Two triangles to a square of this size, and a little more where bones and directions meet.
+        let cell = std.f32.sqrt(area * 2.6 / goal)
+        let t = thinned(from, indices, parts, hair, f, cell)
+        for _ in 0..3u64 {
+            let much = (t.skin / 3).to_f32() / goal
+            if much < 1.25 && much > 0.7 { break }
+            cell = cell * std.f32.sqrt(std.num.clamp(much, 0.25, 4.0))
+            t = thinned(from, indices, parts, hair, f, cell)
+        }
+        if t.skin * 2 >= count * 3 { continue }
+        // Of the hair a half is left in the finer form and a sixth in the coarser one, and it is wider.
+        for p in 0..parts.len() { if hair.get_cloned(p) ?? false { t.comb(from, indices, parts[p], p, if share == 4 { 2 } else { 6 }, f) } }
+        out.push(move t)
+    }
+    move out
+}
+
+priv fn spot_of(v: Vec<f32>, c: u32) -> math.Vec3 { let at = c.to_u64() * STRIDE; math.Vec3.new(v[at], v[at + 1], v[at + 2]) }
+
+/// The bone that counts most for a corner.
+priv fn main_hold(on: u32, by: u32) -> u32 {
+    let (best, most): (u32, u32) = (0, 0)
+    for k in 0u32..4 { let w = (by >> (k * 8)) & 255; if w > most { most = w; best = (on >> (k * 8)) & 255 } }
+    best
+}
+
+priv fn thinned(from: Vec<f32>, indices: Vec<u32>, parts: Vec<(u32, u32)>, hair: Vec<bool>, f: bone.Figure, cell: f32) -> Thin {
+    // The corners of hair come after all others.
+    let count = from.len() / STRIDE
+    for p in 0..parts.len() { if (hair.get_cloned(p) ?? false) && parts[p].1 > 0 { count = std.num.min(count, indices[parts[p].0.to_u64()].to_u64()) } }
+    // Where a corner goes, and which of the corners there it is.
+    let spots: Map<(i32, i32, i32, u32), u32> = Map.new()
+    let seams: Map<(u32, i32, i32), u32> = Map.new()
+    let (spot, seam): (Vec<u32>, Vec<u32>) = (Vec.with_capacity(count), Vec.with_capacity(count))
+    let (sums, ways, many): (Vec<math.Vec3>, Vec<math.Vec3>, Vec<f32>) = ([], [], [])
+    let of: Vec<u32> = []
+    for c in 0..count {
+        let p = spot_of(from, c.to_u32())
+        let n = math.Vec3.new(from[c * STRIDE + 3], from[c * STRIDE + 4], from[c * STRIDE + 5])
+        let a = n.abs()
+        let face: u32 = if a.x > a.y && a.x > a.z { if n.x > 0.0 { 0 } else { 1 } } else if a.y > a.z { if n.y > 0.0 { 2 } else { 3 } } else { if n.z > 0.0 { 4 } else { 5 } }
+        let key = ((p.x / cell).floor().to_i32(), (p.y / cell).floor().to_i32(), (p.z / cell).floor().to_i32(), main_hold(f.on[c], f.by[c]) * 8 + face)
+        let s = (try spots.get(key)).ok() ?? sums.len().to_u32()
+        if s.to_u64() == sums.len() { spots.insert(key, s); sums.push(math.Vec3.ZERO); ways.push(math.Vec3.ZERO); many.push(0.0) }
+        sums[s.to_u64()] = sums[s.to_u64()].add(p)
+        ways[s.to_u64()] = ways[s.to_u64()].add(n)
+        many[s.to_u64()] += 1.0
+        let mark = (s, (from[c * STRIDE + 6] * 6.0).floor().to_i32(), (from[c * STRIDE + 7] * 6.0).floor().to_i32())
+        let q = (try seams.get(mark)).ok() ?? of.len().to_u32()
+        if q.to_u64() == of.len() { seams.insert(mark, q); of.push(s) }
+        spot.push(s)
+        seam.push(q)
+    }
+    // Of the corners that become one, the one nearest to their middle gives its bones and its place in the picture.
+    let (best, far) = (Vec.filled<u32>(of.len(), 0), Vec.filled<f32>(of.len(), 1.0e30))
+    let (firm, away) = (Vec.filled<u32>(sums.len(), 0), Vec.filled<f32>(sums.len(), 1.0e30))
+    for s in 0..sums.len() { sums[s] = sums[s].scale(1.0 / many[s]) }
+    for c in 0..count {
+        let (s, q) = (spot[c].to_u64(), seam[c].to_u64())
+        let d = spot_of(from, c.to_u32()).distance(sums[s])
+        if d < far[q] { far[q] = d; best[q] = c.to_u32() }
+        if d < away[s] { away[s] = d; firm[s] = c.to_u32() }
+    }
+    let out = Thin { vertices: Vec.with_capacity(of.len() * STRIDE), on: Vec.with_capacity(of.len()), by: Vec.with_capacity(of.len()) }
+    for q in 0..of.len() {
+        let s = of[q].to_u64()
+        let (p, n) = (sums[s], ways[s].normalize_or_zero())
+        let c = best[q].to_u64() * STRIDE
+        out.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, from[c + 6], from[c + 7], from[c + 8], from[c + 9], from[c + 10], from[c + 11]])
+        out.on.push(f.on[firm[s].to_u64()])
+        out.by.push(f.by[firm[s].to_u64()])
+    }
+    for p in 0..parts.len() {
+        let (first, some) = if hair.get_cloned(p) ?? false { (0u32, 0u32) } else { parts[p] }
+        let begin = out.indices.len().to_u32()
+        let seen: Set<(u32, u32, u32)> = Set.new()
+        for t in 0..some.to_u64() / 3 {
+            let at = first.to_u64() + t * 3
+            let (a, b, c) = (indices[at].to_u64(), indices[at + 1].to_u64(), indices[at + 2].to_u64())
+            let (x, y, z) = (spot[a], spot[b], spot[c])
+            if x == y || y == z || z == x { continue }
+            // The same triangle once. It begins with its lowest corner.
+            let key = if x < y && x < z { (x, y, z) } else if y < z { (y, z, x) } else { (z, x, y) }
+            if seen.contains(key) { continue }
+            seen.insert(key)
+            out.indices.append_copy([seam[a], seam[b], seam[c]])
+        }
+        out.parts.push((begin, out.indices.len().to_u32() - begin))
+    }
+    out.skin = out.indices.len()
+    move out
+}
+
+/// Takes over every so many of the sheets of hair. Each has four corners in a row, and two triangles.
+priv fn Thin.comb(mut t: Thin, from: Vec<f32>, indices: Vec<u32>, part: (u32, u32), place: u64, every: u64, f: bone.Figure) {
+    let begin = t.indices.len().to_u32()
+    let wider: f32 = if every == 2 { 1.6 } else { 2.6 }
+    let n: u64 = 0
+    while n < (part.1 / 6).to_u64() {
+        let first = indices[(part.0).to_u64() + n * 6].to_u64()
+        let new = t.on.len().to_u32()
+        for c in first..first + 4 {
+            t.vertices.append_copy(from.slice(c * STRIDE, (c + 1) * STRIDE))
+            t.on.push(f.on[c])
+            t.by.push(f.by[c])
+        }
+        if every > 1 {
+            // Wider, around the middle of the roots and of the tips.
+            for (a, b) in [(0u64, 1u64), (3, 2)] { for k in 0..3u64 {
+                let (x, y) = ((new.to_u64() + a) * STRIDE + k, (new.to_u64() + b) * STRIDE + k)
+                let (middle, half) = ((t.vertices[x] + t.vertices[y]) * 0.5, (t.vertices[y] - t.vertices[x]) * 0.5)
+                t.vertices[x] = middle - half * wider
+                t.vertices[y] = middle + half * wider
+            } }
+        }
+        t.indices.append_copy([new, new + 1, new + 2, new, new + 2, new + 3])
+        n += every
+    }
+    t.parts[place] = (begin, t.indices.len().to_u32() - begin)
+}

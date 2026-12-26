@@ -1,0 +1,97 @@
+namespace play
+
+/// Two cameras, a door that waits for a signal, and a film that begins with `go`.
+priv fn stage_for(film: str) -> Vec<(str, str)> {
+    [("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{},"Health":{"points":3}}"#)
+        ("one", r#"{"Transform":{"position":[0,3,9]},"Camera":{"active":false,"fov":30}}"#), ("two", r#"{"Transform":{"position":[8,2,0],"rotation":[0,90,0]},"Camera":{"active":false,"fov":60}}"#)
+        ("wall", r#"{"Transform":{"position":[0,1,-6]},"Mesh":{}}"#), ("fire", r#"{"Transform":{"position":[0,0.5,0.4]},"Mesh":{},"Harm":{"points":1}}"#), ("film", film.clone())]
+}
+const FILM: str = r#"{"Cutscene":{"signal":"go","sends":"done","seconds":4,"shots":[{"at":0,"camera":"one","says":"Look","who":"Ada","sends":"first"},{"at":2,"camera":"two","glide":1,"looks":"wall","sends":"second"}]}}"#
+
+priv fn sent(g: Game, word: str) -> u64 { g.news.filter({ n => n.what == "signal" && n.word == word }).len() }
+
+test "a cut scene shows its cameras one after the other while the player stands still and is not harmed" {
+    let g = provide { std.sys.Host } { start(stage_for(FILM)) }
+    let (life, before) = (g.health, g.cuts())
+    g.ask([.Send { signal: "go" }])
+    g.step(Input {})
+    go(mut g, 1.0, Input { forward: 1.0, turn: 1.0 })
+    let feet = g.walker.feet
+    assert g.films() && g.cuts() == before + 1 && feet.z.abs() < 0.2 && g.health == life && sent(g, "first") == 1 && sent(g, "second") == 0
+    let v = g.view(1.0, 16.0, 9.0)
+    assert v.eye.distance(math.Vec3.new(0.0, 3.0, 9.0)) < 0.001 && v.forward.z < -0.999 && g.hidden.len() == 0
+    assert (if g.says is .Some(w) { w.text == "Look" && w.who == "Ada" } else { false })
+    // In the middle of the glide it is between them, and the words are over.
+    go(mut g, 1.5, Input {})
+    let m = g.view(1.0, 16.0, 9.0).eye
+    assert m.x > 3.0 && m.x < 5.0 && m.z > 3.5 && m.z < 5.5 && g.says is .None && sent(g, "second") == 1
+    go(mut g, 1.0, Input {})
+    // It looks at the wall and not where the camera looks.
+    let e = g.view(1.0, 16.0, 9.0)
+    let way = math.Vec3.new(0.0, 1.0, -6.0).sub(e.eye).normalize_or_zero()
+    assert e.eye.x == 8.0 && e.forward.dot(way) > 0.9999 && (e.up.y > 0.9)
+    go(mut g, 1.0, Input {})
+    assert !g.films() && sent(g, "done") == 1 && g.view(1.0, 16.0, 9.0).eye.x.abs() < 0.5
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert g.walker.feet.z < feet.z - 1.0 && !g.films()
+}
+
+test "who skips a cut scene misses none of its signals, and a saved game goes on in the middle of it" {
+    let s = scene(stage_for(FILM))
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        g.ask([.Send { signal: "go" }])
+        go(mut g, 1.0, Input {})
+        let text = std.json.encode(g.kept())
+        let n = Game.start(s, models)
+        assert n.take_back(std.json.decode<Saved>(text)?, models)?.len() == 0 && std.json.encode(n.kept()) == text
+        assert n.films() && n.view(1.0, 16.0, 9.0).eye.distance(g.view(1.0, 16.0, 9.0).eye) < 0.001
+        go(mut n, 1.5, Input {})
+        assert sent(n, "first") == 0 && sent(n, "second") == 1
+        g.skip()
+        g.step(Input {})
+        assert !g.films() && sent(g, "first") == 1 && sent(g, "second") == 1 && sent(g, "done") == 1 && g.says is .None
+        // It does not begin again by itself, only with its signal.
+        go(mut g, 1.0, Input {})
+        assert !g.films()
+        g.ask([.Send { signal: "go" }])
+        go(mut g, 0.2, Input {})
+        assert g.films() && sent(g, "first") == 2
+    }
+}
+
+test "a film without a signal begins with the scene, once, and one that finds nothing says so" {
+    let g = provide { std.sys.Host } { start(stage_for(r#"{"Cutscene":{"shots":[{"camera":"nowhere"},{"at":0.5,"camera":"one","looks":"player","shakes":1}]}}"#)) }
+    g.step(Input {})
+    assert g.films() && g.news.any({ n => n.what == "said" && std.text.contains(n.text, "nowhere") })
+    go(mut g, 1.0, Input {})
+    let v = g.view(0.5, 16.0, 9.0)
+    assert v.forward.dot(g.walker.feet.add(math.Vec3.Y).sub(v.eye).normalize_or_zero()) > 0.99
+    // Three seconds after its last shot it is over.
+    go(mut g, 3.0, Input {})
+    assert !g.films()
+    go(mut g, 1.0, Input {})
+    assert !g.films() && count(g, "film") == 2
+}
+
+test "a moment on the time line looks as it does in the game" {
+    let rides = r#"{"Transform":{"position":[0,3,9]},"Camera":{"active":false},"Animation":{"signal":"go","repeat":"back","tracks":[{"field":"Transform.position","keys":[{"at":0,"value":[0,3,9]},{"at":1.2,"value":[4,3,9]}]}]}}"#
+    let all = stage_for(std.text.replace(FILM, "\"looks\":\"wall\"", "\"looks\":\"wall\",\"shakes\":0.6")).filter { x => x.0 != "one" }
+    all.push(("one", rides))
+    let s = scene(all)
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        g.ask([.Send { signal: "go" }])
+        for (steps, w) in [(20u64, "Look"), (60, "Look"), (60, ""), (70, "")] {
+            for _n in 0..steps { g.step(Input {}) }
+            let t = if g.film is .Some(f) { f.time(1.0) } else { -1.0 }
+            let own = s.clone()
+            let .Some(m) = film_at(mut own, models, s.find("film") ?? 0, t) else { assert false; return }
+            let (a, b) = (stage.camera_view(m.place, m.kind, 16.0, 9.0), g.view(1.0, 16.0, 9.0))
+            // The game waits one step before what an Animation says is seen.
+            assert a.eye.distance(b.eye) < 0.12 && a.forward.dot(b.forward) > 0.9995 && m.says == w
+        }
+    }
+}

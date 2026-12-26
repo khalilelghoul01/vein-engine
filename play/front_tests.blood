@@ -1,0 +1,23 @@
+namespace play
+
+test "behind a menu the game waits and tells nothing twice, and Again starts from nothing" {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    for (id, text) in [("floor", FLOOR), ("me", ME), ("coin", COIN.replace("ZZ", "-1.5")), ("flag", box_at(30.0, 0.5, 9.0, ",\"Goal\":{}"))
+        ("open", r#"{"Button":{"text":"Menu","sends":"pause"}}"#), ("menu", r#"{"Panel":{"signal":"pause","holds":true}}"#)
+        ("menu/on", r#"{"Button":{"text":"Go on","does":"close"}}"#), ("menu/again", r#"{"Button":{"text":"Start again","does":"restart"}}"#)] { put(mut m, id, text) }
+    provide { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+        let r = match try begin(m, "", PlayArgs { scene: "scenes/s", steps: [Step { forward: 1.0, seconds: .Some(1.0) }, Step { press: "Menu", seconds: .Some(1.0) }
+            Step { press: "Go on", seconds: .Some(0.5) }, Step { press: "Menu", seconds: .Some(0.5) }, Step { press: "Start again", seconds: .Some(0.25) }] }, []) { .Ok(r) => r, .Err(_) => { assert false; return } }
+        let (made, held) = (0u64, 0u64)
+        let most: f32 = 0.0
+        while r.next(m) { if r.held { held += 1 } else { made += 1 }; most = std.num.max(most, r.game.seconds()) }
+        assert held > 80 && made + held == 196
+        // One second, a half, and nothing of what stood still.
+        assert most > 1.4 && most < 1.6
+        assert r.game.points == 0.0 && r.game.seconds() < 0.3
+        let (out, _) = r.done()
+        assert out.ways.filter({ w => w.what.starts_with("press") && w.ok }).len() == 4
+        assert out.screen.contains("[Menu]")
+    }
+}

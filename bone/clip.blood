@@ -1,0 +1,81 @@
+/// Movements that come with a model file.
+namespace bone
+
+pub enum What { Place, Turn, Size }
+
+/// One joint over time. `values` has three numbers for every time, four for a turn.
+pub struct Track { pub joint: u32, pub what: What, pub steps: bool = false, pub times: Vec<f32> = [], pub values: Vec<f32> = [] }
+
+pub struct Clip { pub name: str = "", pub long: f32 = 0.0, pub tracks: Vec<Track> = [] }
+
+/// Changes `pose` to how the movement has it at `t`. Joints that it does not name stay as they are.
+pub fn Clip.at(c: Clip, t: f32, mut pose: Vec<Local>) {
+    for k in c.tracks {
+        let n = k.times.len()
+        let j = k.joint.to_u64()
+        if n == 0 || j >= pose.len() { continue }
+        // The first time that is after `t`.
+        let (low, high): (u64, u64) = (0, n)
+        while low < high { let mid = (low + high) / 2; if k.times[mid] <= t { low = mid + 1 } else { high = mid } }
+        let a = if low == 0 { 0 } else { low - 1 }
+        let b = std.num.min(low, n - 1)
+        let span = k.times[b] - k.times[a]
+        let share = if k.steps || a == b || !(span > 0.0) || low == 0 { 0.0 } else { std.num.clamp((t - k.times[a]) / span, 0.0, 1.0) }
+        match k.what {
+            .Turn => { pose[j].turn = turn_in(k.values, a).slerp(turn_in(k.values, b), share).normalize_or_identity() }
+            .Place => { pose[j].place = three_in(k.values, a).lerp(three_in(k.values, b), share) }
+            .Size => { pose[j].size = three_in(k.values, a).lerp(three_in(k.values, b), share) }
+        }
+    }
+}
+
+priv fn turn_in(v: Vec<f32>, k: u64) -> math.Quat { math.Quat.from_xyzw(v[k * 4], v[k * 4 + 1], v[k * 4 + 2], v[k * 4 + 3]) }
+priv fn three_in(v: Vec<f32>, k: u64) -> math.Vec3 { math.Vec3.new(v[k * 3], v[k * 3 + 1], v[k * 3 + 2]) }
+
+/// The movement that fits a wish such as `walk`, by the names in the file: "Walking", "Armature|walk_forward", "mixamo.com|Walk".
+pub fn Figure.clip_like(f: Figure, wish: str) -> Option<u64> {
+    let same = f.clips.find_index { c => c.name == wish }
+    if same is .Some { return same }
+    let words: Vec<str> = match wish {
+        "stand" => ["idle", "stand", "breath", "rest"].to_vec()
+        "walk" => ["walk"].to_vec()
+        "run" => ["run", "sprint", "jog"].to_vec()
+        "jump" => ["jump", "leap"].to_vec()
+        "fall" => ["fall", "inair", "in_air", "airborne"].to_vec()
+        "sit" => ["sit"].to_vec()
+        "wave" => ["wave", "waving", "hello", "greet"].to_vec()
+        "talk" => ["talk", "speak"].to_vec()
+        "strike" => ["attack", "strike", "punch", "slash", "stab", "bite"].to_vec()
+        _ => [wish.lower()].to_vec()
+    }
+    for w in words {
+        // The shortest name says it most plainly: "Walk" before "Walk_Backwards_Injured".
+        let best: Option<u64> = .None
+        for i in 0..f.clips.len() {
+            if !f.clips[i].name.lower().contains(w) { continue }
+            if best is .Some(b) { if f.clips[b].name.len() <= f.clips[i].name.len() { continue } }
+            best = .Some(i)
+        }
+        if best is .Some { return best }
+    }
+    .None
+}
+
+/// How many metres a second somebody walks with this movement, in the size of the model: as fast as the foot that is on the ground goes back.
+pub fn Body.pace_of(b: Body, f: Figure, c: Clip) -> f32 {
+    if !(c.long > 0.0) { return 0.0 }
+    let (left, right) = (b.joints[LEG + 2].to_u64(), b.joints[LEG + 6].to_u64())
+    let sum: f32 = 0.0
+    let before: Option<(math.Vec3, math.Vec3)> = .None
+    for n in 0..=32u64 {
+        let pose = f.rest()
+        c.at(c.long * n.to_f32() / 32.0, mut pose)
+        let w = f.worlds(pose)
+        let (l, r) = (origin(w[left]), origin(w[right]))
+        if before is .Some((pl, pr)) { sum += flat(if l.y < r.y { l.sub(pl) } else { r.sub(pr) }).length() }
+        before = .Some((l, r))
+    }
+    let pace = sum / c.long
+    // Feet that only tread a little do not go anywhere.
+    if pace < std.f32.sqrt(9.81 * b.leg) * 0.12 { 0.0 } else { pace }
+}

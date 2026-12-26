@@ -1,0 +1,97 @@
+namespace stage
+
+/// The same numbers every time.
+struct Dice { n: u64 }
+@overflow(wrap)
+fn Dice.below(mut d: Dice, most: u64) -> u64 { d.n = d.n * 6364136223846793005 + 1442695040888963407; (d.n >> 33) % most }
+fn Dice.real(mut d: Dice, low: f32, high: f32) -> f32 { low + (high - low) * d.below(1000).to_f32() / 1000.0 }
+fn Dice.three(mut d: Dice, low: f32, high: f32) -> str { "[${d.real(low, high)},${d.real(low, high)},${d.real(low, high)}]" }
+
+priv fn write_transform(mut t: doc.Tree, d: str, id: str, mut dice: Dice) {
+    t.write(doc.component_key(d, id, "Transform"), .Some("true"))
+    if dice.below(3) > 0 { t.write(doc.field_key(d, id, "Transform", "position"), .Some(dice.three(-5.0, 5.0))) }
+    if dice.below(3) > 0 { t.write(doc.field_key(d, id, "Transform", "rotation"), .Some(dice.three(-180.0, 180.0))) }
+    if dice.below(3) > 0 { t.write(doc.field_key(d, id, "Transform", "scale"), .Some(dice.three(0.3, 2.0))) }
+}
+
+/// A document of `count` entities under each other at random, some of them copies of one of `sources`.
+priv fn fill(mut t: doc.Tree, d: str, count: u64, sources: Vec<str>, one_top: bool, mut dice: Dice) {
+    t.write(d, .Some("true"))
+    for i in 0..count {
+        let id = "e${(i * 7) % count}x${i}"
+        t.write(doc.entity_key(d, id), .Some("true"))
+        t.write(doc.attr_key(d, id, "name"), .Some("\"Thing ${i}\""))
+        if i > 0 && (one_top || dice.below(3) > 0) { let up = dice.below(i); t.write(doc.attr_key(d, id, "parent"), .Some("\"e${(up * 7) % count}x${up}\"")) }
+        if dice.below(5) > 0 { write_transform(mut t, d, id, mut dice) }
+        if dice.below(2) == 0 { t.write(doc.component_key(d, id, "Mesh"), .Some("true")); t.write(doc.field_key(d, id, "Mesh", "roughness"), .Some("0.${dice.below(9) + 1}")) }
+        if sources.len() == 0 || dice.below(3) > 0 { continue }
+        let source = sources[dice.below(sources.len())].clone()
+        t.write(doc.attr_key(d, id, "prefab"), .Some("\"${source}\""))
+        // Differences inside the copy.
+        for child in Scene.of(mirror.Mirror { tree: t.clone(), types: core.Types.engine() }, source).things.map({ x => x.id.clone() }) {
+            if t.root(source) == Option.Some(child.clone()) { continue }
+            let full = "${id}.${child}"
+            // What is taken out takes everything under it along.
+            if t.parent(d, full) is .Some(up) { if !t.exists(d, up) { t.write(doc.entity_key(d, full), .Some("false")); continue } }
+            match dice.below(6) {
+                0 => { t.write(doc.entity_key(d, full), .Some("true")); write_transform(mut t, d, full, mut dice) }
+                1 => t.write(doc.entity_key(d, full), .Some("false"))
+                2 => { t.write(doc.entity_key(d, full), .Some("true")); t.write(doc.component_key(d, full, "Transform"), .Some("false")) }
+                3 => { t.write(doc.entity_key(d, full), .Some("true")); t.write(doc.attr_key(d, full, "name"), .Some("\"Renamed\"")) }
+                _ => ()
+            }
+        }
+    }
+}
+
+priv fn close(a: math.Mat4, b: math.Mat4) -> bool {
+    for p in [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.Z] {
+        let (x, y) = (a.transform_point3(p), b.transform_point3(p))
+        if x.distance(y) > 0.0001 * (1.0 + x.length()) { return false }
+    }
+    true
+}
+
+priv fn check_same(m: mirror.Mirror, s: Scene) {
+    let ids = m.tree.ids(s.doc)
+    assert ids.len() == s.things.len()
+    let places = s.places([])
+    for id in ids {
+        let .Some(i) = s.find(id) else { assert false; return }
+        let t: view Thing = s.things[i]
+        assert t.name == m.tree.name(s.doc, id)
+        assert close(places[i], m.tree.world(m.types, s.doc, id))
+        assert (t.parts.mesh is .Some) == m.tree.has(s.doc, id, "Mesh")
+        if t.parts.mesh is .Some(mesh) {
+            let full = m.tree.full(m.types, s.doc, id, "Mesh")
+            if full.get_view("roughness") is .Some(r) { assert (mesh.roughness.to_f64() - (r.as_f64() ?? -1.0)).abs() < 0.0001 }
+        }
+        let up: Option<str> = if s.parent(i) is .Some(p) { assert p < i && s.end(p) >= s.end(i); .Some(s.things[p].id.clone()) } else { .None }
+        assert up == m.tree.parent(s.doc, id)
+    }
+}
+
+test "a scene is what the project says, copies of copies and later changes included" {
+    for seed in 0..12 {
+        let dice = Dice { n: seed * 977 + 5 }
+        let m = mirror.Mirror.new()
+        fill(mut m.tree, "prefabs/a", 5, [], true, mut dice)
+        fill(mut m.tree, "prefabs/b", 6, ["prefabs/a"], true, mut dice)
+        fill(mut m.tree, "scenes/s", 40, ["prefabs/a", "prefabs/b"], false, mut dice)
+        let s = Scene.of(m, "scenes/s")
+        check_same(m, s)
+        // One at a time, as while somebody works on it.
+        for _n in 0..15 {
+            let id = s.things[dice.below(s.things.len())].id.clone()
+            let key = doc.field_key("scenes/s", id, "Transform", "position")
+            m.tree.write(doc.entity_key("scenes/s", id), .Some("true"))
+            m.tree.write(doc.component_key("scenes/s", id, "Transform"), .Some("true"))
+            m.tree.write(key, .Some(dice.three(-9.0, 9.0)))
+            assert s.follow(m, [doc.component_key("scenes/s", id, "Transform"), key])
+        }
+        check_same(m, s)
+        m.tree.write(doc.field_key("prefabs/a", "e0x0", "Transform", "scale"), .Some("[2,1,1]"))
+        s.follow(m, [doc.field_key("prefabs/a", "e0x0", "Transform", "scale")])
+        check_same(m, s)
+    }
+}

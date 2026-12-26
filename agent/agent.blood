@@ -1,0 +1,240 @@
+/// The tools for AI agents, over MCP.
+namespace agent
+
+const GUIDE: str = """
+    A game engine project: scenes and prefabs hold entities, entities hold components. People and other agents may be
+    changing it at the same time, and everybody sees every change at once.
+
+    Start with `project_overview`. Look up commands and component types with `describe` before your first `apply`.
+    Use `query` to find entities, and `observe` to see what a scene looks like. Every scene runs: `play` runs one with a player
+    who does what you say, and tells what happened. Components make a game of it, from Player,
+    Pickup and Goal to Portal and Ladder: `play` names them all. All changes go through `apply`, and nothing has to be saved. `history` shows who
+    changed what, and takes back any single change without touching the others. Do not edit the scene files by hand.
+    """
+
+const OVERVIEW: str = """
+    Start here. Shows what is in the project: its scenes, prefabs and component types, the latest changes and who made
+    them, and anything that is wrong. `observe` shows a scene, and `play` runs it.
+    """
+
+const DESCRIBE: str = """
+    Look up commands and component types: their fields, defaults and an example. Without names, a short list of
+    everything. Do this before your first `apply`, and whenever a name or field was refused. The components that make a scene
+    playable are Player, Body, Pickup, Goal, Hazard, Harm, Health, Checkpoint, Switch, Holdable, Sign, Mover, Path, Swing, Spin,
+    LookAt, Creature, Chaser, Follow, Ray, Ladder, Launcher, Portal, Passage (to another scene), Zone, Vehicle (to drive) and
+    Spawner (makes copies of a prefab), Shooter, Joint, Countdown, Breakable, Blast, Daytime. Try them out with `play`.
+    """
+
+const QUERY: str = """
+    Find entities, by scene, name, component, field values or distance to a point. Filters add up. Ask for `detail`:
+    "full" to see every value, "ids" when there are many. When the answer has `next`, pass it as `after` for the rest.
+    """
+
+const APPLY: str = """
+    Change the project with a list of commands, such as {"do":"entity.create","name":"Lamp","components":{"Light":{"intensity":3}}}.
+    They run in order, and either all of them work or nothing changes, so send what belongs together in one call.
+    One call is one change in the history, with its `label`, and can be undone as a whole.
+    An entity is given by its id, by its name if only one entity in the scenes has that
+    name, or as scenes/level-1#Lamp or prefabs/lamp#Bulb.
+    Give a new entity a name for this call with "as":"$$lamp", and use "$$lamp" in the commands after it.
+    `dry_run` shows what would change without changing it. A `label` of a few words helps people to follow you.
+    If someone else changed the same field since you last looked, the call is refused and tells you the value now: decide
+    again, and send it again if you still want yours. In a folder without a project, make the first command
+    {"do":"project.create","name":"My game"}.
+    """
+
+const HISTORY: str = """
+    See what happened and take changes back. `list` shows the latest changes, `show` one of them in full, `compare` what
+    differs between two revisions. `undo` takes back one change, your own latest one or the one you name, and leaves later
+    changes alone. It is refused if a later change builds on it. `redo` brings it back. `restore` returns the whole
+    project to a revision, others' work included, so prefer `undo`.
+    """
+
+linear struct Desk {
+    /// The project's folder, or empty for the one around the current folder.
+    given: str
+    link: client.Connection
+}
+
+/// Serves the tools on standard input and output until the input ends. `given` is the project's folder, or empty for
+/// the one around the current folder. `name` is how changes are signed, or empty for the MCP client's name.
+pub fn run(given: str, name: str) -> u8 needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+    try { serve(given, name)?; 0 } catch {
+        mcp.Error { message, .. } => { std.sys.Stdio.eprintln("engine mcp: ${message}"); 1 }
+        mcp.stdio.Error { message, .. } => { std.sys.Stdio.eprintln("engine mcp: ${message}"); 1 }
+    }
+}
+
+fn serve(given: str, name: str) needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } fails { mcp.Error, mcp.stdio.Error } {
+    let look = mcp.Tool.Annotations { read_only_hint: .Some(true) }
+    let catalog = mcp.Catalog.new(tools: [
+        mcp.Tool.new("project_overview", tidy(OVERVIEW), mcp.Schema.empty_object()).with_annotations(look.clone()),
+        mcp.Tool.new("describe", tidy(DESCRIBE), schema("describe")?).with_annotations(look.clone()),
+        mcp.Tool.new("query", tidy(QUERY), schema("query")?).with_annotations(look.clone()),
+        mcp.Tool.new("apply", tidy(APPLY), schema("apply")?),
+        mcp.Tool.new("history", tidy(HISTORY), schema("history")?),
+        import_tool()?,
+        observe_tool()?.with_annotations(look.clone()),
+        ray_tool()?.with_annotations(look.clone()),
+        play_tool()?.with_annotations(look.clone()),
+        code_tool()?,
+    ])?
+    let config = mcp.Session.Config { instructions: .Some(tidy(GUIDE)), ..mcp.Session.Config.new("engine", "0.1.0") }
+    let session = mcp.Session.new(move config, move catalog)?
+    let runner = mcp.stdio.Runner.new()
+    let desk = Desk { given: given.clone(), link: client.Connection.new("", name, "agent") }
+    defer desk.leave()
+    while runner.next(mut session)? is .Some(event) {
+        match move event {
+            .Initialized { client: who, .. } => desk.sign(who.name)
+            .CallTool(call) => {
+                if call.meta.client_info is .Some(who) { desk.sign(who.name) }
+                let out = desk.answer(call.name, call.arguments_raw)
+                let _ = session.reply_tool(call.id, move out)
+            }
+            _ => ()
+        }
+    }
+}
+
+fn schema(method: str) -> mcp.Schema fails { mcp.Error } {
+    let v = command.arguments(method)
+    mcp.Schema.from_value(if method == "apply" { with_creation(v) } else { v })?
+}
+
+/// `project.create` is not a command of the project, so its schema is added here, for programs that check
+/// arguments before they send them.
+fn with_creation(v: std.json.Value) -> std.json.Value {
+    let one = std.json.Value.parse(r#"{"description":"Only as the first command, in a folder without a project: create one there.","type":"object","properties":{"do":{"const":"project.create"},"name":{"type":"string"}},"required":["do","name"],"additionalProperties":false}"#) ?? .Null
+    add_at(v, ["properties", "commands", "items", "oneOf"], 0, one)
+}
+
+/// `v` with `more` added to the list at the end of `path`.
+fn add_at(v: std.json.Value, path: Vec<str>, at: u64, more: std.json.Value) -> std.json.Value {
+    if at == path.len() {
+        let list: Vec<std.json.Value> = []
+        for i in 0..v.len() { if v.at_view(i) is .Some(x) { list.push(x.to_owned()) } }
+        list.push(more.clone())
+        return core.list(move list)
+    }
+    let fields = core.members(v) ?? []
+    for i in 0..fields.len() { if fields[i].0 == path[at] { fields[i].1 = add_at(fields[i].1, path, at + 1, more) } }
+    core.object(move fields)
+}
+
+/// One line per paragraph.
+fn tidy(text: str) -> str {
+    let parts = std.text.split(std.text.trim(text), "\n\n")
+    std.text.join(parts.map { p => std.text.replace(p, "\n", " ") }, "\n\n")
+}
+
+fn Desk.leave(move d: Desk) needs { std.sys.Host } {
+    let Desk { link, .. } = move d
+    link.close()
+}
+
+/// The name changes are signed with: `--as`, else the MCP client's name and a few letters to tell two of them apart.
+fn Desk.sign(mut d: Desk, client_name: str) needs { std.sys.Host } {
+    if d.link.name.len() > 0 { return }
+    let base = std.text.trim(client_name)
+    d.link.name = "${if base.len() > 0 { base } else { "agent" }}-${client.random_id(2) ?? "0000"}"
+}
+
+fn Desk.answer(mut d: Desk, tool: str, arguments: str) -> mcp.Tool.Result needs { keep.Native, std.sys.Host, render.Native, face.Native, sound.Native } {
+    if tool == "asset_import" { return d.import(arguments) }
+    if tool == "observe" { return d.observe(arguments) }
+    if tool == "ray" { return d.ray(arguments) }
+    if tool == "play" { return d.play(arguments) }
+    if tool == "code" { return d.code(arguments) }
+    let method = match tool {
+        "project_overview" => "overview"
+        "describe" | "query" | "apply" | "history" => tool.clone()
+        _ => return mcp.Tool.Result.error("There is no tool called `${tool}`.")
+    }
+    d.sign("")
+    try {
+        let params = if tool == "apply" { lists_as_lists(arguments) } else { arguments.clone() }
+        let reply = d.ask(method, params)?
+        if reply.ok && (tool == "apply" || tool == "history") { reply.result = short(reply.result) }
+        tell(reply)
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}
+
+fn Desk.ask(mut d: Desk, method: str, params: str) -> wire.Reply needs { std.sys.Host } fails { core.Refused } {
+    let made: Option<client.Creation> = if method == "apply" { creation(params)? } else { .None }
+    if move made is .Some(first) {
+        let folder = client.new_place(if d.link.root.len() > 0 { d.link.root } else { d.given })?
+        let args = std.json.decode<command.ApplyArgs>(params) ?? command.ApplyArgs { commands: "[]" }
+        return d.link.create(folder, first, args)?
+    }
+    if d.link.root.len() == 0 {
+        match try client.find(d.given) {
+            .Ok(root) => { d.link.root = root }
+            // Commands and components can be looked up before there is a project.
+            .Err(core.Refused { .. }) if method == "describe" => {
+                let args = std.json.decode<command.DescribeArgs>(params) ?? command.DescribeArgs {}
+                return wire.Reply { id: 0, ok: true, revision: 0, result: std.json.Value.encode(command.describe(core.Types.engine(), args)?) }
+            }
+            .Err(core.Refused { .. }) => fail core.Refused.one(client.new_place(d.given)?, "there is no project here yet", r#"Create one with `apply`: {"commands":[{"do":"project.create","name":"My game"}]}. Commands after it can fill it in the same call"#)
+        }
+    }
+    d.link.ask(method, params)
+}
+
+/// The creation in the arguments of `apply`. Arguments that cannot be read are for the host to explain.
+fn creation(params: str) -> Option<client.Creation> fails { core.Refused } {
+    match try std.json.decode<command.ApplyArgs>(params) {
+        .Ok(args) => client.creation(args)?
+        .Err(_) => .None
+    }
+}
+
+/// Agents sometimes send the list of commands as a text that holds it, or one command without a list.
+fn lists_as_lists(arguments: str) -> str {
+    let args = std.json.Value.parse(arguments) ?? .Null
+    let .Some(fields) = core.members(args) else { return arguments.clone() }
+    for i in 0..fields.len() {
+        if fields[i].0 != "commands" { continue }
+        if fields[i].1.as_str() is .Some(text) {
+            match try std.json.Value.parse(text) { .Ok(inner) => { fields[i].1 = move inner }, .Err(_) => () }
+        }
+        if fields[i].1.is_object() { fields[i].1 = core.list([fields[i].1.clone()]) }
+    }
+    std.json.Value.encode(core.object(move fields))
+}
+
+/// A change the way an agent needs it right after making it: what is new and what is different now, in a few lines.
+/// `history` with `show` has every value.
+fn short(result: str) -> str {
+    let v = std.json.Value.parse(result) ?? .Null
+    let is_change = v.get_view("summary") is .Some && v.get_view("at") is .None
+    let .Some(fields) = core.members(v) else { return result.clone() }
+    if !is_change { return result.clone() }
+    let dry = v.get_view("dry_run") is .Some
+    let out: Vec<(str, std.json.Value)> = []
+    if dry { out.push(("nothing_was_changed", core.text("This is a dry run, showing what would change."))) }
+    for f in fields {
+        match f.0 {
+            "summary" => out.push(("changed", f.1.clone()))
+            "changed" | "more" | "by" | "kind" | "what" | "dry_run" => ()
+            "revision" if dry => ()
+            _ => out.push(f.clone())
+        }
+    }
+    std.json.Value.encode(core.object(move out))
+}
+
+fn tell(reply: wire.Reply) -> mcp.Tool.Result {
+    if !reply.ok { return refusal(reply.problems, reply.news) }
+    if reply.news == "[]" { return mcp.Tool.Result.text(reply.result.clone()) }
+    if reply.result.starts_with("{") && reply.result.len() > 2 {
+        return mcp.Tool.Result.text("${reply.result[0..reply.result.len() - 1]},\"news\":${reply.news}}")
+    }
+    mcp.Tool.Result.text("{\"result\":${reply.result},\"news\":${reply.news}}")
+}
+
+fn refusal(problems: Vec<core.Problem>, news: str) -> mcp.Tool.Result {
+    let text = "Refused:\n${(core.Refused { problems: problems.clone() }).text()}"
+    if news != "[]" { text.push("\nWhat others changed since your last call: ${news}") }
+    mcp.Tool.Result.error(text)
+}

@@ -1,0 +1,90 @@
+/// The list of all changes, one JSON line each. A change counts once its line is safely on disk.
+namespace host
+
+pub struct Journal {
+    path: str
+    fd: i32
+    /// Where the next line goes: the length of everything confirmed so far.
+    len: u64
+    id: Option<std.sys.FileId>
+    /// Why no more changes can be written, if that is so.
+    stuck: str = ""
+    /// The file is no longer where it was, so this host must not go on.
+    gone: bool = false
+}
+
+/// What replaying a journal's text came to.
+pub enum Replay {
+    /// Everything before `keep` is good. After it there may be a line that was never finished.
+    Good { keep: u64 }
+    Damaged { reason: str }
+}
+
+/// Runs all lines of a journal. Only the last line may be bad: it was being written when the
+/// host died, so nobody was told about it.
+pub fn replay(bytes: Vec<u8>, mut p: command.Project) -> Replay {
+    let end = bytes.len()
+    let at: u64 = 0
+    while at < end {
+        let stop = std.bytes.find_byte(bytes, at, end, '\n')
+        if stop == end { break }
+        let n = p.revision() + 1
+        let read = try std.json.decode<command.Change>(std.bytes.to_str(bytes.view_of()[at..stop]) ?? "")
+        match move read {
+            .Ok(c) => {
+                let wrong = misfit(p, c)
+                if wrong.len() > 0 { return .Damaged("line ${n} of .engine/journal.jsonl ${wrong}") }
+                p.settle(move c)
+            }
+            .Err(_) => {
+                if stop + 1 == end { break }
+                return .Damaged("line ${n} of .engine/journal.jsonl cannot be read")
+            }
+        }
+        at = stop + 1
+    }
+    .Good(at)
+}
+
+/// Why this change cannot be the next one.
+fn misfit(p: command.Project, c: command.Change) -> str {
+    let next = p.revision() + 1
+    if c.revision != next { return "is change ${c.revision}, where change ${next} should be" }
+    let steps_back = !(c.what is .Edit)
+    if steps_back && (c.target == 0 || c.target >= next) { return "refers to change ${c.target}, which cannot be" }
+    for e in c.edits {
+        if p.tree.get(e.key) != e.before { return "does not follow from the changes before it, at ${e.key}" }
+    }
+    ""
+}
+
+pub fn id_at(path: str) -> Option<std.sys.FileId> needs { std.sys.Fs } {
+    try { std.sys.Fs.stat(path)?.file_id() } catch { std.sys.IoError { .. } => .None }
+}
+
+/// Whether the journal is still in its place. What is written to a deleted file is lost.
+pub fn Journal.is_there(mut j: Journal) -> bool needs { std.sys.Fs } {
+    if !j.gone && id_at(j.path) != j.id { j.gone = true }
+    !j.gone
+}
+
+pub fn Journal.append(mut j: Journal, line: str) needs { std.sys.Fs } fails { core.Refused } {
+    if !j.is_there() { fail core.Refused.one("", "the project's .engine folder was moved or deleted while the project was open, so nothing was changed", "Try again: the project will be opened afresh") }
+    if j.stuck.len() > 0 { fail core.Refused.one("", j.stuck, "") }
+    let fd = std.os.from_raw(j.fd)
+    let done = try { put_line(fd, j.len, line)?; "" } catch { std.sys.IoError { kind, .. } => "${kind}" }
+    if done.len() == 0 {
+        j.len += line.len()
+        let _ = std.os.into_raw(move fd)
+        return
+    }
+    let undone = try { std.sys.Fs.truncate(fd, j.len)?; std.sys.Fs.sync(fd, .Stable)?; true } catch { std.sys.IoError { .. } => false }
+    let _ = std.os.into_raw(move fd)
+    if !undone { j.stuck = "the journal cannot be written any more (${done}), so the project takes no more changes" }
+    fail core.Refused.one("", "the change could not be saved: ${done}", "Nothing was changed. Check the disk, then try again")
+}
+
+fn put_line(fd: std.os.Fd, at: u64, line: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let _ = std.sys.Fs.write_at(fd, at, std.bytes.of_str(line))?
+    std.sys.Fs.sync(fd, .Stable)?
+}

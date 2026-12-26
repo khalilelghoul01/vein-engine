@@ -1,0 +1,167 @@
+namespace physics
+
+priv const DT: f32 = 0.016666668
+priv fn flat() -> Body { Body { shape: .Box { half: math.Vec3.new(20.0, 0.5, 20.0) }, place: math.Vec3.new(0.0, -0.5, 0.0), tag: 1 } }
+priv fn ball_at(x: f32, y: f32, z: f32, radius: f32) -> Body { Body { kind: .Falling, shape: .Ball { radius }, place: math.Vec3.new(x, y, z) } }
+
+test "groups go through each other, for things that lie, that fly and that walk" {
+    let w = earth()
+    let _ = w.add(flat())
+    let wall = block(0.0, 1.0, 0.0, 0.1, 1.0, 2.0)
+    wall.group = 3
+    wall.tag = 2
+    let _ = w.add(wall)
+    // Fast enough that only the look ahead could stop it, one through and one not. It is enough when one of the two ignores the other.
+    let a = ball_at(-3.0, 1.0, 0.0, 0.1)
+    a.velocity = math.Vec3.new(60.0, 0.0, 0.0)
+    a.ignores = bit_of(3)
+    let b = ball_at(-3.0, 1.0, 1.0, 0.1)
+    b.velocity = a.velocity
+    b.ignores = bit_of(4) | bit_of(2)
+    let a_id = w.add(a)
+    let b_id = w.add(b)
+    run(mut w, 10)
+    assert w.place(a_id).0.x > 3.0 && w.place(b_id).0.x < 0.0
+
+    let k = Walker { feet: math.Vec3.new(-1.0, 0.0, -1.0), tag: 7, ignores: bit_of(3) }
+    go(mut w, mut k, 3.0, 0.0, 40)
+    assert k.feet.x > 0.9
+    k.ignores = 0
+    go(mut w, mut k, -3.0, 0.0, 60)
+    assert close(k.feet.x, 0.4, 0.03)
+
+    // What it stood on lets go of it when the group changes, also while it sleeps.
+    let shelf = w.add(block(5.0, 1.0, 5.0, 1.0, 0.1, 1.0))
+    let box = w.add(box_at(5.0, 1.4, 5.0, 0.25))
+    run(mut w, 120)
+    assert w.asleep(box) && close(y(w, box), 1.35, 0.01)
+    w.set_group(shelf, 9, 0)
+    w.set_group(box, 0, bit_of(9))
+    run(mut w, 60)
+    assert close(y(w, box), 0.25, 0.01)
+}
+
+test "gravity and drag of one body, and its first speed" {
+    let w = earth()
+    let light = ball_at(0.0, 50.0, 0.0, 0.2)
+    light.gravity = 0.17
+    let floats = ball_at(5.0, 50.0, 0.0, 0.2)
+    floats.gravity = 0.0
+    floats.drag = 0.0
+    floats.velocity = math.Vec3.new(0.0, 0.0, 0.1)
+    let honey = ball_at(10.0, 50.0, 0.0, 0.2)
+    honey.drag = 1.0
+    let (l, f, h) = (w.add(light), w.add(floats), w.add(honey))
+    run(mut w, 60)
+    assert close(50.0 - y(w, l), 0.5 * 9.81 * 0.17, 0.03)
+    // Slow as it is, nothing holds it, so it neither brakes nor falls asleep.
+    assert close(w.place(f).0.z, 0.1, 0.0001) && y(w, f) == 50.0
+    assert close(w.velocity(h).0.y, -9.81 / 50.0, 0.01)
+}
+
+test "bumps begin, last and end, and say where, which way and how hard" {
+    let w = earth()
+    // The bouncier of the two decides, so neither may be.
+    let floor = flat()
+    floor.bounce = 0.0
+    let _ = w.add(floor)
+    let b = ball_at(2.0, 1.2, 3.0, 0.2)
+    b.tag = 5
+    b.bounce = 0.0
+    b.mass = 2.0
+    let id = w.add(b)
+    let begun: u64 = 0
+    let lasted: u64 = 0
+    let push: f32 = 0.0
+    for _ in 0..200 {
+        w.step(DT)
+        for x in w.bumps() {
+            assert x.a == 1 && x.b == 5
+            assert close(x.way.y, -1.0, 0.001) && close(x.at.x, 2.0, 0.01) && close(x.at.y, 0.0, 0.03) && close(x.at.z, 3.0, 0.01)
+            // Down from 1 metre.
+            if x.when == .Begins { begun += 1; assert close(x.speed, 4.43, 0.2); assert close(x.push, 2.0 * 4.43, 0.5) }
+            if x.when == .Lasts { lasted += 1; push = x.push }
+            assert x.when != .Ends
+        }
+    }
+    // Then it carries its weight, and is quiet once it sleeps.
+    assert begun == 1 && lasted > 10 && lasted < 120
+    assert close(push / DT, 2.0 * 9.81, 0.5)
+    assert w.asleep(id) && w.touched_by(5) == [1u32]
+    w.remove(id)
+    w.step(DT)
+    let last = w.bumps()
+    assert last.len() == 1 && last[0].when == .Ends && close(last[0].at.x, 2.0, 0.01)
+    w.step(DT)
+    assert w.bumps().len() == 0
+}
+
+test "a walker's bumps: the landing, the wall, the ghost" {
+    let w = earth()
+    let _ = w.add(flat())
+    let wall = block(2.0, 1.0, 0.0, 0.1, 1.0, 2.0)
+    wall.tag = 2
+    let _ = w.add(wall)
+    let air = block(-3.0, 1.0, 0.0, 0.5, 1.0, 0.5)
+    air.tag = 3
+    air.ghost = true
+    let _ = w.add(air)
+    let k = Walker { feet: math.Vec3.new(0.0, 1.0, 0.0), tag: 7 }
+    let first: Vec<(u32, f32)> = []
+    for n in 0..240 {
+        go(mut w, mut k, if n < 40 { 0.0 } else if n < 100 { 3.0 } else { -3.0 }, 0.0, 1)
+        for x in w.bumps() { if x.when == .Begins { assert x.b == 7; first.push((x.a, x.speed)) } }
+    }
+    assert first.len() == 3
+    assert first[0].0 == 1 && close(first[0].1, 4.43, 0.2)
+    assert first[1].0 == 2 && close(first[1].1, 3.0, 0.01)
+    assert first[2].0 == 3 && close(first[2].1, 3.0, 0.01)
+}
+
+test "a field pushes, lifts and slows what is in it, and goes along" {
+    let w = earth()
+    let _ = w.add(flat())
+    let air = block(0.0, 2.0, 0.0, 2.0, 2.0, 2.0)
+    air.ghost = true
+    air.kind = .Carried
+    let zone = w.add(air)
+    let box = w.add(box_at(0.0, 0.25, 0.0, 0.25))
+    let other = w.add(box_at(5.0, 0.25, 0.0, 0.25))
+    run(mut w, 90)
+    assert w.asleep(box)
+    // A wind upwards that is stronger than its weight wakes it and holds it at the upper edge.
+    w.set_field(zone, Field { push: math.Vec3.new(0.0, 19.62, 0.0), slows: 0.8 })
+    run(mut w, 600)
+    assert close(y(w, box), 4.0, 0.05) && close(y(w, other), 0.25, 0.01)
+    let f = w.field_at(math.Vec3.new(1.0, 1.0, 1.0))
+    assert f.push.y == 19.62 && close(f.slows, 0.8, 0.001)
+    assert w.field_at(math.Vec3.new(1.0, 4.5, 1.0)).push.y == 0.0
+    w.carry(zone, math.Vec3.new(5.0, 2.0, 0.0), math.Quat.IDENTITY)
+    run(mut w, 600)
+    assert close(y(w, box), 0.25, 0.01) && close(y(w, other), 4.0, 0.05)
+    w.set_field(zone, Field {})
+    run(mut w, 200)
+    assert close(y(w, other), 0.25, 0.01)
+}
+
+test "a blast throws near things farther than far ones, light ones farther than heavy ones" {
+    let w = earth()
+    let _ = w.add(flat())
+    let ids: Vec<BodyId> = []
+    for i in 0..4u32 {
+        let b = box_at(1.0 + i.to_f32() * 1.5, 0.5, 0.0, 0.5)
+        b.tag = i + 10
+        ids.push(w.add(b))
+    }
+    let heavy = box_at(-1.0, 0.5, 0.0, 0.5)
+    heavy.mass = 1200.0
+    ids.push(w.add(heavy))
+    run(mut w, 60)
+    let got = w.blast(math.Vec3.new(0.0, 0.2, 0.0), 4.0, 10.0)
+    // The floor too, which has the lowest tag but one, and not the last box.
+    assert got.len() == 5 && got[1].tag == 1 && got[1].speed == math.Vec3.ZERO
+    let v0 = w.velocity(ids[0]).0; let v1 = w.velocity(ids[1]).0; let v2 = w.velocity(ids[2]).0
+    assert v0.x > 5.0 && v0.x < 10.0 && v0.x > v1.x + 1.0 && v1.x > v2.x + 1.0 && v2.x > 0.5 && v0.y > 0.5
+    assert w.velocity(ids[3]).0 == math.Vec3.ZERO
+    assert close(w.velocity(ids[4]).0.x, -v0.x * 0.1, 0.05)
+}

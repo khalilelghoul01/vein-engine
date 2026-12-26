@@ -1,0 +1,302 @@
+/// Boxes in boxes that things may enter and leave at any time: how the world finds what is near a place among many thousand things.
+/// Everything that comes and goes costs about as much as looking up one place. `Tree` is for the triangles of a surface, which never change.
+namespace physics
+
+/// `simd<f32, 4>` is four numbers that are worked out at once. Of a place they are x, y, z and 0.
+@inline(always)
+priv fn four(v: math.Vec3) -> simd<f32, 4> { std.simd.f32x4.from_array([v.x, v.y, v.z, 0.0]) }
+@inline(always)
+priv fn all_four(x: f32) -> simd<f32, 4> { std.simd.f32x4.splat(x) }
+@inline(always)
+priv fn pick(m: simd<bool, 4>, yes: simd<f32, 4>, no: simd<f32, 4>) -> simd<f32, 4> { std.simd.f32x4.select(m, yes, no) }
+@inline(always)
+priv fn lesser(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { pick(a < b, a, b) }
+@inline(always)
+priv fn greater(a: simd<f32, 4>, b: simd<f32, 4>) -> simd<f32, 4> { pick(a > b, a, b) }
+
+/// One box of a grove: around a thing, or around two other boxes.
+@derive(Copy)
+priv struct Twig {
+    lo: simd<f32, 4>
+    hi: simd<f32, 4>
+    up: u32 = NOBODY
+    /// Both are `NOBODY` around a thing.
+    left: u32 = NOBODY
+    right: u32 = NOBODY
+    /// The thing, or `NOBODY`.
+    id: u32 = NOBODY
+}
+
+priv struct Grove {
+    all: Vec<Twig> = []
+    free: Vec<u32> = []
+    root: u32 = NOBODY
+    /// How many things are in it, and how many entered since it was last put in order as a whole.
+    many: u64 = 0
+    fresh: u64 = 0
+    /// Nothing entered or left since then, so that every box comes before the ones in it.
+    tidy: bool = false
+}
+
+@inline(always)
+priv fn twig_meets(t: Twig, lo: simd<f32, 4>, hi: simd<f32, 4>) -> bool { std.simd.boolx4.bitmask((t.lo <= hi) & (lo <= t.hi)) == 15 }
+
+/// Half the skin of a box, which says how often something meets it.
+@inline(always)
+priv fn skin_of(lo: simd<f32, 4>, hi: simd<f32, 4>) -> f32 {
+    let d = hi - lo
+    let x = d.lane(0); let y = d.lane(1); let z = d.lane(2)
+    x * y + y * z + z * x
+}
+@inline(always)
+priv fn skin_with(t: Twig, lo: simd<f32, 4>, hi: simd<f32, 4>) -> f32 { skin_of(lesser(t.lo, lo), greater(t.hi, hi)) }
+
+priv fn new_twig(mut g: Grove, t: Twig) -> u32 {
+    if g.free.len() > 0 {
+        let i = g.free[g.free.len() - 1]
+        g.free.truncate(g.free.len() - 1)
+        g.all[i.to_u64()] = t
+        return i
+    }
+    g.all.push(t)
+    (g.all.len() - 1).to_u32()
+}
+
+/// Puts a thing in and answers which box it got.
+priv fn enter(mut g: Grove, s: Span, id: u32) -> u32 {
+    let lo = four(s.lo); let hi = four(s.hi)
+    let me = new_twig(mut g, Twig { lo, hi, id })
+    g.many += 1
+    g.fresh += 1
+    g.tidy = false
+    if g.root == NOBODY { g.root = me; return me }
+    // Down to where it makes the boxes grow the least.
+    let at = g.root
+    loop {
+        let t = g.all[at.to_u64()]
+        if t.left == NOBODY { break }
+        let grown = skin_with(t, lo, hi)
+        let more = grown - skin_of(t.lo, t.hi)
+        let l = g.all[t.left.to_u64()]; let r = g.all[t.right.to_u64()]
+        let to_l = more + skin_with(l, lo, hi) - (if l.left == NOBODY { 0.0 } else { skin_of(l.lo, l.hi) })
+        let to_r = more + skin_with(r, lo, hi) - (if r.left == NOBODY { 0.0 } else { skin_of(r.lo, r.hi) })
+        if grown < to_l && grown < to_r { break }
+        at = if to_l <= to_r { t.left } else { t.right }
+    }
+    let old = g.all[at.to_u64()]
+    let both = new_twig(mut g, Twig { lo: lesser(old.lo, lo), hi: greater(old.hi, hi), up: old.up, left: at, right: me })
+    g.all[at.to_u64()].up = both
+    g.all[me.to_u64()].up = both
+    if old.up == NOBODY { g.root = both } else { instead(mut g, old.up, at, both) }
+    grow(mut g, old.up)
+    me
+}
+
+/// Lets `new` take the place of `old` in the box `up`.
+@inline
+priv fn instead(mut g: Grove, up: u32, old: u32, new: u32) {
+    let u = up.to_u64()
+    if g.all[u].left == old { g.all[u].left = new } else { g.all[u].right = new }
+}
+
+/// Takes a thing out by its box.
+priv fn leave(mut g: Grove, twig: u32) {
+    let t = twig.to_u64()
+    let up = g.all[t].up
+    g.all[t].id = NOBODY
+    g.free.push(twig)
+    g.many -= 1
+    g.tidy = false
+    if up == NOBODY { g.root = NOBODY; return }
+    let u = g.all[up.to_u64()]
+    let other = if u.left == twig { u.right } else { u.left }
+    g.all[other.to_u64()].up = u.up
+    g.free.push(up)
+    if u.up == NOBODY { g.root = other } else { instead(mut g, u.up, up, other); grow(mut g, u.up) }
+}
+
+/// Fits the boxes from `from` upwards to what is in them, and turns the grove where that makes a box smaller, so that it stays bushy.
+priv fn grow(mut g: Grove, from: u32) {
+    let at = from
+    while at != NOBODY {
+        let k = at.to_u64()
+        turn_twig(mut g, at)
+        let t = g.all[k]
+        let l = g.all[t.left.to_u64()]; let r = g.all[t.right.to_u64()]
+        g.all[k].lo = lesser(l.lo, r.lo)
+        g.all[k].hi = greater(l.hi, r.hi)
+        at = t.up
+    }
+}
+
+/// Changes one of the two boxes in `at` with one of those in the other, when that other becomes smaller by it.
+priv fn turn_twig(mut g: Grove, at: u32) {
+    let t = g.all[at.to_u64()]
+    let best: f32 = 0.0
+    let down: u32 = NOBODY; let rise: u32 = NOBODY
+    for n in 0..2u64 {
+        let one = if n == 0 { t.left } else { t.right }
+        let two = if n == 0 { t.right } else { t.left }
+        let o = g.all[two.to_u64()]
+        if o.left == NOBODY { continue }
+        let x = g.all[one.to_u64()]
+        let was = skin_of(o.lo, o.hi)
+        // `one` goes down into `two`, and `up` comes out of there.
+        let a = skin_with(g.all[o.right.to_u64()], x.lo, x.hi) - was
+        if a < best { best = a; down = one; rise = o.left }
+        let b = skin_with(g.all[o.left.to_u64()], x.lo, x.hi) - was
+        if b < best { best = b; down = one; rise = o.right }
+    }
+    if down == NOBODY { return }
+    let into_it = g.all[rise.to_u64()].up
+    instead(mut g, at, down, rise)
+    instead(mut g, into_it, rise, down)
+    g.all[rise.to_u64()].up = at
+    g.all[down.to_u64()].up = into_it
+    let i = g.all[into_it.to_u64()]
+    let l = g.all[i.left.to_u64()]; let r = g.all[i.right.to_u64()]
+    g.all[into_it.to_u64()].lo = lesser(l.lo, r.lo)
+    g.all[into_it.to_u64()].hi = greater(l.hi, r.hi)
+}
+
+/// A thing before it is planted.
+@derive(Copy)
+priv struct Seed { lo: simd<f32, 4>, hi: simd<f32, 4>, id: u32 }
+
+/// Builds it anew from `seeds`, whose order it changes. For many at once that is ten times as quick as one after the other. The boxes come
+/// out in the order in which they lie in each other, and things that are next to each other are next to each other in it.
+priv fn plant(mut g: Grove, mut seeds: Vec<Seed>) {
+    g.all.clear()
+    g.free.clear()
+    g.many = seeds.len()
+    g.fresh = 0
+    g.tidy = true
+    g.root = if seeds.len() == 0 { NOBODY } else { 0 }
+    if seeds.len() == 0 { return }
+    let todo: Vec<Task> = [Task { from: 0, to: seeds.len().to_u32(), parent: NOBODY, deep: 0 }]
+    while todo.len() > 0 {
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let me = g.all.len().to_u32()
+        // The first one in a box comes right after it.
+        let up = if k.parent != NOBODY { k.parent } else if me == 0 { NOBODY } else { me - 1 }
+        if k.parent != NOBODY { g.all[k.parent.to_u64()].right = me }
+        let from = k.from.to_u64(); let to = k.to.to_u64()
+        let f = seeds[from]
+        if to - from == 1 { g.all.push(Twig { lo: f.lo, hi: f.hi, up, id: f.id }); continue }
+        let lo = f.lo; let hi = f.hi
+        let mid_lo = f.lo + f.hi; let mid_hi = mid_lo
+        for i in from + 1..to {
+            let s = seeds[i]
+            lo = lesser(lo, s.lo)
+            hi = greater(hi, s.hi)
+            let m = s.lo + s.hi
+            mid_lo = lesser(mid_lo, m)
+            mid_hi = greater(mid_hi, m)
+        }
+        let wide = mid_hi - mid_lo
+        let x = wide.lane(0); let y = wide.lane(1); let z = wide.lane(2)
+        let cut = (mid_lo + mid_hi) * all_four(0.5)
+        let half = if x >= y && x >= z { split(mut seeds, from, to, 0, cut.lane(0)) } else if y >= z { split(mut seeds, from, to, 1, cut.lane(1)) } else { split(mut seeds, from, to, 2, cut.lane(2)) }
+        if half == from || half == to || k.deep > 40 { half = from + (to - from) / 2 }
+        g.all.push(Twig { lo, hi, up, left: me + 1, right: 0 })
+        todo.push(Task { from: half.to_u32(), to: k.to, parent: me, deep: k.deep + 1 })
+        todo.push(Task { from: k.from, to: half.to_u32(), parent: NOBODY, deep: k.deep + 1 })
+    }
+}
+
+/// Brings the seeds whose middle is below `cut` to the front. Answers where the others begin.
+@inline(always)
+priv fn split(mut seeds: Vec<Seed>, from: u64, to: u64, axis: u64, cut: f32) -> u64 {
+    let i = from; let j = to
+    while i < j {
+        let s = seeds[i]
+        if (s.lo + s.hi).lane(axis) < cut { i += 1 } else {
+            j -= 1
+            seeds[i] = seeds[j]
+            seeds[j] = s
+        }
+    }
+    i
+}
+
+/// As deep as one looks before it is quicker to go through everything.
+priv const DEEPEST: u64 = 128
+
+/// All things whose box meets `s`, always in the same order.
+priv fn grove_find(g: Grove, s: Span, mut out: Vec<u32>) {
+    if g.root == NOBODY { return }
+    let lo = four(s.lo); let hi = four(s.hi)
+    if !twig_meets(g.all[g.root.to_u64()], lo, hi) { return }
+    let first = out.len()
+    let stack: [u32; 128] = [0; 128]
+    let top: u64 = 0
+    let at = g.root
+    loop {
+        let t = g.all[at.to_u64()]
+        if t.left == NOBODY { out.push(t.id) }
+        else {
+            let l = twig_meets(g.all[t.left.to_u64()], lo, hi)
+            if twig_meets(g.all[t.right.to_u64()], lo, hi) {
+                if !l { at = t.right; continue }
+                if top == DEEPEST {
+                    out.truncate(first)
+                    for x in g.all { if x.id != NOBODY && twig_meets(x, lo, hi) { out.push(x.id) } }
+                    return
+                }
+                stack[top] = t.right
+                top += 1
+            }
+            if l { at = t.left; continue }
+        }
+        if top == 0 { return }
+        top -= 1
+        at = stack[top]
+    }
+}
+
+/// Everything in it, neighbours next to each other.
+priv fn grove_order(g: Grove, mut out: Vec<u32>) {
+    if g.tidy { for t in g.all { if t.id != NOBODY { out.push(t.id) } }; return }
+    if g.root == NOBODY { return }
+    let stack: Vec<u32> = [g.root]
+    while stack.len() > 0 {
+        let t = g.all[stack[stack.len() - 1].to_u64()]
+        stack.truncate(stack.len() - 1)
+        if t.left == NOBODY { out.push(t.id) } else { stack.push(t.right); stack.push(t.left) }
+    }
+}
+
+/// Everything whose box the line goes through.
+priv fn grove_line(g: Grove, l: Line, mut out: Vec<u32>) {
+    if g.root == NOBODY { return }
+    let from = four(l.from); let over = four(l.over); let thick = four(math.Vec3 { x: l.thick, y: l.thick, z: l.thick })
+    let first = out.len()
+    let stack: [u32; 128] = [0; 128]
+    let top: u64 = 1
+    stack[0] = g.root
+    while top > 0 {
+        top -= 1
+        let t = g.all[stack[top].to_u64()]
+        if !line_in(t, from, over, thick) { continue }
+        if t.left == NOBODY { out.push(t.id); continue }
+        if top + 2 > DEEPEST {
+            out.truncate(first)
+            for x in g.all { if x.id != NOBODY && line_in(x, from, over, thick) { out.push(x.id) } }
+            return
+        }
+        stack[top] = t.right
+        stack[top + 1] = t.left
+        top += 2
+    }
+}
+
+/// As `line_meets`, with the whole line.
+@inline(always)
+priv fn line_in(t: Twig, from: simd<f32, 4>, over: simd<f32, 4>, thick: simd<f32, 4>) -> bool {
+    let a = (t.lo - thick - from) * over; let b = (t.hi + thick - from) * over
+    let near = lesser(a, b); let far = greater(a, b)
+    let first = high(high(near.lane(0), near.lane(1)), near.lane(2))
+    let last = low(low(far.lane(0), far.lane(1)), far.lane(2))
+    last >= 0.0 && first <= last && first <= 1.0
+}

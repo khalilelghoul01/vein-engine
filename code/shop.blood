@@ -1,0 +1,333 @@
+/// The workshop: turns the files in a project's `src` into a program. One folder of this person serves all projects, because the compiler keeps
+/// so much for every folder it works in.
+namespace code
+
+/// The compiler this engine is made for.
+pub const VERSION: str = "0.0.23"
+/// Longer than any build takes, the first one on a slow Mac too.
+priv const BUILD_NS: u64 = 120_000_000_000
+/// The compiler's memory for all projects together begins at about 70 MB and grows by a third of one with each build.
+priv const MOST_BUILDS: u64 = 300
+
+/// The finished program of a project, or why there is none.
+pub struct Built {
+    /// Empty when there is none.
+    pub program: str = ""
+    pub problems: Vec<core.Problem> = []
+    pub seconds: f32 = 0.0
+    /// How many tests the code has.
+    pub tests: u64 = 0
+    /// Prefabs the code may ask for. `any`: all there are.
+    prefabs: Vec<str> = []
+    any: bool = false
+    /// Components of the engine that the code names. Only these are told to the program.
+    used: Vec<str> = []
+    calls: Vec<Call> = []
+}
+
+/// A build that goes on while everything else does. When nothing changed since the last one there is nothing to do.
+pub struct Build {
+    /// The compiler at work, or nothing.
+    work: Vec<Work>
+    /// The workshop is taken by another window or an agent.
+    waits: bool = false
+    failed: bool = false
+    blood: str = ""
+    files: Vec<(str, str)>
+    /// Where the finished program goes, and what it was made of.
+    home: str
+    mark: str
+    sources: Vec<Source>
+    began: u64
+    known: Built
+}
+
+struct Work { child: std.sys.IoChild, lock: std.os.Fd }
+
+/// Whether the project has code of its own.
+pub fn has_code(root: str) -> bool needs { std.sys.Host } { files_of(root).len() > 0 }
+
+/// Every file of the code, by its path in the project, in order.
+fn files_of(root: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    walk(root, "src", ".blood", 0, mut out)
+    out.retain { p => !p.ends_with("/package.blood") && !p.ends_with("/workspace.blood") }
+    out.sort()
+    out
+}
+fn walk(root: str, dir: str, ending: str, depth: u64, mut out: Vec<str>) needs { std.sys.Host } {
+    if depth > 8 { return }
+    for e in (try { std.sys.Fs.list("${root}/${dir}")? } catch { std.sys.IoError { .. } => [] }) {
+        if e.name.starts_with(".") { continue }
+        if e.kind is .Dir { walk(root, "${dir}/${e.name}", ending, depth + 1, mut out) }
+        else if e.kind is .File && e.name.ends_with(ending) { out.push("${dir}/${e.name}") }
+    }
+}
+
+/// One file of the code, by its path in the project, and the components that are in it.
+@derive(Eq)
+pub struct File { pub path: str, pub components: Vec<str> = [] }
+
+pub fn files(root: str) -> Vec<File> needs { std.sys.Host } {
+    files_of(root).map { p =>
+        let text = std.sys.Fs.read_text("${root}/${p}") catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" }
+        File { path: p.clone(), components: scan([Source { path: p.clone(), text }]).components.map { f => f.title.clone() } }
+    }
+}
+
+/// When the files of the code last changed. Another number means that something did.
+pub fn stamp(root: str) -> u64 needs { std.sys.Host } {
+    let sum: u64 = 14695981039346656037
+    for f in files_of(root) {
+        let s = try { std.sys.Fs.stat("${root}/${f}")? } catch { std.sys.IoError { .. } => continue }
+        let line: str = "${f} ${s.len} ${s.modified} ${s.inode}"
+        sum = std.hash.fnv1a_from(sum, line)
+    }
+    sum
+}
+
+/// Where Blood is on this Mac: `$BLOOD`, or `~/.blood/bin/blood`.
+pub fn compiler() -> str needs { std.sys.Host } fails { core.Refused } {
+    let told = std.sys.Env.var("BLOOD") ?? ""
+    if told.len() > 0 {
+        let at = if std.sys.Fs.exists("${told}/blood") ?? false { "${told}/blood" } else { told.clone() }
+        if std.sys.Fs.exists(at) ?? false { return at }
+        fail core.Refused.one("BLOOD", "says that the Blood compiler is at ${told}, and there is nothing", "Correct it, or remove it if Blood is in ~/.blood")
+    }
+    let usual = "${std.sys.Env.var("HOME") ?? ""}/.blood/bin/blood"
+    if std.sys.Fs.exists(usual) ?? false { return usual }
+    fail core.Refused.one("src", "holds code, and the Blood compiler that turns it into a program is not on this Mac", "Install Blood ${VERSION} as github.com/anomalyco/blood says. A project without code needs none")
+}
+
+/// Files of the engine for this person, next to its sockets when checks run.
+fn own_folder() -> str needs { std.sys.Host } {
+    if std.sys.Env.var("VEIN_RUN") is .Some(d) { if d.len() > 0 { return d } }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/.vein-engine"
+}
+
+fn read_sources(root: str) -> Vec<Source> needs { std.sys.Host } fails { core.Refused } {
+    let out: Vec<Source> = []
+    for path in files_of(root) {
+        let text = std.sys.Fs.read_text("${root}/${path}") catch {
+            std.sys.IoError { kind, .. } => fail core.Refused.one(path, "cannot be read: ${kind.message()}", "")
+            std.Malformed { .. } => fail core.Refused.one(path, "is not a text file", "")
+        }
+        out.push(Source { path: path.clone(), text })
+    }
+    out
+}
+
+/// Starts to build the code of a project and comes back at once. Fails when it is clear without the compiler that nothing can come of it.
+pub fn build(root: str) -> Build needs { std.sys.Host } fails { core.Refused } {
+    let sources = read_sources(root)?
+    if sources.len() == 0 { fail core.Refused.one("src", "there is no code in this project", "Begin with: engine code new NAME") }
+    let seen = scan(sources)
+    if seen.problems.len() > 0 { fail core.Refused { problems: seen.problems } }
+    let began = std.sys.Clock.now()
+    let shop = "${own_folder()}/code"
+    let files = files_for(sources, seen)
+    // A copy of `carried.blood` from before a change in `game/` makes programs that nobody understands.
+    if !(files.any { f => std.text.contains(f.1, "pub const LINES: u32 = ${game.LINES}\n") }) { fail core.Refused.one("src", "this engine carries an old copy of its package for game code", "Nothing is wrong with your code. Whoever builds the engine writes the copy again: VEIN_WRITE=1 blood test code") }
+    let known = Built { tests: seen.tests, prefabs: seen.prefabs, any: seen.any_prefab, used: seen.used, calls: seen.calls }
+    // Outside of the project, so that a project that came from somebody else cannot bring a finished program along.
+    let home = "${shop}/made/${std.hash.fnv1a(root)}"
+    let mark = mark_of(files)
+    let b = Build { work: [], files, home, mark, sources, began, known }
+    if (try std.sys.Fs.exists("${b.home}/game")) is .Ok(true) && read_quiet("${b.home}/of") == b.mark { return b }
+    b.blood = match try compiler() { .Ok(c) => c, .Err(e) => { b.stop(); fail e } }
+    b.waits = true
+    match try b.begin() {
+        .Ok(_) => b
+        .Err(e) => { b.stop(); fail core.Refused.one(e.path, "cannot build the code: ${e.kind.message()}", "") }
+    }
+}
+
+/// Starts the compiler, if nobody else is in the workshop.
+fn Build.begin(mut b: Build) needs { std.sys.Host } fails { std.sys.IoError } {
+    let shop = "${own_folder()}/code"
+    std.sys.Fs.make_dir_all(b.home)?
+    let lock = std.sys.Fs.open("${shop}/lock", .ReadWriteCreate)?
+    let child = try {
+        std.sys.Fs.lock(lock, .ExclusiveNonBlocking)?
+        lay_out(shop, b.files)?
+        start_compiler(b.blood, shop, ["--json", "build", "code", "-o", "${b.home}/game.new"])?
+    }
+    match move child {
+        .Ok(c) => { b.waits = false; b.work.push(Work { child: move c, lock: move lock }) }
+        .Err(e) => { std.sys.close_quiet(move lock); if e.kind is .WouldBlock { return }; fail e }
+    }
+}
+
+fn start_compiler(blood: str, shop: str, args: Vec<str>) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(blood)
+    cmd.args = args.clone()
+    cmd.cwd = "${shop}/game"
+    cmd.timeout_ns = BUILD_NS
+    let env: Vec<str> = []
+    for (k, v) in std.sys.Env.vars() { if !k.starts_with("BLOOD") && k != "PATH" { env.push("${k}=${v}") } }
+    env.push("PATH=/usr/bin:/bin:/usr/sbin:/sbin")
+    env.push("BLOOD_CC=${std.sys.Env.var("BLOOD_CC") ?? "/usr/bin/clang"}")
+    env.push("BLOOD_CACHE_DIR=${shop}/cache")
+    // Another version of the compiler says so instead of fetching this one from the network.
+    env.push("BLOOD_TOOLCHAIN_AUTO=0")
+    cmd.env = .Some(env)
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .MergeStdout, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+/// Writes without waiting for the disk, which takes many times as long. What a power cut takes is made again.
+fn put_file(path: str, text: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let f = std.sys.Fs.open(path, .Truncate)?
+    let done = try std.sys.Fs.write_all(f, std.bytes.of_str(text))
+    std.sys.Fs.close(move f)?
+    done?
+}
+
+fn read_quiet(path: str) -> str needs { std.sys.Host } { try { std.sys.Fs.read_text(path)? } catch { std.sys.IoError { .. } => "", std.Malformed { .. } => "" } }
+
+/// Tells one set of files from every other.
+fn mark_of(files: Vec<(str, str)>) -> str {
+    let h = std.hash.Blake3.new()
+    for (path, text) in files { let line: str = "${path} ${text.len()}\n"; h.update(line); h.update(text) }
+    let out = VERSION.clone()
+    for b in h.finish() { out.push(" ${b}") }
+    out
+}
+
+/// The package `game`, the code, and the program around it.
+fn files_for(sources: Vec<Source>, seen: Scan) -> Vec<(str, str)> {
+    let files: Vec<(str, str)> = [
+        ("workspace.blood", "Workspace { members: [\"game\", \"code\"], toolchain: \"${VERSION}\" }\n"),
+        ("code/package.blood", "Package { name: \"code\", entry: \"code.engine_run.main\", deps: [Dep { name: \"game\" }] }\n"),
+        ("code/engine_run/main.blood", main_text(seen)),
+    ]
+    for (name, text) in carried_files() { files.push(("game/${name}", text.clone())) }
+    for s in sources { files.push(("code/${s.path[4..s.path.len()]}", with_marks(s, seen.calls))) }
+    files
+}
+
+/// Puts the files into the workshop. Writes only what is different, so that the compiler has little to do.
+fn lay_out(shop: str, files: Vec<(str, str)>) needs { std.sys.Host } fails { std.sys.IoError } {
+    make_room(shop)?
+    let base = "${shop}/game"
+    for (path, text) in files {
+        let full = "${base}/${path}"
+        let old: Option<str> = try std.sys.Fs.read_text(full)
+        if old is .Some(o) { if o == text { continue } }
+        std.sys.Fs.make_dir_all(std.path.parent(full) ?? base)?
+        put_file(full, text)?
+    }
+    let there: Vec<str> = []
+    walk_all(base, "", 0, mut there)
+    for p in there { if !files.any({ f => f.0 == p }) && p != "package.lock" { std.sys.Fs.remove("${base}/${p}")? } }
+}
+fn walk_all(base: str, dir: str, depth: u64, mut out: Vec<str>) needs { std.sys.Host } {
+    if depth > 10 { return }
+    for e in (try { std.sys.Fs.list(if dir.len() == 0 { base.clone() } else { "${base}/${dir}" })? } catch { std.sys.IoError { .. } => [] }) {
+        let p = if dir.len() == 0 { e.name.clone() } else { "${dir}/${e.name}" }
+        if e.kind is .Dir { walk_all(base, p, depth + 1, mut out) } else { out.push(p) }
+    }
+}
+/// The compiler never clears up. After so many builds its memory is thrown away, which costs one slow build.
+fn make_room(shop: str) needs { std.sys.Host } fails { std.sys.IoError } {
+    let n = (std.num.parse_u64(read_quiet("${shop}/builds")) ?? 0) + 1
+    if n > MOST_BUILDS { std.sys.Fs.remove_tree("${shop}/cache")?; n = 1 }
+    put_file("${shop}/builds", "${n}")?
+}
+
+/// Whether it is done, without waiting.
+pub fn Build.done(mut b: Build) -> bool needs { std.sys.Host } {
+    if b.waits { if (try b.begin()) is .Err(_) { b.waits = false; b.failed = true }; return !b.waits && b.work.len() == 0 }
+    if b.work.len() == 0 { return true }
+    match try b.work[0].child.try_wait() { .Ok(x) => x is .Some(_), .Err(_) => true }
+}
+
+/// The end of a build. Waits, if it is not done.
+pub fn Build.end(move b: Build) -> Built needs { std.sys.Host } {
+    while b.waits { if b.done() { break }; if b.waits { std.sys.Clock.sleep(std.time.Duration { ns: 20_000_000 }) } }
+    let Build { work, home, mark, sources, began, known, failed, .. } = move b
+    let program = "${home}/game"
+    if work.len() == 0 {
+        for w in move work { put_away(move w) }
+        if failed { known.problems = [core.Problem { at: "src", reason: "could not be built: ${own_folder()}/code cannot be written", fix: "Try again" }] } else { known.program = program }
+        return known
+    }
+    let said: std.Result<std.sys.Output, std.sys.IoError> = .Err(std.sys.IoError { kind: .NotFound, path: "" })
+    for w in move work {
+        let Work { child, lock } = move w
+        said = try std.sys.IoChild.close(move child)
+        std.sys.close_quiet(move lock)
+    }
+    known.seconds = (std.sys.Clock.now() - began).to_f32() / 1.0e9
+    let answer = match move said {
+        .Ok(a) => a
+        .Err(e) => { known.problems = [core.Problem { at: "src", reason: "could not be built: ${e.kind.message()}", fix: "Try again" }]; return known }
+    }
+    known.problems = read_answer(answer.stdout, answer.status is .Code(0), sources, known.calls)
+    if known.problems.len() > 0 { return known }
+    let kept = try {
+        std.sys.Fs.rename("${home}/game.new", program)?
+        put_file("${home}/of", mark)?
+    }
+    if kept is .Err(e) { known.problems = [core.Problem { at: program, reason: "cannot be written: ${e.kind.message()}", fix: "" }] } else { known.program = program }
+    known
+}
+
+/// Stops it halfway. The program that is there stays.
+pub fn Build.stop(move b: Build) needs { std.sys.Host } {
+    let Build { work, .. } = move b
+    for w in move work { put_away(move w) }
+}
+fn put_away(move w: Work) needs { std.sys.Host } { let Work { child, lock } = move w; std.sys.IoChild.abort(move child); std.sys.close_quiet(move lock) }
+
+/// What came of looking through the code of a project.
+@derive(std.Json)
+pub struct Checked {
+    pub ok: bool
+    pub problems: Vec<core.Problem>
+    /// The components of the game's own.
+    pub components: Vec<str> = []
+    pub tests: u64 = 0
+    pub seconds: f32 = 0.0
+    @std.Json(omit_empty: true) pub note: str = ""
+}
+
+/// Builds the code and, once somebody agreed to run it, writes down its components for the inspector and for agents.
+pub fn check(root: str) -> Checked needs { std.sys.Host } {
+    let sources = try { read_sources(root)? } catch { core.Refused { problems } => return Checked { ok: false, problems } }
+    let names = scan(sources).components.map { c => c.title.clone() }
+    let built = try { build(root)?.end() } catch { core.Refused { problems } => return Checked { ok: false, problems, components: names } }
+    let out = Checked { ok: built.problems.len() == 0, problems: built.problems.clone(), components: names, tests: built.tests, seconds: built.seconds }
+    if !out.ok { return out }
+    if !agreed(root) {
+        out.note = "Nobody has agreed yet to run the code of this project, so its components are not in schema.json. Whoever sits at this Mac can: engine code agree"
+        return out
+    }
+    try {
+        let s = seated(built)?
+        let wrong = try write_schema(root, s.about)
+        s.end()
+        if wrong is .Err(e) { out.ok = false; out.problems = e.problems.clone() }
+    } catch { core.Refused { problems } => { out.ok = false; out.problems = problems } }
+    out
+}
+
+/// Runs the tests in the code: `test "a door opens" { .. }`.
+pub fn run_tests(root: str) -> Vec<Tested> needs { std.sys.Host } fails { core.Refused } {
+    must_be_agreed(root)?
+    let sources = read_sources(root)?
+    let seen = scan(sources)
+    if seen.problems.len() > 0 { fail core.Refused { problems: seen.problems } }
+    if seen.tests == 0 { fail core.Refused.one("src", "there is no test in the code", "Write one below a function: test \"two and two\" { assert add(2, 2) == 4 }") }
+    let blood = compiler()?
+    let shop = "${own_folder()}/code"
+    let answer = try {
+        std.sys.Fs.make_dir_all(shop)?
+        let lock = std.sys.Fs.open("${shop}/lock", .ReadWriteCreate)?
+        let said = try { std.sys.Fs.lock(lock, .Exclusive)?; lay_out(shop, files_for(sources, seen))?; std.sys.IoChild.close(start_compiler(blood, shop, ["--json", "test", "code"])?)? }
+        std.sys.close_quiet(move lock)
+        match move said { .Ok(o) => o, .Err(e) => fail e }
+    } catch { std.sys.IoError { kind, path } => fail core.Refused.one(path, "cannot run the tests: ${kind.message()}", "") }
+    let (tests, problems) = read_tests(answer.stdout, sources, seen.calls)
+    if problems.len() > 0 { fail core.Refused { problems } }
+    tests
+}

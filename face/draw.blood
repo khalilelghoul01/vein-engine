@@ -1,0 +1,228 @@
+/// Draws a `List`: over a picture in memory, or as a picture of its own that is see-through where nothing is, for a window that lays it over
+/// the scene. Both ways show the same. The work is done in draw.m, the letters come from letters.m.
+namespace face
+
+pub extern service Native {
+    fn open(root: [u8]) -> u64 = "face_open"
+    fn problem(mut out: [u8]) -> u32 = "face_problem"
+    fn close(p: u64) = "face_close"
+    /// These two need no painter, no window and no graphics card.
+    fn turn() = "face_turn"
+    fn words(text: [u8], cap: f32, style: u32, wide: f32, align: f32, mut out: [f32]) -> u32 = "face_words"
+    fn image(p: u64, name: [u8]) -> u32 = "face_image"
+    fn image_state(p: u64, id: u32, wait: u32) -> u32 = "face_image_state"
+    /// A texture that somebody else draws, under a number as an image. `id` 0 makes a new one. `stamp` changes when its picture did.
+    fn guest(p: u64, id: u32, texture: u64, stamp: u32) -> u32 = "face_guest"
+    /// One byte for each place of a map, `side` of them in a row, under a number as an image. The same `stamp` changes nothing.
+    fn veil(p: u64, id: u32, side: u32, known: [u8], stamp: u32) -> u32 = "face_veil"
+    fn refresh(p: u64) -> u32 = "face_refresh"
+    fn form(p: u64, points: [f32], corners: [u32]) -> u32 = "face_form"
+    fn rest(p: u64) = "face_rest"
+    fn draw(p: u64, w: u32, h: u32, pieces: [f32], ids: [u32], chart: [f32], which: [u32], wait: u32, mut out: [u64]) -> u32 = "face_draw"
+    fn onto(p: u64, w: u32, h: u32, pieces: [f32], ids: [u32], chart: [f32], which: [u32], mut pixels: [u8]) -> u32 = "face_onto"
+    /// For a thing in the scene to wear, see draw.m.
+    fn board(p: u64, n: u32, w: u32, h: u32, pieces: [f32], ids: [u32], target: u64, wait: u32, mut out: [u32]) -> u32 = "face_board"
+    fn took(p: u64) -> u32 = "face_took"
+    fn seen(p: u64, mut pixels: [u8]) -> u32 = "face_seen"
+}
+
+pub struct Error { pub reason: str }
+
+pub struct Painter {
+    gpu: u64
+    /// Images and models by name, as numbers of the graphics card. 0 is one that is not there.
+    images: Map<str, u32>
+    forms: Map<str, u32>
+    guests: Map<str, u32>
+    /// The pictures for things in the scene, by the name of their sheet.
+    boards: Map<str, u32>
+    /// Nothing was on the screen the last time.
+    empty: bool = true
+    // Kept, so that a picture asks for no memory.
+    numbers: Vec<f32> = []
+    ids: Vec<u32> = []
+    charts: Vec<f32> = []
+    which: Vec<u32> = []
+}
+
+fn problem() -> Error needs { Native } {
+    let text = Vec.filled<u8>(400, 0)
+    text.truncate(Native.problem(mut text).to_u64())
+    Error { reason: std.text.from_utf8(text) ?? "the graphics card refused" }
+}
+
+/// `root` is the project's folder, where images are. No window appears. Use it on the thread that opened it.
+pub fn Painter.open(root: str) -> Painter needs { Native } fails { Error } {
+    let gpu = Native.open(std.bytes.of_str(root))
+    if gpu == 0 { fail problem() }
+    Painter { gpu, images: Map.new(), forms: Map.new(), guests: Map.new(), boards: Map.new() }
+}
+
+pub fn Painter.close(move p: Painter) needs { Native } { Native.close(p.gpu) }
+
+/// The interface as a texture for the window.
+@derive(Copy, Eq, Show)
+pub struct Layer {
+    /// An `id<MTLTexture>` for `ui.Window.bind_external`, premultiplied. 0 is nothing to show. It keeps its picture until `layer` was called twice more.
+    pub texture: u64
+    /// It is what the list says. Otherwise the picture before is shown, and the right one comes with the next call.
+    pub settled: bool
+    /// Microseconds on the graphics card, the last time something was drawn.
+    pub took: u32 = 0
+}
+
+/// Starts to draw a list and returns at once with the newest picture that is done, mostly the one before. The same list again costs nothing, and so
+/// does an empty one. `wait` returns only when it is done, for a picture of a hidden window. `models` are for the small map.
+pub fn Painter.layer(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32, wait: bool) -> Layer needs { Native } fails { Error } {
+    if l.pieces.len() == 0 || w == 0 || h == 0 {
+        if !p.empty { Native.rest(p.gpu); p.empty = true }
+        return Layer { texture: 0, settled: true }
+    }
+    p.empty = false
+    p.lay(l, models)
+    let out: Vec<u64> = [0, 0, 0]
+    if Native.draw(p.gpu, w, h, p.numbers, p.ids, p.charts, p.which, if wait { 1 } else { 0 }, mut out) == 0 { fail problem() }
+    Layer { texture: out[0], settled: out[1] != 0, took: out[2].to_u32() }
+}
+
+/// Draws over a picture as `render.Renderer.draw` makes it: blue, green, red, alpha, top row first.
+pub fn Painter.onto(mut p: Painter, l: List, models: stage.Models, w: u32, h: u32, mut pixels: Vec<u8>) needs { Native } fails { Error } {
+    if l.pieces.len() == 0 { return }
+    p.lay(l, models)
+    if Native.onto(p.gpu, w, h, p.numbers, p.ids, p.charts, p.which, mut pixels) == 0 { fail problem() }
+}
+
+/// Paints a list without holes onto the sheet called `word`, see `render.Renderer.sheet`, when something on it is new. Returns the sheet when a new picture is on it, and whether
+/// there is nothing left to do. `wait` returns only when it is there.
+fn Painter.board(mut p: Painter, l: List, models: stage.Models, word: str, w: u32, h: u32, mut r: render.Renderer, wait: bool) -> (Option<render.Page>, bool) needs { Native, render.Native } fails { render.Error } {
+    p.lay(l, models)
+    let page: Option<render.Page> = .None
+    let target: u64 = 0
+    let out: Vec<u32> = [0]
+    // Asked, painted, and perhaps finished in between.
+    for _n in 0..4u64 {
+        match Native.board(p.gpu, p.boards.get_cloned(word) ?? 0, w, h, p.numbers, p.ids, target, if wait { 1 } else { 0 }, mut out) {
+            0 => { fail render.Error { reason: problem().reason } }
+            1 => return (page, page is .None)
+            2 => { target = r.sheet(word, w, h)?.texture; if target == 0 { return (page, false) } }
+            3 => return (page, false)
+            _ => { page = .Some(r.sheet_done(word)?); target = 0 }
+        }
+        if !p.boards.contains(word) { p.boards.insert(word.clone(), out[0]) }
+    }
+    (page, false)
+}
+
+/// Microseconds the graphics card needed for the last picture.
+pub fn Painter.took(p: Painter) -> u32 needs { Native } { Native.took(p.gpu) }
+
+/// Looks whether image files changed. Call it about once a second while somebody works on the project. `true` when any did.
+pub fn Painter.refresh(mut p: Painter) -> bool needs { Native } { Native.refresh(p.gpu) != 0 }
+
+/// Image files of Panels that cannot be read.
+pub fn Painter.problems(mut p: Painter, s: stage.Scene) -> Vec<core.Problem> needs { Native } {
+    let out: Vec<core.Problem> = []
+    for t in s.things {
+        let .Some(k) = t.parts.panel else { continue }
+        if k.image.len() == 0 { continue }
+        if stage.camera_word(k.image) is .Some(word) {
+            if !s.camera_words().contains(word) { out.push(core.Problem { at: "${t.name} Panel.image in ${s.doc}", reason: "no camera draws onto `${word}`", fix: core.suggest(word, s.camera_words()) }) }
+            continue
+        }
+        let id = p.picture(k.image)
+        if id != 0 && Native.image_state(p.gpu, id, 1) == 1 { continue }
+        out.push(core.Problem { at: "${if t.name == t.id { t.name } else { "${t.name} (${t.id})" }} Panel.image in ${s.doc}", reason: "`${k.image}` is not there, or is no image", fix: "Put a png or jpg file into assets and write its path, such as assets/title.png" })
+    }
+    out
+}
+
+fn Painter.picture(mut p: Painter, name: str) -> u32 needs { Native } {
+    if p.images.get_cloned(name) is .Some(id) { return id }
+    // Nothing outside of the project.
+    let id: u32 = if name.starts_with("/") || std.text.split(name, "/").contains("..") { 0 } else { Native.image(p.gpu, std.bytes.of_str(name)) }
+    p.images.insert(name.clone(), id)
+    id
+}
+
+/// What a camera of the scene draws. 0 as long as there is nothing.
+fn Painter.guest(mut p: Painter, models: stage.Models, word: str) -> u32 needs { Native } {
+    let (texture, stamp) = models.flat_picture(word)
+    let old = p.guests.get_cloned(word) ?? 0
+    if texture == 0 { return 0 }
+    let id = Native.guest(p.gpu, old, texture, stamp)
+    if id != old { p.guests.insert(word.clone(), id) }
+    id
+}
+
+/// Where a place is in a camera's picture: from its upper left corner, 1 is all of it.
+fn uv_of(v: stage.View, at: math.Vec3) -> (f32, f32) {
+    let c = v.clip.mul_vec4(at.extend(1.0))
+    let w = if c.w.abs() > 0.00001 { c.w } else { 0.00001 }
+    (c.x / w * 0.5 + 0.5, 0.5 - c.y / w * 0.5)
+}
+
+/// No camera has a word that begins with a space.
+const VEIL_NAME: str = " veil"
+
+/// Turns a list into the numbers that draw.m reads.
+fn Painter.lay(mut p: Painter, l: List, models: stage.Models) needs { Native } {
+    p.numbers.clear()
+    p.ids.clear()
+    p.charts.clear()
+    p.which.clear()
+    for one in l.pieces {
+        let q = one
+        if q.kind == .View {
+            // A camera's picture under a map. It slides along with the player until there is a newer one.
+            let k: view Sight = l.sights[q.id.to_u64()]
+            let id = p.guest(models, k.name)
+            if id == 0 { continue }
+            q.other = [0.5, 0.0, 0.0, 0.5]
+            let (right, down) = (k.now.right, k.now.up.neg())
+            if models.seen_from(k.name) is .Some(then) {
+                let (ax, ay) = uv_of(then, k.feet)
+                let (bx, by) = uv_of(then, k.feet.add(right))
+                let (cx, cy) = uv_of(then, k.feet.add(down))
+                let (dx, dy) = uv_of(k.now, k.feet)
+                let (ex, _) = uv_of(k.now, k.feet.add(right))
+                let (_, fy) = uv_of(k.now, k.feet.add(down))
+                let (wide, high) = (q.more[1] * 0.5 / (ex - dx), q.more[1] * 0.5 / (fy - dy))
+                // From the middle of the map, which is at `more[2]`, `more[3]` of the camera's picture as it would be now.
+                let (mx, my) = ((q.more[2] - dx) / (ex - dx), (q.more[3] - dy) / (fy - dy))
+                q.other = [(bx - ax) * wide, (cx - ax) * high, (by - ay) * wide, (cy - ay) * high]
+                q.more = [q.more[0], 0.0, ax + (bx - ax) * mx + (cx - ax) * my, ay + (by - ay) * mx + (cy - ay) * my]
+            }
+            q.id = id
+        }
+        if q.kind == .Veil {
+            let v: view Veil = l.veils[q.id.to_u64()]
+            let old = p.guests.get_cloned(VEIL_NAME) ?? 0
+            let id = Native.veil(p.gpu, old, v.n.to_u32(), v.pixels, v.stamp)
+            if id == 0 { continue }
+            if id != old { p.guests.insert(VEIL_NAME.clone(), id) }
+            q.id = id
+        }
+        p.numbers.append_copy([number_of(q.kind), q.x, q.y, q.w, q.h, q.color[0], q.color[1], q.color[2], q.color[3], q.more[0], q.more[1], q.more[2], q.more[3],
+            q.other[0], q.other[1], q.other[2], q.other[3], q.turn, q.about_x, q.about_y])
+        p.ids.push(if q.kind == .Image {
+            let name = l.images[q.id.to_u64()].clone()
+            if stage.camera_word(name) is .Some(word) { p.guest(models, word) } else { p.picture(name) }
+        } else { q.id })
+    }
+    for c in l.chart {
+        let id: u32 = if p.forms.get_cloned(c.model) is .Some(n) { n } else {
+            let n: u32 = 0
+            if models.form(c.model) is .Some((points, corners)) { n = Native.form(p.gpu, points.view_of(), corners.view_of()) }
+            p.forms.insert(c.model.clone(), n)
+            n
+        }
+        if id == 0 { continue }
+        p.which.push(id)
+        p.charts.append_copy(c.rows)
+    }
+}
+
+/// As in draw.metal.
+fn number_of(k: Kind) -> f32 {
+    match k { .Box => 0.0, .Words => 1.0, .Image => 3.0, .Heart => 4.0, .Bar => 5.0, .Coin => 6.0, .Cover => 7.0, .Arrow => 8.0, .Dim => 9.0, .Chart => 10.0, .Ring => 11.0, .Shade => 12.0, .Star => 13.0, .View => 14.0, .Sign => 15.0, .Veil => 16.0 }
+}

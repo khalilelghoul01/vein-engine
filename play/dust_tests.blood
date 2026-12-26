@@ -1,0 +1,64 @@
+namespace play
+
+priv fn dust_of_kind(g: Game, kind: render.DustKind) -> Vec<render.Dust> needs { std.sys.Host } {
+    let f = stage.build_at(g.copy, models_of(g.copy), g.view(1.0, 640.0, 360.0), g.places(1.0), g.gone(), stage.Marks {}).frame
+    f.dust.clear()
+    g.dust(models_of(g.copy), 1.0, mut f)
+    let out: Vec<render.Dust> = []
+    for d in f.dust { if d.kind == kind { out.push(d) } }
+    out
+}
+
+test "a signal begins smoke that goes on, also in a saved game, and a burst each time; a hard landing kicks up dust that is gone soon" {
+    let smoke = r#"{"Transform":{"position":[3,1,0]},"Particles":{"kind":"smoke","signal":"on"}}"#
+    let burst = r#"{"Transform":{"position":[-3,1,0]},"Particles":{"kind":"burst","signal":"on","scale":2}}"#
+    provide { std.sys.Host } {
+        let list: Vec<(str, str)> = [("floor", FLOOR), ("me", ME), ("smoke", smoke), ("burst", burst), ("crate", box_at(0.0, 6.0, -5.0, ",\"Body\":{}"))]
+        let g = making(list, [])
+        go(mut g, 0.5, Input {})
+        assert dust_of_kind(g, .Smoke).len() == 0 && dust_of_kind(g, .Burst).len() == 0
+        g.ask([.Send { signal: "on" }])
+        go(mut g, 0.2, Input {})
+        let one = dust_of_kind(g, .Burst)
+        assert one.len() == 1 && one[0].begins && one[0].time < 0.25 && one[0].scale == 2.0
+        g.ask([.Send { signal: "on" }])
+        go(mut g, 0.2, Input {})
+        let two = dust_of_kind(g, .Burst)
+        assert two.len() == 2 && two[0].tag != two[1].tag && dust_of_kind(g, .Smoke).len() == 1
+        // Falls more than five metres in about a second.
+        go(mut g, 1.0, Input {})
+        assert dust_of_kind(g, .Puff).len() >= 1
+        go(mut g, 5.0, Input {})
+        assert dust_of_kind(g, .Puff).len() == 0 && dust_of_kind(g, .Burst).len() == 0 && dust_of_kind(g, .Smoke).len() == 1
+
+        // By code: beside the crate, with its own numbers where it has some, and an error for a wrong word.
+        let (crate, lamp) = ((g.copy.find("crate") ?? 0).to_u32(), (g.copy.find("burst") ?? 0).to_u32())
+        g.ask([.Burst { of: crate, kind: "explosion" }, .Burst { of: lamp, kind: "dust" }, .Burst { of: crate, kind: "sparkles" }])
+        go(mut g, 0.1, Input {})
+        let boom = dust_of_kind(g, .Explosion)
+        assert boom.len() == 1 && stage.origin(boom[0].world).z < -4.0 && dust_of_kind(g, .Puff).len() == 1
+        assert g.news.any { n => n.what == "said" && n.level == Level.Error && std.text.contains(n.text, "sparks") }
+        go(mut g, 8.0, Input {})
+
+        let n = making(list, [])
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models_of(n.copy))?
+        assert dust_of_kind(n, .Smoke).len() == 1 && std.json.encode(n.kept()) == std.json.encode(g.kept())
+    }
+}
+
+priv fn bomb(x: f32, more: str) -> str { "{\"Transform\":{\"position\":[${x},40,-60]},\"Mesh\":{\"model\":\"cube\"},\"Blast\":{\"after\":0.2,\"reach\":10${more}}}" }
+
+test "a blast shows itself unless it is told not to, a wall smokes where it is hit, and code is told when there is no such effect file" {
+    provide { std.sys.Host } {
+        let g = making([("floor", FLOOR), ("me", ME), ("loud", bomb(-40.0, "")), ("quiet", bomb(40.0, ",\"shows\":false"))], [])
+        go(mut g, 0.4, Input {})
+        let one = dust_of_kind(g, .Explosion)
+        assert one.len() == 1 && one[0].size == 2.0 && stage.origin(one[0].world).x < 0.0
+        let n = News { what: "broke", word: "stone", of: (g.copy.find("floor") ?? 0).to_u32(), place: math.Vec3.new(3.0, 1.0, 2.0), strength: 12.0 }
+        let Option.Some(e) = g.effect_of(g.copy, n) else { assert false; return }
+        assert e.kind == .Puff && stage.origin(e.world) == n.place && e.size < 1.6 && g.effect_of(g.copy, News { word: "glass", ..n }) is .None
+        g.ask([.Burst { of: n.of, kind: "effects/none.effect.json" }])
+        go(mut g, 0.1, Input {})
+        assert g.news.any { q => q.what == "said" && q.level == Level.Error && std.text.contains(q.text, "effects/none") }
+    }
+}

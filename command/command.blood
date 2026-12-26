@@ -1,0 +1,153 @@
+/// Every way to change a project. The parser, the schemas and the help are generated from this type,
+/// so a command cannot exist in one place and be missing in another.
+namespace command
+
+@derive(std.Json, core.Shape)
+@std.Json(tag: "do", deny_unknown_fields: true)
+pub enum Command {
+    /// Change project settings: `name`, `main_scene`.
+    @std.Json(rename: "project.set") ProjectSet { @std.Json(raw: true) set: str }
+
+    /// Create an empty scene.
+    @std.Json(rename: "scene.create") SceneCreate { scene: str }
+
+    /// Delete a scene and everything in it.
+    @std.Json(rename: "scene.delete") SceneDelete { scene: str }
+
+    /// Create an entity, or place a copy of a prefab. It gets a Transform unless the prefab brings one.
+    @std.Json(rename: "entity.create") EntityCreate {
+        name: str = ""
+        /// Where to create it. Not needed with `parent`, or when the project has one scene or a main scene.
+        scene: str = ""
+        /// A name for this request only, such as `$guard`, so that later commands can use the new entity.
+        @std.Json(rename: "as") alias: str = ""
+        parent: str = ""
+        /// Place a copy of this prefab, such as `prefabs/enemy`.
+        prefab: str = ""
+        /// Components and the fields to set, such as {"Light": {"intensity": 2}}. Other fields keep their default.
+        @std.Json(raw: true) components: str = "{}"
+    }
+
+    /// Delete an entity and everything under it.
+    @std.Json(rename: "entity.delete") EntityDelete { entity: str }
+
+    /// Copy an entity and everything under it, next to the original.
+    @std.Json(rename: "entity.duplicate") EntityDuplicate {
+        entity: str
+        name: str = ""
+        @std.Json(rename: "as") alias: str = ""
+    }
+
+    /// Give an entity another name.
+    @std.Json(rename: "entity.rename") EntityRename { entity: str, name: str }
+
+    /// Move an entity under another one of the same scene, or to the top with an empty `parent`. Its
+    /// Transform keeps its numbers, which are now relative to the new parent.
+    @std.Json(rename: "entity.reparent") EntityReparent { entity: str, parent: str = "" }
+
+    /// Add a component, with some fields set.
+    @std.Json(rename: "component.add") ComponentAdd {
+        entity: str
+        @std.Json(rename: "type") kind: str
+        @std.Json(raw: true) set: str = "{}"
+    }
+
+    /// Set some fields of a component. The other fields keep their value.
+    @std.Json(rename: "component.set") ComponentSet {
+        entity: str
+        @std.Json(rename: "type") kind: str
+        @std.Json(raw: true) set: str
+    }
+
+    /// Take a component off, with all its values.
+    @std.Json(rename: "component.remove") ComponentRemove {
+        entity: str
+        @std.Json(rename: "type") kind: str
+    }
+
+    /// Put fields back to the prefab's value, or to the default. Without `fields`, all of them.
+    @std.Json(rename: "component.reset") ComponentReset {
+        entity: str
+        @std.Json(rename: "type") kind: str
+        fields: Vec<str> = []
+    }
+
+    /// Turn an entity and everything under it into a prefab, and leave a copy in its place, which keeps the
+    /// entity's id, name, position and rotation. Entities under it get new ids.
+    @std.Json(rename: "prefab.create") PrefabCreate { entity: str, prefab: str }
+
+    /// Write what differs in this copy back to its prefab, so every copy gets it. The copy's own name,
+    /// position and rotation, and entities added under it, stay with the copy.
+    @std.Json(rename: "prefab.apply") PrefabApply { entity: str }
+
+    /// Turn a prefab copy into ordinary entities that no longer follow the prefab.
+    @std.Json(rename: "prefab.detach") PrefabDetach { entity: str }
+
+    /// Delete a prefab. Refused while copies of it exist.
+    @std.Json(rename: "prefab.delete") PrefabDelete { prefab: str }
+}
+
+/// One command as the help shows it.
+pub struct Help { pub name: str, pub schema: std.json.Value, pub example: str }
+
+/// Every command, in the order above.
+pub fn all() -> Vec<Help> {
+    let out: Vec<Help> = []
+    let shape = core.Shape.shape<Command>()
+    let .Some(list) = shape.get_view("oneOf") else { return out }
+    for i in 0..list.len() {
+        let .Some(one) = list.at_view(i) else { continue }
+        let name = name_in(one)
+        out.push(Help { example: example(name), name, schema: one.to_owned() })
+    }
+    out
+}
+
+fn name_in(schema: std.json.Value) -> str {
+    let .Some(props) = schema.get_view("properties") else { return "" }
+    let .Some(tag) = props.get_view("do") else { return "" }
+    let .Some(c) = tag.get_view("const") else { return "" }
+    c.as_str() ?? ""
+}
+
+fn example(name: str) -> str {
+    match name {
+        "project.set" => r#"{"do":"project.set","set":{"main_scene":"scenes/level-1"}}"#
+        "scene.create" => r#"{"do":"scene.create","scene":"scenes/level-1"}"#
+        "scene.delete" => r#"{"do":"scene.delete","scene":"scenes/level-1"}"#
+        "entity.create" => r#"{"do":"entity.create","as":"$lamp","name":"Lamp","components":{"Transform":{"position":[0,2,0]},"Light":{"intensity":3}}}"#
+        "entity.delete" => r#"{"do":"entity.delete","entity":"Lamp"}"#
+        "entity.duplicate" => r#"{"do":"entity.duplicate","entity":"Lamp","name":"Second lamp"}"#
+        "entity.rename" => r#"{"do":"entity.rename","entity":"Lamp","name":"Street lamp"}"#
+        "entity.reparent" => r#"{"do":"entity.reparent","entity":"Lamp","parent":"Post"}"#
+        "component.add" => r#"{"do":"component.add","entity":"Lamp","type":"Mesh","set":{"model":"sphere"}}"#
+        "component.set" => r#"{"do":"component.set","entity":"Lamp","type":"Transform","set":{"position":[4,2,0]}}"#
+        "component.remove" => r#"{"do":"component.remove","entity":"Lamp","type":"Mesh"}"#
+        "component.reset" => r#"{"do":"component.reset","entity":"Lamp","type":"Light","fields":["intensity"]}"#
+        "prefab.create" => r#"{"do":"prefab.create","entity":"Lamp","prefab":"prefabs/lamp"}"#
+        "prefab.apply" => r#"{"do":"prefab.apply","entity":"Lamp"}"#
+        "prefab.detach" => r#"{"do":"prefab.detach","entity":"Lamp"}"#
+        "prefab.delete" => r#"{"do":"prefab.delete","prefab":"prefabs/lamp"}"#
+        _ => ""
+    }
+}
+
+/// Reads one command, and explains what is wrong in terms of that command.
+pub fn read(v: std.json.Value) -> Command fails { core.Refused } {
+    let known = all()
+    let name: Option<str> = if v.get_view("do") is .Some(d) { d.as_str() } else { .None }
+    let .Some(name) = move name else { fail core.Refused.one("do", "missing", "Every command names itself, as in ${example("scene.create")}") }
+    let .Some(i) = known.find_index { h => h.name == name } else {
+        fail core.Refused.one("do", "no command called `${name}`", core.suggest(name, known.map { h => h.name.clone() }))
+    }
+    try { std.json.decode<Command>(std.json.Value.encode(v))? } catch {
+        std.json.Bad { field, expected, .. } => {
+            let place = field ?? name
+            let fields = core.field_names(known[i].schema)
+            let unknown = !fields.contains(place) && place != name
+            fail core.Refused.one(place,
+                if unknown { "`${name}` has no such field" } else { "should be ${expected}" },
+                "Fields: ${std.text.join(fields, ", ")}. Example: ${known[i].example}")
+        }
+    }
+}

@@ -1,0 +1,91 @@
+namespace doc
+
+const LEVEL: str = r#"{
+  "format": 1,
+  "entities": {
+    "guard": {
+      "name": "Guard, the \"tall\" one: 2",
+      "prefab": "prefabs/enemy",
+      "components": {
+        "Transform": {
+          "position": [4, 0, 2]
+        }
+      }
+    },
+    "guard.lamp": {
+      "components": {
+        "Light": {
+          "intensity": 3
+        }
+      }
+    },
+    "guard.sword": null,
+    "guard2": {
+      "name": "Ünal",
+      "parent": "guard.lamp",
+      "components": {
+        "Mystery": {
+          "a": {"b": [1, "x, y"]}
+        }
+      }
+    }
+  }
+}
+"#
+
+const ENEMY: str = r#"{
+  "format": 1,
+  "entities": {
+    "body": {
+      "name": "Enemy",
+      "components": {
+        "Mesh": {},
+        "Transform": {
+          "scale": [2, 2, 2]
+        }
+      }
+    },
+    "lamp": {
+      "name": "Lamp",
+      "parent": "body",
+      "components": {
+        "Light": {
+          "color": [1, 0, 0],
+          "intensity": 7
+        },
+        "Transform": {
+          "position": [0, 1, 0]
+        }
+      }
+    },
+    "sword": {
+      "name": "Sword",
+      "parent": "body",
+      "components": {
+        "Transform": {}
+      }
+    }
+  }
+}
+"#
+
+fn load(mut t: Tree, doc: str, text: str) fails { core.Refused } {
+    for kv in read(doc, text, core.Types.engine())? { t.write(kv.0, .Some(kv.1.clone())) }
+}
+
+test "files survive a round trip, and a prefab copy keeps only its differences" {
+    let types = core.Types.engine()
+    let t = Tree.new()
+    load(mut t, "prefabs/enemy", ENEMY)?
+    load(mut t, "scenes/level", LEVEL)?
+    assert t.write_doc("scenes/level") == LEVEL
+    assert t.write_doc("prefabs/enemy") == ENEMY
+    assert std.text.join(t.ids("scenes/level"), " ") == "guard guard.lamp guard2"
+    assert t.name("scenes/level", "guard.lamp") == "Lamp"
+    assert t.parent("scenes/level", "guard.lamp") == Option.Some("guard")
+    assert std.text.join(t.components("scenes/level", "guard"), " ") == "Mesh Transform"
+    // The scene's own value, the prefab's, and the engine's for the rest.
+    assert std.text.starts_with(std.json.Value.encode(t.full(types, "scenes/level", "guard.lamp", "Light")), r#"{"kind":"point","color":[1,0,0],"intensity":3,"range":10.0,"angle":45.0"#)
+    // The guard is twice as big, so its lamp hangs at height 2.
+    assert t.position(types, "scenes/level", "guard.lamp") == math.Vec3.new(4.0, 2.0, 2.0)
+}

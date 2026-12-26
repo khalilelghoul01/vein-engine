@@ -1,0 +1,131 @@
+/// A straight line through a scene: what it meets, and whether one thing can see another. The console, the terminal and agents
+/// all ask it here.
+namespace stage
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields)
+pub struct RayArgs {
+    /// Scene or prefab. Empty is the main scene.
+    pub scene: str = ""
+    /// Where it begins: an object by name or id, or a point as `0,1.6,0`. It never meets the object it begins in.
+    pub from: str
+    /// Where it goes: an object or a point. Leave it out when you give `way`.
+    pub to: str = ""
+    /// A direction such as `0,-1,0` for straight down.
+    pub way: str = ""
+    /// Metres it goes at most. 0 is as far as `to`, or 1000 with `way`.
+    pub far: f32 = 0.0
+    /// It goes on through what it meets, up to this many things.
+    pub most: u32 = 10
+}
+
+@derive(std.Json)
+pub struct RayHit {
+    pub name: str
+    pub id: str
+    /// Metres from the beginning.
+    pub far: f32
+    pub point: Vec<f32>
+    /// Away from the surface, length 1. `[0, 1, 0]` is a floor.
+    pub normal: Vec<f32>
+}
+
+@derive(std.Json)
+pub struct Rayed {
+    pub scene: str
+    pub from: Vec<f32>
+    pub to: Vec<f32>
+    /// Nothing is in the way until `to`, or as far as the ray goes.
+    pub free: bool
+    /// Everything it meets, the nearest first.
+    pub hits: Vec<RayHit> = []
+}
+
+/// The nearest surface of every thing a ray meets within `far` metres, the nearest thing first.
+pub fn through(s: Scene, models: Models, shown: Shown, r: math.Ray, far: f32, without: Vec<str>) -> Vec<Touched> {
+    let skip = left_out(s, without)
+    let out: Vec<Touched> = []
+    for i in 0..s.things.len() { if !skip[i] { if thing_meets(s, models, shown, i, r, far) is .Some(t) { out.push(t) } } }
+    out.sort_by({ a, b => if a.distance < b.distance { .Less } else if a.distance > b.distance { .Greater } else { .Equal } })
+    out
+}
+
+/// The answer for one ray, on a scene as `shown` has it.
+pub fn cast(s: Scene, models: Models, shown: Shown, a: RayArgs) -> Rayed fails { core.Refused } {
+    let (from, own) = end_of(s, shown, a.from, "from")?
+    let far = a.far
+    let goal = ""
+    let to = if a.to.len() > 0 {
+        if a.way.len() > 0 { fail core.Refused.one("way", "`to` and `way` cannot be used together", "Leave one of them out") }
+        let (point, id) = end_of(s, shown, a.to, "to")?
+        goal = id
+        point
+    } else {
+        if a.way.len() == 0 { fail core.Refused.one("to", "is missing", "Say where the ray goes: an object, a point as `0,1,0`, or a direction with `way`") }
+        let way = (point_in(a.way) ?? { fail core.Refused.one("way", "`${a.way}` is not a direction", "Write three numbers, as in 0,-1,0") }).normalize_or_zero()
+        from.add(way.scale(if far > 0.0 { far } else { 1000.0 }))
+    }
+    let long = to.sub(from)
+    if long.length() < 0.0001 { fail core.Refused.one("to", "is the same place as `from`", "Give the ray another end") }
+    let reach = if far > 0.0 { far } else { long.length() }
+    let r = math.Ray.new(from, long.normalize_or_zero())
+    let without: Vec<str> = if own.len() > 0 { [own.clone()] } else { [] }
+    // An object is met at its surface, which can be a little beyond its middle.
+    let all = through(s, models, shown, r, if goal.len() > 0 && far <= 0.0 { reach + 0.001 } else { reach }, without)
+    let end: Option<u64> = if goal.len() > 0 { s.find(goal) } else { .None }
+    let before = all.filter { t => if end is .Some(i) { let n = s.find(t.id) ?? 0; n < i || n >= s.end(i) } else { true } }
+    let out = Rayed { scene: s.doc.clone(), from: three(from), to: three(r.origin.add(r.dir.scale(reach))), free: before.len() == 0 }
+    for t in all {
+        if out.hits.len().to_u32() >= a.most { break }
+        out.hits.push(RayHit { name: s.things[s.find(t.id) ?? 0].name.clone(), id: t.id.clone(), far: neat_one(t.distance, 0.0, 0.001), point: three(t.point), normal: three(t.normal) })
+    }
+    out
+}
+
+/// The same for a project, for the terminal and for agents.
+pub fn ray(m: mirror.Mirror, root: str, a: RayArgs) -> Rayed needs { std.sys.Host } fails { core.Refused } {
+    let name = if a.scene.len() > 0 { a.scene.clone() } else { m.main_scene() ?? fail core.Refused.one("", "there is no scene in this project yet", "Create one with `scene.create`") }
+    if !m.tree.live(name) { fail core.Refused.one(name, "there is no such scene or prefab", core.suggest(name, m.scenes())) }
+    let s = Scene.of(m, name)
+    let models = Models.new(root)
+    models.read(s)
+    cast(s, models, still(s, models), a)?
+}
+
+/// Places and boxes of a scene that nobody looks at.
+fn still(s: Scene, models: Models) -> Shown {
+    build(s, models, View.make(math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.NEG_Z, math.Mat4.IDENTITY, 1.0, 1.0, true), [], Marks {})
+}
+
+/// One end of a ray: a point, or the middle of an object and its id.
+fn end_of(s: Scene, shown: Shown, text: str, field: str) -> (math.Vec3, str) fails { core.Refused } {
+    if point_in(text) is .Some(p) { return (p, "") }
+    let low = std.text.lower(text.trim())
+    let at = s.find(text.trim()) ?? (s.things.find_index({ t => std.text.lower(t.name) == low }) ?? {
+        fail core.Refused.one(field, "there is no object called `${text}`", core.suggest(text, s.things.map { t => t.name.clone() }))
+    })
+    let id = s.things[at].id.clone()
+    let middle = if bounds(s, Models.new(""), shown, [id.clone()]) is .Some(b) { b.center() } else { origin(shown.places[at]) }
+    (middle, id)
+}
+
+/// `1,2.5,-3`, also with spaces.
+pub fn point_in(text: str) -> Option<math.Vec3> {
+    let n: Vec<f32> = []
+    for p in std.text.split(std.text.replace(text.trim(), ",", " "), " ") {
+        if p.len() == 0 { continue }
+        match try std.num.parse_f32(p) { .Ok(v) => n.push(v), .Err(_) => return .None }
+    }
+    if n.len() == 3 { .Some(math.Vec3.new(n[0], n[1], n[2])) } else { .None }
+}
+
+/// Adds a beam of light in one or more straight pieces, `thick` metres across. It glows, so that it is seen in full sunlight and in the dark.
+pub fn Shown.beam(mut s: Shown, way: Vec<math.Vec3>, thick: f32, color: core.Vec3) {
+    for i in 1..way.len() {
+        let along = way[i].sub(way[i - 1])
+        let long = along.length()
+        if long < 0.0001 { continue }
+        let turn = math.Quat.from_rotation_arc(math.Vec3.Y, along.scale(1.0 / long))
+        s.frame.items.push(render.Item { model: s.tools.shaft, world: math.Mat4.from_scale_rotation_translation(math.Vec3.new(thick, long, thick), turn, way[i - 1].add(along.scale(0.5))), color: linear(color), glow: 6.0 })
+    }
+}

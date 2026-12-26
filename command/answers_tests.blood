@@ -1,0 +1,94 @@
+namespace command
+
+/// The `scene#id` of everything a query finds, page after page.
+fn found(p: Project, args: QueryArgs) -> Vec<str> fails { core.Refused } {
+    let out: Vec<str> = []
+    let after = args.after.clone()
+    loop {
+        let r = p.query(QueryArgs { detail: "ids", after: after.clone(), ..args.clone_args() })?
+        if r.get_view("entities") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(v) { out.push(v.as_str() ?? "") } } }
+        let .Some(next) = r.get_view("next") else { return out }
+        after = next.as_str() ?? ""
+    }
+}
+
+fn QueryArgs.clone_args(a: QueryArgs) -> QueryArgs { std.json.decode<QueryArgs>(std.json.encode(a)) ?? QueryArgs {} }
+
+fn names(p: Project, args: QueryArgs) -> str fails { core.Refused } {
+    let out = found(p, args)?.map { f => { let k = doc.Key.parse(f); p.tree.name(k.doc, k.id) } }
+    out.sort()
+    std.text.join(out, " ")
+}
+
+fn is_where(field: str, op: str, value: str) -> QueryArgs { QueryArgs { scene: "x", conditions: [Where { field: field.clone(), op: op.clone(), value: value.clone() }] } }
+
+fn close_to(x: f64, z: f64) -> QueryArgs { QueryArgs { scene: "x", near: .Some(Near { position: [x, 0.0, z], radius: 0.01 }) } }
+
+/// A prefab `guard` with a Lamp in it, a copy `Far` that is turned and moved, and a plain light.
+fn yard() -> Project fails { core.Refused } {
+    let p = Project.new(1)
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x"},
+        {"do":"entity.create","as":"$g","name":"First"},
+        {"do":"entity.create","name":"Lamp","parent":"$g","components":{"Transform":{"position":[0,0,5]},"Light":{"intensity":4}}},
+        {"do":"prefab.create","entity":"$g","prefab":"guard"},
+        {"do":"entity.create","name":"Far","prefab":"guard","components":{"Transform":{"position":[100,0,0],"rotation":[0,90,0]}}},
+        {"do":"entity.create","name":"Plain","components":{"Light":{}}}]"#)?
+    p
+}
+
+test "where and near see prefab values and defaults" {
+    let p = yard()?
+    assert names(p, is_where("Light.intensity", "=", "4.0"))? == "Lamp Lamp"
+    assert names(p, is_where("Light.intensity", "<", "4"))? == "Plain"
+    assert names(p, is_where("Light.range", "=", "10"))? == "Lamp Lamp Plain"
+    assert names(p, is_where("Light.kind", "!=", "\"sun\""))? == "Lamp Lamp Plain"
+    // The copy stands at x 100 and is turned, so its lamp is beside it.
+    assert names(p, close_to(0.0, 5.0))? == "Lamp" && names(p, close_to(105.0, 0.0))? == "Lamp" && names(p, close_to(100.0, 5.0))? == ""
+    let lamp = "${p.look_up("Far")?.id}.${p.look_up("prefabs/guard#Lamp")?.id}"
+    let _ = do_all(mut p, "a", "[{\"do\":\"component.set\",\"entity\":\"${lamp}\",\"type\":\"Light\",\"set\":{\"intensity\":1}},{\"do\":\"component.set\",\"entity\":\"${lamp}\",\"type\":\"Transform\",\"set\":{\"position\":[0,0,7]}}]")?
+    assert names(p, is_where("Light.intensity", "<=", "1"))? == "Lamp Plain"
+    assert names(p, close_to(105.0, 0.0))? == "" && names(p, close_to(107.0, 0.0))? == "Lamp"
+    let _ = do_all(mut p, "a", "[{\"do\":\"component.remove\",\"entity\":\"${lamp}\",\"type\":\"Light\"}]")?
+    assert names(p, is_where("Light.intensity", "!=", "77"))? == "Lamp Plain"
+    // A prefab is not anywhere in the world until it is placed.
+    assert found(p, QueryArgs { near: .Some(Near { position: [0.0, 0.0, 0.0], radius: 500.0 }) })?.len() == 5
+    // What can never match is refused instead of finding nothing.
+    for bad in [is_where("Light.intensty", "=", "1"), is_where("Lihgt.intensity", "=", "1"), is_where("Light.intensity", "=", "\"4\""), is_where("Light.kind", "=", "\"sunn\""), is_where("Mesh.model", ">", "1"), is_where("Light.color", "=", "[1,2]")] {
+        let refused = match try p.query(bad) { .Ok(_) => false, .Err(_) => true }
+        assert refused
+    }
+}
+
+test "pages neither skip nor repeat, even when entities go in between" {
+    let p = yard()?
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x-1"},{"do":"scene.create","scene":"x/y"},{"do":"entity.create","scene":"x-1","name":"A","prefab":"guard"},{"do":"entity.create","scene":"x/y","name":"B","prefab":"guard"}]"#)?
+    // Ids from a hand-written file, chosen to sort badly.
+    for id in ["b", "b-1", "ba", "b_"] { p.tree.write("scenes/x#${id}", .Some("true")); p.tree.write("scenes/x#${id}@prefab", .Some("\"prefabs/guard\"")) }
+    let every = found(p, QueryArgs { limit: 500 })?
+    assert every.len() == 19
+    for n in 1..7 { assert found(p, QueryArgs { limit: n })? == every }
+    for i in 0..every.len() {
+        let rest = every.slice(i + 1, every.len())
+        assert found(p, QueryArgs { limit: 3, after: every[i].clone() })? == rest
+        let k = doc.Key.parse(every[i])
+        if doc.is_prefab(k.doc) || doc.split_id(k.id) is .Some { continue }
+        // The entity the last page ended with is deleted, and its children with it.
+        let c = p.plan([std.json.Value.parse("{\"do\":\"entity.delete\",\"entity\":\"${every[i]}\"}")?], who("b"), "", p.revision())?
+        p.settle(move c)
+        assert found(p, QueryArgs { limit: 3, after: every[i].clone() })? == rest.filter { r => !std.text.starts_with(r, "${every[i]}.") }
+        undo(mut p, "b", p.revision())?
+    }
+}
+
+test "news leaves out the caller's own changes and says what it cut" {
+    let p = yard()?
+    for i in 0..30 { let _ = do_all(mut p, if i % 2 == 0 { "ann" } else { "bob" }, "[{\"do\":\"scene.create\",\"scene\":\"s${i}\"}]")? }
+    let ann = p.news(1, "ann")
+    assert ann.len() == 15 && !std.text.contains(std.json.Value.encode(ann), "\"by\":\"ann\"")
+    assert p.news(p.revision(), "ann").len() == 0 && p.news(p.revision() - 1, "bob").len() == 0
+    let all = std.json.Value.encode(p.news(0, "cid"))
+    assert std.text.contains(all, "\"more\":11") && std.text.contains(all, "new scenes/s29") && !std.text.contains(all, "new scenes/s9\"")
+    // A deleted entity still has its name.
+    let gone = do_all(mut p, "ann", r#"[{"do":"entity.delete","entity":"Plain"}]"#)?
+    assert std.text.contains(std.json.Value.encode(p.news(gone - 1, "bob")), "gone Plain (")
+}

@@ -1,0 +1,178 @@
+/// Pictures from image files on models, and how much one sees through them.
+namespace stage
+
+/// A model whose texture places suit a picture: on a built-in shape and on terrain they are measured in metres, so a wall 4 metres long has four times as many
+/// bricks as one of 1 metre, and none of them is stretched.
+struct Suit {
+    key: u64
+    model: str
+    size: math.Vec3
+    tiles: f32
+    holes: bool
+    waiting: Option<asset.Model> = .None
+    id: render.ModelId = render.ModelId {}
+    seen: u32 = 0
+}
+
+struct Suits {
+    all: Vec<Suit> = []
+    /// From what they were made for, see `suit_key`.
+    at: Map<u64, u64>
+    old: Vec<render.ModelId> = []
+    turn: u32 = 0
+}
+
+/// A suit that no scene asked for so many times is given back. While somebody pulls at a wall there is a new one for every step.
+const OUT_OF_USE: u32 = 24
+
+fn Suits.new() -> Suits { Suits { at: Map.new() } }
+
+/// What a mesh shows of its own or from its material: the picture, how often, and how solid it is.
+fn Models.painted(m: Models, mesh: core.Mesh) -> (str, f32, f32) {
+    if m.looks.cover(mesh) is .Some(c) { return (c.of.picture.clone(), c.of.tiles, c.of.opacity) }
+    (mesh.picture.clone(), mesh.tiles, mesh.opacity)
+}
+
+fn is_file(picture: str) -> bool { picture.len() > 0 && picture != "mirror" && picture != "portal" && camera_word(picture) is .None }
+
+/// Reads the pictures that meshes show, and cuts the models for them.
+fn Models.want_suits(mut m: Models, s: Scene) needs { std.sys.Host } {
+    m.suits.turn += 1
+    m.suit_all(s.things)
+    for k in s.kits { m.suit_all(k.things) }
+    let turn = m.suits.turn
+    if !m.suits.all.any({ x => x.seen + OUT_OF_USE < turn }) { return }
+    let kept: Vec<Suit> = []
+    m.suits.at = Map.new()
+    for x in move std.mem.take(mut m.suits.all) {
+        if x.seen + OUT_OF_USE < turn { if x.id.n != 0 { m.suits.old.push(x.id) } } else { m.suits.at.insert(x.key, kept.len()); kept.push(x) }
+    }
+    m.suits.all = move kept
+}
+
+fn Models.suit_all(mut m: Models, things: Vec<Thing>) needs { std.sys.Host } {
+    let places: Vec<math.Mat4> = []
+    for i in 0..things.len() {
+        let .Some(mesh) = things[i].parts.mesh else { continue }
+        let (picture, tiles, _) = m.painted(mesh)
+        if !is_file(picture) { continue }
+        m.prints.want(picture, .Mesh)
+        if places.len() == 0 { for t in things { places.push(if t.parent == NONE || t.parent.to_u64() >= places.len() { t.local } else { places[t.parent.to_u64()].mul(t.local) }) } }
+        let size = metres_of(places[i])
+        let (high, holes) = (m.prints.shape_of(picture), m.prints.has_holes(picture))
+        let .Some(key) = suit_key(mesh.model, size, tiles, high, holes) else { continue }
+        if m.suits.at.get_cloned(key) is .Some(k) { m.suits.all[k].seen = m.suits.turn; continue }
+        let model = if asset.shape(mesh.model) is .Some(x) { x } else if terrain_named(mesh.model) is .Some(t) { terrain_model(t, dug_in(mesh.model)) } else { asset.load(m.root, mesh.model) catch { core.Refused { .. } => continue } }
+        cut_for(mut model, mesh.model, size, tiles, high, holes)
+        m.suits.at.insert(key, m.suits.all.len())
+        m.suits.all.push(Suit { key, model: mesh.model.clone(), size, tiles, holes, waiting: .Some(move model), seen: m.suits.turn })
+    }
+}
+
+/// Metres along the three sides of something that is 1 metre in every direction.
+fn metres_of(place: math.Mat4) -> math.Vec3 { math.Vec3.new(place.x_axis.length(), place.y_axis.length(), place.z_axis.length()) }
+
+/// Whether pictures are laid on it in metres.
+fn by_metres(model: str) -> bool { model == "cube" || model == "plane" || model == "sphere" || model == "cylinder" || terrain_named(model) is .Some(_) }
+
+/// What tells a suit from the others. None when the model suits as it is. `high`: how high the picture is for its width.
+fn suit_key(model: str, size: math.Vec3, tiles: f32, high: f32, holes: bool) -> Option<u64> {
+    if !tiles.is_finite() || !size.is_finite() { return .None }
+    let key: u64 = if holes { 14695981039346656037 } else { 14695981039346656039 }
+    for b in std.bytes.of_str(model) { key = (key ^ b.to_u64()).wrapping_mul(1099511628211) }
+    let own = !by_metres(model)
+    if tiles <= 0.0 { return if own || !holes { .None } else { .Some(if is_thin(size, tiles) { key + 1 } else { key }) } }
+    if own && tiles == 1.0 { return .None }
+    let numbers: [f32; 4] = if own { [0.0, 0.0, 0.0, 0.0] } else { [size.x, size.y, size.z, high] }
+    // Millimetres are fine enough, and what turns while it plays does not change its size by the rounding.
+    for x in numbers { key = (key ^ (std.num.min(x, 1.0e6) * 1000.0 + 0.5).to_u64()).wrapping_mul(1099511628211) }
+    .Some((key ^ std.f32.to_bits(tiles).to_u64()).wrapping_mul(1099511628211))
+}
+
+/// Where the edge of a picture with holes falls on the edge of a shape, a little of it is left out, or a thin line of the opposite edge would show there.
+fn held_in(x: f32, middle: f32) -> f32 { if (x - std.f32.round(x)).abs() < 0.002 { x + (if middle > x { HELD } else { -HELD }) } else { x } }
+const HELD: f32 = 0.0075
+
+/// A cube that is hardly more than the picture on its front, as a fence.
+fn is_thin(size: math.Vec3, tiles: f32) -> bool { if tiles <= 0.0 { size.z < 0.25 * std.num.min(size.x, size.y) } else { size.z * tiles < 0.25 } }
+
+/// Sets the texture places.
+fn cut_for(mut m: asset.Model, model: str, size: math.Vec3, tiles: f32, high: f32, holes: bool) {
+    let metres = by_metres(model)
+    let once = tiles <= 0.0
+    let down = tiles / std.num.max(high, 1.0e-3)
+    let (w, h, d) = (size.x, size.y, size.z)
+    let at: u64 = 0
+    // Around something round a whole number of them, so that nowhere two do not fit together.
+    let around = std.num.max(std.f32.round(std.f32.PI * (w + d) * 0.5 * tiles), 1.0)
+    while at + 7 < m.vertices.len() {
+        let (x, y, z) = (m.vertices[at] * w, m.vertices[at + 1] * h, m.vertices[at + 2] * d)
+        let (nx, ny, nz) = (m.vertices[at + 3], m.vertices[at + 4], m.vertices[at + 5])
+        let (u, v) = (m.vertices[at + 6], m.vertices[at + 7])
+        let (a, b) = if once { (u, v) } else if !metres { (u * tiles, v * tiles) } else {
+            match model {
+                // Around the four sides from the left edge of the front, so that bricks go on around the corners. The top goes on from the front.
+                "cube" => if nz > 0.5 { ((w * 0.5 + x) * tiles, (h * 0.5 - y) * down) } else if nx > 0.5 { ((w + d * 0.5 - z) * tiles, (h * 0.5 - y) * down) } else if nz < -0.5 { ((w * 1.5 + d - x) * tiles, (h * 0.5 - y) * down) } else if nx < -0.5 { ((z - d * 0.5) * tiles, (h * 0.5 - y) * down) } else if ny > 0.0 { ((w * 0.5 + x) * tiles, (z - d * 0.5) * down) } else { ((w * 0.5 + x) * tiles, (h + d * 0.5 - z) * down) }
+                "sphere" => (u * around, v * std.f32.PI * h * 0.5 * down)
+                "cylinder" => if ny.abs() < 0.5 { (u * around, (h * 0.5 - y) * down) } else { ((w * 0.5 + x) * tiles, (z + d * 0.5) * down) }
+                _ => ((w * 0.5 + x) * tiles, (z + d * 0.5) * down)
+            }
+        }
+        if holes && metres && (model == "cube" || model == "plane") {
+            let (p, q) = if once { (0.5f32, 0.5f32) } else if model == "plane" { (w * 0.5 * tiles, d * 0.5 * down) } else { ((if nz > 0.5 { w * 0.5 } else if nx > 0.5 { w + d * 0.5 } else if nz < -0.5 { w * 1.5 + d } else if nx < -0.5 { d * -0.5 } else { w * 0.5 }) * tiles, (if ny.abs() < 0.5 { h * 0.5 } else if ny > 0.0 { d * -0.5 } else { h + d * 0.5 }) * down) }
+            a = held_in(a, p)
+            b = held_in(b, q)
+            // The narrow sides go on with what the edge of the front has, holes too, and not with the opposite edge.
+            if model == "cube" && nz.abs() < 0.5 && is_thin(size, tiles) {
+                let (right, foot) = if once { (1.0f32, 1.0f32) } else { (w * tiles, h * down) }
+                if nx > 0.5 { a = right - HELD } else if nx < -0.5 { a = HELD } else if ny > 0.0 { b = HELD } else { b = foot - HELD }
+                if once && nx.abs() < 0.5 { a = held_in(x / w + 0.5, 0.5) }
+                if once && nx.abs() > 0.5 { b = held_in(0.5 - y / h, 0.5) }
+            }
+        }
+        m.vertices[at + 6] = a
+        m.vertices[at + 7] = b
+        at += asset.STRIDE
+    }
+}
+
+fn Suits.send(mut s: Suits, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try s.old.pop()).ok() is .Some(id) { r.drop(id) }
+    for x in mut s.all {
+        let id = if x.waiting is .Some(model) { r.put(model)? } else { continue }
+        x.id = id
+        x.waiting = .None
+    }
+}
+
+/// The model for a picture on `model` at this place. While somebody scales it, the one that is nearest.
+fn Suits.find(s: Suits, model: str, size: math.Vec3, tiles: f32, high: f32, holes: bool) -> Option<render.ModelId> {
+    let .Some(key) = suit_key(model, size, tiles, high, holes) else { return .None }
+    if s.at.get_cloned(key) is .Some(k) { if s.all[k].id.n != 0 { return .Some(s.all[k].id) } }
+    let best: Option<render.ModelId> = .None
+    let least: f32 = 1.0e30
+    for x in s.all {
+        if x.id.n == 0 || x.model != model || x.tiles != tiles || x.holes != holes { continue }
+        let off = x.size.sub(size).length()
+        if off < least { least = off; best = .Some(x.id) }
+    }
+    best
+}
+
+/// Gives a mesh its picture and lets one see through it.
+fn Models.clothe(m: Models, mesh: core.Mesh, id: str, mut item: render.Item) {
+    let (picture, tiles, opacity) = m.painted(mesh)
+    if opacity < 1.0 { item.opacity = std.num.clamp(opacity, 0.0, 1.0) }
+    if picture.len() == 0 { return }
+    if canvas_name(picture, id) is .Some(name) { item = m.screen(item, name); return }
+    let .Some(p) = m.prints.of(picture) else { item.color = PINK; return }
+    if p.cloth == 0 { return }
+    item.picture = p.cloth
+    item.holes = p.holes
+    if m.suits.find(mesh.model, metres_of(item.world), tiles, p.h.to_f32() / p.w.to_f32(), p.holes) is .Some(own) { item.model = own }
+}
+
+/// Its file changed.
+fn Suits.forget(mut s: Suits, model: str) {
+    for x in mut s.all { if x.model == model { let _ = s.at.remove(x.key); x.model = ""; x.seen = 0 } }
+}

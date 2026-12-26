@@ -1,0 +1,128 @@
+/// Undo, redo, going back and comparing.
+namespace command
+
+/// Whether a session of this kind may call the change its own. A person at the keyboard also owns
+/// what they typed into a file.
+fn is_own(c: Change, who: Who) -> bool { c.by == who.name || (who.kind == "human" && c.kind == "disk") }
+
+/// The caller's latest change that is still in effect.
+pub fn Project.last_own(p: Project, who: Who) -> Option<u64> {
+    for i in 0..p.changes.len() {
+        let c = p.changes[p.changes.len() - 1 - i]
+        if c.what is .Edit && is_own(c, who) && !p.is_undone(c.revision) { return .Some(c.revision) }
+    }
+    .None
+}
+
+/// The caller's latest undo, unless they changed something since.
+pub fn Project.last_undone(p: Project, who: Who) -> Option<u64> {
+    for i in 0..p.changes.len() {
+        let c = p.changes[p.changes.len() - 1 - i]
+        if !is_own(c, who) { continue }
+        match c.what {
+            .Edit => return .None
+            .Undo if p.undone[c.target - 1] == c.revision => return .Some(c.target)
+            _ => ()
+        }
+    }
+    .None
+}
+
+pub fn Project.plan_undo(mut p: Project, revision: u64, who: Who) -> Change fails { core.Refused } {
+    let .Some(c) = p.change(revision) else { fail refuse("revision", "there is no revision ${revision}", "") }
+    match c.what {
+        .Undo => return p.plan_redo(c.target, who)?
+        .Redo => return p.plan_undo(c.target, who)?
+        .Edit => ()
+    }
+    if p.is_undone(revision) { fail refuse("revision ${revision}", "is already undone, by revision ${p.undone[revision - 1]}", "Use redo to bring it back") }
+    let problems: Vec<core.Problem> = []
+    let steps: Vec<Edit> = []
+    for e in c.edits {
+        if p.tree.owner(e.key) == revision {
+            // A prefab copy's own entry stays while someone else still has a difference stored in it.
+            if e.before is .None && p.is_shared_mark(e.key, c) { continue }
+            steps.push(Edit { key: e.key.clone(), before: p.tree.get(e.key), after: e.before.clone(), was: revision, to: e.was })
+        } else { problems.push(p.overtaken(e)) }
+    }
+    p.play(steps, problems, c, .Undo, who)?
+}
+
+pub fn Project.plan_redo(mut p: Project, revision: u64, who: Who) -> Change fails { core.Refused } {
+    let .Some(c) = p.change(revision) else { fail refuse("revision", "there is no revision ${revision}", "") }
+    if c.what is .Undo { return p.plan_redo(c.target, who)? }
+    if !p.is_undone(revision) { fail refuse("revision ${revision}", "is not undone", "") }
+    let problems: Vec<core.Problem> = []
+    let steps: Vec<Edit> = []
+    for e in c.edits {
+        let owner = p.tree.owner(e.key)
+        if owner == revision { continue }
+        if owner == e.was { steps.push(Edit { key: e.key.clone(), before: p.tree.get(e.key), after: e.after.clone(), was: e.was, to: revision }) }
+        else { problems.push(p.overtaken(e)) }
+    }
+    p.play(steps, problems, c, .Redo, who)?
+}
+
+fn Project.overtaken(p: Project, e: Edit) -> core.Problem {
+    let rev = p.tree.rev(e.key)
+    let shown: Option<str> = p.tree.get(e.key)
+    core.Problem {
+        at: p.say(e.key)
+        reason: "${p.author(rev)} changed this later, at revision ${rev}. This change made it ${e.after ?? "gone"}, now it is ${shown ?? "gone"}"
+        fix: "Undo revision ${rev} first, or set the value you want"
+    }
+}
+
+/// The `true` that says a prefab copy has something stored on an entity or component, while others still do.
+fn Project.is_shared_mark(p: Project, key: str, c: Change) -> bool {
+    let k = doc.Key.parse(key)
+    if k.id.len() == 0 || k.attr.len() > 0 || k.field.len() > 0 { return false }
+    let from_prefab = if k.component.len() > 0 { p.tree.inherits(k.doc, k.id, k.component) } else { doc.split_id(k.id) is .Some }
+    if !from_prefab { return false }
+    for inner in p.inside(key, k) { if c.edits.find_index({ e => e.key == inner }) is .None { return true } }
+    false
+}
+
+fn Project.play(mut p: Project, steps: Vec<Edit>, problems: Vec<core.Problem>, c: Change, what: What, who: Who) -> Change fails { core.Refused } {
+    if problems.len() > 0 { fail core.Refused { problems: problems.clone() } }
+    let plan = Plan.new(who, p.revision(), false)
+    for s in steps { p.put(mut plan, s.key, s.after)? }
+    let broken = p.broken_by(plan)
+    if broken.len() > 0 { p.roll_back(plan); fail core.Refused { problems: broken } }
+    let word = if what is .Undo { "Undo" } else { "Redo" }
+    let about = if c.label.len() > 0 { ": ${c.label}" } else { "" }
+    Change {
+        revision: p.revision() + 1, at: who.at, by: who.name.clone(), kind: who.kind.clone(), label: "${word} ${c.revision}${about}"
+        request: who.request.clone(), what, target: c.revision, edits: steps.clone()
+    }
+}
+
+/// The difference between two revisions, one edit per key.
+pub fn Project.compare(p: Project, from: u64, to: u64) -> Vec<Edit> fails { core.Refused } {
+    if from > p.revision() || to > p.revision() { fail refuse("revision", "the latest revision is ${p.revision()}", "") }
+    if from > to {
+        return p.compare(to, from)?.map { e => Edit { key: e.key.clone(), before: e.after.clone(), after: e.before.clone(), was: 0, to: 0 } }
+    }
+    let first: std.BTreeMap<str, Option<str>> = std.BTreeMap.new()
+    let last: std.Map<str, Option<str>> = std.Map.new()
+    for i in from..to {
+        for e in p.changes[i].edits {
+            if !first.contains(e.key) { first.insert(e.key.clone(), e.before.clone()) }
+            last.insert(e.key.clone(), e.after.clone())
+        }
+    }
+    let out: Vec<Edit> = []
+    first.for_each { key, before =>
+        let after: Option<str> = last.get(key) ?? .None
+        if after != before { out.push(Edit { key: key.clone(), before: before.clone(), after, was: 0, to: 0 }) }
+    }
+    out
+}
+
+/// A new change that brings everything back to how it was at `revision`.
+pub fn Project.plan_restore(mut p: Project, revision: u64, who: Who) -> Change fails { core.Refused } {
+    let back = p.compare(p.revision(), revision)?
+    let plan = Plan.new(who, p.revision(), false)
+    for e in back { p.put(mut plan, e.key, e.after)? }
+    p.finish(plan, who, "Restore revision ${revision}")
+}

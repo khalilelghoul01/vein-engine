@@ -1,0 +1,363 @@
+/// Surfaces from files: `shaders/NAME.shader` and `materials/NAME.material.json`. They are read again when they change, and what people see in
+/// the meantime is the surface from before. docs/SHADERS.md says how the files are written.
+namespace stage
+
+/// A shader file, and who wears it.
+struct Paint {
+    name: str
+    stamp: Option<(u64, i64)> = .None
+    /// As it was read last. None when it cannot be read.
+    shader: Option<shade.Shader> = .None
+    /// The one that things wear, with what it was compiled from.
+    id: render.ShaderId = render.ShaderId {}
+    worn_from: Option<shade.Shader> = .None
+    /// The newest one, as long as it is not known whether it is any good.
+    next: render.ShaderId = render.ShaderId {}
+    /// It was read again, and the renderer does not know yet.
+    fresh: bool = true
+    /// Whether it has a mistake is not known yet.
+    open: bool = false
+    problems: Vec<core.Problem> = []
+    coats: Vec<Coat> = []
+    /// From settings to `coats`.
+    at: Map<str, u64>
+}
+
+/// The shader with some settings. All things with the same ones share it.
+struct Coat {
+    settings: str
+    id: render.LookId = render.LookId {}
+    fresh: bool = true
+    /// The first thing that wanted it, for telling where a wrong setting is.
+    who: str
+    /// The scenes that need it, and when one asked last.
+    docs: Vec<str> = []
+    seen: u32 = 0
+}
+
+/// A material file.
+struct Cover {
+    name: str
+    stamp: Option<(u64, i64)> = .None
+    of: shade.Material
+    /// Its colour as amounts of light.
+    color: [f32; 3] = [1.0, 1.0, 1.0]
+    look: render.LookId = render.LookId {}
+    problems: Vec<core.Problem> = []
+}
+
+/// So many looks that nobody wears any more wait for new settings to come, as when somebody turns a knob.
+const SPARE: u64 = 4
+
+/// Everything about surfaces from files that a scene needs.
+struct Looks {
+    root: str
+    paints: Vec<Paint> = []
+    paint_at: Map<str, u64>
+    covers: Vec<Cover> = []
+    cover_at: Map<str, u64>
+    turn: u32 = 0
+    /// Counts files that were read.
+    reads: u32 = 0
+    /// A shader was finished, and `Models.compiled` has not said so yet.
+    news: bool = false
+    /// The built-in forms with many corners, see fine.blood: which are needed, and those that the renderer has.
+    fine_wanted: [bool; 3] = [false, false, false]
+    fine: [render.ModelId; 3] = [render.ModelId {}, render.ModelId {}, render.ModelId {}]
+}
+
+fn Looks.new(root: str) -> Looks { Looks { root: root.clone(), paint_at: Map.new(), cover_at: Map.new() } }
+
+/// The material of a mesh, when it has one that can be read.
+fn Looks.cover(l: Looks, mesh: core.Mesh) -> Option<view Cover> {
+    if mesh.material.len() == 0 { return .None }
+    if (try l.cover_at.get(mesh.material)).ok() is .Some(i) { .Some(l.covers[i]) } else { .None }
+}
+
+/// What a surface wears. Nothing: the usual surface.
+fn Looks.of(l: Looks, shader: str, settings: str) -> render.LookId {
+    if shader.len() == 0 { return render.LookId {} }
+    let .Some(i) = (try l.paint_at.get(shader)).ok() else { return render.LookId {} }
+    let p: view Paint = l.paints[i]
+    if (try p.at.get(settings)).ok() is .Some(k) { p.coats[k].id } else { render.LookId {} }
+}
+
+/// Another form to draw a thing with: when its shader moves corners and it is a built-in form, which has too few of them.
+fn Looks.finer(l: Looks, mesh: core.Mesh) -> Option<render.ModelId> {
+    let .Some(k) = fine_at(mesh.model) else { return .None }
+    if l.fine[k].n == 0 { return .None }
+    if l.bends(if l.cover(mesh) is .Some(c) { c.of.shader } else { mesh.shader }) { .Some(l.fine[k]) } else { .None }
+}
+
+fn Looks.bends(l: Looks, shader: str) -> bool {
+    let .Some(i) = (try l.paint_at.get(shader)).ok() else { return false }
+    if l.paints[i].worn_from is .Some(s) { s.bends } else if l.paints[i].shader is .Some(s) { s.bends } else { false }
+}
+
+/// Takes in what the things of scene `doc` need. Reads files that are new here.
+fn Looks.read(mut l: Looks, s: Scene) needs { std.sys.Host } {
+    l.turn += 1
+    l.want_all(s.doc, s.things)
+    for k in s.kits { l.want_all(s.doc, k.things) }
+    // What this scene needed before and does not any more.
+    let turn = l.turn
+    for p in mut l.paints { for c in mut p.coats { if c.seen != turn { c.forget(s.doc) } } }
+}
+
+fn Coat.forget(mut c: Coat, doc: str) { if c.docs.find_index({ d => d == doc }) is .Some(k) { let _ = try c.docs.swap_remove(k) } }
+
+fn Looks.want_all(mut l: Looks, doc: str, things: Vec<Thing>) needs { std.sys.Host } {
+    for t in things {
+        let .Some(m) = t.parts.mesh else { continue }
+        if m.material.len() > 0 {
+            if !l.cover_at.contains(m.material) {
+                l.cover_at.insert(m.material.clone(), l.covers.len())
+                l.covers.push(read_cover(l.root, m.material))
+                l.reads += 1
+            }
+            if (try l.cover_at.get(m.material)).ok() is .Some(i) {
+                let (shader, settings) = (l.covers[i].of.shader.clone(), l.covers[i].of.settings.clone())
+                if shader.len() > 0 { l.want(doc, shader, settings, "${m.material}: settings"); l.want_fine(m.model, shader) }
+                if l.covers[i].problems.len() == 0 { continue }
+            }
+        }
+        if m.shader.len() > 0 { l.want(doc, m.shader, m.settings, t.name); l.want_fine(m.model, m.shader) }
+    }
+}
+
+fn Looks.want_fine(mut l: Looks, model: str, shader: str) { if fine_at(model) is .Some(k) { if l.bends(shader) { l.fine_wanted[k] = true } } }
+
+fn Looks.want(mut l: Looks, doc: str, shader: str, settings: str, who: str) needs { std.sys.Host } {
+    if !l.paint_at.contains(shader) {
+        l.paint_at.insert(shader.clone(), l.paints.len())
+        l.paints.push(read_paint(l.root, shader))
+        l.reads += 1
+    }
+    let .Some(i) = (try l.paint_at.get(shader)).ok() else { return }
+    let turn = l.turn
+    let p = l.paints[i].at.get(settings) catch { std.NotFound { .. } => l.paints[i].coat(settings, who) }
+    l.paints[i].coats[p].seen = turn
+    if !l.paints[i].coats[p].docs.contains(doc) { l.paints[i].coats[p].docs.push(doc.clone()) }
+}
+
+/// A place for new settings: one that nobody wears any more, or a new one.
+fn Paint.coat(mut p: Paint, settings: str, who: str) -> u64 {
+    let k = p.coats.find_index({ c => c.docs.len() == 0 }) ?? p.coats.len()
+    if k == p.coats.len() { p.coats.push(Coat { settings: settings.clone(), who: who.clone() }) } else {
+        let _ = p.at.remove(p.coats[k].settings)
+        p.coats[k].settings = settings.clone()
+        p.coats[k].who = who.clone()
+        p.coats[k].fresh = true
+    }
+    p.at.insert(settings.clone(), k)
+    k
+}
+
+fn read_paint(root: str, name: str) -> Paint needs { std.sys.Host } {
+    let p = Paint { name: name.clone(), stamp: stamp_of(root, name), at: Map.new() }
+    try {
+        if !shade.is_name(name) { fail core.Refused.one(name, "is not a shader file", "They are in the folder shaders and end with .shader, such as shaders/lava.shader") }
+        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => match shade.ready(name) {
+            .Some(t) => t
+            .None => { let all = files_in(root, "shaders", ".shader"); all.append_move(shade.ready_names()); fail core.Refused.one(name, "there is no such file", core.suggest(name, all)) }
+        } }
+        p.shader = .Some(shade.read(name, text)?)
+    } catch { core.Refused { problems } => { p.problems = problems } }
+    p
+}
+
+fn read_cover(root: str, name: str) -> Cover needs { std.sys.Host } {
+    let c = Cover { name: name.clone(), stamp: stamp_of(root, name), of: shade.Material {} }
+    try {
+        if !shade.is_material(name) { fail core.Refused.one(name, "is not a material file", "They are in the folder materials and end with .material.json, such as materials/gold.material.json") }
+        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such file", core.suggest(name, files_in(root, "materials", ".material.json"))) }
+        c.of = shade.read_material(name, text)?
+        c.color = linear(c.of.color)
+    } catch { core.Refused { problems } => { c.problems = problems } }
+    c
+}
+
+fn written(s: shade.Shader) -> render.Written { render.Written { code: s.code.clone(), bends: s.bends, moves: s.moves, through: s.through, holes: s.holes, behind: s.behind, inside: s.inside } }
+
+/// What is wrong with the shaders, materials and effects of a project, whether anything uses them or not, and how many there are.
+pub fn surface_problems(root: str) -> (Vec<core.Problem>, u64) needs { std.sys.Host, render.Native } {
+    let out: Vec<core.Problem> = []
+    let (shaders, materials) = (files_in(root, "shaders", ".shader"), files_in(root, "materials", ".material.json"))
+    for f in shaders {
+        let p = read_paint(root, f)
+        for q in p.problems { out.push(q.clone()) }
+        if p.shader is .Some(s) { for q in s.wrong(render.against(written(s))) { out.push(q.clone()) } }
+    }
+    for f in materials {
+        let c = read_cover(root, f)
+        for q in c.problems { out.push(q.clone()) }
+        if c.of.shader.len() == 0 { continue }
+        let p = read_paint(root, c.of.shader)
+        if p.shader is .Some(s) { for q in s.check(std.json.Value.parse(c.of.settings) ?? .Null, "${f}: settings") { out.push(q.clone()) } } else { for q in p.problems { out.push(core.Problem { at: "${f}: shader", reason: q.reason.clone(), fix: q.fix.clone() }) } }
+    }
+    let (odd, effects) = effect_problems(root)
+    for q in odd { out.push(q.clone()) }
+    (move out, shaders.len() + materials.len() + effects)
+}
+
+/// The files of a folder of the project, such as `shaders/lava.shader`.
+pub fn files_in(root: str, folder: str, ending: str) -> Vec<str> needs { std.sys.Host } {
+    let out: Vec<str> = []
+    for e in std.sys.Fs.list("${root}/${folder}") catch { _ => return out } { if e.name.ends_with(ending) { out.push("${folder}/${e.name}") } }
+    out.sort()
+    out
+}
+
+/// Whether any of the files changed since they were read. Cheap enough for many times a second.
+fn Looks.refresh(mut l: Looks) -> bool needs { std.sys.Host } {
+    let any = false
+    for i in 0..l.paints.len() {
+        if l.paints[i].stamp == stamp_of(l.root, l.paints[i].name) { continue }
+        let p = read_paint(l.root, l.paints[i].name)
+        l.paints[i].stamp = p.stamp
+        l.paints[i].problems = p.problems.clone()
+        l.paints[i].shader = move p.shader
+        l.paints[i].fresh = true
+        any = true
+        l.reads += 1
+    }
+    for i in 0..l.covers.len() {
+        if l.covers[i].stamp == stamp_of(l.root, l.covers[i].name) { continue }
+        let c = read_cover(l.root, l.covers[i].name)
+        // With a mistake it stays as it was, or everything that uses it would change its colour while somebody types.
+        if c.problems.len() > 0 && c.stamp is .Some { l.covers[i].stamp = c.stamp; l.covers[i].problems = c.problems } else { c.look = l.covers[i].look; l.covers[i] = move c }
+        any = true
+        l.reads += 1
+    }
+    any
+}
+
+/// Tells the renderer what is new. `wait` until every shader is compiled, for pictures that must be the same each time.
+fn Looks.send(mut l: Looks, wait: bool, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    for p in mut l.paints { let was = p.open || p.fresh; p.send(wait, mut r)?; if was && !p.open { l.news = true } }
+    for k in 0..l.fine.len() { if l.fine_wanted[k] && l.fine[k].n == 0 { l.fine[k] = r.put(fine_form(k))? } }
+    for i in 0..l.covers.len() { l.covers[i].look = l.of(l.covers[i].of.shader, l.covers[i].of.settings) }
+}
+
+/// Whether the renderer has finished one that it was still compiling: then `send` has something to say.
+fn Looks.ready(l: Looks, r: render.Renderer) -> bool needs { render.Native } {
+    l.paints.any { p => p.open && match r.compiled(if p.next.n != 0 { p.next } else { p.id }, false) { .Waiting => false, _ => true } }
+}
+
+fn Paint.send(mut p: Paint, wait: bool, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    if p.fresh {
+        p.fresh = false
+        if p.next.n != 0 { r.drop_shader(p.next); p.next = render.ShaderId {} }
+        p.open = p.shader is .Some
+        if p.shader is .Some(s) {
+            let id = r.shader(written(s))?
+            if p.id.n == 0 { p.wear(id, mut r)? } else { p.next = id }
+        } else { p.strip(mut r) }
+    }
+    if p.open {
+        match r.compiled(if p.next.n != 0 { p.next } else { p.id }, wait) {
+            .Waiting => ()
+            .Ready => {
+                p.open = false
+                if p.next.n != 0 { let id = p.next; p.next = render.ShaderId {}; p.wear(id, mut r)? }
+            }
+            .Wrong { said } => {
+                p.open = false
+                if p.shader is .Some(s) { p.problems = s.wrong(said) }
+                p.strip(mut r)
+            }
+        }
+    }
+    let .Some(from) = p.worn_from else { return }
+    for c in mut p.coats {
+        if !c.fresh || c.docs.len() == 0 { continue }
+        c.fresh = false
+        c.id = r.look(c.id, p.id, from.numbers(std.json.Value.parse(c.settings) ?? .Null))?
+    }
+    while p.coats.len() > SPARE {
+        let k = p.coats.len() - 1
+        if p.coats[k].docs.len() > 0 { break }
+        if p.coats[k].id.n != 0 { r.drop_look(p.coats[k].id) }
+        let _ = p.at.remove(p.coats[k].settings)
+        p.coats.truncate(k)
+    }
+}
+
+/// Everything that wears this file wears `id` from now on.
+fn Paint.wear(mut p: Paint, id: render.ShaderId, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    let old = p.id
+    p.id = id
+    p.worn_from = p.shader.clone()
+    if p.shader is .Some(s) {
+        for c in mut p.coats {
+            c.fresh = false
+            c.id = r.look(c.id, id, s.numbers(std.json.Value.parse(c.settings) ?? .Null))?
+        }
+    }
+    if old.n != 0 { r.drop_shader(old) }
+}
+
+/// The usual surface again.
+fn Paint.strip(mut p: Paint, mut r: render.Renderer) needs { render.Native } {
+    for c in mut p.coats { if c.id.n != 0 { r.drop_look(c.id) }; c.id = render.LookId {}; c.fresh = true }
+    for id in [p.id, p.next] { if id.n != 0 { r.drop_shader(id) } }
+    p.id = render.ShaderId {}
+    p.next = render.ShaderId {}
+    p.worn_from = .None
+}
+
+fn Looks.problems(l: Looks) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    for p in l.paints {
+        for q in p.problems { out.push(q.clone()) }
+        let .Some(s) = p.shader else { continue }
+        for c in p.coats {
+            if c.docs.len() == 0 { continue }
+            let at = if c.who.starts_with("materials/") { c.who.clone() } else { "${c.who}: Mesh.settings" }
+            for q in s.check(std.json.Value.parse(c.settings) ?? .Null, at) { out.push(q.clone()) }
+        }
+    }
+    for c in l.covers { for q in c.problems { out.push(q.clone()) } }
+    out
+}
+
+/// Looks at shader files, materials and effect files alone, which is so cheap that it can be done many times a second. `true`: `prepare` has to be called again.
+pub fn Models.refresh_looks(mut m: Models) -> bool needs { std.sys.Host } { let effects = m.effects.refresh(); m.looks.refresh() || effects }
+
+/// `true` when a shader has been compiled since this was asked last, so that `prepare` should be called and everything drawn again.
+pub fn Models.compiled(mut m: Models, r: render.Renderer) -> bool needs { render.Native } { std.mem.replace(mut m.looks.news, false) || m.looks.ready(r) }
+
+/// `prepare` for pictures that must be the same each time: it waits until all shaders are compiled, and then `problems` knows about all of them.
+pub fn Models.settle(mut m: Models, s: Scene, mut r: render.Renderer) needs { std.sys.Host, render.Native } fails { render.Error } {
+    m.prepare(s, mut r)?
+    m.looks.send(true, mut r)?
+}
+
+/// Another number whenever a shader file or a material was read: then what the window says about them may be old.
+pub fn Models.surfaces_read(m: Models) -> u32 { m.looks.reads }
+
+/// Whether the shader of something that was prepared is still being compiled, so that a picture of it has to wait.
+pub fn Models.compiling(m: Models) -> bool { m.looks.paints.any { p => p.open } }
+
+/// The material of a file that a scene uses, when it can be read.
+pub fn Models.material(m: Models, name: str) -> Option<view shade.Material> {
+    let .Some(i) = (try m.looks.cover_at.get(name)).ok() else { return .None }
+    if m.looks.covers[i].problems.len() > 0 { return .None }
+    .Some(m.looks.covers[i].of)
+}
+
+/// Shows it as if the file said so, until the file changes. `prepare` has to be called again.
+pub fn Models.try_material(mut m: Models, name: str, move of: shade.Material) {
+    let .Some(i) = (try m.looks.cover_at.get(name)).ok() else { return }
+    m.looks.covers[i].color = linear(of.color)
+    m.looks.covers[i].of = move of
+}
+
+/// When a file of the project changed last, in nanoseconds, or 0.
+pub fn changed(root: str, name: str) -> i64 needs { std.sys.Host } { if stamp_of(root, name) is .Some((_, at)) { at } else { 0 } }
+
+/// The shader of a file that a scene uses, for showing its settings.
+pub fn Models.shader(m: Models, name: str) -> Option<view shade.Shader> {
+    let .Some(i) = (try m.looks.paint_at.get(name)).ok() else { return .None }
+    if m.looks.paints[i].shader is .Some(s) { .Some(s) } else { .None }
+}

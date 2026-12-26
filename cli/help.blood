@@ -1,0 +1,115 @@
+namespace terminal
+
+const HELP: str = """
+    engine: make games from the terminal, together with other people and AI agents.
+
+      engine new NAME [FOLDER]        create a project
+      engine open                     open the project in the editor window
+      engine overview                 what is in the project, and the latest changes
+      engine describe [NAME ...]      look up commands and component types
+      engine query [FILTER ...]       find entities
+      engine do COMMAND KEY=VALUE ... change something
+      engine apply FILE               run a list of commands from a file, or from the input with -
+      engine import FILE [as=NAME]    bring a 3D model into the project
+      engine look [view=all]          take a picture of a scene, and list what is on it
+      engine ray from=A to=B         what is between two things
+      engine play [go_to=NAME]        run a scene, and say what happens
+      engine code [new NAME | test]   build the game code in src, and say what is wrong with it
+      engine history [by=NAME]        who changed what
+      engine show N                   one change in full
+      engine undo [N]                 take back a change: your latest one, or number N
+      engine redo [N]                 bring it back
+      engine compare A [B]            what differs between two revisions, or since one
+      engine restore N                bring the whole project back to revision N
+      engine watch                    show changes as they happen
+      engine stop                     stop the project's background program
+      engine mcp                      serve the project to an AI agent
+      engine help [COMMAND]           more about one of these
+
+    Options: --project DIR  use the project in DIR, not the one around this folder
+             --as NAME      sign changes with this name
+             --label TEXT   say in the history what a change is for
+             --dry-run      show what would change, without changing it
+             --json         print the answer as JSON, for scripts
+    """
+
+const HELP_DO: str = """
+    engine do COMMAND KEY=VALUE ...
+
+    Dots reach into a component. Write a list as 1,0,0. Quote what has spaces or $$ in it.
+
+      engine do entity.create name=Lamp components.Transform.position=0,2,0
+      engine do component.set entity=Lamp type=Light set.intensity=3 set.color=1,0.5,0
+      engine do entity.rename entity=Lamp 'name=Street lamp'
+    """
+
+const HELP_QUERY: str = """
+    engine query [FILTER ...]        filters add up; without any, all entities
+
+      scene=scenes/level-1           only this scene or prefab
+      name=lamp                      names with this text in them
+      component=Light                entities that have this component
+      entity=Lamp                    this entity and everything under it
+      'where=Light.intensity>2'      compare a field: = != < <= > >= contains. Can be given several times
+      near=0,0,0,10                  at most 10 metres from the point 0,0,0
+      detail=full                    every value. Also: brief, ids
+      limit=100 after=...            more entities, and the next page
+    """
+
+const HELP_APPLY: str = """
+    engine apply FILE                or - to read from the input
+
+    The file holds a JSON list of commands. Either all of them work, or nothing changes.
+    "as" names a new entity for the commands after it:
+
+      [
+        {"do": "entity.create", "as": "$$post", "name": "Post"},
+        {"do": "entity.create", "name": "Lamp", "parent": "$$post", "components": {"Light": {}}}
+      ]
+    """
+
+const HELP_HISTORY: str = """
+    engine history [by=NAME] [before=N] [limit=N]
+    engine show N          one change in full
+    engine undo [N]        takes back one change and leaves later ones alone. Refused if a later change builds on it
+    engine redo [N]        brings back what undo took away
+    engine compare A [B]   from revision A to revision B, or to now
+    engine restore N       a new change that brings everything back to revision N. It can be undone too
+    """
+
+const HELP_MCP: str = """
+    engine mcp [--project DIR] [--as NAME]
+
+    Serves the project to an AI agent over MCP, on the standard input and output. An agent program starts it by itself,
+    once it is told this command. In a folder without a project, the agent can create one.
+    """
+
+/// Help about one command of the program, or about one command for the project.
+fn help(topic: str, mut p: words.Page) -> bool {
+    match topic {
+        "" => p.line(HELP)
+        "do" => {
+            p.line(HELP_DO)
+            let list = command.describe(core.Types.engine(), command.DescribeArgs {}) catch { core.Refused { .. } => return false }
+            let only = core.object([("commands", if list.get_view("commands") is .Some(c) { c.to_owned() } else { std.json.Value.Null })])
+            p.names(only)
+        }
+        "query" => p.line(HELP_QUERY)
+        "apply" => p.line(HELP_APPLY)
+        "history" | "show" | "undo" | "redo" | "compare" | "restore" => p.line(HELP_HISTORY)
+        "mcp" => p.line(HELP_MCP)
+        "import" => p.line(HELP_IMPORT)
+        "look" => p.line(HELP_LOOK)
+        "ray" => p.line(HELP_RAY)
+        "play" => p.line(HELP_PLAY)
+        "code" => p.line(HELP_CODE)
+        _ => {
+            if verbs().contains(topic) { p.line(HELP); return true }
+            let found = command.describe(core.Types.engine(), command.DescribeArgs { names: [topic.clone()] }) catch { core.Refused { .. } => return false }
+            for one in words.items_of(found) { p.description(one) }
+        }
+    }
+    true
+}
+
+fn verbs() -> Vec<str> { ["new", "open", "overview", "describe", "query", "do", "apply", "import", "look", "ray", "play", "code", "history", "show", "undo", "redo", "compare", "restore", "watch", "stop", "mcp", "help", "host"] }

@@ -1,0 +1,129 @@
+/// Measures what a scene costs in every picture while somebody looks round in it. `still` stands, `turn` turns quickly, `walk` walks on at eye height.
+/// `drag` pulls at `count`, `around` and `clear` of the largest Scatter instead, and says how long the places take.
+/// `bare` leaves out what Scatters put there, so that the difference is what plants cost.
+namespace speed
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        if args.len() < 3 { std.sys.Stdio.eprintln("usage: speed PROJECT scenes/NAME still|turn|walk|drag [WIDTH HEIGHT [PICTURES [bare|full [FILE.png]]]]"); return 2 }
+        let w = if args.len() > 4 { std.num.parse_u32(args[3])? } else { 1600 }
+        let h = if args.len() > 4 { std.num.parse_u32(args[4])? } else { 1000 }
+        let n = if args.len() > 5 { std.num.parse_u32(args[5])?.to_u64() } else { 240 }
+        provide { render.Native } { measure(args[0], args[1], args[2], w, h, n, args.len() > 6 && args[6] == "bare", if args.len() > 7 { args[7] } else { "" })? }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        core.Refused { problems } => { for p in problems { std.sys.Stdio.eprintln("${p.at}: ${p.reason}") }; 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+/// Reads a scene file as it is, without a host.
+fn load(root: str, scene: str, bare: bool) -> mirror.Mirror needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, core.Refused } {
+    let m = mirror.Mirror.new()
+    for (key, value) in doc.read(scene, std.sys.Fs.read_text("${root}/${scene}.scene.json")?, m.types)? {
+        let name = doc.Key.parse(key).component
+        if !(bare && (name == "Scatter" || name == "Plant")) { m.tree.write(key, .Some(value.clone())) }
+    }
+    m
+}
+
+fn measure(root: str, scene: str, how: str, w: u32, h: u32, pictures: u64, bare: bool, file: str) needs { render.Native, std.sys.Host } fails { render.Error, image.Error, std.sys.IoError, std.Malformed, core.Refused } {
+    let m = load(root, scene, bare)?
+    let s = stage.Scene.of(m, scene)
+    let models = stage.Models.new(root)
+    let r = render.Renderer.open()?
+    let t0 = std.perf.now_ns()
+    models.read(s)
+    let t1 = std.perf.now_ns()
+    models.prepare(s, mut r)?
+    let t2 = std.perf.now_ns()
+    if how == "drag" { drag(s, mut models, mut r)?; r.close(); return }
+    let places = s.places([])
+    let eye = math.Vec3.new(0.0, 1.7, 0.0)
+    let yaw: f32 = 0.0
+    let fov: f32 = 60.0
+    for i in 0..s.things.len() { if s.things[i].parts.camera is .Some(c) {
+        eye = stage.origin(places[i])
+        fov = c.fov
+        yaw = std.f32.atan2(-places[i].z_axis.x, places[i].z_axis.z)
+    } }
+    // Enough time for all pixels, to see what they cost.
+    r.pace(1000000)
+    let took: Vec<u32> = []
+    let own: Vec<u32> = []
+    let calls: Vec<u32> = []
+    let alone: Vec<u32> = []                                 // per picture what the card did for us, without others. Eight pictures at a time, as macOS tells it in lumps
+    let before = render.worked()
+    for n in 0..pictures {
+        let t = n.to_f32() / 120.0
+        let way = yaw + if how == "turn" { t * 2.5 } else { std.f32.sin(t * 0.8) * 0.05 }
+        let at = eye
+        if how == "walk" { at = eye.add(math.Vec3.new(std.f32.sin(yaw), 0.0, -std.f32.cos(yaw)).scale(t * 4.0)) }
+        let ahead = at.add(math.Vec3.new(std.f32.sin(way), -0.06, -std.f32.cos(way)).scale(10.0))
+        let v = stage.Eye.looking(at, ahead, fov).view(w.to_f32(), h.to_f32())
+        v.seconds = 4.0 + t.to_f64()
+        let a = std.perf.now_ns()
+        let shown = stage.build_at(s, models, v, places, [], stage.Marks {})
+        let b = std.perf.now_ns()
+        let got = r.live(shown.frame, w, h)?
+        let c = std.perf.now_ns()
+        own.push(((b - a) / 1000).to_u32())
+        calls.push(((c - b) / 1000).to_u32())
+        took.push(got.took)
+        let due = a + 8333333
+        if c < due { std.time.sleep(std.time.nanos(due - c)) }
+        if n % 8 == 7 {
+            let after = render.worked()
+            alone.push(((after - before) / 8000).to_u32())
+            before = after
+        }
+    }
+    if file.len() > 0 {
+        let pixels: Vec<u8> = []
+        let (pw, ph) = r.live_picture(mut pixels)?
+        let out: Vec<u8> = Vec.with_capacity(pixels.len())
+        for i in 0..pixels.len() / 4 { out.append_copy([pixels[i * 4 + 2], pixels[i * 4 + 1], pixels[i * 4], 255]) }
+        std.sys.Fs.write(file, image.png_encode(image.Image { w: pw, h: ph, pixels: out })?)?
+    }
+    let late: u64 = 0
+    for k in 8..took.len() { if took[k] > 8333 { late += 1 } }
+    std.sys.Stdio.write_out("${scene} ${how} ${if bare { "bare" } else { "full" }} ${w}x${h}: reading ${(t1 - t0) / 1000000} ms, sending ${(t2 - t1) / 1000000} ms; card middle ${share(took, 50)} slow ${share(took, 95)} us; frame ${share(own, 50)} us, call middle ${share(calls, 50)} slow ${share(calls, 95)} us; card for us alone middle ${share(alone, 50)} slow ${share(alone, 95)} slowest ${share(alone, 100)} us; ${late} of ${pictures} late; first five ${took.slice(1, 6)}\n")?
+    r.close()
+}
+
+/// Milliseconds for the new places, and for handing them to the graphics card.
+fn drag(s: stage.Scene, mut models: stage.Models, mut r: render.Renderer) needs { render.Native, std.sys.Host } fails { render.Error, std.sys.IoError } {
+    let at: u64 = 0
+    let most: f32 = -1.0
+    for i in 0..s.things.len() { if s.things[i].parts.scatter is .Some(k) { if k.count > most { most = k.count; at = i } } }
+    let .Some(first) = s.things[at].parts.scatter else { return }
+    for what in ["count", "around", "clear", "steep", "seed", "nothing"] {
+        let a: Vec<u32> = []
+        let b: Vec<u32> = []
+        for n in 1u32..=12 {
+            let k = first.clone()
+            let q = 1.0 + n.to_f32() * 0.02
+            match what { "count" => { k.count *= q }, "around" => { k.around *= q }, "clear" => { k.clear *= q }, "steep" => { k.steep *= q }, "seed" => { k.seed += n.to_f32() }, _ => {} }
+            let c = s.clone()
+            c.things[at].parts.scatter = .Some(k)
+            let t0 = std.perf.now_ns()
+            models.read(c)
+            let t1 = std.perf.now_ns()
+            models.prepare(c, mut r)?
+            a.push(((t1 - t0) / 1000).to_u32())
+            b.push(((std.perf.now_ns() - t1) / 1000).to_u32())
+        }
+        a.sort()
+        b.sort()
+        std.sys.Stdio.write_out("${most.to_u32()} of them, ${what}: places ${a[0]} to ${a[6]} us, sending ${b[0]} to ${b[6]} us\n")?
+    }
+}
+
+/// How long the picture took that `percent` of the second half do not exceed.
+fn share(all: Vec<u32>, percent: u64) -> u32 {
+    let sorted = all.slice(all.len() / 2, all.len())
+    sorted.sort()
+    sorted[(sorted.len() - 1) * percent / 100]
+}

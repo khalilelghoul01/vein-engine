@@ -1,0 +1,309 @@
+/// The handles for moving, turning and scaling, and where on the picture they are.
+namespace stage
+
+@derive(Copy, Eq, Show)
+pub enum Tool { Select, Move, Turn, Scale }
+
+/// `YZ` moves along y and z. `Screen` is the outer ring, which turns around the line of sight.
+@derive(Copy, Eq, Show)
+enum Grip { X, Y, Z, YZ, ZX, XY, Middle, Screen }
+
+/// The handles for what is selected, as one view shows them. Remade for every picture.
+pub struct Gizmo {
+    pub tool: Tool
+    pub at: math.Vec3
+    axes: [math.Vec3; 3]
+    /// Along the world's axes, not the entity's own.
+    world: bool
+    v: View
+    /// Metres from the middle to the tip of an arm.
+    size: f32
+    held: Vec<Held>
+}
+
+/// A selected entity as it is before anything is dragged.
+struct Held {
+    id: str
+    place: math.Mat4
+    /// Its parent's place, and the parent's directions without its scales.
+    above: math.Mat4
+    frame: math.Mat3
+    local: core.Transform
+}
+
+/// Points of the screen from the middle to the tip of an arm.
+const ARM: f32 = 92.0
+/// Tags from here on belong to a gizmo.
+const HANDLES: u32 = 0x00f0_0000
+const EVERY: [Grip; 8] = [.X, .Y, .Z, .YZ, .ZX, .XY, .Middle, .Screen]
+
+fn tag_of(g: Grip) -> u32 { HANDLES + number_of(g) }
+fn number_of(g: Grip) -> u32 { match g { .X => 0, .Y => 1, .Z => 2, .YZ => 3, .ZX => 4, .XY => 5, .Middle => 6, .Screen => 7 } }
+
+fn grip_of(tag: u32) -> Option<Grip> {
+    for g in EVERY { if tag == tag_of(g) { return .Some(g) } }
+    .None
+}
+
+/// A gizmo in the middle of what is selected. `None` when nothing selected is in the scene, and for `Select`.
+/// Without `local` it goes along the world's axes. Scaling always goes along the entity's own, since anything else
+/// would skew it. Entities under another selected one go along with that one and are not counted.
+pub fn gizmo(s: Scene, shown: Shown, selected: Vec<str>, tool: Tool, local: bool, v: View) -> Option<Gizmo> {
+    if tool == .Select { return .None }
+    let tops = tops_of(s, selected)
+    if tops.len() == 0 { return .None }
+    let sum = math.Vec3.ZERO
+    let held: Vec<Held> = []
+    for i in tops {
+        sum = sum.add(origin(shown.places[i]))
+        let up = s.parent(i)
+        held.push(Held {
+            id: s.things[i].id.clone(), place: shown.places[i], above: if up is .Some(p) { if s.things[i].parts.worn is .Some { shown.places[p].mul(s.things[i].hold) } else { shown.places[p] } } else { math.Mat4.IDENTITY }
+            frame: frame_of(s, up), local: s.things[i].parts.transform ?? core.Transform {}
+        })
+    }
+    let world = !local && tool != .Scale
+    // The one selected last leads.
+    let i = tops[tops.len() - 1]
+    let axes: [math.Vec3; 3] = if world { [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] } else {
+        let own = frame_of(s, .Some(i))
+        let p = shown.places[i]
+        // The real directions of its sides, which an unevenly scaled parent bends.
+        if tool == .Scale && tops.len() == 1 {
+            [p.transform_vector3(math.Vec3.X).try_normalize() ?? own.x_axis, p.transform_vector3(math.Vec3.Y).try_normalize() ?? own.y_axis, p.transform_vector3(math.Vec3.Z).try_normalize() ?? own.z_axis]
+        } else { [own.x_axis, own.y_axis, own.z_axis] }
+    }
+    let at = sum.scale(1.0 / tops.len().to_f32())
+    .Some(Gizmo { tool, at, axes, world, v, size: v.metres(at) * ARM * v.unit, held })
+}
+
+/// The selected entities without those that are under another selected one.
+fn tops_of(s: Scene, selected: Vec<str>) -> Vec<u64> {
+    let all: Vec<u64> = []
+    let chosen: Vec<bool> = Vec.filled(s.things.len(), false)
+    for id in selected { if s.find(id) is .Some(i) { if !chosen[i] { chosen[i] = true; all.push(i) } } }
+    let out: Vec<u64> = []
+    for i in all {
+        let under = false
+        let at = s.parent(i)
+        while at is .Some(p) { if chosen[p] { under = true; break }; at = s.parent(p) }
+        if !under { out.push(i) }
+    }
+    out
+}
+
+/// The rotations from the top down to `i`, without the scales, but with their signs: a mirrored parent turns things the other way.
+fn frame_of(s: Scene, i: Option<u64>) -> math.Mat3 {
+    let m = math.Mat3.IDENTITY
+    let at = i
+    while at is .Some(n) {
+        if s.things[n].parts.transform is .Some(t) {
+            m = spin(t.rotation).to_mat3().mul(math.Mat3.from_diagonal(math.Vec3.new(side_of(t.scale.x), side_of(t.scale.y), side_of(t.scale.z)))).mul(m)
+        }
+        at = s.parent(n)
+    }
+    m
+}
+
+fn side_of(x: f32) -> f32 { if x < 0.0 { -1.0 } else { 1.0 } }
+
+fn grips(tool: Tool) -> Vec<Grip> {
+    match tool { .Move => [.X, .Y, .Z, .YZ, .ZX, .XY, .Middle], .Turn => [.X, .Y, .Z, .Screen], .Scale => [.X, .Y, .Z, .Middle], .Select => [] }
+}
+
+/// How well a grip can be used from here, from 0 to 1. An arm that points at the camera, or a square seen from its edge, cannot.
+fn Gizmo.use(g: Gizmo, grip: Grip) -> f32 {
+    if g.tool == .Turn { return 1.0 }
+    let toward = g.v.toward(g.at)
+    match grip {
+        .X | .Y | .Z => step(0.995, 0.95, g.axes[number_of(grip).to_u64()].dot(toward).abs())
+        .YZ | .ZX | .XY => step(0.08, 0.3, g.axes[number_of(grip).to_u64() - 3].dot(toward).abs())
+        _ => 1.0
+    }
+}
+
+/// 0 at `from`, 1 at `to`, smooth in between.
+fn step(from: f32, to: f32, x: f32) -> f32 {
+    let t = std.num.clamp((x - from) / (to - from), 0.0, 1.0)
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The two axes a square lies between, turned to the side it can be seen on.
+fn Gizmo.square(g: Gizmo, grip: Grip) -> (math.Vec3, math.Vec3) {
+    let toward = g.v.toward(g.at)
+    let (p, q) = match grip { .YZ => (g.axes[1], g.axes[2]), .ZX => (g.axes[2], g.axes[0]), _ => (g.axes[0], g.axes[1]) }
+    (if p.dot(toward) < -0.05 { p.neg() } else { p }, if q.dot(toward) < -0.05 { q.neg() } else { q })
+}
+
+fn Gizmo.axis(g: Gizmo, grip: Grip) -> math.Vec3 {
+    match grip { .X | .YZ => g.axes[0], .Y | .ZX => g.axes[1], .Z | .XY => g.axes[2], .Middle => g.v.forward.neg(), .Screen => g.v.toward(g.at) }
+}
+
+/// For a ring around `axis`: the direction to the middle of the half that faces the camera, and whether all of it does.
+fn front(axis: math.Vec3, toward: math.Vec3) -> (math.Vec3, bool) {
+    let c = axis.dot(toward)
+    let level = if c.abs() < 0.9999 { toward.sub(axis.scale(c)).normalize_or_zero() } else { beside(axis).0 }
+    (level, c.abs() > 0.985)
+}
+
+const SQUARE_FROM: f32 = 0.22
+const SQUARE_TO: f32 = 0.45
+const OUTER: f32 = 1.18
+
+/// Adds the handles to a frame. `hot` is lit up: the one under the pointer, or the one held.
+pub fn Gizmo.draw(g: Gizmo, mut shown: Shown, hot: u32) {
+    g.draw_some(mut shown, hot, false)
+}
+
+fn Gizmo.draw_some(g: Gizmo, mut shown: Shown, hot: u32, only: bool) {
+    if g.v.place(g.at) is .None { return }
+    let tools = shown.tools
+    let size = g.size
+    let toward = g.v.toward(g.at)
+    let parts: Vec<(f32, render.Handle)> = []
+    for grip in grips(g.tool) {
+        let tag = tag_of(grip)
+        let lit = hot == tag
+        if only && !lit { continue }
+        let use = if only { 1.0 } else { g.use(grip) }
+        if use <= 0.02 { continue }
+        let color = paint(grip, lit, use)
+        let axis = g.axis(grip)
+        match grip {
+            .X | .Y | .Z => {
+                if g.tool == .Turn {
+                    let (level, whole) = front(axis, toward)
+                    let model = if whole || only { tools.ring } else { tools.half_ring }
+                    parts.push((0.0, render.Handle { model, world: posed(g.at, axis.cross(level), axis, level, size, size, size), color, tag }))
+                    continue
+                }
+                let (a, b) = beside(axis)
+                let tip: f32 = if g.tool == .Move { 0.8 } else { 0.9 }
+                let middle = g.at.add(axis.scale(size * (0.11 + tip) * 0.5))
+                parts.push((axis.dot(toward) * 0.5, render.Handle { model: tools.shaft, world: posed(middle, a, axis, b, size * 0.026, size * (tip - 0.11), size * 0.026), color, tag }))
+                let end = g.at.add(axis.scale(size * tip))
+                let last = if g.tool == .Move { render.Handle { model: tools.cone, world: posed(end, a, axis, b, size * 0.062, size * 0.22, size * 0.062), color, tag } }
+                    else { render.Handle { model: tools.cube, world: posed(end, a, axis, b, size * 0.1, size * 0.1, size * 0.1), color, tag } }
+                parts.push((axis.dot(toward), last))
+            }
+            .YZ | .ZX | .XY => {
+                let (p, q) = g.square(grip)
+                let corner = g.at.add(p.scale(size * SQUARE_FROM)).add(q.scale(size * SQUARE_FROM))
+                let side = size * (SQUARE_TO - SQUARE_FROM)
+                let fill = color
+                fill[3] = color[3] * if lit { 0.75 } else { 0.5 }
+                parts.push((p.add(q).dot(toward) * 0.3, render.Handle { model: tools.square, world: posed(corner, p, q, p.cross(q), side, side, side), color: fill, tag }))
+            }
+            .Middle => {
+                let model = if g.tool == .Move { tools.ball } else { tools.cube }
+                let wide = size * if g.tool == .Move { 0.13 } else { 0.14 }
+                parts.push((0.0, render.Handle { model, world: posed(g.at, g.axes[0], g.axes[1], g.axes[2], wide, wide, wide), color, tag }))
+            }
+            .Screen => {
+                let (a, b) = beside(axis)
+                let r = size * OUTER
+                parts.push((-2.0, render.Handle { model: tools.ring, world: posed(g.at, a, axis, b, r, r, r), color, tag }))
+            }
+        }
+    }
+    // The nearest last, so that it covers the others.
+    parts.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else { .Equal } })
+    let near = g.nearer()
+    for (_, h) in parts { shown.frame.handles.push(render.Handle { world: near.mul(h.world), ..h }) }
+}
+
+/// Brings the gizmo to just before the camera along the lines of sight. The picture stays the same, but signs that are
+/// closer than the entity do not cover its handles.
+fn Gizmo.nearer(g: Gizmo) -> math.Mat4 {
+    let near = g.v.projection.w_axis.z / g.v.projection.z_axis.z
+    if g.v.flat {
+        let far = g.at.sub(g.v.eye).dot(g.v.forward)
+        return math.Mat4.from_translation(g.v.forward.scale(std.num.min(0.0, near + g.size * 2.0 - far)))
+    }
+    let k = std.num.min(1.0, near * 4.0 / std.num.max(g.at.distance(g.v.eye), 0.0001))
+    math.Mat4.from_translation(g.v.eye).mul(math.Mat4.from_scale(math.Vec3.splat(k))).mul(math.Mat4.from_translation(g.v.eye.neg()))
+}
+
+fn posed(at: math.Vec3, x: math.Vec3, y: math.Vec3, z: math.Vec3, sx: f32, sy: f32, sz: f32) -> math.Mat4 {
+    math.Mat4.from_mat3_translation(math.Mat3.from_cols(x.scale(sx), y.scale(sy), z.scale(sz)), at)
+}
+
+/// Two directions square to `axis` and to each other. The first, `axis` and the second are right-handed.
+fn beside(axis: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let a = axis.cross(if axis.y.abs() < 0.9 { math.Vec3.Y } else { math.Vec3.X }).normalize_or_zero()
+    (a, a.cross(axis))
+}
+
+const RED: [f32; 3] = [0.80, 0.06, 0.09]
+const GREEN: [f32; 3] = [0.13, 0.52, 0.08]
+const BLUE: [f32; 3] = [0.05, 0.17, 0.85]
+const PALE: [f32; 3] = [0.72, 0.72, 0.72]
+const LIT: [f32; 3] = [1.0, 0.56, 0.05]
+
+fn paint(grip: Grip, lit: bool, use: f32) -> [f32; 4] {
+    let c = if lit { LIT } else { match grip { .X | .YZ => RED, .Y | .ZX => GREEN, .Z | .XY => BLUE, _ => PALE } }
+    [c[0], c[1], c[2], use]
+}
+
+/// The handle at a pixel, a few pixels of room included. 0 for none. Plain maths, so it can be asked whenever the pointer moves.
+pub fn Gizmo.hit(g: Gizmo, v: View, x: f32, y: f32) -> u32 {
+    let .Some((mx, my, _)) = v.place(g.at) else { return 0 }
+    let size = g.size
+    let p = math.Vec2.new(x, y)
+    if g.tool != .Turn && math.Vec2.new(mx, my).distance(p) < 9.0 * v.unit { return tag_of(.Middle) }
+    let best: u32 = 0
+    let least = 7.0 * v.unit
+    for grip in grips(g.tool) {
+        if grip == .Middle || g.use(grip) < 0.25 { continue }
+        let axis = g.axis(grip)
+        let far = match grip {
+            .X | .Y | .Z if g.tool != .Turn => apart(v, p, g.at.add(axis.scale(size * 0.11)), g.at.add(axis.scale(size)))
+            .YZ | .ZX | .XY => {
+                let (a, b) = g.square(grip)
+                let (low, high) = (SQUARE_FROM * size, SQUARE_TO * size)
+                let inside = if v.on_plane(x, y, g.at, axis) is .Some(hit) {
+                    let d = hit.sub(g.at)
+                    d.dot(a) >= low && d.dot(a) <= high && d.dot(b) >= low && d.dot(b) <= high
+                } else { false }
+                // An arm that is just as close is the likelier wish.
+                if inside { 3.0 * v.unit } else { 100000.0 }
+            }
+            _ => {
+                let r = if grip == .Screen { size * OUTER } else { size }
+                let (level, whole) = front(axis, v.toward(g.at))
+                ring_apart(v, p, g.at, axis, level, r, if whole || grip == .Screen { std.f32.PI } else { std.f32.PI * 0.5 }).0
+            }
+        }
+        if far < least { least = far; best = tag_of(grip) }
+    }
+    best
+}
+
+/// Pixels between a point of the picture and the line from `a` to `b` in the world.
+fn apart(v: View, p: math.Vec2, a: math.Vec3, b: math.Vec3) -> f32 {
+    let .Some((ax, ay, _)) = v.place(a) else { return 100000.0 }
+    let .Some((bx, by, _)) = v.place(b) else { return 100000.0 }
+    let from = math.Vec2.new(ax, ay)
+    let way = math.Vec2.new(bx, by).sub(from)
+    let t = std.num.clamp(p.sub(from).dot(way) / std.num.max(way.length_sq(), 0.0001), 0.0, 1.0)
+    p.distance(from.add(way.scale(t)))
+}
+
+/// The same for a ring, and the angle of its closest point, measured from `level`.
+fn ring_apart(v: View, p: math.Vec2, at: math.Vec3, axis: math.Vec3, level: math.Vec3, r: f32, reach: f32) -> (f32, f32) {
+    let least: f32 = 100000.0
+    let angle: f32 = 0.0
+    let steps: u64 = 64
+    for i in 0..steps {
+        let a = (i.to_f32() / steps.to_f32() * 2.0 - 1.0) * reach
+        let b = ((i + 1).to_f32() / steps.to_f32() * 2.0 - 1.0) * reach
+        let far = apart(v, p, on_ring(at, axis, level, r, a), on_ring(at, axis, level, r, b))
+        if far < least { least = far; angle = (a + b) * 0.5 }
+    }
+    (least, angle)
+}
+
+fn on_ring(at: math.Vec3, axis: math.Vec3, level: math.Vec3, r: f32, angle: f32) -> math.Vec3 {
+    let (s, c) = std.f32.sin_cos(angle)
+    at.add(level.scale(c * r)).add(axis.cross(level).scale(s * r))
+}

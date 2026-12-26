@@ -1,0 +1,67 @@
+namespace stage
+
+priv fn hilly(height: str) -> Scene {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    m.tree.write(doc.entity_key(d, "a"), .Some("true"))
+    for c in ["Transform", "Terrain"] { m.tree.write(doc.component_key(d, "a", c), .Some("true")) }
+    m.tree.write(doc.field_key(d, "a", "Terrain", "size"), .Some("20"))
+    m.tree.write(doc.field_key(d, "a", "Terrain", "height"), .Some(height.clone()))
+    Scene.of(m, d)
+}
+
+priv fn land_name(s: Scene) -> str { if s.things[0].parts.mesh is .Some(x) { x.model.clone() } else { "" } }
+
+test "while somebody drags a number of a land the one before stays, and what comes late still shows until the last one is there" {
+    let m = Models.new("")
+    m.beside = true
+    let (one, two, three) = (hilly("2"), hilly("3"), hilly("4"))
+    provide { std.sys.Host } { m.read(one) }
+    let .Some(first) = m.next_land() else { assert false; return }
+    assert first == land_name(one) && m.lacks(one) && !m.shows(first) && m.next_land() is .None
+    let .Some(b) = made_land(first) else { assert false; return }
+    m.has_land(move b)
+    assert m.shows(first) && !m.lacks(one)
+    provide { std.sys.Host } { m.read(two) }
+    let .Some(second) = m.next_land() else { assert false; return }
+    assert m.shown_as(second) == first && m.lacks(two)
+    // Dragged on before the second one was made.
+    provide { std.sys.Host } { m.read(three) }
+    let third = land_name(three)
+    assert m.shown_as(third) == first
+    let .Some(b) = made_land(second) else { assert false; return }
+    m.has_land(move b)
+    // The first one is not kept.
+    assert m.shown_as(third) == second && !m.known.contains(first)
+    let .Some(b) = made_land(m.next_land() ?? "") else { assert false; return }
+    m.has_land(move b)
+    assert m.shown_as(third) == third && !m.known.contains(second) && m.next_land() is .None
+}
+
+priv fn lively() -> Scene {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    m.tree.write(doc.entity_key(d, "a"), .Some("true"))
+    for c in ["Transform", "Mesh", "Animated"] { m.tree.write(doc.component_key(d, "a", c), .Some("true")) }
+    m.tree.write(doc.field_key(d, "a", "Mesh", "model"), .Some("\"person\""))
+    Scene.of(m, d)
+}
+
+test "a window does not wait for a body, and a game that begins does" {
+    let s = lively()
+    let m = Models.new("")
+    m.beside = true
+    provide { std.sys.Host } { m.read(s) }
+    let name = skin_name(s.things[0])
+    // Asked for once, however often the scene is read, and nothing says yet that it is there.
+    provide { std.sys.Host } { m.read(s) }
+    assert m.bodies.len() == 1 && m.lacks(s) && m.growing() && m.skin(name) is .None
+    assert m.need_bodies(s) && !m.lacks(s) && !m.growing()
+    let .Some(k) = m.skin(name) else { assert false; return }
+    assert k.figure is .Some && k.bends
+    // The one that was made beside it comes too late, and changes nothing.
+    let points = if m.form("person") is .Some((p, _)) { p.len() } else { 0 }
+    assert points > 1000 && !m.need_bodies(s)
+}

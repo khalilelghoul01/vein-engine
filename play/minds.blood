@@ -1,0 +1,140 @@
+/// What creatures think, for whoever makes the game: the answer of `play` tells it to agents, and the window draws it.
+namespace play
+
+/// One creature: which of its rules counts, since when and why, and where it is going.
+@derive(Eq, std.Json)
+pub struct Minded {
+    pub name: str
+    /// The rule that counts, as it was written, and the second of play since which it does.
+    pub rule: str
+    pub since: f32
+    /// What made it true, in a few words.
+    pub why: str
+    /// Whom it sees, or saw last.
+    @std.Json(omit_empty: true) pub whom: str = ""
+    pub position: core.Vec3 = core.Vec3 {}
+    /// Where it wants to be, and how many metres of way are left.
+    @std.Json(omit_empty: true) pub going: Option<core.Vec3> = .None
+    @std.Json(omit_empty: true) pub left: Option<f32> = .None
+    /// `finds no way there`, when that is so.
+    @std.Json(omit_empty: true) pub note: str = ""
+}
+
+/// Hundredths are enough for reading.
+fn short(x: f32) -> f32 { std.f32.round(x * 100.0) / 100.0 }
+fn short3(v: math.Vec3) -> core.Vec3 { core.Vec3 { x: short(v.x), y: short(v.y), z: short(v.z) } }
+
+/// At most `most` creatures, the nearest to the player first.
+pub fn Game.minds_now(g: Game, most: u64) -> Vec<Minded> {
+    let near: Vec<(f32, u64)> = []
+    for n in 0..g.brains.len() {
+        let b: view Brain = g.brains[n]
+        if g.gone[b.of] || g.hunters[b.hunter].ended || b.written is .None { continue }
+        near.push((g.hunters[b.hunter].walker.feet.distance(g.walker.feet), n))
+    }
+    near.sort_by({ a, b => if a.0 < b.0 { .Less } else if a.0 > b.0 { .Greater } else if a.1 < b.1 { .Less } else { .Greater } })
+    let out: Vec<Minded> = []
+    for (_, n) in near { if out.len() < most { out.push(g.mind_of(n)) } }
+    out
+}
+
+fn Game.mind_of(g: Game, n: u64) -> Minded {
+    let b: view Brain = g.brains[n]
+    let feet = g.hunters[b.hunter].walker.feet
+    let out = Minded { name: g.copy.things[b.of].name.clone(), rule: "", since: short((b.since.to_f64() / RATE.to_f64()).to_f32()), why: "none of its rules is true", position: short3(feet) }
+    if b.rule != NONE {
+        let r: view core.Rule = b.rules[b.rule.to_u64()]
+        out.rule = r.text.clone()
+        let all: Vec<str> = []
+        for w in r.when { all.push(g.reason_of(b, b.rule.to_u64(), w, feet)) }
+        out.why = std.text.join(all, ", and ")
+        let e = b.eye(r.whom)
+        if e.seen > 0 { out.whom = g.name_of(g.copy, e.of) }
+    }
+    if b.scared > g.steps { out.rule = "scared"; out.why = "something frightened it ${short(b.fright.distance(feet))} m away" }
+    else if b.sent is .Some { out.rule = "sent"; out.why = "the code of the game sent it" }
+    if b.goes && !b.there {
+        out.going = .Some(short3(b.goal))
+        if b.straight { out.left = .Some(short(level(b.goal.sub(feet)))) }
+        else if b.way.gates.len() > 0 { let w = b.way.clone(); out.left = .Some(short(g.grounds[b.ground].follow(mut w, feet).left)) }
+        else if b.shut > g.steps { out.note = "finds no way there" }
+    }
+    out
+}
+
+/// Why a condition is true, in a few words.
+fn Game.reason_of(g: Game, b: Brain, r: u64, w: core.When, feet: math.Vec3) -> str {
+    let ago = { let step = match w.sense { .Hears => b.heard, .Hurt => b.hurt, .Called => b.called, .Remembers => b.eye(w.who).seen, .Signal => if r < b.rang.len() { b.rang[r] } else { 0 }, _ => g.steps }; "${short(((g.steps - std.num.min(step, g.steps)).to_f64() / RATE.to_f64()).to_f32())} s ago" }
+    let e = b.eye(w.who)
+    let whom = g.name_of(g.copy, e.of)
+    let who = if w.who.len() == 0 { "a foe" } else { w.who.clone() }
+    if w.not {
+        return match w.sense { .Sees => "does not see ${who}", .Remembers => "has not seen ${who} lately", .Hears => "heard nothing lately", .Hurt => "was not hurt lately", .Called => "nobody called lately", .Signal => "the signal ${w.who} did not come lately"
+            .Near => "${who} is not near", .Far => "${who} is not far", .Under | .Over => "its health is not so", .Alone => "is not alone", .Always => "never" }
+    }
+    match w.sense {
+        .Always => "nothing before it is true"
+        .Sees => "sees ${whom}, ${short(e.spot.distance(feet))} m away"
+        .Remembers => "saw ${whom} ${ago}"
+        .Hears => "heard something ${short(b.noise.distance(feet))} m away, ${ago}"
+        .Hurt => "was hurt ${ago}"
+        .Called => "was called ${ago}"
+        .Signal => "the signal ${w.who} came ${ago}"
+        .Near | .Far => if w.who == "home" { "is ${short(level(feet.sub(g.hunters[b.hunter].feet)))} m from home" } else { "${who} is ${short(g.nearest_of(b, e, feet))} m away" }
+        .Under | .Over => "has ${short(if g.frail[b.of] == NONE { 0.0 } else { g.life[g.frail[b.of].to_u64()] })} of its health left"
+        .Alone => "nobody of its side is near"
+    }
+}
+
+/// How far from the player creatures and their map are drawn, in metres.
+const MINDS_SEEN: f32 = 40.0
+
+/// The way each one goes, a green line to whom it sees, a red one to where it saw somebody last, how far it looks, and around the player the edges of the map they
+/// walk on.
+fn Game.mind_lines(g: Game, mut out: Vec<Line>) {
+    let up = math.Vec3.Y.scale(0.08)
+    let maps: Vec<u64> = []
+    for b in g.brains {
+        if g.gone[b.of] || g.hunters[b.hunter].ended || b.written is .None { continue }
+        let h: view Hunter = g.hunters[b.hunter]
+        let feet = h.walker.feet
+        if feet.distance(g.walker.feet) > MINDS_SEEN { continue }
+        if !maps.contains(b.ground) { maps.push(b.ground) }
+        let eye = feet.add(math.Vec3.Y.scale(h.walker.height * 0.9))
+        for e in b.eyes {
+            if e.seen == 0 { continue }
+            if e.sees { let (at, tall, _, _) = g.body_of(e.of); out.push(Line { a: eye, b: at.add(math.Vec3.Y.scale(tall * 0.6)), kind: .Free }) } else if b.rule != NONE && b.true_now > 0 && g.steps - e.seen < 600 { out.push(Line { a: eye, b: e.spot.add(up), kind: .Met }) }
+        }
+        if b.goes && !b.there {
+            let from = feet.add(up)
+            if !b.straight && b.way.gates.len() > 0 { for p in b.way.corners(feet) { out.push(Line { a: from, b: p.add(up), kind: .Way }); from = p.add(up) } }
+            arrow(mut out, from, b.goal.add(up), .Way, core.Vec3 {})
+        }
+        if b.written is .Some(c) {
+            let yaw = (yaw_of(h.start) + h.turned) * TURN
+            let half = std.num.clamp(c.angle, 0.0, 360.0) * 0.5 * TURN
+            let far = std.num.min(c.sees, 6.0)
+            let old = feet.add(up)
+            for k in 0..13u64 {
+                let a = yaw - half + half * 2.0 * k.to_f32() / 12.0
+                let p = feet.add(up).add(math.Vec3.new(-std.f32.sin(a) * far, 0.0, -std.f32.cos(a) * far))
+                out.push(Line { a: old, b: p, kind: .Asleep })
+                old = p
+            }
+            out.push(Line { a: old, b: feet.add(up), kind: .Asleep })
+        }
+    }
+    for k in maps { for (a, b, open) in g.grounds[k].outline(g.walker.feet, 14.0, 3000) { out.push(Line { a: a.add(up), b: b.add(up), kind: if open { .Shape } else { .Bump } }) } }
+}
+
+/// The rule that counts, over the head of each creature near the player.
+pub fn Game.thoughts(g: Game) -> Vec<Drawing> {
+    let out: Vec<Drawing> = []
+    for m in g.minds_now(40) {
+        let .Some(b) = g.brains.find({ b => g.copy.things[b.of].name == m.name && short3(g.hunters[b.hunter].walker.feet) == m.position }) else { continue }
+        let k: view physics.Walker = g.hunters[b.hunter].walker
+        if k.feet.distance(g.walker.feet) > MINDS_SEEN { continue }
+        out.push(Drawing { shape: .Text, a: k.feet.add(math.Vec3.Y.scale(k.height + 0.35)), text: "${if m.rule.len() > 0 { m.rule } else { "nothing to do" }}${if m.note.len() > 0 { " (${m.note})" } else { "" }}", color: core.Vec3 { x: 1.0, y: 1.0, z: 1.0 } })
+    }
+    out
+}

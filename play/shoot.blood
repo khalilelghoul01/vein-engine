@@ -1,0 +1,249 @@
+/// Shooters: when they fire, where to, and what their shots meet.
+///
+/// A shot is a copy like those of a Spawner, so everything that shows and keeps copies shows and keeps shots. It has no body: in every step it
+/// looks along its way for what it meets, so that no speed is too high and a thousand of them push nobody around.
+namespace play
+
+/// The bit of the letter F in `Input.keys`.
+const F: u32 = 1 << 5
+/// Half as wide as a shot is at most for what it meets. A larger one would burn out on the ground it flies over.
+const WIDEST: f32 = 0.3
+/// How hard a shot pushes what falls: kilograms, at its own speed.
+const KICK: f32 = 0.4
+/// Cosine of the angle from its front within which a Shooter that sees the player also aims at it.
+const AIMS: f32 = 0.866
+
+/// A Shooter and how far it is.
+struct Gun {
+    of: u64
+    /// Its shot among the prefabs, and what that one looks like.
+    kit: u64 = 0
+    look: stage.ShotLook = stage.ShotLook {}
+    /// On the Player or below it.
+    mine: bool = false
+    /// Who shoots: the thing that moves by itself which it is part of.
+    who: u64 = 0
+    /// Tags of what it is part of. Its shots go through those.
+    without: Vec<u32> = []
+    /// Steps until it may shoot again.
+    wait: f32 = 0.0
+}
+
+/// A shot on its way.
+@derive(Copy)
+struct Bullet {
+    of: u64
+    gun: u64
+    who: u64
+    speed: math.Vec3
+    /// Metres it still goes, and those it has flown.
+    left: f32
+    flown: f32 = 0.0
+    /// How large it is once it has left the hand.
+    full: math.Vec3
+    harm: f32
+    falls: f32
+}
+
+/// How large it looks on its way: one that leaves the hand would hide half the picture, so it grows in the first three metres.
+fn Bullet.size(x: Bullet) -> math.Vec3 { x.full.scale(std.num.clamp(0.1 + x.flown / 3.0, 0.1, 1.0)) }
+
+/// F shoots like the mouse button, but not while a Prompt asks for F, nor after that until it was let go of.
+fn Game.trigger(mut g: Game, s: stage.Scene, i: Input) -> Input {
+    if i.keys & F == 0 { g.parried = false; return i }
+    if g.asks_for(s, F) { g.parried = true }
+    if i.shoot || g.parried { i } else { Input { shoot: true, ..i } }
+}
+
+/// Whether a Prompt that shows now waits for this key.
+fn Game.asks_for(g: Game, s: stage.Scene, bit: u32) -> bool {
+    if g.asking is .None { return false }
+    for q in g.questions {
+        if g.asking != Option.Some(q.at) || !g.answers(s, q) { continue }
+        if s.things[q.of].parts.prompt is .Some(k) { if bit_of_key(k.key) == bit { return true } }
+    }
+    false
+}
+
+fn Game.add_gun(mut g: Game, s: stage.Scene, i: u64) {
+    if g.guns.any({ u => u.of == i }) { return }
+    let (who, without) = g.itself(s, i)
+    let mine = g.played == Option.Some(who)
+    if mine { without.push(PLAYER) }
+    g.guns.push(Gun { of: i, mine, who, without })
+}
+
+/// Its shots lie ready among the prefabs. Code may have given it another look since: then a shot changes as it leaves.
+fn Gun.load(mut u: Gun, s: stage.Scene, k: core.Shooter) {
+    let look = stage.shot_look(k)
+    if u.kit != 0 && look == u.look { return }
+    if s.kit(look.name()) is .Some(n) { u.kit = n + 1; u.look = look }
+    else if u.kit == 0 { if s.kits.find_index({ x => x.name.starts_with(stage.SHOT) }) is .Some(n) { u.kit = n + 1 } }
+}
+
+/// Every Shooter that fires in this step.
+fn Game.shoot(mut g: Game, mut s: stage.Scene, i: Input) {
+    for n in 0..g.guns.len() {
+        let of = g.guns[n].of
+        g.guns[n].wait -= 1.0
+        if g.gone[of] { continue }
+        let .Some(k) = s.things[of].parts.shooter.clone() else { continue }
+        let due = g.guns[n].wait <= 0.0
+        let fires = g.state == .Playing && match k.when {
+            .Press => due && i.shoot && g.guns[n].mine && g.seat is .None
+            // Nobody notices whether it looks sixty times in a second or ten times.
+            .Sees => due && (g.steps + n) % LOOKS == 0 && g.film is .None
+            .Always => due
+            .Signal => g.hears(k.signal)
+        }
+        let aim: Option<(math.Vec3, math.Vec3)> = if fires { g.aims(s, n, k) } else { .None }
+        let .Some((from, way)) = aim else { if due { g.guns[n].wait = 0.0 }; continue }
+        g.guns[n].wait = std.num.max(g.guns[n].wait, -1.0) + std.num.clamp(k.every, 0.0, 100000.0) * RATE.to_f32()
+        g.guns[n].load(s, k)
+        if g.guns[n].kit == 0 { continue }
+        let turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, way)
+        let .Some(shot) = g.copy_out(mut s, g.guns[n].kit - 1, Pose { place: from, turn }, .None) else { continue }
+        let look = stage.shot_look(k)
+        if look != g.guns[n].look { s.things[shot].parts = look.parts(); g.touched(shot) }
+        let speed = std.num.clamp(k.speed, 1.0, 3000.0)
+        let x = Bullet { of: shot, gun: n, who: g.guns[n].who, speed: way.scale(speed), full: look.size(), left: std.num.clamp(k.reach, 0.1, 10000.0), harm: std.num.max(k.harm, 0.0), falls: std.num.clamp(k.falls, -10.0, 10.0) }
+        g.now[shot] = math.Mat4.from_scale_rotation_translation(x.size(), turn, from)
+        g.before[shot] = g.now[shot]
+        g.shots.push(x)
+        // From behind one sees that the body turns to what is shot at.
+        if g.guns[n].mine && g.look.boom <= BEHIND + 0.5 { g.facing = g.look.yaw }
+        g.whisper("shot", of, from, 1.0)
+    }
+}
+
+/// Where a shot begins and which way it goes, or nothing when there is no reason to shoot.
+priv fn Game.aims(g: Game, s: stage.Scene, n: u64, k: core.Shooter) -> Option<(math.Vec3, math.Vec3)> {
+    let u: view Gun = g.guns[n]
+    if u.mine { return .Some(g.aims_by_hand(s, u, k)) }
+    let m = g.now[u.of]
+    let from = stage.origin(m)
+    let front = m.transform_vector3(math.Vec3.NEG_Z).try_normalize() ?? return .None
+    if k.when != .Sees { return .Some((from, front)) }
+    if g.played is .None { return .None }
+    let d = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6)).sub(from)
+    let far = d.length()
+    if far > k.reach || far < 0.01 { return .None }
+    let way = d.scale(1.0 / far)
+    if g.world.cast(from, way, far, u.without) is .Some(hit) { if hit.tag != PLAYER && hit.far < far - 0.3 { return .None } }
+    if way.dot(front) < AIMS { return .Some((from, front)) }
+    // What falls has to be thrown higher.
+    let t = far / std.num.clamp(k.speed, 1.0, 3000.0)
+    let up = std.num.min(0.5 * GRAVITY * k.falls * t * t, far)
+    .Some((from, d.add(math.Vec3.Y.scale(up)).normalize_or_zero()))
+}
+
+/// The player shoots at what is in the middle of the picture. From above and from the side, straight ahead.
+priv fn Game.aims_by_hand(g: Game, s: stage.Scene, u: Gun, k: core.Shooter) -> (math.Vec3, math.Vec3) {
+    let tall = g.walker.height
+    let own = g.played == Option.Some(u.of)
+    let without = u.without.clone()
+    if g.carries is .Some(c) { without.push(g.fallers[c.n].of.to_u32() + 1) }
+    let eye = g.head(g.look)
+    let first = g.look.boom < 0.5
+    let far_off = g.look.boom > BEHIND + 0.5
+    let start = if first { eye } else { g.walker.feet.add(math.Vec3.Y.scale(tall * (if far_off { 0.5 } else { 0.68 }))) }
+    let way = if far_off { way_of(g.facing, 0.0) } else { way_of(g.look.yaw, tilt_of_view(g.who(s).view, g.look)) }
+    let side = math.Vec3.new(-way.z, 0.0, way.x).normalize_or_zero()
+    let from = if !own { stage.origin(g.now[u.of]) } else if first { eye.add(side.scale(0.13)).sub(math.Vec3.Y.scale(0.15)).add(way.scale(0.35)) } else { start.add(way.scale(g.walker.radius)) }
+    // Close to a wall the hand is already in it.
+    let out = from.sub(start)
+    let long = out.length()
+    if long > 0.01 { if g.world.cast(start, out.scale(1.0 / long), long + 0.02, without) is .Some { from = start } }
+    if far_off { return (from, way) }
+    let reach = std.num.clamp(k.reach, 0.1, 10000.0)
+    let far = if g.world.cast(eye, way, reach, without) is .Some(hit) { hit.far } else { reach }
+    let to = eye.add(way.scale(far)).sub(from)
+    (from, if to.dot(way) < 0.4 { way } else { to.normalize_or_zero() })
+}
+
+/// Takes every shot one step on.
+fn Game.fly(mut g: Game, s: stage.Scene) {
+    let over = false
+    for n in 0..g.shots.len() {
+        let x = g.shots[n]
+        // Code can take one out as well.
+        if g.gone[x.of] { over = true; continue }
+        x.speed.y -= GRAVITY * x.falls * DT
+        let speed = std.num.max(x.speed.length(), 0.001)
+        let way = x.speed.scale(1.0 / speed)
+        let far = std.num.min(speed * DT, x.left)
+        let from = stage.origin(g.now[x.of])
+        let wide = std.num.min(x.full.x * 0.5, WIDEST)
+        if g.world.cast_only(from, way, far, wide, 0, g.guns[x.gun].without) is .Some(hit) { g.met_by(s, x, hit, way); g.take_out(s, x.of); over = true; continue }
+        x.left -= far
+        x.flown += far
+        if x.left <= 0.0001 { g.take_out(s, x.of); over = true; continue }
+        let to = from.add(way.scale(far))
+        g.now[x.of] = math.Mat4.from_scale_rotation_translation(x.size(), math.Quat.from_rotation_arc(math.Vec3.NEG_Z, way), to)
+        g.stirred[x.of] = true
+        g.shots[n] = x
+    }
+    if !over { return }
+    let all = std.mem.take(mut g.shots)
+    all.retain { x => !g.gone[x.of] }
+    g.shots = move all
+    if g.played is .Some(p) { g.health = std.num.max(g.life[p], 0.0) }
+}
+
+/// A shot meets something: it pushes what falls, and hurts what has a Health.
+priv fn Game.met_by(mut g: Game, s: stage.Scene, x: Bullet, hit: physics.Hit, way: math.Vec3) {
+    let thing = g.whom(hit.tag)
+    g.whisper("hit", if thing is .Some(i) { i } else { NOBODY.to_u64() }, hit.point, x.harm)
+    if g.frags.len() + g.wrecks.len() + g.bombs.len() > 0 { g.shatter(s, x, hit, way) }
+    let .Some(i) = thing else { return }
+    if g.gone[i] { return }
+    if g.role[i] is .Falls { n } { g.world.push(g.fallers[n].body, way.scale(std.num.min(x.speed.length(), 100.0) * KICK), hit.point) }
+    if g.state != .Playing || x.harm <= 0.0 || g.frail[i] == NONE { return }
+    let who = g.frail[i].to_u64()
+    // Whoever shoots quickly wants every shot to count. Only the player is left in peace for a moment.
+    if g.played != Option.Some(who) { g.calm[who] = 0 }
+    let _ = g.hurt(s, who, x.harm, way, if g.role[who] is .Hunts { .. } { 1.5 } else { 0.0 }, .Some(x.who))
+}
+
+/// A shot counts for a Breakable as a blow does, by the harm it does and not by how fast it flies: one point is a blow of 4 metres per second,
+/// which breaks what nobody made stronger. What has a Health loses that first.
+priv fn Game.shatter(mut g: Game, s: stage.Scene, x: Bullet, hit: physics.Hit, way: math.Vec3) {
+    let strength: Option<f32> = .None
+    if hit.tag >= WRECKS { if hit.tag - WRECKS < g.wrecks.len().to_u32() { strength = .Some(g.wrecks[(hit.tag - WRECKS).to_u64()].strength) } }
+    else if g.whom(hit.tag) is .Some(i) {
+        g.touch_off(s, i)
+        if g.gone[i] || g.frail[i] != NONE || g.frag(i) is .None { return }
+        if s.things[i].parts.breakable is .Some(b) { strength = .Some(b.strength) }
+    }
+    let speed = x.harm * 4.0
+    if strength is .Some(hard) { if speed > 0.0 && speed >= hard { let _ = g.break_at(s, Blow { tag: hit.tag, at: hit.point, way, speed }) } }
+}
+
+/// Whether the player has something to shoot with.
+pub fn Game.armed(g: Game) -> bool { g.guns.any({ u => u.mine && !g.gone[u.of] && (if g.copy.things[u.of].parts.shooter is .Some(k) { k.when == .Press } else { false }) }) }
+
+/// The scene was built anew while somebody plays: every shot flies on, and nobody shoots earlier than before.
+fn Game.shots_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    let at: Vec<u64> = Vec.filled(g.guns.len(), GONE)
+    for a in 0..n.guns.len() { for b in 0..g.guns.len() { if now_at[g.guns[b].of] == Option.Some(n.guns[a].of) { n.guns[a].wait = g.guns[b].wait; at[b] = a } } }
+    for x in g.shots {
+        let .Some(of) = now_at[x.of] else { continue }
+        if at[x.gun] == GONE { n.take_out_at(of) } else { n.shots.push(Bullet { of, gun: at[x.gun], who: n.guns[at[x.gun]].who, ..x }) }
+    }
+}
+
+/// The shots of a saved game. One whose Shooter is not in the scene any more is gone.
+fn Game.shots_back(mut n: Game, shots: Vec<SavedShot>, at: Map<str, u64>) {
+    for x in shots {
+        let .Some(of) = at.get_cloned(x.of) else { continue }
+        if of < n.base || n.gone[of] { continue }
+        let by = at.get_cloned(x.gun)
+        let .Some(gun) = n.guns.find_index({ u => Option.Some(u.of) == by }) else { n.take_out_at(of); continue }
+        let speed = get3(x.speed)
+        let full = get3(x.full).clamp(math.Vec3.splat(0.01), math.Vec3.splat(200.0))
+        let y = Bullet { of, gun, who: n.guns[gun].who, speed, left: std.num.clamp(sound_number(x.left), 0.0, 10000.0), flown: std.num.clamp(sound_number(x.flown), 0.0, 10000.0), full, harm: std.num.clamp(sound_number(x.harm), 0.0, 1.0e9), falls: std.num.clamp(sound_number(x.falls), -10.0, 10.0) }
+        n.now[of] = math.Mat4.from_scale_rotation_translation(y.size(), math.Quat.from_rotation_arc(math.Vec3.NEG_Z, speed.try_normalize() ?? math.Vec3.NEG_Z), get3(x.place))
+        n.before[of] = n.now[of]
+        n.shots.push(y)
+    }
+}

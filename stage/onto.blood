@@ -1,0 +1,348 @@
+/// Pictures of the scene inside the scene: what a camera with `onto` sees, mirrors, and ways through. Who needs one, when it is drawn again, and
+/// from where.
+///
+/// A Mesh shows one with its `picture`: `camera:WORD`, `mirror`, or `portal` on an entity with a Portal.
+namespace stage
+
+/// One of those pictures. Its name is the word of the camera, or `mirror` or `portal` with the id of the mesh.
+struct Canvas {
+    picture: u32 = 0
+    /// How many were begun, and the newest one that is finished for the interface: its texture and which one it is, see `render.Renderer.flat`.
+    begun: u32 = 0
+    sheds: [f32; 3] = [0.0, 0.0, 0.0]
+    texture: u64 = 0
+    stamp: u32 = 0
+    /// When it should be drawn again, in seconds.
+    due: f64 = 0.0
+    /// Its size, which stays while the mirror comes nearer little by little.
+    w: u32 = 0
+    h: u32 = 0
+    /// Where the last few were drawn from, for whoever puts signs on the one that is shown.
+    from: Vec<(u32, View)> = []
+    /// How many pictures of the window ago somebody wanted it.
+    idle: u32 = 0
+    settled: bool = false
+}
+
+/// Around whom a map's camera hangs.
+@derive(Copy)
+pub struct Middle { pub feet: math.Vec3, pub ahead: math.Vec3 }
+
+/// Where the player will begin, for a scene that is not being played.
+pub fn Scene.player_stands(s: Scene, places: Vec<math.Mat4>) -> Option<Middle> {
+    for i in 0..s.things.len() { if s.things[i].parts.player is .Some { let (_, _, ahead) = facing(places[i]); return .Some(Middle { feet: origin(places[i]), ahead }) } }
+    .None
+}
+
+pub struct Painting {
+    /// The time of the picture, in seconds. None draws everything that is needed at once, the same for the same scene, as for an agent's picture.
+    pub now: Option<f64> = .None
+    /// Nothing moves by itself, as in the editor: every picture is drawn until it is as good as it gets, and `often` counts nothing.
+    pub still: bool = false
+    /// The player, whom the camera of a small map follows.
+    pub middle: Option<Middle> = .None
+    /// Not seen by the window's own camera, but by every other one: the player's body.
+    pub hidden: Vec<u64> = []
+    /// Words that are wanted even when nothing in the window shows them.
+    pub also: Vec<str> = []
+    /// Also what this camera sees, as `flat_picture(THROUGH)`, whether it draws onto something or not: for the small picture in the editor.
+    pub through: Option<Through> = .None
+}
+
+/// An entity with a Camera, and the size of its picture.
+@derive(Copy)
+pub struct Through { pub of: u64, pub w: f32, pub h: f32 }
+
+/// The name of that picture. No camera has a word that begins with a space.
+pub const THROUGH: str = " through"
+
+/// A picture that is needed now.
+priv struct Need { name: str, view: View, camera: bool = false, mirrored: bool = false, often: f32 = 0.0, flat: bool = false }
+
+/// So many pictures without a use, and its memory is given back.
+const IDLE: u32 = 900
+const LARGEST: f32 = 2048.0
+/// The number on the screen at one time. The nearest and largest are not picked out: this is far more than a scene should have.
+const MOST_CANVASES: u64 = 24
+
+/// The word in `camera:WORD`.
+pub fn camera_word(picture: str) -> Option<str> { if picture.starts_with("camera:") { .Some("${picture[7..picture.len()]}") } else { .None } }
+
+/// What a picture is called, for the mesh of entity `id`. None is an image file, or nothing.
+fn canvas_name(picture: str, id: str) -> Option<str> {
+    if picture.len() == 0 { return .None }
+    if picture == "mirror" || picture == "portal" { return .Some("${picture} ${id}") }
+    camera_word(picture)
+}
+
+/// The words of all cameras that draw onto a picture, for choosing one.
+pub fn Scene.camera_words(s: Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.things { if t.parts.camera is .Some(c) { if c.onto.len() > 0 && !out.contains(c.onto) { out.push(c.onto.clone()) } } }
+    out
+}
+
+/// Draws the pictures that `v` shows and that are due, before the picture for `v` itself. `true` when all of them are as good as they get.
+pub fn Models.paint(mut m: Models, s: Scene, v: View, places: Vec<math.Mat4>, gone: Vec<bool>, p: Painting, mut r: render.Renderer) -> bool needs { render.Native } fails { render.Error } {
+    let needs = m.needs(s, v, places, gone, p)
+    // What moves by itself is at the same moment in all of them.
+    for k in 0..needs.len() { needs[k].view.seconds = v.seconds }
+    if needs.len() == 0 && m.canvases.len() == 0 { return true }
+    for name in m.canvases.keys() {
+        if m.canvases.get_cloned(name) is .Some(c) { if r.flat(name) is .Some((texture, stamp)) { if c.stamp != stamp || c.texture != texture { c.texture = texture; c.stamp = stamp; m.canvases.insert(name.clone(), move c) } } }
+    }
+    let all = gone.clone()
+    for i in p.hidden { if i < all.len() { all[i] = false } }
+    let settled = true
+    if p.now is .Some(now) {
+        // Those with a rhythm take turns: never two of them for one picture of the window.
+        let turn: Option<u64> = .None
+        let late: f64 = 0.0
+        for k in 0..needs.len() {
+            let c = m.canvases.get_cloned(needs[k].name) ?? Canvas {}
+            if p.still { if !c.settled || c.picture == 0 { turn = .Some(k); break }; continue }
+            if needs[k].often <= 0.0 { continue }
+            let by = if c.picture == 0 { 1.0e9 } else { now - c.due }
+            if by >= late { late = by; turn = .Some(k) }
+        }
+        for k in 0..needs.len() {
+            if turn != Option.Some(k) && (p.still || needs[k].often > 0.0) { continue }
+            let _ = m.draw_onto(s, needs[k], places, all, true, now, mut r)?
+        }
+        if p.still { settled = needs.all { n => if m.canvases.get_view(n.name) is .Some(c) { c.settled && (!n.flat || c.stamp == c.begun) } else { false } } }
+    } else {
+        // Twice, so that a screen that sees a screen, or itself, does not see it dark.
+        let deep = needs.len() > 0 && s.things.any { t => if t.parts.mesh is .Some(k) { k.visible && canvas_name(k.picture, t.id) is .Some } else { false } }
+        for _n in 0..if deep { 2 } else { 1u64 } { for n in needs { let _ = m.draw_onto(s, n, places, all, false, 0.0, mut r)? } }
+    }
+    m.tidy(needs, mut r)
+    settled
+}
+
+/// Where the picture that `flat_picture` hands out was drawn from, for putting signs on it.
+pub fn Models.seen_from(m: Models, word: str) -> Option<View> {
+    if m.canvases.get_view(word) is .Some(c) { for (n, v) in c.from { if n == c.stamp { return .Some(v) } } }
+    .None
+}
+
+/// What a camera drew, for laying it on the screen: an `id<MTLTexture>`, and a number that is another one for every new picture. 0 when there is none.
+pub fn Models.flat_picture(m: Models, word: str) -> (u64, u32) { if m.canvases.get_view(word) is .Some(c) { (c.texture, c.stamp) } else { (0, 0) } }
+
+/// The thing shows what a camera sees, and is dark until there is something to see.
+fn Models.screen(m: Models, i: render.Item, name: str) -> render.Item {
+    let c = m.canvases.get_cloned(name) ?? Canvas {}
+    if c.picture == 0 { return render.Item { color: [0.004, 0.004, 0.005], glow: 0.0, ..i } }
+    let out = render.Item { picture: c.picture, shines: true, sheds: c.sheds, ..i }
+    // What a mirror reflects is in its picture already. Only the glass of a screen has a gleam of its own.
+    if name.starts_with("mirror ") || name.starts_with("portal ") { out.roughness = 1.0; out.metallic = 0.0 }
+    out
+}
+
+priv fn Models.draw_onto(mut m: Models, s: Scene, n: Need, places: Vec<math.Mat4>, gone: Vec<bool>, live: bool, now: f64, mut r: render.Renderer) -> render.Painted needs { render.Native } fails { render.Error } {
+    let shown = build_at(s, m, n.view, places, gone, Marks {})
+    let done = r.onto(n.name, shown.frame, n.view.w.to_u32(), n.view.h.to_u32(), render.Onto { live, mirrored: n.mirrored, flat: n.flat })?
+    let c = m.canvases.get_cloned(n.name) ?? Canvas {}
+    c.picture = done.picture
+    c.settled = done.settled
+    c.sheds = done.sheds
+    if done.begun == c.begun { m.canvases.insert(n.name.clone(), move c); return done }
+    c.begun = done.begun
+    if n.flat {
+        if c.from.len() > 3 { let _ = try c.from.remove(0) }
+        c.from.push((done.begun, n.view))
+        if !live { if r.flat(n.name) is .Some((texture, stamp)) { c.texture = texture; c.stamp = stamp } }
+    }
+    c.w = n.view.w.to_u32()
+    c.h = n.view.h.to_u32()
+    // From when it was due and not from now, so that the rhythm stays; but nobody catches up on what was missed.
+    if n.often > 0.0 { let each = 1.0 / n.often.to_f64(); c.due = if now - c.due > each { now + each } else { c.due + each } }
+    m.canvases.insert(n.name.clone(), move c)
+    done
+}
+
+/// Gives back what nobody looked at for long.
+priv fn Models.tidy(mut m: Models, needs: Vec<Need>, mut r: render.Renderer) needs { render.Native } {
+    let old: Vec<str> = []
+    for name in m.canvases.keys() {
+        let c = m.canvases.get_cloned(name) ?? Canvas {}
+        c.idle = if needs.any({ n => n.name == name }) { 0 } else { c.idle + 1 }
+        if c.idle > IDLE { old.push(name.clone()) } else { m.canvases.insert(name.clone(), move c) }
+    }
+    for name in old { let _ = m.canvases.remove(name); r.drop_onto(name) }
+}
+
+/// Everything that changed without moving is drawn again, as after a change in the editor.
+pub fn Models.repaint(mut m: Models) {
+    for name in m.canvases.keys() { if m.canvases.get_cloned(name) is .Some(c) { c.settled = false; m.canvases.insert(name.clone(), move c) } }
+}
+
+/// What `v` shows, and what those pictures show themselves.
+priv fn Models.needs(m: Models, s: Scene, v: View, places: Vec<math.Mat4>, gone: Vec<bool>, p: Painting) -> Vec<Need> {
+    let out: Vec<Need> = []
+    let maps: Vec<(str, core.Minimap)> = []
+    let screens: Vec<u64> = []
+    for i in 0..s.things.len() {
+        if i < gone.len() && gone[i] { continue }
+        let parts: view Parts = s.things[i].parts
+        if parts.minimap is .Some(k) { if k.camera.len() > 0 { maps.push((k.camera.clone(), k.clone())) } }
+        if parts.mesh is .Some(k) { if k.visible && k.picture.len() > 0 { if canvas_name(k.picture, s.things[i].id) is .Some { screens.push(i) } } }
+    }
+    if maps.len() == 0 && screens.len() == 0 && p.also.len() == 0 && p.through is .None { return out }
+    for (word, _) in maps { m.need_camera(s, word, places, gone, p, maps, true, mut out) }
+    for word in p.also { m.need_camera(s, word, places, gone, p, maps, true, mut out) }
+    if p.through is .Some(q) { if q.of < s.things.len() { if s.things[q.of].parts.camera is .Some(c) { out.push(Need { name: THROUGH.clone(), view: camera_view(places[q.of], c, q.w, q.h), camera: true, flat: true }) } } }
+    // First what the window sees, then what is seen in there, from the eye of the picture it is seen in. Each has one picture only: a mirror that is seen from
+    // two places shows what the nearer one to the window sees, so the third time around it is no longer exact.
+    // Mirrors and ways through go before cameras: a camera sees through walls here, and must not take a mirror away from whoever stands before it.
+    m.need_seen(s, v, screens, places, gone, p, maps, mut out)
+    let looked: Vec<str> = []
+    while looked.len() < MOST_CANVASES {
+        let next: Option<View> = .None
+        for turn in 0..2u32 { for n in out {
+            if next is .Some || looked.contains(n.name) || (turn == 0 && n.camera) { continue }
+            next = .Some(n.view)
+            looked.push(n.name.clone())
+        } }
+        let .Some(from) = next else { break }
+        m.need_seen(s, from, screens, places, gone, p, maps, mut out)
+    }
+    out.truncate(MOST_CANVASES)
+    // What is seen in another one is drawn before it.
+    out.reverse()
+    out
+}
+
+priv fn Models.need_seen(m: Models, s: Scene, v: View, screens: Vec<u64>, places: Vec<math.Mat4>, gone: Vec<bool>, p: Painting, maps: Vec<(str, core.Minimap)>, mut out: Vec<Need>) {
+    for i in screens {
+        let .Some(k) = s.things[i].parts.mesh else { continue }
+        let name = canvas_name(k.picture, s.things[i].id) ?? ""
+        if out.any({ n => n.name == name }) { continue }
+        if !v.may_see(m.box(k.model), places[i]) { continue }
+        if camera_word(k.picture) is .Some(word) { m.need_camera(s, word, places, gone, p, maps, false, mut out); continue }
+        let .Some(f) = face_of(k.model, places[i], v.eye) else { continue }
+        let before = m.canvases.get_cloned(name) ?? Canvas {}
+        let (w, h) = f.pixels(v, before)
+        if k.picture == "mirror" {
+            out.push(Need { name, view: f.look(v.eye.sub(f.out.scale(f.out.dot(v.eye.sub(f.middle)) * 2.0)), f.out, f.up, w, h), mirrored: true })
+            continue
+        }
+        let to: Option<u64> = if s.things[i].parts.portal is .Some(q) { s.things.find_index { t => t.name == q.to } } else { .None }
+        let .Some(there) = to else { continue }
+        // Standing before the one is standing behind the other: the same distances, turned from one to the other.
+        let (right, up, forward) = facing(places[there])
+        let d = v.eye.sub(f.middle)
+        // A place without a shape of its own is where the feet arrive.
+        let middle = origin(places[there]).add(up.scale(if s.things[there].parts.mesh is .None { f.up.length() * 0.5 } else { 0.0 }))
+        let eye = middle.add(right.scale(d.dot(f.right.normalize_or_zero()))).add(up.scale(d.dot(f.up.normalize_or_zero()))).sub(forward.scale(d.dot(f.out)))
+        let g = Face { middle, right: right.scale(f.right.length()), up: up.scale(f.up.length()), out: forward }
+        out.push(Need { name, view: g.look(eye, forward, g.up, w, h) })
+    }
+}
+
+/// The picture of the first camera with this word.
+priv fn Models.need_camera(m: Models, s: Scene, word: str, places: Vec<math.Mat4>, gone: Vec<bool>, p: Painting, maps: Vec<(str, core.Minimap)>, flat: bool, mut out: Vec<Need>) {
+    for k in 0..out.len() { if out[k].name == word { if flat { out[k].flat = true }; return } }
+    let turns: Option<bool> = .None
+    for (name, k) in maps { if name == word { turns = .Some(k.turns); break } }
+    let .Some((_, view, often)) = s.camera_onto(word, places, gone, if turns is .Some { p.middle } else { .None }, turns ?? false) else { return }
+    out.push(Need { name: word.clone(), view, camera: true, often, flat })
+}
+
+/// How the first camera with this word sees the scene now, its number, and how often it draws. With `middle` it is a map's camera, and when it follows nothing by itself it hangs
+/// over the player.
+pub fn Scene.camera_onto(s: Scene, word: str, places: Vec<math.Mat4>, gone: Vec<bool>, middle: Option<Middle>, turns: bool) -> Option<(u64, View, f32)> {
+    for i in 0..s.things.len() {
+        let .Some(c) = s.things[i].parts.camera else { continue }
+        if c.onto != word || word.len() == 0 || (i < gone.len() && gone[i]) { continue }
+        let w = std.num.clamp(c.wide, 16.0, LARGEST).round()
+        let h = if c.tall > 0.0 { std.num.clamp(c.tall, 16.0, LARGEST).round() } else { w }
+        let place = places[i]
+        if s.things[i].parts.follow is .None { if middle is .Some(q) { place = over(place, q, turns) } }
+        return .Some((i, camera_view(place, c, w, h), c.often))
+    }
+    .None
+}
+
+/// A map's camera above the player: as high over their feet as it is in the scene, with them in the middle of its picture.
+priv fn over(place: math.Mat4, q: Middle, turns: bool) -> math.Mat4 {
+    let (_, _, forward) = facing(place)
+    let at = origin(place)
+    let high = at.y
+    // It looks along the ground or up: then it only comes along.
+    let back = if forward.y < -0.2 { forward.scale(high / -forward.y) } else { math.Vec3.new(0.0, -high, 0.0) }
+    let out = place
+    let level = std.f32.sqrt(q.ahead.x * q.ahead.x + q.ahead.z * q.ahead.z)
+    if turns && level > 0.001 {
+        // Up in the picture is where the player looks.
+        let ground = math.Vec3.new(place.y_axis.x, 0.0, place.y_axis.z)
+        let was = if ground.length() > 0.001 { ground } else { math.Vec3.new(forward.x, 0.0, forward.z) }
+        let by = std.f32.atan2(-q.ahead.x, -q.ahead.z) - std.f32.atan2(-was.x, -was.z)
+        let spun = math.Mat4.from_rotation_y(by)
+        out = spun.mul(place)
+        back = spun.transform_vector3(back)
+    }
+    let to = q.feet.sub(back)
+    math.Mat4.from_cols(out.x_axis, out.y_axis, out.z_axis, math.Vec4.new(to.x, to.y, to.z, 1.0))
+}
+
+/// The side of a flat thing that is looked at. `right` and `up` are as long as it is wide and high, `out` has length 1.
+@derive(Copy)
+priv struct Face { middle: math.Vec3, right: math.Vec3, up: math.Vec3, out: math.Vec3 }
+
+/// The largest side of a built-in shape that `eye` sees. Its picture lies on it as shapes.blood of `asset` says.
+priv fn face_of(model: str, place: math.Mat4, eye: math.Vec3) -> Option<Face> {
+    let (x, y, z) = (math.Vec3.X, math.Vec3.Y, math.Vec3.Z)
+    let sides: Vec<(math.Vec3, math.Vec3, f32)> = if model == "plane" { [(x, z.neg(), 0.0)] } else if model == "cube" { [(x, y, 0.5), (x.neg(), y, 0.5), (z.neg(), y, 0.5), (z, y, 0.5), (x, z.neg(), 0.5), (x, z, 0.5)] } else { return .None }
+    let best: Option<Face> = .None
+    let most: f32 = 0.0
+    for (right, up, deep) in sides {
+        let (r, u) = (place.transform_vector3(right), place.transform_vector3(up))
+        let .Some(out) = r.cross(u).try_normalize() else { continue }
+        // Something turned inside out by its scale looks the other way.
+        let n = place.transform_vector3(right.cross(up))
+        let front = if n.dot(out) < 0.0 { out.neg() } else { out }
+        let middle = origin(place).add(n.scale(deep))
+        if front.dot(eye.sub(middle)) <= 0.0 { continue }
+        let size = r.cross(u).length()
+        if size > most { most = size; best = .Some(Face { middle, right: r, up: u, out: front }) }
+    }
+    best
+}
+
+/// How many pixels it fills in the window. It keeps its size until that is clearly wrong, as a new size begins without a past.
+priv fn Face.pixels(f: Face, v: View, before: Canvas) -> (f32, f32) {
+    let far = std.num.max(f.middle.sub(v.eye).length() - (f.right.length() + f.up.length()) * 0.25, 0.1)
+    let one = 1.0 / v.metres(v.eye.add(v.forward.scale(far)))
+    let (w, h) = (f.right.length() * one, f.up.length() * one)
+    let less = std.num.min(1.0, std.num.max(v.w, v.h) / std.num.max(w, h))
+    w = std.num.clamp(w * less, 32.0, LARGEST)
+    h = std.num.clamp(h * less, 32.0, LARGEST)
+    if before.w > 0 {
+        let (a, b) = (w / before.w.to_f32(), h / before.h.to_f32())
+        if a > 0.6 && a < 1.2 && b > 0.6 && b < 1.2 { return (before.w.to_f32(), before.h.to_f32()) }
+    }
+    ((w / 32.0).ceil() * 32.0, (h / 32.0).ceil() * 32.0)
+}
+
+/// From `eye` exactly through it. What is before it, or is the thing itself, is not in the picture.
+priv fn Face.look(f: Face, eye: math.Vec3, forward: math.Vec3, high: math.Vec3, w: f32, h: f32) -> View {
+    let up = high.normalize_or_zero()
+    let right = forward.cross(up).normalize_or_zero()
+    let d = f.middle.sub(eye)
+    let deep = std.num.max(d.dot(forward), 0.02)
+    // A little behind its own face, or that would stand before everything whenever the numbers are rounded that way.
+    let near = deep * 1.0002 + 0.002
+    let far = std.num.max(1000.0, near * 1000.0)
+    let (a, b) = (f.right.length() * 0.5, f.up.length() * 0.5)
+    let (x, y) = (d.dot(right), d.dot(up))
+    let projection = math.Mat4.from_cols(math.Vec4.new(deep / a, 0.0, 0.0, 0.0), math.Vec4.new(0.0, deep / b, 0.0, 0.0)
+        math.Vec4.new(x / a, y / b, far / (near - far), -1.0), math.Vec4.new(0.0, 0.0, near * far / (near - far), 0.0))
+    View.make(eye, right, up, forward, projection, w, h, false)
+}
+
+/// Whether some of a box can be in the picture.
+fn View.may_see(v: View, box: math.Aabb, place: math.Mat4) -> bool {
+    let at: Vec<math.Vec4> = []
+    for c in corners(box) { at.push(v.clip.mul_vec4(place.transform_point3(c).extend(1.0))) }
+    !(at.all({ q => q.x < -q.w }) || at.all({ q => q.x > q.w }) || at.all({ q => q.y < -q.w }) || at.all({ q => q.y > q.w }) || at.all({ q => q.z < 0.0 }) || at.all({ q => q.z > q.w }))
+}

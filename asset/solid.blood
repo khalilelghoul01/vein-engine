@@ -1,0 +1,113 @@
+/// A plant with few triangles, for rays of light that meet it, and for the outline around it.
+namespace asset
+
+/// Where rays meet a crown, clouds stand for its leaves: at most so many along each side.
+const CLOUDS: u64 = 3
+
+/// And so many balls stand for it where its outline is drawn, as one around every leaf would be nothing but splinters.
+const BALLS: u64 = 72
+const BALL_AT: f32 = 0.5257311
+const BALL_TO: f32 = 0.8506508
+const BALL: [f32; 36] = [-BALL_AT, BALL_TO, 0.0, BALL_AT, BALL_TO, 0.0, -BALL_AT, -BALL_TO, 0.0, BALL_AT, -BALL_TO, 0.0, 0.0, -BALL_AT, BALL_TO, 0.0, BALL_AT, BALL_TO, 0.0, -BALL_AT, -BALL_TO, 0.0, BALL_AT, -BALL_TO,
+    BALL_TO, 0.0, -BALL_AT, BALL_TO, 0.0, BALL_AT, -BALL_TO, 0.0, -BALL_AT, -BALL_TO, 0.0, BALL_AT]
+const BALL_CORNERS: [u32; 60] = [0, 11, 5, 0, 5, 1, 0, 1, 7, 0, 7, 10, 0, 10, 11, 1, 5, 9, 5, 11, 4, 11, 10, 2, 10, 7, 6, 7, 1, 8, 3, 9, 4, 3, 4, 2, 3, 2, 6, 3, 6, 8, 3, 8, 9, 4, 9, 5, 2, 4, 11, 6, 2, 10, 8, 6, 7, 9, 8, 1]
+
+/// A plant as rays meet it: the wood of its last form, and clouds for its leaves, the last of `parts`. `outline` is where the indices for its outline begin.
+pub struct Solid {
+    pub vertices: Vec<f32> = []
+    pub indices: Vec<u32> = []
+    pub parts: Vec<Part> = []
+    pub outline: u32 = 0
+    /// How many leaves light meets on its way from the middle of the crown to its edge. A birch lets far more of it through than a maple.
+    pub thick: f32 = 0.0
+}
+
+/// Many leaves as one thing: where, how far to each side, and how many of them one metre of way meets.
+@derive(Copy)
+struct Cloud { middle: math.Vec3, reach: math.Vec3, thick: f32 }
+
+/// The area of a leaf that is 1 long.
+fn shape_area(s: LeafShape) -> f32 {
+    let sum: f32 = 0.0
+    for k in 0..s.corners.len() / 3 {
+        let p: Vec<math.Vec3> = []
+        for i in s.corners[k * 3..k * 3 + 3] { let q = i.to_u64() * 5; p.push(math.Vec3.new(s.points[q], s.points[q + 1], s.points[q + 2])) }
+        sum += p[1].sub(p[0]).cross(p[2].sub(p[0])).length() * 0.5
+    }
+    sum
+}
+
+/// Each cloud has the middle, the size and the area of the leaves in one part of the crown. `side`: so many parts along each side.
+fn clouds_of(leaves: Vec<Leaf>, area: f32, side: u64) -> Vec<Cloud> {
+    let (low, high) = (leaves[0].place, leaves[0].place)
+    for x in leaves { low = low.min(x.place); high = high.max(x.place) }
+    let cell = high.sub(low).max(math.Vec3.new(0.001, 0.001, 0.001)).scale(1.0001 / side.to_f32())
+    // Of each part the sum of its places, of their squares, and of the leaves' areas, and how many there are.
+    let all: Vec<(math.Vec3, math.Vec3, f32, f32)> = Vec.filled(side * side * side, (math.Vec3.ZERO, math.Vec3.ZERO, 0.0f32, 0.0f32))
+    for x in leaves {
+        let p = x.place.sub(low)
+        let k = (p.x / cell.x).to_u64() + ((p.y / cell.y).to_u64() + (p.z / cell.z).to_u64() * side) * side
+        let q = all[k]
+        all[k] = (q.0.add(p), q.1.add(p.mul(p)), q.2 + x.long * x.long * area, q.3 + 1.0)
+    }
+    let out: Vec<Cloud> = []
+    for (sum, square, skin, n) in all {
+        if n < 1.0 { continue }
+        let middle = sum.scale(1.0 / n)
+        let wide = square.scale(1.0 / n).sub(middle.mul(middle))
+        // In a ball that is evenly full, places are on each axis the fifth part of its radius squared away from the middle.
+        let reach = math.Vec3.new(std.f32.sqrt(wide.x.max(0.0) * 5.0), std.f32.sqrt(wide.y.max(0.0) * 5.0), std.f32.sqrt(wide.z.max(0.0) * 5.0)).max(cell.scale(0.1))
+        // From where a ray comes, a leaf that looks anywhere shows half of itself.
+        out.push(Cloud { middle: low.add(middle), reach, thick: skin * 0.5 / (4.18879 * reach.x * reach.y * reach.z) })
+    }
+    out
+}
+
+pub fn solid_of(f: Forms) -> Solid {
+    let o = Solid {}
+    if f.errors.len() == 0 { return o }
+    let per = f.parts.len() / (2 * f.errors.len())
+    let last = (f.errors.len() - 1) * per
+    for q in 0..std.num.min(per, 2) {
+        let first = o.indices.len().to_u32()
+        for i in f.parts[(last + q) * 2]..f.parts[(last + q) * 2] + f.parts[(last + q) * 2 + 1] {
+            // Each corner anew: few of all vertices belong to the last form.
+            let at = f.indices[i.to_u64()].to_u64() * STRIDE
+            o.indices.push((o.vertices.len() / STRIDE).to_u32())
+            for k in at..at + STRIDE { o.vertices.push(f.vertices[k]) }
+        }
+        o.parts.push(Part { first, count: o.indices.len().to_u32() - first, material: q.to_u32() })
+    }
+    if f.leaves.len() == 0 || f.leaf_shapes.len() == 0 { return o }
+    let wood = o.indices.len()
+    let shape = f.leaf_shapes[f.leaf_shapes.len() - 1]
+    let first = o.indices.len().to_u32()
+    let area = shape_area(shape)
+    let crown = clouds_of(f.leaves, area, 1)[0]
+    o.thick = crown.thick * std.f32.pow(crown.reach.x * crown.reach.y * crown.reach.z, 0.3333333)
+    for q in clouds_of(f.leaves, area, CLOUDS) {
+        // As `in_cloud` in trace.metal wants it. All of it has the colour that the first triangle of a leaf has.
+        for k in 0u64..3 {
+            let at = if k == 0 { q.middle } else if k == 1 { q.middle.add(q.reach) } else { q.middle.add(math.Vec3.X.scale(q.thick)) }
+            let c = shape.corners[k].to_u64() * 5
+            o.indices.push((o.vertices.len() / STRIDE).to_u32())
+            o.vertices.append_copy([at.x, at.y, at.z, 0.0, 1.0, 0.0, shape.points[c + 3], shape.points[c + 4], 0.0, 0.0, 0.0, 1.0])
+        }
+    }
+    o.parts.push(Part { first, count: o.indices.len().to_u32() - first, material: 1 })
+    o.outline = o.indices.len().to_u32()
+    for i in 0..wood { let k = o.indices[i]; o.indices.push(k) }
+    let (low, high) = (f.leaves[0].place, f.leaves[0].place)
+    let balls = std.num.min(f.leaves.len(), BALLS)
+    for i in 0..balls { low = low.min(f.leaves[i].place); high = high.max(f.leaves[i].place) }
+    let q = high.sub(low)
+    // Together about three times as much room as the crown has, so that they leave no gaps.
+    let r = std.f32.pow(q.x * q.y * q.z / balls.to_f32(), 0.3333333) * 0.72 + f.leaves[0].long * 0.5
+    for i in 0..balls {
+        let from = (o.vertices.len() / STRIDE).to_u32()
+        let at = f.leaves[i].place
+        for k in 0u64..12 { o.vertices.append_copy([at.x + BALL[k * 3] * r, at.y + BALL[k * 3 + 1] * r, at.z + BALL[k * 3 + 2] * r, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 1.0]) }
+        for k in BALL_CORNERS { o.indices.push(from + k) }
+    }
+    o
+}

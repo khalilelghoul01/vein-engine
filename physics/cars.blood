@@ -1,0 +1,592 @@
+/// Things that drive. A wheel is not a body: it feels for the ground under its rim, holds the car up like a spring and grips the ground there,
+/// as well as the weight on it allows. That stays calm at any speed, which a real wheel on a hinge does not. Springs, engine, brakes and grip
+/// are worked out in every cut together with the joints.
+namespace physics
+
+/// How much of its true lever the grip of a tyre has: with all of it cars fall over in every bend, and nobody likes that. Tall ones get less.
+priv const LEAN: f32 = 0.75
+/// Where on its radius, ahead and behind, a wheel feels for the ground.
+priv const FEELERS: [f32; 5] = [0.0, 0.5, -0.5, 0.85, -0.85]
+/// Those next to each of them. The last ones have only one.
+priv const BESIDE: [(u64, u64); 5] = [(1, 2), (0, 3), (0, 4), (1, 1), (2, 2)]
+/// How far a wheel turns to the side, in radians, and how quickly.
+priv const STEERS: f32 = 0.6
+priv const STEERS_BY: f32 = 4.0
+/// A tyre grips best when it goes this much askew, in radians. Beyond that it slides.
+priv const ASKEW: f32 = 0.1
+
+/// A wheel, kept from step to step. All places are seen from the car.
+@derive(Copy)
+priv struct Roller {
+    on: math.Vec3
+    radius: f32
+    steers: bool
+    drives: bool
+    /// Wheels behind the middle turn the other way: 1 or -1.
+    lead: f32
+    /// The part of the car's weight that is on it when it stands, and which side it is on: 1 is right, -1 left.
+    share: f32
+    side: f32
+    /// Radians per second, how far it is turned, and how far it is pushed up from where it stands.
+    spin: f32 = 0.0
+    angle: f32 = 0.0
+    up: f32 = 0.0
+    /// The same, but also beyond the end of its spring.
+    deep: f32 = 0.0
+    /// The thing under it, or `NOBODY`, which tag that has, and where it touches it.
+    under: u32 = NOBODY
+    tag: u32 = 0
+    way: math.Vec3 = math.Vec3.Y
+    at: math.Vec3 = math.Vec3.ZERO
+    /// What the spring, its end, the engine and the grip to the side pushed in the last cut.
+    holds: f32 = 0.0
+    stop: f32 = 0.0
+    pulls: f32 = 0.0
+    grips: f32 = 0.0
+    slip: f32 = 0.0
+    load: f32 = 0.0
+}
+
+priv struct Cart {
+    body: u32
+    alive: bool = true
+    age: u32 = 0
+    wheels: Vec<Roller> = []
+    ahead: math.Vec3
+    up: math.Vec3
+    right: math.Vec3
+    /// How the body was turned when the car was made.
+    turn: math.Quat
+    /// Metres from the first to the last axle, from the middle to the side wheels, and how far ahead of the middle it steers. 0 does not.
+    long: f32
+    wide: f32
+    nose: f32
+    /// How high its lowest axle is, seen from the middle.
+    axle: f32
+    /// Metres per second at most, and by how much it gets quicker in a second when it starts.
+    fast: f32
+    start: f32
+    grip: f32
+    /// How often the springs swing in a second, and how soon they stop.
+    swings: f32
+    calms: f32
+    wish: Drive = Drive {}
+    /// How far the wheels are turned to the side now.
+    steered: f32 = 0.0
+    /// How fast the ground under it moves: on a ferry the brake holds it to the ferry.
+    over: math.Vec3 = math.Vec3.ZERO
+    /// All wheels in one line: it has to keep its balance, and leans that far to the right.
+    narrow: bool = false
+    leaned: f32 = 0.0
+}
+
+/// A wheel that touches something, while a step is worked out.
+@derive(Copy)
+priv struct Tread {
+    cart: u32
+    wheel: u32
+    ma: u32
+    mb: u32
+    /// Away from the ground, ahead and to the right.
+    out: Push
+    on: Push
+    by: Push
+    /// How far the spring is pushed in from where it carries nothing, and how much is left until it hits its end.
+    deep: f32
+    room: f32
+    /// As in `Spring`.
+    rate: f32
+    soft: f32
+    /// The most it grips per push, and how much of that is left along and to the side.
+    grip: f32
+    along: f32
+    beside: f32
+    /// How soft the grip to the side is.
+    gives: f32
+    radius: f32
+    /// One over how hard it is to turn, what the engine turns it by in a cut, what the brake can hold back and at which speed.
+    easy: f32
+    engine: f32
+    brake: f32
+    target: f32
+    holds: f32
+    stop: f32
+    pulls: f32
+    grips: f32
+    /// Its turning at the start of the cut and now.
+    spin0: f32
+    spin: f32
+}
+
+/// Something narrow that leans into the bend.
+@derive(Copy)
+priv struct Balance { m: u32, axis: math.Vec3, turns: math.Vec3, mass: f32, speed: f32, most: f32 }
+
+priv fn find_cart(w: World, id: CarId) -> Option<u64> {
+    let n = (id.n & 0x3f_ffff).to_u64()
+    if n == 0 || n > w.carts.len() || !w.carts[n - 1].alive || (w.carts[n - 1].age & 1023) != id.n >> 22 { return .None }
+    .Some(n - 1)
+}
+
+/// Puts wheels under a falling body, which drives from now on as `World.steer` says. It goes when the body is removed. The answer is 0 when
+/// the body does not fall, has wheels already or gets none.
+pub fn World.add_car(mut w: World, c: Car) -> CarId {
+    let .Some(i) = find(w, c.body) else { return CarId {} }
+    let t = w.all[i]
+    if t.kind != .Falling || t.cart != 0 || c.wheels.len() == 0 { return CarId {} }
+    let up = unit(w.gravity.neg(), math.Vec3.Y)
+    let ahead = if c.ahead.is_finite() { c.ahead } else { math.Vec3.NEG_Z }
+    ahead = unit(along(ahead, up, -dot(ahead, up)), across(up))
+    let right = cross(ahead, up)
+    let hard = within(c.hard, 0.0, 1.0)
+    let fast = within(c.fast, 1.0, 150.0)
+    // The engine gets weaker towards the highest speed. This is the start that then reaches 100 km/h, or nearly the highest speed, in time.
+    let to = low(27.78, 0.9 * fast)
+    let start = fast * 0.5 * std.f32.ln((fast + to) / (fast - to)) / (within(c.pull, 0.5, 100.0) * to / 27.78)
+    let k = Cart {
+        body: i.to_u32(), ahead: into(t.ax, ahead), up: into(t.ax, up), right: into(t.ax, right), turn: t.turn, long: 0.0, wide: 0.0, nose: 0.0, axle: 1.0e9, fast, start
+        grip: 0.1 + 1.3 * within(c.grip, 0.0, 1.0), swings: 1.2 + 1.5 * hard, calms: 0.4 + 0.3 * hard
+    }
+    let front: f32 = -1.0e9; let back: f32 = 1.0e9; let wide: f32 = 0.0
+    for x in c.wheels {
+        if !x.at.is_finite() { continue }
+        let d = minus(x.at, t.place)
+        let side = dot(d, right); let far = dot(d, ahead)
+        front = high(front, far)
+        back = low(back, far)
+        wide = high(wide, side.abs())
+        k.axle = low(k.axle, dot(d, up))
+        if x.steers { k.nose = high(k.nose, far) }
+        k.wheels.push(Roller { on: into(t.ax, d), radius: some(x.radius), steers: x.steers, drives: x.drives, lead: if far < 0.0 { -1.0 } else { 1.0 }, share: 0.0, side: if side > 0.0 { 1.0 } else { -1.0 } })
+    }
+    if k.wheels.len() == 0 { return CarId {} }
+    k.long = high(front - back, 0.2)
+    k.wide = wide
+    k.narrow = wide < 0.1
+    share_out(mut k)
+    let n = w.carts.len()
+    if w.empty_carts.len() > 0 {
+        n = w.empty_carts[w.empty_carts.len() - 1].to_u64()
+        w.empty_carts.truncate(w.empty_carts.len() - 1)
+        k.age = w.carts[n].age + 1
+        w.carts[n] = move k
+    } else { w.carts.push(move k) }
+    w.all[i].cart = n.to_u32() + 1
+    roll_along(mut w, n)
+    wake(mut w, i)
+    moved(mut w, i)
+    CarId { n: (n.to_u32() + 1) | ((w.carts[n].age & 1023) << 22) }
+}
+
+/// How much of the weight each wheel carries when the car stands level, wherever its wheels are: the shares hold up its middle, and are as
+/// equal as that allows.
+priv fn share_out(mut k: Cart) {
+    let n = k.wheels.len().to_f32()
+    // Two numbers a and b with share = 1/n + a * x + b * z, so that the sums of share * x and share * z are 0.
+    let mx: f32 = 0.0; let mz: f32 = 0.0
+    for r in k.wheels { mx += dot(r.on, k.right) / n; mz += dot(r.on, k.ahead) / n }
+    let xx: f32 = 0.0; let xz: f32 = 0.0; let zz: f32 = 0.0
+    for r in k.wheels { let x = dot(r.on, k.right) - mx; let z = dot(r.on, k.ahead) - mz; xx += x * x; xz += x * z; zz += z * z }
+    let d = xx * zz - xz * xz
+    let a: f32 = 0.0; let b: f32 = 0.0
+    if d > 1.0e-4 { a = (xz * mz - zz * mx) / d; b = (xz * mx - xx * mz) / d } else if zz > 1.0e-3 { b = -mz / zz } else if xx > 1.0e-3 { a = -mx / xx }
+    let all: f32 = 0.0
+    for r in mut k.wheels {
+        r.share = high(1.0 / n + a * (dot(r.on, k.right) - mx) + b * (dot(r.on, k.ahead) - mz), 0.2 / n)
+        all += r.share
+    }
+    for r in mut k.wheels { r.share /= all }
+}
+
+/// Turns the wheels as fast as the car goes, when somebody gave it another speed.
+priv fn roll_along(mut w: World, n: u64) {
+    let t = w.all[w.carts[n].body.to_u64()]
+    let v = dot(minus(t.linear, w.carts[n].over), out_of(t.ax, w.carts[n].ahead))
+    for r in mut w.carts[n].wheels { r.spin = v / r.radius }
+}
+
+/// Takes the wheels away and leaves the body.
+pub fn World.remove_car(mut w: World, id: CarId) { if find_cart(w, id) is .Some(n) { drop_cart(mut w, n) } }
+
+priv fn drop_cart(mut w: World, n: u64) {
+    let i = w.carts[n].body.to_u64()
+    w.carts[n].alive = false
+    w.carts[n].wheels.clear()
+    w.empty_carts.push(n.to_u32())
+    w.all[i].cart = 0
+    wake(mut w, i)
+}
+
+/// What the driver does from now on.
+pub fn World.steer(mut w: World, id: CarId, d: Drive) {
+    let .Some(n) = find_cart(w, id) else { return }
+    if !std.f32.is_finite(d.gas) || !std.f32.is_finite(d.brake) || !std.f32.is_finite(d.steer) { return }
+    let new = Drive { gas: within(d.gas, -1.0, 1.0), brake: within(d.brake, 0.0, 1.0), steer: within(d.steer, -1.0, 1.0), hand: d.hand }
+    if new == w.carts[n].wish && new.gas == 0.0 { return }
+    w.carts[n].wish = new
+    wake(mut w, w.carts[n].body.to_u64())
+}
+
+/// How fast it drives ahead over the ground, in metres per second, below 0 backwards.
+pub fn World.car_speed(w: World, id: CarId) -> f32 {
+    let .Some(n) = find_cart(w, id) else { return 0.0 }
+    let t = w.all[w.carts[n].body.to_u64()]
+    dot(minus(t.linear, w.carts[n].over), out_of(t.ax, w.carts[n].ahead))
+}
+
+/// Its wheels as they are now, in the order in which they were given.
+pub fn World.wheels(w: World, id: CarId) -> Vec<Rolling> {
+    let out: Vec<Rolling> = []
+    let .Some(n) = find_cart(w, id) else { return out }
+    let c: view Cart = w.carts[n]
+    let t = w.all[c.body.to_u64()]
+    for r in c.wheels {
+        let to = math.Quat.from_axis_angle(c.up, if r.steers { -c.steered * r.lead } else { 0.0 }).mul(math.Quat.from_axis_angle(c.right, -r.angle))
+        out.push(Rolling {
+            place: plus(t.place, out_of(t.ax, along(r.on, c.up, r.up))), turn: t.turn.mul(to).mul(c.turn.conjugate()).normalize_or_identity()
+            on_ground: r.under != NOBODY, on: r.tag, touch: plus(t.place, out_of(t.ax, r.at)), slip: r.slip, load: r.load
+        })
+    }
+    out
+}
+
+/// How far the spring reaches down from where the car stands, and how far it goes in.
+priv fn droop(w: World, c: Cart, t: Thing) -> f32 { let o = 6.2831853 * c.swings; within(size(w.gravity) * t.pull / (o * o), 0.02, 0.3) }
+priv fn bump(r: Roller) -> f32 { 0.5 * r.radius }
+
+/// The box around the wheels, wherever their springs are.
+priv fn wheels_span(w: World, t: Thing, s: Span) -> Span {
+    let c: view Cart = w.carts[t.cart.to_u64() - 1]
+    let up = out_of(t.ax, c.up)
+    let down = droop(w, c, t)
+    let all = s
+    for r in c.wheels {
+        let p = plus(t.place, out_of(t.ax, r.on))
+        all = both(all, wider(Span { lo: p, hi: p }, r.radius))
+        let q = along(p, up, -down - r.radius)
+        all = both(all, Span { lo: q, hi: q })
+    }
+    all
+}
+
+/// Feels for the ground under all wheels that are awake, and wakes what sleeps there.
+priv fn feel(mut w: World) {
+    if w.carts.len() == w.empty_carts.len() { return }
+    let ids: Vec<u32> = []
+    for n in 0..w.carts.len() {
+        if !w.carts[n].alive { continue }
+        let i = w.carts[n].body.to_u64()
+        let t = w.all[i]
+        if t.asleep { continue }
+        ids.clear()
+        around(w, t.span, mut ids)
+        ids.retain { k => let o: view Thing = w.all[k.to_u64()]; k.to_u64() != i && !o.ghost && !o.walker && !through(t, o) && (t.tied == 0 || o.tied == 0 || !held_apart(w, i, k.to_u64())) }
+        ids.sort()
+        let turned = turned_to(w.carts[n], t, w.now.dt)
+        w.carts[n].steered = turned
+        let up = out_of(t.ax, w.carts[n].up)
+        let ahead = out_of(t.ax, w.carts[n].ahead); let right = out_of(t.ax, w.carts[n].right)
+        let (sn, cs) = std.f32.sin_cos(turned)
+        let down = droop(w, w.carts[n], t)
+        for k in 0..w.carts[n].wheels.len() {
+            let r = w.carts[n].wheels[k]
+            let to = if r.steers { along(times(ahead, cs), right, sn * r.lead) } else { ahead }
+            feel_one(w, ids, t, mut r, up, to, down)
+            w.carts[n].wheels[k] = r
+            // As everywhere: what moves wakes what it drives onto, what comes to rest does not.
+            if r.under != NOBODY && w.all[r.under.to_u64()].asleep && (t.calm == 0.0 || size(t.linear) > STILL) { wake(mut w, r.under.to_u64()) }
+        }
+    }
+}
+
+/// How far the rim is below the axle, `x` metres ahead of it.
+@inline
+priv fn rim_under(r: Roller, x: f32) -> f32 { std.f32.sqrt(r.radius * r.radius - x * x) }
+
+/// Whether the next feeler is on the same slope.
+@inline
+priv fn alike(hit: Option<(f32, math.Vec3, math.Vec3)>, way: math.Vec3) -> bool { if hit is .Some(m) { dot(m.2, way) > 0.97 } else { false } }
+
+/// One wheel: how far its spring is pushed in, and by what. `to` is where it rolls.
+priv fn feel_one(w: World, ids: Vec<u32>, t: Thing, mut r: Roller, up: math.Vec3, to: math.Vec3, down: f32) {
+    let top = along(plus(t.place, out_of(t.ax, r.on)), up, bump(r))
+    let long = bump(r) + down + r.radius
+    let deep = -down
+    let before = r.under
+    r.under = NOBODY
+    // First what is under it, then what that means: one feeler alone does not know a slope from the slanted edge of a kerb.
+    let hits: [Option<(f32, math.Vec3, math.Vec3)>; 5] = [.None; 5]
+    let whose: [u32; 5] = [NOBODY; 5]
+    for i in 0..FEELERS.len() {
+        let x = FEELERS[i] * r.radius
+        let line = line_of(along(top, to, x), times(up, -(long - r.radius + rim_under(r, x))), 0.0)
+        let best: f32 = 1.0
+        for k in ids {
+            let o: view Thing = w.all[k.to_u64()]
+            if !line_meets(line, o.span, best) { continue }
+            // What it is in already is for the car's own form to bump into.
+            if meets_line(w, o, line, best) is .Some(m) { if m.0 > 0.0 && m.0 < best { best = m.0; hits[i] = .Some(m); whose[i] = k } }
+        }
+    }
+    for i in 0..FEELERS.len() {
+        let .Some(m) = hits[i] else { continue }
+        let n = m.2
+        if dot(n, up) < 0.2 { continue }
+        let f = FEELERS[i]
+        let rim = rim_under(r, f * r.radius)
+        // On a slope the rim touches a little ahead or behind. Is that about here, then it stands on the slope, otherwise on an edge. That
+        // only lifts it: pushing back as well would throw a quick car into the air, or to the side.
+        let nu = dot(n, up); let nt = dot(n, to)
+        let q = std.f32.sqrt(nu * nu + nt * nt)
+        let push = bump(r) + rim - m.0 * (long - r.radius + rim)
+        let at = m.1
+        let wide = nt.abs() < 0.2 * q || alike(hits[BESIDE[i].0], n) || alike(hits[BESIDE[i].1], n)
+        if wide && (nt / q + f).abs() < 0.42 {
+            push = bump(r) - (dot(n, minus(top, m.1)) - r.radius * q) / nu
+            at = along(along(along(top, up, push - bump(r)), up, -r.radius * nu / q), to, -r.radius * nt / q)
+        } else { n = up }
+        if push > deep { deep = push; r.under = whose[i]; r.way = n; r.at = into(t.ax, minus(at, t.place)) }
+    }
+    r.up = low(deep, bump(r))
+    r.tag = if r.under == NOBODY { 0 } else { w.all[r.under.to_u64()].tag }
+    if r.under == NOBODY { r.load = 0.0; r.slip = 0.0 }
+    if r.under == NOBODY || r.under != before { r.holds = 0.0; r.stop = 0.0; r.pulls = 0.0; r.grips = 0.0 }
+    r.deep = deep
+}
+
+/// How far the front wheels are turned after this step. When it is quick they never go further askew than they grip best, whichever way the
+/// car slides: so it takes every bend as tight as it can, and catches itself when its tail comes round.
+priv fn turned_to(c: Cart, t: Thing, dt: f32) -> f32 {
+    let to = c.wish.steer * STEERS
+    let going = minus(t.linear, c.over)
+    let v = dot(going, out_of(t.ax, c.ahead))
+    if v > 2.0 && c.nose > 0.0 {
+        let goes = std.f32.atan2(dot(going, out_of(t.ax, c.right)) - dot(t.turning, out_of(t.ax, c.up)) * c.nose, v)
+        let most = 1.3 * ASKEW + high(6.0 - v, 0.0) * 0.15
+        to = within(within(to, goes - most, goes + most), -STEERS, STEERS)
+    }
+    c.steered + within(to - c.steered, -STEERS_BY * dt, STEERS_BY * dt)
+}
+
+/// A car does not bump into what its wheels climb: of its touches with kerbs, steps and rough ground those lower than its axles are left out.
+priv fn climbs(w: World, t: Thing, from: u64, mut patches: Vec<Patch>, mut spots: Vec<Spot>) {
+    let c: view Cart = w.carts[t.cart.to_u64() - 1]
+    let up = out_of(t.ax, c.up)
+    if dot(up, w.gravity) > -0.5 * size(w.gravity) { return }
+    for n in from..patches.len() {
+        let p = patches[n]
+        if dot(p.way, up).abs() > 0.7 { continue }
+        let left = p.first.to_u64()
+        for k in left..left + p.n.to_u64() { if dot(minus(spots[k].at, t.place), up) > c.axle { spots[left] = spots[k]; left += 1 } }
+        patches[n].n = left.to_u32() - p.first
+    }
+}
+
+/// Prepares the wheels of all cars that are awake.
+priv fn treads_of(mut w: World, h: f32) {
+    w.treads.clear()
+    w.balances.clear()
+    if w.carts.len() == w.empty_carts.len() { return }
+    for n in 0..w.carts.len() {
+        if !w.carts[n].alive { continue }
+        let t = w.all[w.carts[n].body.to_u64()]
+        if t.mover == 0 { continue }
+        tread_car(mut w, n, t, h)
+    }
+}
+
+priv fn tread_car(mut w: World, n: u64, t: Thing, h: f32) {
+    let c = Cart { wheels: [], ..w.carts[n] }
+    let mass = 1.0 / t.light
+    let fall = size(w.gravity) * t.pull
+    // Where there is no weight brakes and engine still have to do something.
+    let weight = mass * high(fall, 1.0)
+    let up = out_of(t.ax, c.up); let ahead = out_of(t.ax, c.ahead); let right = out_of(t.ax, c.right)
+    let fa = w.hefts[t.mover.to_u64()]
+    let over = math.Vec3.ZERO
+    for r in w.carts[n].wheels {
+        if r.under == NOBODY { continue }
+        let o = w.all[r.under.to_u64()]
+        let m = w.movers[o.mover.to_u64()]
+        over = plus(m.linear, cross(m.turning, minus(plus(t.place, out_of(t.ax, r.at)), o.place)))
+        break
+    }
+    w.carts[n].over = over
+    let v = dot(minus(t.linear, over), ahead)
+    let gas = c.wish.gas
+    let brake = c.wish.brake
+    // Against the way it goes the pedal brakes first.
+    if (gas < 0.0 && v > 1.0) || (gas > 0.0 && v < -1.0) { brake = high(brake, gas.abs()); gas = 0.0 }
+    // Left alone it stands still, on a slope as well.
+    let parks = gas == 0.0 && v.abs() < 0.7
+    let top = if gas < 0.0 { high(0.25 * c.fast, low(c.fast, 6.0)) } else { c.fast }
+    let drivers: u32 = 0
+    let steers = false
+    for r in w.carts[n].wheels { if r.drives { drivers += 1 }; if r.steers { steers = true } }
+    let any = false
+    let turn_rate = dot(t.turning, up)
+    // How quickly something without wheels to steer with turns on the spot.
+    let swing = within(1.0 + turn_rate * c.wish.steer, 0.0, 2.0)
+    for k in 0..w.carts[n].wheels.len() {
+        let r = w.carts[n].wheels[k]
+        let load = r.share * weight
+        // All wheels together weigh a twelfth of the car.
+        let inertia = 0.04 * r.share * mass * r.radius * r.radius
+        let roll = r.spin * r.radius
+        let grip = c.grip
+        let push: f32 = 0.0
+        if r.drives && gas != 0.0 {
+            let share = high(1.0 - (roll / top) * (roll / top), if roll * gas > 0.0 { 0.0 } else { 1.0 })
+            push = mass * (gas * (1.05 * c.start * share + 0.03 * fall) + t.slow * v) / drivers.to_f32()
+            // What a tyre needs to hold the bend the engine does not take from it.
+            let used = low(r.grips.abs() / high(grip * r.holds, 1.0e-3), 1.0)
+            let most = grip * low(1.5 * load, r.load) * (1.1 - 0.8 * used)
+            push = within(push, -most, most)
+        }
+        // Without wheels to steer with, the two sides pull against each other, like those of a tank.
+        if !steers { push -= c.wish.steer * r.side * 0.8 * grip * load * swing }
+        let hold = load * r.radius * h * ((if gas == 0.0 && r.drives { 0.12 } else { 0.03 }) + brake * (if r.steers || !steers { 1.2 } else { 0.9 }) * grip)
+        let target: f32 = 0.0
+        let on: f32 = 0.85; let beside: f32 = if r.steers { 1.0 } else { 1.15 }
+        if parks && (steers || c.wish.steer == 0.0) { hold = 3.0 * grip * load * r.radius * h; on = 1.0 }
+        // The brake lets go a little before the wheel stops turning, so that one can still steer.
+        else if v.abs() > 3.0 { target = 0.9 * v / r.radius }
+        if c.wish.hand && !r.steers { hold = 5.0 * grip * load * r.radius * h; target = 0.0; on = 0.7; beside = 0.4 }
+        if brake == 0.0 && !c.wish.hand && !parks { target = 0.0 }
+        if !steers && c.wish.steer != 0.0 { beside = 0.3 }
+        if r.under == NOBODY {
+            // In the air it only turns.
+            let s = r.spin + CUTS.to_f32() * push * r.radius * h / inertia
+            let slows = CUTS.to_f32() * hold / inertia
+            s -= within(s - target, -slows, slows)
+            w.carts[n].wheels[k].spin = within(s, -300.0, 300.0)
+            continue
+        }
+        any = true
+        let o = w.all[r.under.to_u64()]
+        let fb = w.hefts[o.mover.to_u64()]
+        let ra = out_of(t.ax, r.at)
+        let rb = minus(plus(t.place, ra), o.place)
+        let (sn, cs) = std.f32.sin_cos(if r.steers { c.steered * r.lead } else { 0.0 })
+        let way = along(times(ahead, cs), right, sn)
+        way = unit(along(way, r.way, -dot(way, r.way)), ahead)
+        let side = cross(way, r.way)
+        let ground = grip * within(o.friction / 0.6, 0.02, 1.5)
+        let deep = high(-dot(ra, up), 0.0)
+        let nods = low(LEAN * deep, 0.35 * c.long / ground)
+        let leans = if c.narrow { 0.0 } else { low(LEAN * deep, 0.65 * c.wide / ground) }
+        let rolls = push_of(way, along(ra, up, deep - nods), rb, fa, fb)
+        let slides = push_of(side, along(ra, up, deep - leans), rb, fa, fb)
+        let out = push_of(r.way, ra, rb, fa, fb)
+        let omega = 6.2831853 * c.swings
+        let own = r.share * mass
+        let stiff = own * omega * omega
+        // Going in it brakes less than coming out, so that a kerb does not hit so hard.
+        let calm = 2.0 * own * omega * c.calms * (if speed_at(out, w.movers[t.mover.to_u64()], w.movers[o.mover.to_u64()]) < 0.0 { 0.7 } else { 1.3 })
+        let sum = calm + h * stiff
+        w.treads.push(Tread {
+            cart: n.to_u32(), wheel: k.to_u32(), ma: t.mover, mb: o.mover, out, on: rolls, by: slides, deep: r.deep + droop(w, c, t), room: bump(r) - r.deep
+            rate: stiff / sum, soft: 1.0 / (h * sum), grip: ground, along: on, beside, gives: high(v.abs() - 1.0, 0.0) * ASKEW / (h * ground * high(load, 0.1))
+            radius: r.radius, easy: 1.0 / inertia, engine: push * r.radius * h, brake: hold, target, holds: r.holds, stop: r.stop, pulls: r.pulls, grips: r.grips, spin0: r.spin, spin: r.spin
+        })
+    }
+    let m = t.mover.to_u64()
+    if any { w.airs[m].tied = true }
+    // In the air it stops turning over by itself, so that it lands on its wheels after most jumps, and when it is quick its tail stays calm.
+    // Two wheels wobble without more of it: leaning takes weight off them, and then they turn it less.
+    w.airs[m].slow_turn += if !any { 3.0 } else if c.narrow { 6.0 } else { 3.0 * within(v / 50.0, 0.0, 1.0) }
+    if c.narrow {
+        // It leans as far as the bend it is in needs.
+        let ia = turned_by(fa, ahead)
+        let k = dot(ia, ahead)
+        let to = within(std.f32.atan2(v * -turn_rate, high(fall, 1.0)), -0.7, 0.7)
+        let lean = c.leaned + within(to - c.leaned, -1.6 * w.now.dt, 1.6 * w.now.dt)
+        w.carts[n].leaned = lean
+        let now = std.f32.atan2(-right.y, up.y)
+        if k > 0.0 { w.balances.push(Balance { m: t.mover, axis: ahead, turns: ia, mass: 1.0 / k, speed: within((lean - now) * 10.0, -4.0, 4.0), most: weight * 0.8 * h }) }
+    }
+}
+
+/// The start of a cut: the pushes of the one before, and what the engine does to the wheels.
+priv fn warm_treads(mut treads: [Tread], mut movers: [Mover]) {
+    for t in mut treads {
+        t.spin0 = t.spin + t.engine * t.easy
+        let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+        give(t.out, t.holds + t.stop, mut a, mut b)
+        give(t.on, t.pulls, mut a, mut b)
+        give(t.by, t.grips, mut a, mut b)
+        movers[t.ma.to_u64()] = a
+        if t.mb != 0 { movers[t.mb.to_u64()] = b }
+    }
+}
+
+/// All wheels once.
+priv fn round_treads(mut treads: [Tread], balances: [Balance], mut movers: [Mover], h: f32, push: bool) {
+    let s = spring(60.0, 10.0, h)
+    for b in balances {
+        let m = movers[b.m.to_u64()]
+        movers[b.m.to_u64()].turning = along(m.turning, b.turns, within((b.speed - dot(b.axis, m.turning)) * b.mass, -b.most, b.most))
+    }
+    for t in mut treads {
+        let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+        // Along, together with the turning of the wheel. First as if the brake could hold the wheel at the speed it wants.
+        let full = t.grip * (t.holds + t.stop)
+        let most = full * t.along
+        let stiff = 1.0 / t.on.mass
+        let free = speed_at(t.on, a, b) - stiff * t.pulls
+        let p = within((t.target * t.radius - free) / stiff, -most, most)
+        let need = (t.target - t.spin0) / t.easy + p * t.radius
+        t.spin = t.target
+        if need.abs() > t.brake {
+            let spin = t.spin0 + within(need, -t.brake, t.brake) * t.easy
+            p = within((spin * t.radius - free) / (stiff + t.radius * t.radius * t.easy), -most, most)
+            t.spin = spin - p * t.radius * t.easy
+        }
+        give(t.on, p - t.pulls, mut a, mut b)
+        t.pulls = p
+        // To the side, with the grip that is left.
+        let left = std.f32.sqrt(high(full * full - p * p, 0.0)) * t.beside
+        let q = within(t.grips - (speed_at(t.by, a, b) + t.gives * t.grips) / (1.0 / t.by.mass + t.gives), -left, left)
+        give(t.by, q - t.grips, mut a, mut b)
+        t.grips = q
+        // The spring, and its end.
+        let went = dot(t.out.way, minus(a.gone, b.gone)) + dot(t.out.ta, a.turned) - dot(t.out.tb, b.turned)
+        let up = high(t.holds - (speed_at(t.out, a, b) - (t.deep - went) * t.rate + t.soft * t.holds) / (1.0 / t.out.mass + t.soft), 0.0)
+        give(t.out, up - t.holds, mut a, mut b)
+        t.holds = up
+        let far = t.room + went
+        let v = speed_at(t.out, a, b)
+        let stop = if far > 0.0 { t.stop - t.out.mass * (v + far / h) }
+        else if push { t.stop - t.out.mass * s.hard * (v + high(far * s.rate, -3.0)) - s.soft * t.stop }
+        else { t.stop - t.out.mass * v }
+        stop = high(stop, 0.0)
+        give(t.out, stop - t.stop, mut a, mut b)
+        t.stop = stop
+        movers[t.ma.to_u64()] = a
+        if t.mb != 0 { movers[t.mb.to_u64()] = b }
+    }
+}
+
+/// After the last cut: what the next step needs to know, and what is told.
+priv fn keep_treads(mut w: World) {
+    for t in w.treads {
+        let a = w.movers[t.ma.to_u64()]; let b = w.movers[t.mb.to_u64()]
+        let n = t.cart.to_u64(); let k = t.wheel.to_u64()
+        let r = w.carts[n].wheels[k]
+        r.holds = t.holds
+        r.stop = t.stop
+        r.pulls = t.pulls
+        r.grips = t.grips
+        r.spin = t.spin
+        r.load = (t.holds + t.stop) / w.now.h
+        let x = speed_at(t.on, a, b) - t.spin * t.radius; let y = speed_at(t.by, a, b)
+        r.slip = std.f32.sqrt(x * x + y * y)
+        w.carts[n].wheels[k] = r
+        // Whoever gives gas does not fall asleep.
+        if w.carts[n].wish.gas != 0.0 || (w.carts[n].nose == 0.0 && w.carts[n].wish.steer != 0.0) { w.all[w.carts[n].body.to_u64()].calm = 0.0 }
+    }
+    for c in mut w.carts {
+        if !c.alive || w.all[c.body.to_u64()].asleep { continue }
+        for r in mut c.wheels { r.angle = (r.angle + r.spin * w.now.dt) % 6.2831853 }
+    }
+}

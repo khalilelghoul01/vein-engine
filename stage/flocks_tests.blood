@@ -1,0 +1,104 @@
+namespace stage
+
+test "a swarm knows the water, the player and its hunters, and fish do not become birds" {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    let things = [
+        ("birds", "Swarm", r#"model "starling" count 5000 shy 0.5"#, "[3,8,0]"), ("fish", "Swarm", r#"model "sphere" seed 7"#, "[-3,-2,0]"), ("far", "Swarm", r#"model "sphere""#, "[90,5,0]")
+        ("lake", "Water", "waves 0.2", "[0,1,0]"), ("wolf", "Chaser", "", "[5,0,5]"), ("me", "Player", "", "[0,2,9]")
+    ].to_vec()
+    for (id, part, fields, at) in things {
+        m.tree.write(doc.entity_key(d, id), .Some("true"))
+        for c in ["Transform", part.clone()].to_vec() { m.tree.write(doc.component_key(d, id, c), .Some("true")) }
+        m.tree.write(doc.field_key(d, id, "Transform", "position"), .Some(at.clone()))
+        let words = std.text.split(fields, " ")
+        for i in 0..words.len() / 2 { m.tree.write(doc.field_key(d, id, part, words[i * 2]), .Some(words[i * 2 + 1].clone())) }
+    }
+    let s = Scene.of(m, d)
+    let forms = Models.new(".")
+    forms.swarming = 7000
+    // As if a renderer had taken them.
+    forms.kin.insert("starling", Kin { id: render.ModelId { n: 1 }, kind: .Some(.Starling) })
+    forms.kin.insert("sphere", Kin { id: render.ModelId { n: 2 } })
+    let places = s.places([])
+    let (who, tall) = forms.walker_in(s, places)
+    let f = render.Frame { view_from: math.Mat4.IDENTITY, projection: math.Mat4.IDENTITY, eye: math.Vec3.ZERO }
+    forms.show_swarms(s, places, [], .None, 0.0, who, tall, mut f)
+    assert f.many.len() == 3 && f.scares.len() == 1 && f.scares[0].place.distance(math.Vec3.new(5.0, 0.0, 5.0)) < 0.001
+    for x in f.many {
+        let of = s.things[x.tag.to_u64() - 1].id.clone()
+        let flock = x.flock ?? render.Flock {}
+        assert x.player.w > 0.0 && (x.player.z - 9.0).abs() < 0.001
+        match of {
+            "birds" => { assert flock.kind is .Starling && x.count == 5000 && flock.shy == 0.5 && (flock.low - 1.1).abs() < 0.001 && flock.high > 1000.0 }
+            "fish" => { assert flock.kind is .Thing && x.seed == 7 && (flock.high - 0.9).abs() < 0.001 && flock.low < -1000.0 }
+            _ => { assert of == "far" && flock.low < -1000.0 && flock.high > 1000.0 }
+        }
+    }
+    // Gone while it plays.
+    let gone: Vec<bool> = s.things.map({ t => t.id == "birds" || t.id == "wolf" })
+    let g = render.Frame { view_from: math.Mat4.IDENTITY, projection: math.Mat4.IDENTITY, eye: math.Vec3.ZERO }
+    forms.show_swarms(s, places, gone, .None, 0.0, who, tall, mut g)
+    assert g.many.len() == 2 && g.scares.len() == 0
+}
+
+priv fn crown_of(box: math.Aabb) -> Seedling { Seedling { of: .Model, foot: 0.1, root: 0.0, box } }
+
+test "birds know where the trees are, and nothing lower than a person is in their way" {
+    let m = mirror.Mirror.new()
+    let d = "scenes/s"
+    m.tree.write(d, .Some("true"))
+    m.tree.write(doc.entity_key(d, "wood"), .Some("true"))
+    m.tree.write(doc.component_key(d, "wood", "Scatter"), .Some("true"))
+    m.tree.write(doc.field_key(d, "wood", "Scatter", "differs"), .Some("0"))
+    // One tree on its own, twice as large as it is by itself.
+    m.tree.write(doc.entity_key(d, "tree"), .Some("true"))
+    m.tree.write(doc.component_key(d, "tree", "Transform"), .Some("true"))
+    m.tree.write(doc.field_key(d, "tree", "Transform", "position"), .Some("[0,0,20]"))
+    m.tree.write(doc.field_key(d, "tree", "Transform", "scale"), .Some("[2,2,2]"))
+    m.tree.write(doc.component_key(d, "tree", "Plant"), .Some("true"))
+    m.tree.write(doc.field_key(d, "tree", "Plant", "height"), .Some("10"))
+    let s = Scene.of(m, d)
+    let forms = Models.new(".")
+    let two = [render.Planted { place: math.Vec3.new(2.0, 1.0, 3.0), number: 5 }, render.Planted { place: math.Vec3.ZERO, number: 6 }].to_vec()
+    let at = math.Vec3.new(10.0, 0.0, 0.0)
+    forms.sown.insert("wood", Sown { place: at, scene: s.doc.clone(), key: 1, rows: [Row { model: "oak 1", members: two.clone() }, Row { model: "fern 1", members: two.clone() }, Row { model: "elm 1", members: two.clone() }].to_vec() })
+    forms.seedlings.insert("oak 1", crown_of(math.Aabb.new(math.Vec3.new(-3.0, -0.5, -3.0), math.Vec3.new(3.0, 8.0, 3.0))))
+    forms.seedlings.insert("fern 1", crown_of(math.Aabb.new(math.Vec3.new(-0.5, 0.0, -0.5), math.Vec3.new(0.5, 0.8, 0.5))))
+    // Its forms still grow.
+    forms.seedlings.insert("elm 1", crown_of(math.Aabb.EMPTY))
+    let all = forms.crowns_in(s)
+    assert all.len() == 16
+    assert (all[0] - 12.0).abs() < 0.001 && (all[1] - 6.0).abs() < 0.001 && (all[2] - 3.0).abs() < 0.001 && (all[3] - 3.0).abs() < 0.001
+    assert (all[4] - 10.0).abs() < 0.001 && (all[5] - 5.0).abs() < 0.001
+    assert (all[9] - 8.75).abs() < 0.001 && (all[10] - 20.0).abs() < 0.001 && (all[11] - 7.0).abs() < 0.001 && all[13] > all[9] && all[15] < all[11]
+}
+
+/// A scene with a Swarm that has never been anywhere near a renderer.
+priv fn scene_with(d: str, model: str) -> Scene {
+    let m = mirror.Mirror.new()
+    m.tree.write(d, .Some("true"))
+    m.tree.write(doc.entity_key(d, "one"), .Some("true"))
+    if model.len() > 0 {
+        m.tree.write(doc.component_key(d, "one", "Swarm"), .Some("true"))
+        m.tree.write(doc.field_key(d, "one", "Swarm", "model"), .Some("\"${model}\""))
+    }
+    Scene.of(m, d)
+}
+
+test "a glance at a file without a swarm leaves the swarms of the scene alone" {
+    let s = scene_with("scenes/birds", "starling")
+    let plain = scene_with("scenes/plain", "")
+    let forms = Models.new(".")
+    provide { std.sys.Host } { forms.read(s); forms.read(plain); forms.read(scene_with("scenes/few", "sphere")) }
+    // As if a renderer had taken them.
+    forms.kin.insert("starling", Kin { id: render.ModelId { n: 1 }, kind: .Some(.Starling), room: 4096 })
+    let f = render.Frame { view_from: math.Mat4.IDENTITY, projection: math.Mat4.IDENTITY, eye: math.Vec3.ZERO }
+    let places = s.places([])
+    let (who, tall) = forms.walker_in(s, places)
+    forms.show_swarms(s, places, [], .None, 0.0, who, tall, mut f)
+    assert f.many.len() == 1 && f.many[0].count == 1000
+    // Each scene has its own trees.
+    assert f.wood != 0 && f.wood == wood_of(s) && f.wood != wood_of(plain)
+}

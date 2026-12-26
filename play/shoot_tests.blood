@@ -1,0 +1,98 @@
+/// Shots that go through what they should meet, or a key that does two things at once, are noticed only by whoever plays.
+namespace play
+
+test "F shoots, but not while a Prompt asks for F, nor before it was let go of" {
+    let f = Input { keys: F }
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", ME)
+        ("chest", r#"{"Transform":{"position":[0,0.5,-2]},"Mesh":{},"Prompt":{"key":"f","sends":"chest"}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 0.2, Input {})
+    go(mut g, 0.3, f)
+    // It answered the chest, which does not ask any more, and the key is still down.
+    assert count(g, "answered") == 1 && !g.input.shoot && g.asking is .None
+    go(mut g, 0.1, Input {})
+    go(mut g, 0.1, f)
+    assert g.input.shoot
+    go(mut g, 0.1, Input { shoot: true })
+    assert g.input.shoot
+}
+
+/// The player with something to shoot, with `more` for its Shooter.
+priv fn hero(more: str) -> str { "{\"Transform\":{\"position\":[0,0,0]},\"Health\":{\"points\":3},\"Player\":{},\"Shooter\":{${more}}}" }
+
+test "every shot at the middle of the picture counts, none goes through a thin wall, and what falls is pushed" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", hero("\"every\":0.1,\"speed\":2000"))
+        ("robot", r#"{"Transform":{"position":[0,1.6,-9],"scale":[0.6,0.6,0.6]},"Mesh":{},"Health":{"points":4,"worth":5}}"#)
+        ("pane", r#"{"Transform":{"position":[6,2,-12],"scale":[4,4,0.02]},"Mesh":{}}"#), ("vase", r#"{"Transform":{"position":[6,1.6,-14],"scale":[4,4,1]},"Mesh":{},"Health":{"points":1}}"#)
+        ("crate", r#"{"Transform":{"position":[-6,0.4,-6],"scale":[0.8,0.8,0.8]},"Mesh":{},"Body":{"mass":20}}"#)]); Game.start(s, models_of(s)) }
+    let robot = g.copy.find("robot") ?? 0
+    go(mut g, 0.29, Input { shoot: true })
+    // Three so far, although a Health rests for a moment after it was hurt by a touch.
+    assert g.life[robot] == 1.0 && !g.gone[robot]
+    go(mut g, 0.1, Input { shoot: true })
+    assert g.gone[robot] && g.points == 5.0 && count(g, "broke") == 1
+    go(mut g, 0.05, Input { turn: 26.57 / 3.0 })
+    go(mut g, 1.0, Input { shoot: true })
+    assert !g.gone[g.copy.find("vase") ?? 0] && g.shots.len() < 2
+    // Its hand is at its own place again after a turn to the crate, and nothing of itself is in the way.
+    let was = at(g, g.copy, "crate")
+    go(mut g, 0.1, Input { turn: -(26.57 + 45.0) / 6.0, tilt: -1.6 })
+    go(mut g, 1.0, Input { shoot: true })
+    assert at(g, g.copy, "crate").distance(was) > 0.5
+    assert g.health == 3.0
+}
+
+test "a tower shoots only at a player it sees, and an enemy's shots leave him a moment between two hits" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{},"Health":{"points":3}}"#)
+        ("wall", r#"{"Transform":{"position":[0,1.5,-4],"scale":[3,3,0.3]},"Mesh":{}}"#)
+        ("tower", r#"{"Transform":{"position":[0,1.5,-9]},"Mesh":{"model":"cylinder"},"LookAt":{},"Shooter":{"when":"sees","every":0.2,"falls":1}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 2.0, Input {})
+    assert g.shots.len() == 0 && g.copies.len() == 0 && g.health == 3.0
+    // Out from behind the wall.
+    go(mut g, 1.2, Input { right: 1.0 })
+    go(mut g, 1.4, Input {})
+    assert g.health < 3.0 && g.health >= 1.0
+    go(mut g, 3.0, Input {})
+    assert g.state == .Lost && g.reason == "tower hurt you too often"
+}
+
+test "shots fly on in a saved game, and their places are used again" {
+    let s = scene([("floor", FLOOR), ("me", hero("\"every\":0.05,\"speed\":12,\"falls\":0.5")), ("gun", r#"{"Transform":{"position":[8,2,8]},"Mesh":{},"Shooter":{"when":"always","every":0.07,"speed":60,"reach":20}}"#)
+        ("robot", r#"{"Transform":{"position":[0,1,-9],"scale":[2,2,1]},"Mesh":{},"Health":{"points":60}}"#)])
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        let robot = s.find("robot") ?? 0
+        go(mut g, 2.0, Input { shoot: true, turn: 0.05 })
+        assert g.shots.len() > 6 && g.life[robot] < 60.0
+        let text = std.json.encode(g.kept())
+        let n = Game.start(s, models)
+        let lost = n.take_back(std.json.decode<Saved>(text)?, models)?
+        assert lost.len() == 0 && std.json.encode(n.kept()) == text
+        go(mut g, 1.5, Input { shoot: true })
+        go(mut n, 1.5, Input { shoot: true })
+        assert std.json.encode(n.kept()) == std.json.encode(g.kept())
+        go(mut g, 60.0, Input { shoot: true })
+        assert g.copies.len() < 80 && g.gone[robot]
+    }
+}
+
+test "a shot breaks a pane and sets off a barrel, but not a wall that is too strong, nor what still has Health" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", hero("\"every\":0.2,\"speed\":400"))
+        ("pane", r#"{"Transform":{"position":[0,1.5,-6],"scale":[2,2,0.05]},"Mesh":{},"Breakable":{"like":"glass"}}"#)
+        ("pot", r#"{"Transform":{"position":[0,1.6,-9],"scale":[1,1,1]},"Mesh":{},"Breakable":{},"Health":{"points":3}}"#)
+        ("wall", r#"{"Transform":{"position":[0,1.6,-12],"scale":[3,3,0.4]},"Mesh":{},"Breakable":{"strength":9}}"#)
+        ("barrel", r#"{"Transform":{"position":[-30,1.5,0]},"Mesh":{},"Blast":{"reach":3}}"#)]); Game.start(s, models_of(s)) }
+    let gone: Vec<u64> = []
+    for id in ["pane", "pot", "wall", "barrel"] { gone.push(g.copy.find(id) ?? 0) }
+    go(mut g, 0.1, Input { shoot: true })
+    assert g.gone[gone[0]]
+    go(mut g, 0.45, Input { shoot: true })
+    assert !g.gone[gone[1]]
+    go(mut g, 0.8, Input { shoot: true })
+    assert g.gone[gone[1]]
+    go(mut g, 2.0, Input { shoot: true })
+    assert !g.gone[gone[2]]
+    go(mut g, 0.1, Input { turn: -15.0 })
+    go(mut g, 0.5, Input { shoot: true })
+    assert g.gone[gone[3]] && count(g, "exploded") == 1
+}

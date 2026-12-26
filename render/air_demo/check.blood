@@ -1,0 +1,79 @@
+namespace air_demo
+
+/// What nobody would notice by looking: pictures that change without a reason, and light that finds a way through a wall. One line per step.
+fn check() -> u32 needs { render.Native, asset.Cook, std.sys.Stdio, std.sys.Clock } fails { render.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r, "room", [])?
+    let first: Vec<u8> = []
+    let out: Vec<u8> = []
+    let bad: u32 = 0
+
+    for (w, h) in [(0u32, 0u32), (0, 50), (1, 1), (1, 700), (3, 2), (4096, 4)] {
+        r.draw(build("room", kit, 1.5, 4.0, 0.0, []), w, h, mut out)?
+        if out.len() != w.to_u64() * h.to_u64() * 4 { bad += 1 }
+    }
+    std.sys.Stdio.write_out("odd sizes: wrong ${bad}\n")?
+
+    // The same frame is the same picture, whatever the window showed in between, and without fog it is as if there had never been any.
+    for (scene, fog) in [("lake", "patches=0.6"), ("room", "fog=1"), ("field", "patches=0.8"), ("lamps", "fog=1"), ("room", "fog=0")] {
+        r.draw(build(scene, kit, 1.5, 4.0, 0.0, [fog.clone()]), 600, 400, mut first)?
+        for n in 0u64..5 { let _ = r.live(build("lamps", kit, 1.5, 4.0 + n.to_f64(), n.to_f32(), []), 500, 300)? }
+        r.draw(build("field", kit, 1.5, 9.0, 3.0, []), 640, 300, mut out)?
+        r.draw(build(scene, kit, 1.5, 4.0, 0.0, [fog.clone()]), 600, 400, mut out)?
+        let off: u64 = 0
+        for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
+        if off > 0 { bad += 1 }
+        std.sys.Stdio.write_out("${scene} with ${fog} drawn again: ${off} numbers differ\n")?
+    }
+
+    // Numbers nobody should write: they count as no fog, and what is too much is left out.
+    r.draw(build("field", kit, 1.5, 4.0, 0.0, ["fog=0"]), 600, 400, mut first)?
+    let wrong = build("field", kit, 1.5, 4.0, 0.0, ["fog=0"])
+    let not = std.f32.sqrt(-1.0)
+    wrong.air = [
+        render.Air { thick: not }, render.Air { thick: 0.0 }, render.Air { thick: -3.0 }, render.Air { thick: 1.0 / 0.0 },
+        render.Air { space: .Box, within: math.Mat4.from_scale(math.Vec3.ZERO) }, render.Air { space: .Ball, within: math.Mat4.from_scale(math.Vec3.splat(not)) },
+    ]
+    r.draw(wrong, 600, 400, mut out)?
+    let off: u64 = 0
+    for k in 0..out.len() { if out[k] != first[k] { off += 1 } }
+    let many = build("field", kit, 1.5, 4.0, 0.0, [])
+    for n in 0u64..40 {
+        many.air.push(render.Air { thick: 500.0, space: .Ball, within: math.Mat4.from_translation(math.Vec3.new(n.to_f32(), 1.0, 0.0)), dust: 9.0, patches: 7.0, edge: -1.0, top: -4.0 })
+        many.wakes.push(render.Wake { from: math.Vec3.ZERO, to: math.Vec3.splat(if n % 2 == 0 { not } else { 0.0 }), size: n.to_f32() - 3.0 })
+    }
+    r.draw(many, 600, 400, mut out)?
+    let grey: u64 = 0
+    for k in 0..out.len() { if out[k] > 8 && out[k] < 247 { grey += 1 } }
+    if off > 0 || grey < out.len() / 4 { bad += 1 }
+    std.sys.Stdio.write_out("bad numbers: ${off} differ from no fog, and with 40 fogs ${grey * 100 / out.len()} of 100 numbers are neither black nor white\n")?
+
+    // With the windows shut, fog must not bring light into the room, neither at once nor after many pictures.
+    r.draw(build("room", kit, 1.5, 4.0, 0.0, ["shut=1", "fog=0"]), 600, 400, mut first)?
+    r.draw(build("room", kit, 1.5, 4.0, 0.0, ["shut=1", "thick=8"]), 600, 400, mut out)?
+    let (dark, still) = (brightest(first), brightest(out))
+    r.close()
+    // A window of its own, so that no light of the scenes above is left in it, and as many pictures a second as it would show.
+    let window = render.Renderer.open()?
+    let same = Kit.load(mut window, "room", [])?
+    for n in 0u64..60 {
+        let _ = window.live(build("room", same, 1.5, 4.0, n.to_f32() * 0.05, ["shut=1", "thick=8"]), 600, 400)?
+        std.time.sleep(std.time.millis(12))
+    }
+    let _ = window.live_picture(mut out)?
+    window.close()
+    let moving = brightest(out)
+    if still > dark + 2 || moving > dark + 2 { bad += 1 }
+    std.sys.Stdio.write_out("a shut room: brightest ${dark} without fog, ${still} with it, ${moving} while walking\n")?
+    bad
+}
+
+/// The brightest green but for one pixel in two hundred: where the shutters touch the wall, the room itself has hairlines of light.
+fn brightest(p: Vec<u8>) -> u32 {
+    let count: [u64; 256] = [0; 256]
+    for k in 0..p.len() / 4 { count[p[k * 4 + 1].to_u64()] += 1 }
+    let left = p.len() / 800
+    let at: u64 = 255
+    while at > 0 && count[at] <= left { left -= count[at]; at -= 1 }
+    at.to_u32()
+}

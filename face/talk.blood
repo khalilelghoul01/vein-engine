@@ -1,0 +1,120 @@
+/// Somebody who talks, letter by letter, the bars of a cut scene, and the cover between two scenes.
+namespace face
+
+/// Letters per second.
+const QUICK: f32 = 46.0
+
+/// The words of the game now. The same ones go on, others begin anew.
+fn Face.listen(mut f: Face, says: Option<Said>) {
+    match says {
+        .Some(new) => {
+            if f.talk is .Some(t) { if !t.over && t.said == new { return } }
+            let t = if f.talk is .Some(old) { if old.over { 0.0 } else { old.t } } else { 0.0 }
+            f.talk = .Some(Talk { said: new.clone(), t })
+        }
+        .None => { if std.mem.replace(mut f.talk, .None) is .Some(t) { f.talk = .Some(Talk { said: t.said.clone(), letters: t.letters, all: t.all, t: t.t, over: true }) } }
+    }
+}
+
+fn Face.speak(mut f: Face, dt: f32) {
+    let .Some(t) = std.mem.replace(mut f.talk, .None) else { return }
+    t.t = toward(t.t, if t.over { 0.0 } else { 1.0 }, dt / 0.18)
+    if !t.over && t.t > 0.5 {
+        // A breath after `.`, `!` and `?`, a short one after `,`, `:` and `;`.
+        let at = t.letters.to_u64()
+        let slow: f32 = 1.0
+        let n: u64 = 0
+        let last: u32 = 0
+        for c: u32 in t.said.text.chars() { n += 1; if n == at { last = c; break } }
+        if at + 1 < t.said.text.len() { if last == 46 || last == 33 || last == 63 { slow = 0.1 } else if last == 44 || last == 58 || last == 59 { slow = 0.3 } }
+        t.letters += QUICK * slow * dt
+    }
+    if !t.over || t.t > 0.0 { f.talk = .Some(move t) }
+}
+
+/// Shows the whole page at once. `true` when there was something left to show: then the use key was meant for this, and not for the next page.
+pub fn Face.hurry(mut f: Face) -> bool {
+    let .Some(t) = std.mem.replace(mut f.talk, .None) else { return false }
+    let left = !t.over && t.letters < t.all
+    if left { t.letters = t.all + 4.0 }
+    f.talk = .Some(move t)
+    left
+}
+
+/// Words low in the middle, on a soft dark place without an edge.
+fn Face.say_it(mut f: Face, o: f32, mut l: List) needs { Native } {
+    let .Some(t) = std.mem.replace(mut f.talk, .None) else { return }
+    f.say(mut t, o, mut l)
+    f.talk = .Some(move t)
+}
+
+fn Face.say(f: Face, mut t: Talk, u: f32, mut l: List) needs { Native } {
+    let film = f.film_t > 0.0
+    let wide = std.num.min(l.w - SAFE * u * 2.0, 88.0 * u)
+    let cap = if film { 1.95 * u } else { 2.25 * u }
+    let line = lay_words(t.said.text, cap, MEDIUM, wide, 0.5)
+    t.all = line.letters + 3.0
+    let name = if t.said.who.len() > 0 { lay_words(t.said.who, cap * 0.8, BOLD, wide, 0.5) } else { Line {} }
+    let alpha = t.t * t.t * (3.0 - 2.0 * t.t)
+    let up = if name.h > 0.0 { name.h + 2.5 * u } else { 0.0 }
+    // On the lower bar when it has the room, else its last line is there.
+    let bar = bar_height(l)
+    let bottom = if !film { l.h - 8.6 * u } else if line.h + up < bar * 0.72 { l.h - (bar - line.h - up) * 0.5 } else { l.h - bar * 0.28 }
+    if !film { bottom -= l.way(Area { x: (l.w - line.w) * 0.5, y: bottom - line.h - up, w: line.w, h: line.h + up }, 2.0 * u) }
+    let y = (bottom - line.h - up + (1.0 - alpha) * 1.2 * u).round()
+    if !film { l.foot(y - 15.0 * u, 0.84 * alpha) }
+    if name.h > 0.0 { l.put(name, ((l.w - name.w) * 0.5).round(), y, Ink { color: GOLD, alpha, shade: 0.5 }); l.read(t.said.who) }
+    l.put(line, ((l.w - line.w) * 0.5).round(), y + up, Ink { alpha, letters: t.letters, shade: 0.55 })
+    l.read(t.said.text)
+    // Everything is said, and there is more.
+    if t.said.more && t.letters >= t.all {
+        l.round_key(f.letter_of("E"), false, l.w * 0.5, bottom + 4.2 * u, 1.7 * u, u * 0.9, alpha, .None, 0.0)
+    }
+}
+
+/// As high as the bars of a wide film, but never too much of a tall picture.
+fn bar_height(l: List) -> f32 { std.num.clamp((l.h - l.w / 2.35) * 0.5, l.h * 0.07, l.h * 0.122).round() }
+
+fn Face.cut_scene(f: Face, u: f32, mut l: List) needs { Native } {
+    if f.film_t > 0.0 {
+        let k = f.film_t * f.film_t * (3.0 - 2.0 * f.film_t)
+        let h = (bar_height(l) * k).round()
+        let from = l.pieces.len()
+        l.box(Area { x: -2.0, y: -2.0, w: l.w + 4.0, h: h + 2.0 }, core.Vec3 {}, 1.0, 0.0, 0.0)
+        l.box(Area { x: -2.0, y: l.h - h, w: l.w + 4.0, h: h + 2.0 }, core.Vec3 {}, 1.0, 0.0, 0.0)
+        // The words lie on the bar, so the bars go behind everything else.
+        l.to_back(from)
+    }
+    let .Some(film) = f.m.film else { return }
+    if !film.skip || f.film_age > 4.0 { return }
+    let t = std.num.min(std.num.clamp((f.film_age - 0.6) / 0.4, 0.0, 1.0), std.num.clamp((4.0 - f.film_age) / 0.5, 0.0, 1.0))
+    if t <= 0.0 { return }
+    let line = lay_words("Skip", 1.6 * u, MEDIUM, 0.0, 0.0)
+    let x = l.w - SAFE * u - line.w
+    let y = l.h - (if film.bars { bar_height(l) * 0.5 } else { SAFE * u + 1.6 * u })
+    l.put(line, x.round(), (y - line.h * 0.5).round(), Ink { alpha: 0.85 * t, shade: 0.4 })
+    let w = l.key("Esc", 0.0, 0.0, u, 0.0)
+    let _ = l.key("Esc", (x - w - 1.0 * u).round(), y.round(), u, 0.85 * t)
+    l.read("Esc: Skip")
+}
+
+/// Puts the pieces from here on behind all others.
+fn List.to_back(mut l: List, from: u64) {
+    let out: Vec<Piece> = Vec.with_capacity(l.pieces.len())
+    for i in from..l.pieces.len() { out.push(l.pieces[i]) }
+    for i in 0..from { out.push(l.pieces[i]) }
+    l.pieces = move out
+}
+
+fn Face.cover_up(f: Face, v: stage.View, mut l: List) {
+    let .Some(c) = f.cover else { return }
+    if c.how == .None { return }
+    let t = if c.t <= 1.0 { c.t } else { 2.0 - c.t }
+    let soft = t * t * (3.0 - 2.0 * t)
+    // The circle closes around the player, or around the middle when it cannot be seen.
+    let (x, y): (f32, f32) = (l.w * 0.5, l.h * 0.5)
+    if !f.m.eyes { if v.place(f.m.feet.add(math.Vec3.Y.scale(0.9))) is .Some((px, py, _)) { if px > 0.0 && py > 0.0 && px < l.w && py < l.h { x = px; y = py } } }
+    let how: f32 = match c.how { .None | .Fade => 1.0, .Circle => 2.0, .Wipe => 3.0, .Slide => 4.0, .Blocks => 5.0 }
+    let size = std.f32.ceil(l.w / std.f32.round(std.num.clamp(l.w / l.h * 9.0, 6.0, 24.0)))
+    l.pieces.push(Piece { kind: .Cover, w: l.w, h: l.h, color: tint(c.color, 1.0), more: [how, if how == 5.0 { t } else { soft }, if c.opens { 1.0 } else { 0.0 }, 0.0], other: [x, y, size, 0.0] })
+}

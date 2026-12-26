@@ -1,0 +1,296 @@
+/// What every game has on its screen without any part of its own: points, hearts, a clock, hints, messages and the end.
+/// Quiet: no boxes, nothing that moves for nothing, large enough to be seen from the corner of the eye.
+namespace face
+
+const NOTE: f32 = 2.6
+
+/// Pixels of a hundredth. An upright picture, as of a phone, has less room than its height says.
+fn unit(w: f32, h: f32) -> f32 { std.num.min(h, w * 1.3) / 100.0 }
+
+fn Face.own(mut f: Face, s: stage.Scene, u: f32, mut l: List) needs { Native } {
+    let m = f.m
+    if f.hurt > 0.0 && m.state == .Playing {
+        l.pieces.push(Piece { kind: .Dim, w: l.w, h: l.h, color: tint(core.Vec3 { x: 0.75, y: 0.02, z: 0.03 }, 0.5 * f.hurt * f.hurt), more: [0.0, 0.0, 0.0, 0.0] })
+    }
+    let from = l.pieces.len()
+    let left = (SAFE * u).round()
+    let y = f.free_top(left, u, l)
+    if !f.has_health { y = f.hearts(left, y, u, mut l) }
+    if !f.has_points && (m.most > 0.0 || m.points > 0.0) { y = f.points(left, y, u, mut l) }
+    if m.keys.len() > 0 { f.key_ring(left, y, u, mut l) }
+    if m.clock && !f.has_time { if m.left is .Some(t) { f.countdown(t, u, mut l) } }
+    let out = f.calm * (if m.state == .Playing { 1.0 } else { std.num.max(1.0 - f.over / 0.3, 0.0) })
+    if out < 1.0 { l.fade(from, 0.0, 0.0, 1.0, out) }
+    let floor = f.hint_line(u, mut l)
+    f.floor = if l.h > 0.0 { floor / l.h } else { 1.0 }
+    if f.note is .Some(n) { f.message(n, u, floor, mut l) }
+}
+
+/// Below whatever the scene itself has put into the upper left corner.
+fn Face.free_top(f: Face, left: f32, u: f32, l: List) -> f32 {
+    let y = left
+    for (_, a) in l.areas { if a.meets(Area { x: left, y, w: 16.0 * u, h: 6.0 * u }) && a.h < l.h * 0.5 { y = a.y + a.h + 2.2 * u } }
+    y
+}
+
+/// Hearts for the Health, or for the lives when the player has no Health. Many become a bar.
+fn Face.hearts(f: Face, x: f32, y: f32, u: f32, mut l: List) -> f32 needs { Native } {
+    let m = f.m
+    let of_lives = m.most_health <= 0.0
+    if of_lives && m.most_lives <= 1.0 { return y }
+    let (now, most) = if of_lives { (m.lives, m.most_lives) } else { (m.health, m.most_health) }
+    l.read(if of_lives { "${number(now)} of ${number(most)} lives" } else { "${number(now)} of ${number(most)} health" })
+    let size = (3.5 * u).round()
+    if most > 10.0 {
+        let a = Area { x, y: (y + size * 0.22).round(), w: (26.0 * u).round(), h: std.num.max((1.7 * u).round(), 4.0) }
+        l.box(a.grown(0.5 * u), NIGHT, 0.3, a.h, 1.4 * u)
+        l.bar(a, RED, std.num.clamp(now / most, 0.0, 1.0), 0.0, 0.0)
+    } else {
+        let step = (size * 1.2).round()
+        let count = std.f32.ceil(most).to_u64()
+        for i in 0..count {
+            let full = std.num.clamp(now - i.to_f32(), 0.0, 1.0)
+            let cx = x + size * 0.5 + step * i.to_f32()
+            let cy = y + size * 0.5
+            // The one that changed jumps, and the last one beats.
+            let last = i.to_f32() < now && now <= i.to_f32() + 1.0
+            let changed = i.to_f32() >= now && i.to_f32() < now + 1.0
+            let k: f32 = 1.0
+            if changed && f.hurt > 0.0 { k += 0.35 * bump(f.hurt) }
+            if last && f.healed > 0.0 { k += 0.3 * bump(f.healed) }
+            if now <= 1.0 && now > 0.0 && i == 0 && most > 1.0 { let b = std.f32.fract(f.age * 1.15); k += 0.11 * std.f32.exp(-b * 9.0) * std.f32.sin(std.num.min(b * 16.0, 3.1416)) }
+            let r = size * 0.5 * k
+            let heart = Piece { kind: .Heart, x: cx - r, y: cy - r, w: r * 2.0, h: r * 2.0, color: tint(RED, 1.0), more: [full, 0.0, 0.0, 0.0], other: tint(NIGHT, 0.46) }
+            if full > 0.0 { l.under(heart, 0.7 * u, 0.42) }
+            l.pieces.push(heart)
+        }
+    }
+    let down = y + size + 2.4 * u
+    if !of_lives && m.most_lives > 1.0 && !f.has_lives {
+        let text = if m.lives == 1.0 { "Last life" } else { "${number(m.lives)} lives" }
+        let line = lay_words(text, 1.65 * u, SEMIBOLD, 0.0, 0.0)
+        l.read(text)
+        l.put(line, x + u * 0.2, down - u * 0.5, Ink { alpha: 0.92 })
+        down += line.h + 2.2 * u
+    }
+    down
+}
+
+fn Face.points(f: Face, x: f32, y: f32, u: f32, mut l: List) -> f32 needs { Native } {
+    let m = f.m
+    let cap = 2.75 * u
+    let big = lay_words(number(m.points), cap, BOLD | FIGURES, 0.0, 0.0)
+    let size = (cap * 1.28).round()
+    let k = 1.0 + 0.22 * bump(f.pop)
+    let mid = y + size * 0.5
+    let r = size * 0.5 * (1.0 + 0.16 * bump(f.pop))
+    let coin = Piece { kind: .Coin, x: x + size * 0.5 - r, y: mid - r, w: r * 2.0, h: r * 2.0, color: tint(GOLD, 1.0) }
+    l.under(coin, 0.7 * u, 0.42)
+    l.pieces.push(coin)
+    let at = x + size + 1.3 * u
+    l.put_about(big, at, mid - big.h * 0.5, Ink { color: blend(PALE, GOLD, std.num.min(f.pop * 1.5, 1.0)), scale: k, shade: 0.7 }, at, mid)
+    if m.most > 0.0 && m.most < 100000.0 {
+        let small = lay_words("/ ${number(m.most)}", cap * 0.6, SEMIBOLD | FIGURES, 0.0, 0.0)
+        l.put(small, at + big.w * k + 1.0 * u, mid + big.h * 0.5 - small.h, Ink { alpha: 0.78, shade: 0.7 })
+        l.read("${number(m.points)} of ${number(m.most)} points")
+    } else { l.read("${number(m.points)} points") }
+    y + size + 2.4 * u
+}
+
+/// The keys the player has, each with its word.
+fn Face.key_ring(f: Face, x: f32, y: f32, u: f32, mut l: List) needs { Native } {
+    let at = y
+    for word in f.m.keys {
+        let line = lay_words(word, 1.6 * u, SEMIBOLD, 0.0, 0.0)
+        let r = 0.95 * u
+        let mid = at + r
+        let ring = Piece { kind: .Ring, x, y: at, w: r * 2.0, h: r * 2.0, color: tint(GOLD, 1.0), more: [0.55 * u, 0.0, 0.0, 0.0] }
+        l.under(ring, 0.5 * u, 0.4)
+        l.box(Area { x: x + r * 1.75, y: mid - 0.1 * u, w: 2.0 * u, h: 0.52 * u }, NIGHT, 0.4, 0.2 * u, 0.5 * u)
+        l.pieces.push(ring)
+        l.box(Area { x: x + r * 1.75, y: mid - 0.26 * u, w: 2.0 * u, h: 0.52 * u }, GOLD, 1.0, 0.2 * u, 0.0)
+        l.box(Area { x: x + r * 1.75 + 1.0 * u, y: mid, w: 0.42 * u, h: 0.85 * u }, GOLD, 1.0, 0.1 * u, 0.0)
+        l.box(Area { x: x + r * 1.75 + 1.58 * u, y: mid, w: 0.42 * u, h: 1.05 * u }, GOLD, 1.0, 0.1 * u, 0.0)
+        l.put(line, x + 5.1 * u, mid - line.h * 0.5, Ink { alpha: 0.95 })
+        l.read("key: ${word}")
+        at += 3.3 * u
+    }
+}
+
+/// A clock that runs down, in the middle above. The last seconds are felt.
+fn Face.countdown(f: Face, left: f32, u: f32, mut l: List) needs { Native } {
+    let shown = std.f32.ceil(std.num.max(left, 0.0))
+    let text = clock(shown)
+    let line = lay_words(text, 3.0 * u, BOLD | FIGURES, 0.0, 0.5)
+    let late = left <= 10.0
+    let beat = if late { let b = shown - left; std.num.max(1.0 - b * 2.4, 0.0) } else { 0.0 }
+    let y = SAFE * u
+    for (_, a) in l.areas { if a.meets(Area { x: (l.w - line.w) * 0.5, y, w: line.w, h: line.h }) { y = std.num.max(y, a.y + a.h + 2.0 * u) } }
+    l.put(line, ((l.w - line.w) * 0.5).round(), y, Ink { color: if late { blend(core.Vec3 { x: 1.0, y: 0.5, z: 0.42 }, PALE, beat * 0.6) } else { PALE }, scale: 1.0 + 0.12 * beat, shade: 0.7 })
+    l.read("${text} left")
+}
+
+/// A few words for a moment, in the lower half, where the eye is anyway. `floor` is where the hints begin.
+fn Face.message(f: Face, n: Note, u: f32, floor: f32, mut l: List) needs { Native } {
+    let come = std.num.min(n.age / 0.2, 1.0)
+    let go = std.num.clamp((NOTE - n.age) / 0.4, 0.0, 1.0)
+    let soft = 1.0 - (1.0 - come) * (1.0 - come)
+    let line = lay_words(n.text, 2.2 * u, SEMIBOLD, l.w - SAFE * u * 2.0 - 6.0 * u, 0.5)
+    let coin = if n.coin { (2.9 * u).round() } else { 0.0 }
+    let wide = line.w + (if n.coin { coin + 1.2 * u } else { 0.0 })
+    let x = ((l.w - wide) * 0.5).round()
+    let high = std.num.min(l.h * 0.8, floor - line.h - 3.0 * u)
+    high -= l.way(Area { x, y: high, w: wide, h: line.h }, 2.0 * u)
+    let y = (high + (1.0 - soft) * 1.4 * u).round()
+    let alpha = soft * go
+    l.foot(high - 16.0 * u, 0.6 * alpha)
+    if n.coin { l.pieces.push(Piece { kind: .Coin, x, y: (y + line.h * 0.5 - coin * 0.5).round(), w: coin, h: coin, color: tint(GOLD, alpha) }) }
+    l.put(line, x + wide - line.w, y, Ink { alpha, shade: 0.8 })
+    l.read(n.text)
+}
+
+/// A key as it looks on a keyboard.
+fn List.key(mut l: List, text: str, x: f32, mid: f32, u: f32, alpha: f32) -> f32 needs { Native } {
+    let line = lay_words(text, 1.35 * u, SEMIBOLD, 0.0, 0.5)
+    let h = (3.3 * u).round()
+    let w = std.num.max(h, (line.w + 1.7 * u).round())
+    let a = Area { x, y: (mid - h * 0.5).round(), w, h }
+    l.box(a, PALE, 0.92 * alpha, 0.8 * u, 0.0)
+    l.put(line, x + (w - line.w) * 0.5, a.y + (h - line.h) * 0.5, Ink { color: core.Vec3 { x: 0.1, y: 0.1, z: 0.12 }, alpha, shade: 0.0 })
+    w
+}
+
+/// Which keys do what, in one row above the lower edge, or in several on a narrow picture. What the use key would do now has the same place.
+/// Answers with where they begin.
+fn Face.hint_line(f: Face, u: f32, mut l: List) -> f32 needs { Native } {
+    let all: Vec<(str, str)> = if f.can_t > 0.0 { [(f.use_key.clone(), f.can.clone())] } else { f.hints.clone() }
+    let t = if f.can_t > 0.0 { f.can_t } else { f.hint_t }
+    f.strip(all, t * t * (3.0 - 2.0 * t), true, u, mut l)
+}
+
+/// Draws such a row. `aside`: it makes room for what the scene has there.
+fn Face.strip(f: Face, all: Vec<(str, str)>, alpha: f32, aside: bool, u: f32, mut l: List) -> f32 needs { Native } {
+    if alpha <= 0.0 || all.len() == 0 { return l.h }
+    let pair = 1.0 * u
+    let apart = 3.4 * u
+    // How wide each one is, and what fits side by side.
+    let wides: Vec<f32> = []
+    for (key, what) in all {
+        // `W A S D` are four keys.
+        let w: f32 = 0.0
+        for k in keys_of(key) { let line = lay_words(k, 1.35 * u, SEMIBOLD, 0.0, 0.5); w += std.num.max((3.3 * u).round(), (line.w + 1.7 * u).round()) + 0.45 * u }
+        wides.push(w + pair + lay_words(what, 1.7 * u, MEDIUM, 0.0, 0.0).w)
+    }
+    let rows: Vec<(u64, u64, f32)> = []
+    let from: u64 = 0
+    let long: f32 = 0.0
+    for i in 0..all.len() {
+        let more = wides[i] + (if i > from { apart } else { 0.0 })
+        if i > from && long + more > l.w - SAFE * u * 2.0 { rows.push((from, i, long)); from = i; long = wides[i] } else { long += more }
+    }
+    rows.push((from, all.len(), long))
+    let tall = 4.6 * u
+    let y = l.h - SAFE * u - tall * rows.len().to_f32() + tall * 0.5
+    let most: f32 = 0.0
+    for r in rows { most = std.num.max(most, r.2) }
+    if aside { y -= l.way(Area { x: (l.w - most) * 0.5, y: y - tall * 0.5, w: most, h: tall * rows.len().to_f32() }, 1.6 * u) }
+    let top = y - tall * 0.5
+    if aside { l.foot(y - 13.0 * u, 0.5 * alpha) } else { l.pieces.push(Piece { kind: .Shade, x: 0.0, y: y - 11.0 * u, w: l.w, h: l.h - y + 11.0 * u, color: tint(NIGHT, 0.7 * alpha) }) }
+    for (a, b, w) in rows {
+        let x = ((l.w - w) * 0.5).round()
+        for i in a..b {
+            let (key, what) = all[i]
+            let at = x
+            for k in keys_of(key) { at += l.key(k, at.round(), y, u, alpha) + 0.45 * u }
+            let line = lay_words(what, 1.7 * u, MEDIUM, 0.0, 0.0)
+            l.put(line, (at + pair).round(), (y - line.h * 0.5).round(), Ink { alpha: 0.96 * alpha, shade: 0.5 })
+            l.read("${key}: ${what}")
+            x += wides[i] + apart
+        }
+        y += tall
+    }
+    top
+}
+
+/// Letters with spaces between them are several keys, `Left mouse button` is one.
+fn keys_of(text: str) -> Vec<str> {
+    let parts = std.text.split(text, " ")
+    if (parts.all { p => p.len() == 1 }) { parts } else { [text.clone()] }
+}
+
+/// Comes quickly and arrives softly, from 0 to 1.
+fn arrive(age: f32, from: f32, long: f32) -> f32 { let t = 1.0 - std.num.clamp((age - from) / long, 0.0, 1.0); 1.0 - t * t * t }
+
+/// How it ended, and what to do now. First the scene gets a moment for itself.
+fn Face.end(f: Face, u: f32, mut l: List) needs { Native } {
+    let m = f.m
+    let won = m.state == .Won
+    let dark = arrive(f.over, 0.15, 0.6)
+    l.dim(0.84 * dark, 0.9)
+    let t1 = arrive(f.over, 0.4, 0.5)
+    let t2 = arrive(f.over, 0.6, 0.5)
+    let t3 = arrive(f.over, 0.85, 0.45)
+    let wide = l.w - SAFE * u * 2.0
+    let words = if won { "You won" } else { "Game over" }
+    let title = lay_words(words, 11.0 * u, BOLD, 0.0, 0.5)
+    if title.w > wide { title = lay_words(words, 11.0 * u * wide / title.w * 0.99, BOLD, 0.0, 0.5) }
+    let why = lay_words(m.reason, 2.1 * u, MEDIUM, std.num.min(wide, 90.0 * u), 0.5)
+    let time = lay_words(clock(m.seconds), 2.3 * u, SEMIBOLD | FIGURES, 0.0, 0.0)
+    let points = lay_words("${number(m.points)}${if m.most > 0.0 { " / ${number(m.most)}" } else { "" }}", 2.3 * u, SEMIBOLD | FIGURES, 0.0, 0.0)
+    let has_points = m.most > 0.0 || m.points > 0.0
+    let button = 5.8 * u
+    let tall = title.h + (if why.h > 0.0 { 4.2 * u + why.h } else { 0.0 }) + 5.0 * u + time.h + 7.0 * u + button
+    let y = ((l.h - tall) * 0.47).round()
+    l.put(title, ((l.w - title.w) * 0.5).round(), y + (1.0 - t1) * 2.0 * u, Ink { alpha: t1, scale: 0.94 + 0.06 * t1, shade: 0.4, color: if won { blend(PALE, GOLD, 0.25) } else { PALE } })
+    l.read(words)
+    y += title.h
+    if why.h > 0.0 {
+        y += 4.2 * u
+        l.put(why, ((l.w - why.w) * 0.5).round(), y + (1.0 - t1) * 2.0 * u, Ink { alpha: 0.86 * t1, shade: 0.3 })
+        l.read(m.reason)
+        y += why.h
+    }
+    y += 5.0 * u
+    // Time and points beside each other, each with its sign.
+    let sign = (3.0 * u).round()
+    let row = sign + 1.0 * u + time.w + (if has_points { 5.0 * u + sign + 1.0 * u + points.w } else { 0.0 })
+    let x = ((l.w - row) * 0.5).round()
+    let mid = y + time.h * 0.5
+    l.watch(x + sign * 0.5, mid, sign * 0.5, u, t2)
+    l.put(time, x + sign + 1.0 * u, y, Ink { alpha: t2, shade: 0.3 })
+    l.read("time ${clock(m.seconds)}")
+    if has_points {
+        x += sign + 1.0 * u + time.w + 5.0 * u
+        l.pieces.push(Piece { kind: .Coin, x, y: (mid - sign * 0.5).round(), w: sign, h: sign, color: tint(GOLD, t2) })
+        l.put(points, x + sign + 1.0 * u, y, Ink { alpha: t2, shade: 0.3 })
+        l.read("${number(m.points)}${if m.most > 0.0 { " of ${number(m.most)}" } else { "" }} points")
+    }
+    y += time.h + 7.0 * u
+    let labels: Vec<(str, Act)> = if f.kept && !won { [("Last save", Act.Load { slot: "" }), ("Again", Act.Again)] } else { [("Again", Act.Again)] }
+    if f.leave.len() > 0 { labels.push((f.leave.clone(), Act.Quit)) }
+    let lines: Vec<Line> = []
+    let most: f32 = 16.0 * u
+    for (text, _) in labels { let line = lay_words(text, 2.0 * u, SEMIBOLD, 0.0, 0.5); most = std.num.max(most, line.w + 6.0 * u); lines.push(line) }
+    let gap = 2.0 * u
+    let left = ((l.w - most * labels.len().to_f32() - gap * (labels.len() - 1).to_f32()) * 0.5).round()
+    let from = l.pieces.len()
+    for i in 0..labels.len() {
+        let (text, act) = labels[i].clone()
+        let key = OWN + 1 + i.to_u32()
+        f.button(lines[i], text, Area { x: left + (most + gap) * i.to_f32(), y: y.round(), w: most.round(), h: button.round() }, core.Button {}.color, -1.0, key, act, OWN, mut l)
+    }
+    l.fade(from, l.w * 0.5, y + button * 0.5, 1.0, t3)
+}
+
+/// A small clock.
+fn List.watch(mut l: List, x: f32, y: f32, r: f32, u: f32, alpha: f32) {
+    l.pieces.push(Piece { kind: .Ring, x: x - r, y: y - r, w: r * 2.0, h: r * 2.0, color: tint(PALE, alpha), more: [0.42 * u, 0.0, 0.0, 0.0] })
+    let t = 0.4 * u
+    l.box(Area { x: x - t * 0.5, y: y - r * 0.58, w: t, h: r * 0.58 + t * 0.5 }, PALE, alpha, t * 0.5, 0.0)
+    l.box(Area { x: x - t * 0.5, y: y - t * 0.5, w: r * 0.5, h: t }, PALE, alpha, t * 0.5, 0.0)
+}
+
+test "times and numbers as people write them" {
+    assert clock(5.2) == "0:05" && clock(75.0) == "1:15" && clock(-1.0) == "0:00"
+    assert number(3.0) == "3" && number(2.5) == "2.5" && number(-0.5) == "-0.5" && number(0.04) == "0"
+}

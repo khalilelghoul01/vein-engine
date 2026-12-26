@@ -1,0 +1,230 @@
+/// The models a scene uses: read once, sent to the renderer once, read again when a file changes.
+namespace stage
+
+struct Form {
+    id: render.ModelId = render.ModelId {}
+    /// Waits here until the renderer has it.
+    waiting: Option<asset.Model> = .None
+    box: math.Aabb
+    /// Three numbers per corner, and three corners per triangle, for pointing at things.
+    points: Vec<f32> = []
+    corners: Vec<u32> = []
+    /// Size and time of change of its file. `None` when there is no file.
+    stamp: Option<(u64, i64)> = .None
+    /// Why the grey-pink cube stands in for it.
+    problem: Option<core.Problem> = .None
+    /// A heavy model whose coarser forms are not made yet, so it is drawn whole.
+    missing: bool = false
+    /// Of a land that is not made yet: the one that shows until it is, or empty, and whose it is. See body.blood.
+    like: str = ""
+    whose: str = ""
+}
+
+pub struct Models {
+    /// The project's folder.
+    root: str
+    known: Map<str, Form>
+    /// Whole models of what bends, see skin.blood.
+    whole: Map<str, Skin>
+    /// Figures the renderer can forget.
+    bald: Vec<u32> = []
+    /// Models the renderer can forget.
+    old: Vec<render.ModelId> = []
+    tools: Option<Tools> = .None
+    // For Scatters, see sown.blood: their models, who stands where, the ground they were last asked about, and lists the renderer can forget.
+    seedlings: Map<str, Seedling>
+    // Of plants, see plants.blood: who shows which form, the pictures of those kinds that the renderer does not have yet, which form of a kind has
+    // them there, what nobody has begun to grow, and whether something waits for the renderer.
+    stands: Map<str, Stand>
+    skins: Map<str, grow.Skins>
+    owners: Map<str, str>
+    asked: Vec<core.Plant> = []
+    unsent: bool = false
+    round: u32 = 0
+    /// For a window: plants grow beside the picture, and `tend` has to be called once for every picture.
+    pub beside: bool = false
+    sown: Map<str, Sown>
+    fields: Vec<Field> = []
+    bare: Vec<render.PlantedId> = []
+    /// Bodies that a window waits for and nobody has begun yet, see body.blood.
+    bodies: Vec<str> = []
+    /// The lands of each scene when it was read last, and the one that is being made now, with whose it is.
+    grounds: Map<str, Vec<str>>
+    land: Option<(str, str)> = .None
+    /// Counts models that were read again.
+    reads: u32 = 0
+    /// See onto.blood.
+    canvases: Map<str, Canvas>
+    /// Panels that stand in the scene, see boards.blood.
+    raised: Map<str, Raised>
+    /// Surfaces from files, see looks.blood.
+    looks: Looks
+    /// Particles from files, see effects.blood.
+    effects: EffectFiles
+    /// Image files, see flat.blood.
+    prints: Prints
+    /// Pictures of skies, see sky.blood.
+    domes: Domes
+    /// Models for them, see wear.blood.
+    suits: Suits
+    /// Words that stand in the scene, see words.blood.
+    said: Said
+    // For Swarms, see flocks.blood: their models, and the most members that a scene had so far.
+    kin: Map<str, Kin>
+    swarming: u32 = 0
+    /// Which trees of each scene the renderer knows.
+    crowns: Map<str, u64>
+    /// See water_runs.blood. `dry`: those that the renderer can forget.
+    rivers: Map<str, River>
+    dry: Vec<render.RunId> = []
+}
+
+pub fn Models.new(root: str) -> Models { Models { root: root.clone(), looks: Looks.new(root), effects: EffectFiles.new(root), prints: Prints.new(root), domes: Domes { root: root.clone() }, suits: Suits.new(), said: Said.new(), known: Map.new(), grounds: Map.new(), whole: Map.new(), stands: Map.new(), skins: Map.new(), owners: Map.new(), seedlings: Map.new(), sown: Map.new(), canvases: Map.new(), raised: Map.new(), kin: Map.new(), crowns: Map.new(), rivers: Map.new() } }
+
+/// Reads and sends what the scene needs and the renderer does not have yet. Cheap when nothing is new.
+pub fn Models.prepare(mut m: Models, s: Scene, mut r: render.Renderer) needs { std.sys.Host, render.Native } fails { render.Error } {
+    if m.tools is .None { m.tools = .Some(Tools.open(mut r)?) }
+    m.read(s)
+    m.send(mut r)?
+    m.send_sown(mut r)?
+    m.send_rivers(mut r)?
+    // What came just now can show.
+    if m.beside { m.settle_plants(s) }
+    m.send_swarms(s, mut r)?
+    m.effects.send(mut r)?
+}
+
+/// Reads what the scene needs, without a renderer, and what may be made while it plays.
+pub fn Models.read(mut m: Models, s: Scene) needs { std.sys.Host } {
+    m.settle_lands(s)
+    m.read_for(s.things)
+    m.domes.want_all(s.things)
+    for k in s.kits { m.read_for(k.things) }
+    m.looks.read(s)
+    m.effects.need_all()
+    m.want_suits(s)
+    m.sow(s)
+    m.dig(s)
+    m.settle_plants(s)
+    m.grow_asked()
+    if !m.beside { m.settle_plants(s) }
+    m.breed(s)
+}
+
+fn Models.read_for(mut m: Models, things: Vec<Thing>) needs { std.sys.Host } {
+    m.prints.want_all(things)
+    m.effects.want_all(things)
+    m.said.want_all(things)
+    for t in things {
+        if t.parts.mesh is .Some(mesh) { if !m.known.contains(mesh.model) && !is_terrain(mesh.model) { if asset.is_body(mesh.model) { m.want_body(mesh.model) } else { let f = form(m.root, mesh.model); m.known.insert(mesh.model.clone(), move f) } } }
+        if t.parts.soft is .Some || t.parts.breakable is .Some || t.parts.animated is .Some { m.keep_skin(t) }
+    }
+}
+
+/// Looks whether model files changed, appeared or disappeared, and reads those again. `true` when any did.
+pub fn Models.refresh(mut m: Models) -> bool needs { std.sys.Host } {
+    let changed: Vec<str> = []
+    for name in m.known.keys_view() {
+        if asset.shape_names().contains(name) { continue }
+        if m.known.get_view(name) is .Some(f) { if f.stamp != stamp_of(m.root, name) { changed.push(name.clone()) } }
+    }
+    for name in changed { m.read_again(name) }
+    let sown = m.refresh_sown()
+    let looks = m.refresh_looks()
+    let prints = m.prints.refresh()
+    let domes = m.domes.refresh()
+    m.refresh_swarms() || prints || domes || sown || looks || changed.len() > 0
+}
+
+fn Models.send(mut m: Models, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try m.old.pop()).ok() is .Some(id) { r.drop(id) }
+    let forms = m.known.values_view_mut()
+    for i in 0..forms.len() {
+        let id = if forms[i].waiting is .Some(model) { r.put(model)? } else { continue }
+        forms[i].id = id
+        forms[i].waiting = .None
+    }
+    m.send_skins(mut r)?
+    m.looks.send(false, mut r)?
+    m.prints.send(mut r)?
+    m.domes.send(mut r)
+    m.suits.send(mut r)?
+    m.said.send(r)
+}
+
+/// Models, shaders and materials that are missing or have mistakes.
+pub fn Models.problems(m: Models) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    for f in m.known.values_view() { if f.problem is .Some(p) { out.push(p.clone()) } }
+    // Not with `entries`, which copies: a plant that waits for the renderer has megabytes.
+    let (names, all) = (m.seedlings.keys_view(), m.seedlings.values_view())
+    for i in 0..all.len() { if all[i].problem is .Some(p) { if !m.known.contains(names[i]) { out.push(p.clone()) } } }
+    for (name, q) in m.kin.entries() { if q.problem is .Some(p) { if !m.known.contains(name) && !m.seedlings.contains(name) { out.push(p.clone()) } } }
+    for p in m.looks.problems() { out.push(p.clone()) }
+    for e in m.effects.all { for p in e.problems { out.push(p.clone()) } }
+    for k in m.effects.prints { if k.problem is .Some(p) { out.push(p.clone()) } }
+    for k in m.prints.all { if k.problem is .Some(p) { out.push(p.clone()) } }
+    for k in m.domes.all { if k.problem is .Some(p) { out.push(p.clone()) } }
+    if m.crowded() is .Some(p) { out.push(p) }
+    out
+}
+
+/// Heavy models that still need `asset.prepare_apart`, and then `read_again`.
+pub fn Models.missing(m: Models) -> Vec<str> {
+    let out: Vec<str> = []
+    for name in m.known.keys_view() { if m.known.get_view(name) is .Some(f) { if f.missing { out.push(name.clone()) } } }
+    out
+}
+
+/// Reads one model again, whether or not its file changed.
+pub fn Models.read_again(mut m: Models, name: str) needs { std.sys.Host } {
+    if m.known.get_view(name) is .Some(f) { if f.id.n != 0 { m.old.push(f.id) } } else { return }
+    // What stands on it stands differently now.
+    m.reads += 1
+    let f = form(m.root, name)
+    m.shed(name)
+    m.suits.forget(name)
+    m.known.insert(name.clone(), move f)
+}
+
+/// The box around a model, in its own measure.
+pub fn Models.box(m: Models, model: str) -> math.Aabb { if m.held(model) is .Some(f) { f.box } else { UNIT } }
+
+/// What stands for a model now: the land that was there before, while a new one is being made.
+fn Models.held(m: Models, name: str) -> Option<view Form> {
+    let .Some(f) = m.known.get_view(name) else { return .None }
+    if f.like.len() > 0 { return m.known.get_view(f.like) }
+    .Some(f)
+}
+
+/// The triangles of a model that was read: three numbers per corner, and three corners per triangle.
+pub fn Models.form(m: Models, model: str) -> Option<(view Vec<f32>, view Vec<u32>)> {
+    let .Some(f) = m.held(model) else { return .None }
+    .Some((f.points, f.corners))
+}
+
+/// Triangles of a heavy model that are enough for bumping into it and for pointing at it.
+const TOUCHED: u64 = 40000
+
+const UNIT: math.Aabb = math.Aabb { min: math.Vec3 { x: -0.5, y: -0.5, z: -0.5 }, max: math.Vec3 { x: 0.5, y: 0.5, z: 0.5 } }
+
+fn form(root: str, name: str) -> Form needs { std.sys.Host } {
+    if asset.shape(name) is .Some(model) { return form_of(model, .None, .None) }
+    let stamp = stamp_of(root, name)
+    try { form_of(asset.load(root, name)?, stamp, .None) } catch {
+        core.Refused { problems } => {
+            let why = if problems.len() > 0 { problems[0].clone() } else { core.Problem { at: name.clone(), reason: "cannot be read" } }
+            let cube = asset.shape("cube") ?? asset.Model {}
+            form_of(cube, stamp, .Some(why))
+        }
+    }
+}
+
+fn form_of(model: asset.Model, stamp: Option<(u64, i64)>, problem: Option<core.Problem>) -> Form {
+    let (points, corners) = asset.touchable(model, TOUCHED)
+    Form { waiting: .Some(model.clone()), box: math.Aabb.new(model.low, model.high), points, corners, stamp, problem: problem.clone(), missing: model.detail.missing }
+}
+
+fn stamp_of(root: str, name: str) -> Option<(u64, i64)> needs { std.sys.Host } {
+    match try std.sys.Fs.stat("${root}/${name}") { .Ok(st) => .Some((st.len, st.modified.ns)), .Err(_) => .None }
+}

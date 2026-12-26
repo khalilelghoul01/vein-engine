@@ -1,0 +1,86 @@
+namespace asset
+
+/// A lumpy ball of `n * n * 12` triangles, in six grids whose borders have vertices of their own. `parts` materials.
+fn lumpy(n: u32, parts: u32) -> Model {
+    let m = Model {}
+    let sides: [(math.Vec3, math.Vec3); 6] = [(math.Vec3.X, math.Vec3.Y), (math.Vec3.NEG_X, math.Vec3.Y), (math.Vec3.NEG_Z, math.Vec3.Y), (math.Vec3.Z, math.Vec3.Y), (math.Vec3.X, math.Vec3.NEG_Z), (math.Vec3.X, math.Vec3.Z)]
+    for (right, up) in sides {
+        let first = (m.vertices.len() / STRIDE).to_u32()
+        for j in 0..=n {
+            for i in 0..=n {
+                let (a, b) = ((i * 2).to_f32() / n.to_f32() - 1.0, (j * 2).to_f32() / n.to_f32() - 1.0)
+                let d = right.cross(up).add(right.scale(a)).add(up.scale(b))
+                let unit = d.scale(1.0 / (d.x * d.x + d.y * d.y + d.z * d.z).sqrt())
+                let bump = 1.0 + 0.1 * (unit.x * 7.0).sin() * (unit.y * 9.0).sin() + 0.03 * (unit.z * 31.0).sin()
+                vertex(mut m, unit.scale(bump), unit, i.to_f32() / n.to_f32(), j.to_f32() / n.to_f32(), along(unit))
+            }
+        }
+        for j in 0..n { for i in 0..n { let a = first + j * (n + 1) + i; two(mut m, a + n + 1, a, a + 1, a + n + 2) } }
+    }
+    let each = m.indices.len().to_u32() / 3 / parts * 3
+    for p in 0..parts {
+        m.parts.push(Part { first: p * each, count: if p + 1 == parts { m.indices.len().to_u32() - p * each } else { each }, material: p })
+        m.materials.push(Material {})
+    }
+    measure(mut m)
+    m
+}
+
+test "the forms of a heavy model are whole, close, and survive the cache" {
+    provide { Cook } {
+        for parts in [1u32, 3] {
+            let m = lumpy(60, parts)
+            m.detail = detail_of(m)
+            // `detail_of` answers nothing when its own check finds a gap or a missing triangle.
+            assert !m.detail.is_empty()
+            let .Some(back) = unpack(pack(m)) else { assert false; return }
+            assert back.detail.groups == m.detail.groups && back.detail.triangles == m.detail.triangles
+
+            let few = coarse(m, 3000)
+            assert few.triangles() <= 3000 && few.triangles() > 1000 && few.parts.len() == parts.to_u64()
+            // The volume says that nothing is missing or inside out.
+            let (a, b) = (volume(m), volume(few))
+            assert a > 3.0 && (a - b).abs() < 0.05
+            assert coarse(m, 1_000_000).triangles() == m.triangles()
+        }
+        assert detail_of(lumpy(20, 1)).is_empty()
+    }
+}
+
+test "damaged forms are not taken for good ones" {
+    provide { Cook } {
+        let m = lumpy(60, 1)
+        let d = detail_of(m)
+        let parts = solid_parts(m)
+        assert Cook.check(m.vertices, m.indices, parts, d.vertices, d.triangles, d.clusters, d.groups) == 0
+        // A cluster of the original that says it comes from a coarser form leaves a hole in some of the choices.
+        let clusters = d.clusters.clone()
+        clusters[8] = std.f32.to_bits(0.001)
+        assert Cook.check(m.vertices, m.indices, parts, d.vertices, d.triangles, clusters, d.groups) != 0
+        let vertices = d.vertices.clone()
+        vertices[vertices.len() - 1] = vertices[0]
+        assert Cook.check(m.vertices, m.indices, parts, vertices, d.triangles, d.clusters, d.groups) != 0
+        m.detail = Detail { vertices: d.vertices.clone(), triangles: d.triangles.clone(), clusters: d.clusters.clone(), groups: d.groups.clone() }
+        m.detail.triangles[5] = 0xFFFFFF
+        assert unpack(pack(m)) is .None
+    }
+}
+
+priv fn volume(m: Model) -> f32 {
+    let sum: f32 = 0.0
+    for t in 0..m.indices.len() / 3 { sum += point(m, m.indices[t * 3], 0).dot(point(m, m.indices[t * 3 + 1], 0).cross(point(m, m.indices[t * 3 + 2], 0))) / 6.0 }
+    sum
+}
+
+test "a window in a heavy model can still be touched" {
+    provide { Cook } {
+        let m = lumpy(60, 3)
+        m.materials[1].see_through = true
+        m.detail = detail_of(m)
+        assert !m.detail.is_empty()
+        let window = m.parts[1].count.to_u64() / 3
+        let (points, corners) = touchable(m, 3000)
+        assert corners.len() / 3 >= window + 1000 && corners.len() / 3 <= window + 3000
+        assert corners.all({ c => c.to_u64() * 3 < points.len() })
+    }
+}

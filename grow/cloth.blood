@@ -1,0 +1,413 @@
+/// What a plant is put together from: tubes of bark with roots, collars and broken ends.
+///
+/// How far a corner follows the wind hides in the last digits of its place in the picture, where it moves nothing that one could see: how far
+/// it goes with its bough in the first number, and when in the second. So wood is drawn like any other model where nobody reads that.
+namespace grow
+
+struct Cloth {
+    vertices: Vec<f32> = []
+    indices: Vec<u32> = []
+    parts: Vec<u32> = []
+    errors: Vec<f32> = []
+    /// Of the form that is being made: wood or stone, and what has the picture of the leaves.
+    wood: Vec<u32> = []
+    leaf: Vec<u32> = []
+    /// Drawn one by one by the graphics card.
+    leaves: Vec<asset.Leaf> = []
+    twigs: Vec<asset.Leaf> = []
+}
+
+fn Cloth.next(c: Cloth) -> u32 { (c.vertices.len() / asset.STRIDE).to_u32() }
+
+/// The form is complete. `error`: how far it is from the finest, in metres.
+fn Cloth.done(mut c: Cloth, error: f32) {
+    c.parts.append_copy([c.indices.len().to_u32(), c.wood.len().to_u32()])
+    c.indices.append_copy(c.wood)
+    c.parts.append_copy([c.indices.len().to_u32(), c.leaf.len().to_u32()])
+    c.indices.append_copy(c.leaf)
+    c.wood.clear()
+    c.leaf.clear()
+    c.errors.push(error)
+}
+
+/// `x` with a number from 0 to 1 in its last digits. The many.metal of the renderer reads it.
+fn hide(x: f32, share: f32) -> f32 {
+    (std.f32.floor(x * 1024.0) + 0.015625 + 0.96875 * std.f32.clamp(share, 0.0, 1.0)) * 0.0009765625
+}
+
+/// `t`: the way in which the picture goes to the right.
+fn Cloth.corner(mut c: Cloth, p: math.Vec3, n: math.Vec3, u: f32, v: f32, t: math.Vec3, bough: f32, phase: f32) {
+    c.vertices.append_copy([p.x, p.y, p.z, n.x, n.y, n.z, hide(u, bough), hide(v, phase), t.x, t.y, t.z, 1.0])
+}
+
+/// One place along a tube. `soft`: how much its light is that of what it grows out of, which hides where the two meet.
+@derive(Copy)
+struct Ring { at: math.Vec3, r: f32, bough: f32, phase: f32, soft: f32 = 0.0 }
+
+/// Where the picture of the bark is at the last ring but one, so that another tube can go on from there, inside the end of the first.
+@derive(Copy)
+struct Run { times: f32 = 0.0, v: f32 = 0.0, side: math.Vec3 = math.Vec3.ZERO, way: math.Vec3 = math.Vec3.ZERO }
+
+/// How wide the picture lies on the wood, in metres, how many times as high as wide it is, and how deep its grooves are.
+@derive(Copy)
+struct Bark {
+    tile: f32
+    tall: f32 = 2.0
+    deep: f32 = 0.0
+    /// Wood that is thinner than this has the colour of the spot in the middle of the picture.
+    young: f32 = 0.0
+    /// Where in the picture, from 0 to 1 across, torn wood is. 0: broken ends look like the bark.
+    raw: f32 = 0.0
+    /// The spot in the middle has another colour than the bark: thick wood shows only what lies beside it, there and back.
+    apart: bool = false
+}
+
+/// The outline of a trunk: roots that spread below, and flutes above them.
+@derive(Copy)
+struct Foot {
+    /// The way of each root and how strong it is.
+    x: [f32; 8] = [0.0; 8]
+    z: [f32; 8] = [0.0; 8]
+    much: [f32; 8] = [0.0; 8]
+    count: u64 = 0
+    /// How much wider the foot is than the trunk, and up to which height.
+    wide: f32 = 0.0
+    high: f32 = 1.0
+    /// How deep the flutes between the roots are that go on up the trunk.
+    flute: f32 = 0.0
+}
+
+fn feet(mut c: Chance, count: u64, wide: f32, high: f32, flute: f32) -> Foot {
+    let f = Foot { count, wide, high, flute }
+    let start = c.one() * std.f32.TAU
+    for i in 0..count {
+        let (s, k) = std.f32.sin_cos(start + (i.to_f32() + c.about() * 0.35) * std.f32.TAU / count.to_f32())
+        f.x[i] = k
+        f.z[i] = s
+        f.much[i] = c.between(0.45, 1.0)
+    }
+    f
+}
+
+/// How many times as wide as round it is, `near` as strong as at the ground, on the side (`x`, `z`).
+fn Foot.at(f: Foot, x: f32, z: f32, near: f32) -> f32 {
+    let sum: f32 = 0.0
+    let flute: f32 = 0.0
+    for i in 0..f.count {
+        let a = (x * f.x[i] + z * f.z[i]).max(0.0)
+        let a4 = a * a * a * a
+        sum += f.much[i] * a4 * a4
+        flute += f.much[i] * a4
+    }
+    1.0 + f.wide * near * (0.22 + sum) + f.flute * (flute - 0.55)
+}
+
+/// What a tube is besides its rings.
+struct Look {
+    /// The trunk's outline.
+    foot: Option<Foot> = .None
+    /// A place and a way in the middle of the wood that it grows out of.
+    at: math.Vec3 = math.Vec3.ZERO
+    axis: math.Vec3 = math.Vec3.Y
+    /// Its end is broken off, and its beginning.
+    cap: bool = false
+    tail: bool = false
+}
+
+/// A tube of bark through `rings`. `skin`: the relief whose ridges stand out for real; without points there are none.
+fn Cloth.tube(mut c: Cloth, rings: [Ring], sides: u32, q: Bark, mut run: Run, o: Look, skin: asset.Picture) {
+    let count = rings.len()
+    if count < 2 { return }
+    let most: f32 = 0.0
+    for x in rings { most = most.max(x.r) }
+    let way = unit(rings[1].at.sub(rings[0].at), math.Vec3.Y)
+    if run.times == 0.0 {
+        // Young wood has finer bark: the picture gets smaller with the bough, but not as fast.
+        run.times = std.f32.round(most * std.f32.TAU / (q.tile * std.f32.sqrt(std.f32.clamp(most / 0.25, 0.02, 1.0)))).max(1.0)
+        run.side = aside(way)
+    } else { way = run.way }
+    let side = run.side
+    let v = run.v
+    let (start, came) = (side, v)
+    let young = most < q.young
+    let first = c.next()
+    let per = 1.0 / sides.to_f32()
+    let around: Vec<(f32, f32)> = Vec.with_capacity(sides.to_u64() + 1)
+    for i in 0..=sides { around.push(if i == sides { (0.0, 1.0) } else { std.f32.sin_cos(i.to_f32() * per * std.f32.TAU) }) }
+    for k in 0..count {
+        let x = rings[k]
+        if k > 0 {
+            let d = x.at.sub(rings[k - 1].at)
+            // The picture is stretched as much along the tube as around it.
+            v += long(d) * run.times / (((x.r + rings[k - 1].r) * 0.5).max(most * 0.35) * std.f32.TAU * q.tall)
+            let next = if k + 1 < count { unit(rings[k + 1].at.sub(rings[k - 1].at), way) } else { unit(d, way) }
+            side = unit(side.sub(next.scale(side.dot(next))), side)
+            way = next
+        }
+        if k + 2 == count { run.v = v; run.side = side; run.way = way }
+        let up = way.cross(side)
+        // A tube that gets thinner looks a little along its way.
+        let a = if k > 0 { k - 1 } else { k }
+        let b = if k + 1 < count { k + 1 } else { k }
+        let slope = (rings[a].r - rings[b].r) / long(rings[b].at.sub(rings[a].at)).max(0.0001)
+        // The ridges sink back into the bark where the next tube goes on.
+        let rough = if skin.w > 0 { q.deep * std.f32.clamp((count - 1 - k).to_f32() / 6.0, 0.0, 1.0) * (if o.tail { std.f32.clamp(k.to_f32() / 4.0, 0.0, 1.0) } else { 1.0 }) } else { 0.0 }
+        let near = if o.foot is .Some(f) { std.f32.exp(-(x.at.y.max(-0.1 * f.high)) / f.high) } else { 0.0 }
+        for i in 0..=sides {
+            let (sn, cs) = around[i.to_u64()]
+            let out = side.scale(cs).add(up.scale(sn))
+            let along = up.scale(cs).sub(side.scale(sn))
+            let r = x.r
+            let n = unit(out.add(way.scale(slope)), out)
+            if o.foot is .Some(f) {
+                let here = f.at(out.x, out.z, near)
+                // What it is a little farther around, for the light. Going up, the roots shrink by the same share everywhere.
+                let lean = (f.at(out.x + along.x * 0.05, out.z + along.z * 0.05, near) - here) * 20.0
+                let rise = (here - 1.0).max(0.0) * near / f.high * r
+                n = unit(out.scale(here).sub(along.scale(lean)).add(way.scale(slope + rise)), out)
+                r *= here
+            }
+            let u = i.to_f32() * per * run.times
+            if q.apart { u = 0.66 + 0.68 * (2.0 * (u - std.f32.floor(u)) - 1.0).abs() }
+            if rough > 0.0 { r += (height_at(skin, u, 0.0 - v) - 0.6) * rough }
+            if x.soft > 0.0 {
+                let from = x.at.add(out.scale(r)).sub(o.at)
+                n = unit(n.scale(1.0 - x.soft).add(unit(from.sub(o.axis.scale(from.dot(o.axis))), n).scale(x.soft)), n)
+            }
+            if young { u = 0.47 + 0.06 * (i.to_f32() * per * 2.0 - 1.0).abs() }
+            c.corner(x.at.add(out.scale(r)), n, u, if young { 0.485 + 0.03 * (k % 2).to_f32() } else { 0.0 - v }, along, x.bough, x.phase)
+        }
+        if k > 0 {
+            let row = first + (k.to_u32() - 1) * (sides + 1)
+            for i in 0..sides {
+                let a = row + i
+                let b = a + sides + 1
+                c.wood.append_copy([a, a + 1, b + 1, a, b + 1, b])
+            }
+        }
+    }
+    if o.cap { c.broken(rings[count - 1], way, side, around, first + (count.to_u32() - 1) * (sides + 1), q, run.times, 0.0 - v, false) }
+    if o.tail {
+        let way = unit(rings[1].at.sub(rings[0].at), way)
+        c.broken(rings[0], way.scale(-1.0), start, around, first, q, run.times, 0.0 - came, true)
+    }
+}
+
+/// The end of a tube that broke and was not sawn: it tore off, so splinters stand up, higher on one side, and the middle is torn out. `row` is where the
+/// tube's last ring begins, `back` says that the tube comes from the other side.
+fn Cloth.broken(mut c: Cloth, e: Ring, way: math.Vec3, side: math.Vec3, around: Vec<(f32, f32)>, row: u32, q: Bark, times: f32, v: f32, back: bool) {
+    let sides = (around.len() - 1).to_u32()
+    let per = 1.0 / sides.to_f32()
+    let up = if back { side.cross(way) } else { way.cross(side) }
+    let d = Chance.of(e.at.x * 7.0 + e.at.y * 13.0, 77)
+    let start = d.one() * std.f32.TAU
+    let high: Vec<f32> = []
+    // What lies there for years rots down to short stumps.
+    let long = if q.raw > 0.0 { e.r * 0.5 } else { e.r }
+    for i in 0..sides { high.push(long * (0.12 + 1.5 * std.f32.pow(0.5 + 0.5 * std.f32.cos(start + i.to_f32() * per * std.f32.TAU), 2.0) + 1.1 * d.one() * d.one())) }
+    let foot = row
+    if q.raw > 0.0 {
+        foot = c.next()
+        for i in 0..=sides {
+            let (sn, cs) = around[i.to_u64()]
+            let out = side.scale(cs).add(up.scale(sn))
+            c.corner(e.at.add(out.scale(e.r * 0.985)).sub(way.scale(e.r * 0.16)), out, q.raw + 0.05 * cs, v, way, e.bough, e.phase)
+        }
+    }
+    let edge = c.next()
+    for i in 0..=sides {
+        let (sn, cs) = around[i.to_u64()]
+        let out = side.scale(cs).add(up.scale(sn))
+        let l = high[(i % sides).to_u64()]
+        c.corner(e.at.add(out.scale(e.r * 0.78)).add(way.scale(l)), unit(out.add(way.scale(0.5)), out), if q.raw > 0.0 { q.raw + 0.05 * cs } else { i.to_f32() * per * times }, v + l / (e.r * 8.0), up.scale(cs).sub(side.scale(sn)), e.bough, e.phase)
+    }
+    let tip = c.next()
+    c.corner(e.at.add(way.scale(e.r * 0.1)), way, if q.raw > 0.0 { q.raw } else { 0.5 }, v + 0.06, side, e.bough, e.phase)
+    for i in 0..sides {
+        for (x, y, z) in [(foot + i, foot + i + 1, edge + i + 1), (foot + i, edge + i + 1, edge + i), (edge + i, edge + i + 1, tip)] { c.wood.append_copy(if back { [x, z, y] } else { [x, y, z] }) }
+    }
+}
+
+/// How high the bark stands there, from 0 to 1, out of the fourth number of its relief. Four points of it, so that single grains do not count.
+fn height_at(p: asset.Picture, u: f32, v: f32) -> f32 {
+    let x = ((u - std.f32.floor(u)) * p.w.to_f32()).to_u32()
+    let y = ((v - std.f32.floor(v)) * p.h.to_f32()).to_u32()
+    let sum: u32 = 0
+    for k in 0u32..4 {
+        let i = ((y + (k / 2) * 5) % p.h) * p.w + (x + (k % 2) * 4) % p.w
+        sum += p.rgba[i.to_u64() * 4 + 3].to_u32()
+    }
+    sum.to_f32() / 1020.0
+}
+
+/// How coarse a form is. All lengths as shares of the plant's height.
+@derive(Copy)
+struct Gross {
+    /// Wood that is thinner is left out.
+    least: f32
+    sides: u32
+    /// How far a tube may leave its knots.
+    coarse: f32
+    error: f32
+    /// For near: curves without corners, real collars, and the relief of the bark on the lower trunk.
+    fine: bool = false
+}
+
+/// The error of such a form. Between leaves nobody misses a thin bough. Without them it stands against the sky, and the form is wrong by what is not there.
+fn Gross.wrong(g: Gross, leaves: f32, slim: f32) -> f32 {
+    if g.fine { return 0.0 }
+    blend(g.error.max(g.least * slim * 1.5), g.error, std.f32.clamp(leaves / 0.4, 0.0, 1.0))
+}
+
+/// All the bark. `skin` is the relief of its picture.
+fn Wood.bark(w: Wood, mut c: Cloth, g: Gross, size: f32, q: Bark, foot: Foot, skin: asset.Picture) {
+    let rings: Vec<Ring> = []
+    let none = asset.Picture { w: 0, h: 0, rgba: [] }
+    let thick = w.knots[0].r
+    let least = g.least * size
+    let coarse = g.coarse * size
+    for k in 0..w.knots.len() {
+        let from = w.knots[k].from
+        // A tube begins where something grows out sideways.
+        if k > 0 && w.knots[from.to_u64()].on == k.to_u32() { continue }
+        if w.knots[k].r < least { continue }
+        rings.clear()
+        let at = k.to_u32()
+        let last = at
+        while at != NONE {
+            let x = w.knots[at.to_u64()]
+            if x.r < least * 0.7 { break }
+            rings.push(Ring { at: x.at, r: x.r, bough: x.bough, phase: x.phase })
+            last = at
+            at = x.on
+        }
+        let look = Look { cap: w.knots[last.to_u64()].bare }
+        if k > 0 {
+            let a = w.knots[from.to_u64()]
+            let on = if a.on != NONE { w.knots[a.on.to_u64()].at } else { a.at }
+            let before = if a.from != NONE { w.knots[a.from.to_u64()].at } else { a.at }
+            look.at = a.at
+            look.axis = unit(on.sub(before), math.Vec3.Y)
+            rings = collar(rings, a, look.axis, g.fine)
+        } else {
+            if foot.count > 0 { look.foot = .Some(foot) }
+            look.tail = w.knots[0].bare
+        }
+        if rings.len() < 2 { continue }
+        // The tip runs out.
+        let end = rings.len() - 1
+        if !look.cap { rings[end].r = rings[end].r * 0.35 }
+        let share = (rings[0].r.max(rings[1].r) / thick).min(1.0)
+        let sides = (g.sides.to_f32() * std.f32.pow(share, 0.6) + 0.5).to_u32()
+        if sides < 3 { sides = 3 }
+        let run = Run {}
+        if k == 0 && g.fine && skin.w > 0 && q.deep > 0.0 {
+            // Near the ground the ridges of the bark are real.
+            rings = curved(rings, 6)
+            let end: u64 = 1
+            while end + 1 < rings.len() && rings[end].at.y < 1.9 { end += 1 }
+            let all = end + 1 == rings.len()
+            look.cap = look.cap && all
+            c.tube(rings[..end + 1], 84, q, mut run, look, skin)
+            if all { continue }
+            look.cap = w.knots[last.to_u64()].bare
+            look.tail = false
+            rings = rings[end - 1..].to_vec()
+            thin_out(mut rings, coarse, 0.0)
+        } else {
+            if g.fine { rings = curved(rings, 3) }
+            thin_out(mut rings, coarse, if k == 0 { size * 0.05 } else { 0.0 })
+        }
+        c.tube(rings, sides, q, mut run, look, none)
+    }
+}
+
+/// Where a bough leaves another it is wider: it grows into it. The first ring lies inside the other.
+fn collar(rings: Vec<Ring>, a: Knot, axis: math.Vec3, fine: bool) -> Vec<Ring> {
+    let first = rings[0]
+    let way = unit(first.at.sub(a.at), axis)
+    let out: Vec<Ring> = Vec.with_capacity(rings.len() + 4)
+    let leave = a.r / long(way.cross(axis)).max(0.5)
+    let r = first.r
+    let most = a.r * 0.92
+    let steps: [(f32, f32, f32); 4] = if fine { [(leave * 0.45, 1.75, 0.9), (leave * 0.92, 1.42, 0.7), (leave + r * 0.8, 1.17, 0.35), (leave + r * 2.0, 1.05, 0.1)] }
+        else { [(leave * 0.3, 1.3, 0.6), (leave * 1.05, 1.2, 0.4), (-1.0, 0.0, 0.0), (-1.0, 0.0, 0.0)] }
+    let end: f32 = 0.0
+    for (far, wide, soft) in steps {
+        if far < 0.0 { continue }
+        end = far
+        // Along the bough, over its first knots.
+        let left = far
+        let at = a.at
+        let place = a.at
+        for k in 0..rings.len() {
+            let d = rings[k].at.sub(at)
+            let l = long(d)
+            if l >= left || k + 1 == rings.len() { place = at.add(d.scale((left / l.max(0.00001)).min(1.0))); break }
+            left -= l
+            at = rings[k].at
+        }
+        let t = (far / (leave + r * 2.0)).min(1.0)
+        out.push(Ring { at: place, r: (r * wide).min(most), bough: blend(a.bough, first.bough, t), phase: blend(a.phase, first.phase, t), soft })
+    }
+    let gone: f32 = 0.0
+    let at = a.at
+    for x in rings {
+        gone += long(x.at.sub(at))
+        at = x.at
+        if gone > end + r * 0.8 { out.push(x) }
+    }
+    out
+}
+
+/// `times` rings for every one, on a curve that goes through all of them.
+fn curved(rings: Vec<Ring>, times: u32) -> Vec<Ring> {
+    let n = rings.len()
+    let out: Vec<Ring> = Vec.with_capacity(n * times.to_u64())
+    for k in 0..n - 1 {
+        let a = rings[k]
+        let b = rings[k + 1]
+        let before = if k > 0 { rings[k - 1] } else { a }
+        let after = if k + 2 < n { rings[k + 2] } else { b }
+        out.push(a)
+        for i in 1..times {
+            let t = i.to_f32() / times.to_f32()
+            let t2 = t * t
+            let t3 = t2 * t
+            let p = before.at.scale(t2 - 0.5 * t - 0.5 * t3).add(a.at.scale(1.0 - 2.5 * t2 + 1.5 * t3)).add(b.at.scale(0.5 * t + 2.0 * t2 - 1.5 * t3)).add(after.at.scale(0.5 * t3 - 0.5 * t2))
+            out.push(Ring { at: p, r: blend(a.r, b.r, t), bough: blend(a.bough, b.bough, t), phase: blend(a.phase, b.phase, t), soft: blend(a.soft, b.soft, t) })
+        }
+    }
+    out.push(rings[n - 1])
+    out
+}
+
+/// Leaves out what lies within `coarse` of the straight line between those that stay. Below `keep` metres everything stays.
+fn thin_out(mut rings: Vec<Ring>, coarse: f32, keep: f32) {
+    let to: u64 = 0
+    let k: u64 = 1
+    let n = rings.len()
+    while k < n {
+        // As far as one can go from here in one piece.
+        let end = k
+        while end + 1 < n && rings[end].at.y > keep {
+            let a = rings[to]
+            let b = rings[end + 1]
+            let ab = b.at.sub(a.at)
+            let l = ab.dot(ab).max(0.0000001)
+            let fine = true
+            for i in k..end + 1 {
+                let d = rings[i].at.sub(a.at)
+                let t = std.f32.clamp(d.dot(ab) / l, 0.0, 1.0)
+                let off = d.sub(ab.scale(t))
+                if off.dot(off) > coarse * coarse || (rings[i].r - blend(a.r, b.r, t)).abs() > coarse { fine = false; break }
+            }
+            if !fine { break }
+            end += 1
+        }
+        to += 1
+        rings[to] = rings[end]
+        k = end + 1
+    }
+    rings.truncate(to + 1)
+}

@@ -1,0 +1,106 @@
+/// The colour picker: a field of saturation and brightness, and a strip of hues.
+namespace editor
+
+const FIELD_W: f32 = 212.0
+const FIELD_H: f32 = 150.0
+
+/// Hue, saturation and brightness of a colour, each from 0 to 1.
+fn hsv(c: Vec<f64>) -> math.Vec3 {
+    let r = c[0].to_f32()
+    let g = c[1].to_f32()
+    let b = c[2].to_f32()
+    let most = std.f32.max(r, std.f32.max(g, b))
+    let spread = most - std.f32.min(r, std.f32.min(g, b))
+    if spread <= 0.0 { return math.Vec3.new(0.08, 0.0, most) }
+    let h = if most == r { (g - b) / spread } else if most == g { (b - r) / spread + 2.0 } else { (r - g) / spread + 4.0 }
+    math.Vec3.new((if h < 0.0 { h + 6.0 } else { h }) / 6.0, spread / most, most)
+}
+
+fn unhsv(c: math.Vec3) -> Vec<f64> {
+    let out: Vec<f64> = []
+    for shift in [5.0f32, 3.0, 1.0] {
+        let k = shift + c.x * 6.0
+        k = k - (k / 6.0).floor() * 6.0
+        let f = std.f32.clamp(std.f32.min(k, 4.0 - k), 0.0, 1.0)
+        out.push(((c.z - c.z * c.y * f).to_f64() * 10000.0).round() / 10000.0)
+    }
+    out
+}
+
+fn paint_of(c: math.Vec3) -> ui.Color { let n = unhsv(c); ui.Color.srgb(byte(n[0]), byte(n[1]), byte(n[2]), 1.0) }
+
+fn picker(e: Editor, mut v: ui.View<Msg>, at: str) {
+    let k = e.ink()
+    let w = FIELD_W + 24.0
+    let left = e.win_w - e.right_w - w + 6.0
+    let high = std.f32.clamp(e.py_menu, TOP_H, e.win_h - 290.0)
+    let cover = v.style(ui.Style { overlay: true })
+    v.col("cover", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left, top: high, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Open { menu: .None })
+        // A cover keeps the window's own keys away, so it needs this one itself.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        let st = v.style(ui.Style { radius: 13.0, bg: .Some(k.raised), pad: ui.Insets.all(12.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.45 })
+        v.col("color", ui.Box { w: .Fixed(w), h: .Hug, gap: 12.0, style: st }) { mut v =>
+            v.on_click(.Nothing)
+            v.stack("field", ui.Box { w: .Fixed(FIELD_W), h: .Fixed(FIELD_H) }) { mut v =>
+                let across = v.style(ui.Style { radius: 8.0, gradient: .Some(ui.Gradient { from: ui.Color.srgb(255, 255, 255, 1.0), to: paint_of(math.Vec3.new(e.tint.x, 1.0, 1.0)), vertical: false }) })
+                v.rect("a", ui.Box { w: .Fill, h: .Fill, style: across })
+                let down = v.style(ui.Style { radius: 8.0, gradient: .Some(ui.Gradient { from: ui.Color.srgb(0, 0, 0, 0.0), to: ui.Color.srgb(0, 0, 0, 1.0), vertical: true }) })
+                v.rect("d", ui.Box { w: .Fill, h: .Fill, style: down })
+                knob(mut v, e.tint.y * FIELD_W, (1.0 - e.tint.z) * FIELD_H, paint_of(e.tint))
+            }
+            held_part(e, mut v, at, "field")
+            v.stack("hue", ui.Box { w: .Fixed(FIELD_W), h: .Fixed(16.0) }) { mut v =>
+                v.row("strip", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                    for i in 0..6u64 {
+                        let n = i.to_f32()
+                        let part = v.style(ui.Style {
+                            radii: .Some(ui.CornerRadii { tl: if i == 0 { 8.0 } else { 0.0 }, bl: if i == 0 { 8.0 } else { 0.0 }, tr: if i == 5 { 8.0 } else { 0.0 }, br: if i == 5 { 8.0 } else { 0.0 } })
+                            gradient: .Some(ui.Gradient { from: paint_of(math.Vec3.new(n / 6.0, 1.0, 1.0)), to: paint_of(math.Vec3.new((n + 1.0) / 6.0, 1.0, 1.0)), vertical: false })
+                        })
+                        v.row_ix(i, ui.Box { w: .Fill, h: .Fill, style: part }) { mut v => () }
+                    }
+                }
+                knob(mut v, e.tint.x * FIELD_W, 8.0, paint_of(math.Vec3.new(e.tint.x, 1.0, 1.0)))
+            }
+            held_part(e, mut v, at, "hue")
+            v.row("ready", ui.Box { w: .Fill, h: .Fixed(20.0), gap: 6.0 }) { mut v =>
+                for i in 0..READY.len() {
+                    let c = READY[i]
+                    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.srgb(byte(c[0]), byte(c[1]), byte(c[2]), 1.0)) })
+                    v.row_ix(i, ui.Box { w: .Fill, h: .Fill, style: st }) { mut v => v.on_click(.Set { at: at.clone(), value: vector([c[0], c[1], c[2]]) }) }
+                }
+            }
+        }
+    }
+}
+
+/// Colours one often wants for rooms, plants and lamps.
+const READY: [[f64; 3]; 8] = [[1.0, 1.0, 1.0], [1.0, 0.87, 0.7], [0.5, 0.5, 0.5], [0.05, 0.05, 0.05], [0.55, 0.38, 0.24], [0.72, 0.25, 0.2], [0.33, 0.5, 0.3], [0.25, 0.42, 0.68]]
+
+fn knob(mut v: ui.View<Msg>, x: f32, y: f32, c: ui.Color) {
+    v.col("knob", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: std.f32.max(0.0, x - 7.0), top: std.f32.max(0.0, y - 7.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let rim = v.style(ui.Style { corners: .Circle, bg: .Some(ui.Color.srgb(255, 255, 255, 1.0)), pad: ui.Insets.all(2.0), shadow_blur: 4.0, shadow_alpha: 0.4 })
+        v.col("rim", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: rim }) { mut v =>
+            let mid = v.style(ui.Style { corners: .Circle, bg: .Some(c) })
+            v.rect("c", ui.Box { w: .Fill, h: .Fill, style: mid })
+        }
+    }
+}
+
+fn held_part(e: Editor, mut v: ui.View<Msg>, at: str, part: str) {
+    let held = e.tint_part == part
+    v.on_input(|move i| match i.kind {
+        .Down { .. } => .Send(Msg.Tint { at: at.clone(), part: part.clone(), x: std.f32.clamp(i.x / i.rect.w, 0.0, 1.0), y: std.f32.clamp(i.y / i.rect.h, 0.0, 1.0) })
+        .Move => if held { .Send(Msg.Tint { at: at.clone(), part: part.clone(), x: std.f32.clamp(i.x / i.rect.w, 0.0, 1.0), y: std.f32.clamp(i.y / i.rect.h, 0.0, 1.0) }) } else { .Pass }
+        .Up { .. } => .Send(Msg.TintDone { at: at.clone() })
+        _ => .Pass
+    })
+}
+
+test "colours come back from hue, saturation and brightness" {
+    for c in [[0.2f64, 0.4, 0.9], [1.0, 0.5, 0.25], [0.3, 0.3, 0.3], [0.9, 0.1, 0.8]] {
+        let back = unhsv(hsv([c[0], c[1], c[2]]))
+        for i in 0..3u64 { assert (back[i] - c[i]).abs() < 0.001 }
+    }
+}

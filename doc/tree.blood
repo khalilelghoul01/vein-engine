@@ -1,0 +1,71 @@
+/// The project as one sorted list of keys and values.
+namespace doc
+
+pub struct Slot {
+    /// JSON text. `None` once deleted: the slot stays, to remember who deleted it.
+    pub value: Option<str>
+    /// The last revision that touched it.
+    pub rev: u64 = 0
+    /// The change whose value is in effect. 0 before anything was.
+    pub owner: u64 = 0
+}
+
+pub struct Tree {
+    pub slots: std.BTreeMap<str, Slot>
+    /// Paths of the live documents, sorted.
+    docs: std.BTreeSet<str>
+}
+
+pub fn Tree.new() -> Tree { Tree { slots: std.BTreeMap.new(), docs: std.BTreeSet.new() } }
+
+pub fn Tree.get(t: Tree, key: str) -> Option<str> {
+    let .Some(s) = t.slots.get_view(key) else { return .None }
+    s.value.clone()
+}
+
+pub fn Tree.live(t: Tree, key: str) -> bool {
+    let .Some(s) = t.slots.get_view(key) else { return false }
+    s.value is .Some
+}
+
+pub fn Tree.rev(t: Tree, key: str) -> u64 {
+    let .Some(s) = t.slots.get_view(key) else { return 0 }
+    s.rev
+}
+
+pub fn Tree.owner(t: Tree, key: str) -> u64 {
+    let .Some(s) = t.slots.get_view(key) else { return 0 }
+    s.owner
+}
+
+/// Changes only the value. The marks are set once the change is confirmed.
+pub fn Tree.write(mut t: Tree, key: str, value: Option<str>) {
+    let rev = t.rev(key)
+    let owner = t.owner(key)
+    if is_doc(key) { if value is .Some(_) { t.docs.insert(key.clone()) } else { t.docs.remove(key) } }
+    t.slots.insert(key.clone(), Slot { value: value.clone(), rev, owner })
+}
+
+pub fn Tree.mark(mut t: Tree, key: str, rev: u64, owner: u64) {
+    let value = t.get(key)
+    t.slots.insert(key.clone(), Slot { value, rev, owner })
+}
+
+/// Every live key that starts with `prefix`, in order, with its value.
+pub fn Tree.under(t: Tree, prefix: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let end = "${prefix}~"
+    t.slots.for_each_range(std.Bound<str>.Included(prefix.clone()), std.Bound<str>.Excluded(end), |k: str, s: Slot| {
+        if s.value is .Some(v) { out.push((k.clone(), v.clone())) }
+    })
+    out
+}
+
+pub fn Tree.any_under(t: Tree, prefix: str) -> bool { t.under(prefix).len() > 0 }
+
+/// The documents in a folder: `"scenes/"` or `"prefabs/"`.
+pub fn Tree.docs_in(t: Tree, folder: str) -> Vec<str> {
+    let out: Vec<str> = []
+    t.docs.for_each_range(std.Bound<str>.Included(folder.clone()), std.Bound<str>.Excluded("${folder}~"), |d: str| out.push(d.clone()))
+    out
+}

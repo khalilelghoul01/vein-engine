@@ -1,0 +1,307 @@
+/// Which joint is which part of a body, and how it stands: from a few turns of a body to a pose of its joints.
+///
+/// In here a body looks along negative z, y is up and x is its right hand. All turns say how a part has turned from standing upright with hanging
+/// arms, as a whole and not from the part above it, so every skeleton does the same whatever way its joints were set.
+namespace bone
+
+pub const PARTS: u64 = 21
+const NAMES: [str; 21] = ["hips", "waist", "chest", "neck", "head", "left collar", "left arm", "left elbow", "left hand", "right collar", "right arm", "right elbow", "right hand",
+    "left leg", "left knee", "left foot", "left toes", "right leg", "right knee", "right foot", "right toes"]
+const HIPS: u64 = 0
+const WAIST: u64 = 1
+const CHEST: u64 = 2
+const NECK: u64 = 3
+const HEAD: u64 = 4
+/// The parts of the left arm and leg. Those of the right one are 4 on.
+const COLLAR: u64 = 5
+const LEG: u64 = 13
+
+pub fn part_name(p: u64) -> str { NAMES[p].clone() }
+
+/// One side: arm, elbow and hand as turns of a whole part; where the ankle is and how the foot has turned.
+@derive(Copy)
+pub struct Side {
+    pub arm: math.Quat = math.Quat.IDENTITY
+    pub elbow: math.Quat = math.Quat.IDENTITY
+    pub hand: math.Quat = math.Quat.IDENTITY
+    /// From where the ankle is when it stands, in lengths of the leg.
+    pub step: math.Vec3 = math.Vec3.ZERO
+    pub foot: math.Quat = math.Quat.IDENTITY
+    pub toes: math.Quat = math.Quat.IDENTITY
+    /// How far the knee looks outwards, in radians.
+    pub open: f32 = 0.0
+}
+
+/// How a body stands at one moment.
+@derive(Copy)
+pub struct Stance {
+    /// From where the hips are when it stands, in lengths of the leg.
+    pub shift: math.Vec3 = math.Vec3.ZERO
+    pub hips: math.Quat = math.Quat.IDENTITY
+    pub waist: math.Quat = math.Quat.IDENTITY
+    pub chest: math.Quat = math.Quat.IDENTITY
+    pub neck: math.Quat = math.Quat.IDENTITY
+    pub head: math.Quat = math.Quat.IDENTITY
+    pub left: Side = Side {}
+    pub right: Side = Side {}
+}
+
+/// A figure whose parts are known.
+pub struct Body {
+    /// For each part its joint, NONE without one.
+    pub joints: Vec<u32>
+    /// Metres from the hip to the ankle along the bones, in the model.
+    pub leg: f32
+    /// Metres from the ankle to the ground.
+    pub sole: f32
+    /// Metres from the ankle to the ball and to the heel, along the ground.
+    pub ball: f32
+    pub heel: f32
+    /// From the model's own axes to those of a body.
+    turn: math.Quat
+    /// Where every joint is and how it is turned, in the resting place, in the axes of a body.
+    places: Vec<math.Vec3>
+    turns: Vec<math.Quat>
+    /// For an arm and an elbow: from how it rests to hanging straight down.
+    hang: Vec<math.Quat>
+}
+
+/// Finds the parts by the names that the usual programs give them. `None` for what is not a person.
+pub fn Figure.body(f: Figure) -> Option<Body> {
+    let joints = Vec.filled<u32>(PARTS, NONE)
+    let next = Vec.filled<u32>(PARTS, NONE)
+    for j in 0..f.joints.len() {
+        let .Some(p) = part_of(f.joints[j].name) else { continue }
+        // The first one from the top: `Spine` before `Spine_end`.
+        if joints[p] == NONE { joints[p] = j.to_u32() } else if next[p] == NONE { next[p] = j.to_u32() }
+    }
+    for side in [0u64, 4] {
+        // "leg" is the shin where there is an "upper leg", and the thigh where a "knee" comes after it. With "shoulder" and "arm" it is alike.
+        if joints[LEG + side] == NONE && next[LEG + 1 + side] != NONE { joints[LEG + side] = joints[LEG + 1 + side]; joints[LEG + 1 + side] = next[LEG + 1 + side] }
+        if joints[COLLAR + 1 + side] == NONE { joints[COLLAR + 1 + side] = joints[COLLAR + side]; joints[COLLAR + side] = NONE }
+    }
+    // The chest is the last of the spine: what the neck or the arms hang on.
+    for p in [NECK, HEAD, COLLAR, COLLAR + 4, COLLAR + 1, COLLAR + 5] {
+        if joints[p] == NONE { continue }
+        let above = f.joints[joints[p].to_u64()].above
+        if above == NONE || above == joints[HIPS] { continue }
+        let q = part_of(f.joints[above.to_u64()].name) ?? PARTS
+        if q == WAIST || q == CHEST { joints[CHEST] = above; break }
+    }
+    if joints[WAIST] == joints[CHEST] { joints[WAIST] = NONE }
+    f.body_of(joints)
+}
+
+/// The same when somebody else knows which joint is which.
+pub fn Figure.body_of(f: Figure, joints: Vec<u32>) -> Option<Body> {
+    for p in [HIPS, LEG, LEG + 1, LEG + 2, LEG + 4, LEG + 5, LEG + 6] { if joints[p] == NONE { return .None } }
+    let worlds = f.worlds(f.rest())
+    let at: Vec<math.Vec3> = Vec.from_fn(worlds.len(), { j => origin(worlds[j]) })
+    // Its right side is where the right leg is, and the front is a quarter turn from there.
+    let right = flat(at[joints[LEG + 4].to_u64()].sub(at[joints[LEG].to_u64()])).normalize_or_zero()
+    if right == math.Vec3.ZERO { return .None }
+    let ahead = math.Vec3.Y.cross(right)
+    let turn = quat_of(math.Mat3.from_cols(right, math.Vec3.Y, ahead.neg()).transpose()).normalize_or_identity()
+    let places: Vec<math.Vec3> = Vec.from_fn(at.len(), { j => turn.mul_vec3(at[j]) })
+    let turns: Vec<math.Quat> = Vec.from_fn(at.len(), { j => turn.mul(turn_of(worlds[j])) })
+    let leg = (length_of(places, joints, LEG) + length_of(places, joints, LEG + 4)) * 0.5
+    if !(leg > 1.0e-6) { return .None }
+    let ankle = (places[joints[LEG + 2].to_u64()].y + places[joints[LEG + 6].to_u64()].y) * 0.5
+    let toes = joints[LEG + 3]
+    let ball = if toes == NONE { leg * 0.17 } else { std.num.max(places[joints[LEG + 2].to_u64()].z - places[toes.to_u64()].z, leg * 0.06) }
+    let hang = Vec.filled<math.Quat>(PARTS, math.Quat.IDENTITY)
+    for side in [0u64, 4] {
+        let arm = COLLAR + 1 + side
+        let (a, b, c) = (joints[arm], joints[arm + 1], joints[arm + 2])
+        if a == NONE || b == NONE { continue }
+        let upper = way(places, a, b)
+        hang[arm] = math.Quat.from_rotation_arc(upper, math.Vec3.NEG_Y)
+        hang[arm + 1] = if c == NONE { hang[arm] } else { math.Quat.from_rotation_arc(hang[arm].mul_vec3(way(places, b, c)), math.Vec3.NEG_Y).mul(hang[arm]) }
+    }
+    .Some(Body { joints: joints.clone(), leg, sole: std.num.max(ankle, 0.0), ball, heel: leg * 0.06, turn, places: move places, turns: move turns, hang: move hang })
+}
+
+priv fn way(places: Vec<math.Vec3>, from: u32, to: u32) -> math.Vec3 { places[to.to_u64()].sub(places[from.to_u64()]).normalize_or_zero() }
+
+priv fn length_of(places: Vec<math.Vec3>, joints: Vec<u32>, leg: u64) -> f32 {
+    let (a, b, c) = (places[joints[leg].to_u64()], places[joints[leg + 1].to_u64()], places[joints[leg + 2].to_u64()])
+    b.sub(a).length() + c.sub(b).length()
+}
+
+fn flat(v: math.Vec3) -> math.Vec3 { math.Vec3.new(v.x, 0.0, v.z) }
+fn origin(m: math.Mat4) -> math.Vec3 { math.Vec3.new(m.w_axis.x, m.w_axis.y, m.w_axis.z) }
+
+/// The turn in a matrix that may have a size as well.
+fn turn_of(m: math.Mat4) -> math.Quat {
+    let a = math.Mat3.from_mat4(m)
+    quat_of(math.Mat3.from_cols(a.x_axis.normalize_or_zero(), a.y_axis.normalize_or_zero(), a.z_axis.normalize_or_zero())).normalize_or_identity()
+}
+
+/// The joints of `f` as they are when its body stands like this. `ground` is how much higher the ground is under the left and the right foot,
+/// in metres of the model.
+pub fn Body.pose(b: Body, f: Figure, s: Stance, ground: (f32, f32)) -> Vec<Local> {
+    let k = b.bearing(f, s, ground)
+    f.locals(b.turn, b.turns, k.turned, b.joints[HIPS].to_u64(), k.hips)
+}
+
+/// The same as whole parts that turn, see `Swift`.
+pub fn Body.bearing(b: Body, f: Figure, s: Stance, ground: (f32, f32)) -> Bearing {
+    // How each part has turned from its resting place, in the axes of a body.
+    let turned = Vec.filled<Option<math.Quat>>(f.joints.len(), .None)
+    let set = [(HIPS, s.hips), (WAIST, s.waist), (CHEST, s.chest), (NECK, s.neck), (HEAD, s.head), (COLLAR, s.chest), (COLLAR + 4, s.chest)]
+    for (p, q) in set { if b.joints[p] != NONE { turned[b.joints[p].to_u64()] = .Some(q) } }
+    for (side, one) in [(0u64, s.left), (4, s.right)] {
+        for (p, q) in [(COLLAR + 1, one.arm), (COLLAR + 2, one.elbow), (COLLAR + 3, one.hand)] {
+            let j = b.joints[p + side]
+            if j != NONE { turned[j.to_u64()] = .Some(q.mul(b.hang[std.num.min(p, COLLAR + 2) + side])) }
+        }
+    }
+    // The hips stay low enough for both feet.
+    let low = std.num.min(std.num.min(ground.0, ground.1), 0.0)
+    let middle = b.places[b.joints[HIPS].to_u64()]
+    let hips = middle.add(s.shift.scale(b.leg)).add(math.Vec3.Y.scale(low))
+    for (side, one, up) in [(0u64, s.left, ground.0), (4, s.right, ground.1)] {
+        let (j, k, a) = (b.joints[LEG + side].to_u64(), b.joints[LEG + 1 + side].to_u64(), b.joints[LEG + 2 + side].to_u64())
+        let hip = hips.add(s.hips.mul_vec3(b.places[j].sub(middle)))
+        let (thigh, shin) = (b.places[k].sub(b.places[j]), b.places[a].sub(b.places[k]))
+        let aim = b.places[a].add(one.step.scale(b.leg)).add(math.Vec3.Y.scale(up))
+        // The knee goes where the foot and the hips look, a little outwards.
+        let front = flat(one.foot.mul_vec3(math.Vec3.NEG_Z)).add(flat(s.hips.mul_vec3(math.Vec3.NEG_Z)))
+        let pole = math.Quat.from_rotation_y(if side == 0 { one.open } else { -one.open }).mul_vec3(if front.length() > 0.01 { front } else { math.Vec3.NEG_Z })
+        let (upper, lower) = reach(hip, aim, thigh.length(), shin.length(), pole)
+        turned[j] = .Some(between(thigh, upper, pole))
+        turned[k] = .Some(between(shin, lower, pole))
+        turned[a] = .Some(one.foot)
+        if b.joints[LEG + 3 + side] != NONE { turned[b.joints[LEG + 3 + side].to_u64()] = .Some(one.toes) }
+    }
+    Bearing { turned: move turned, hips }
+}
+
+/// From how whole parts have turned to how each joint is turned against the one above it. `turn` leads from the model's own axes to those of a body, `turns` is
+/// how the joints rest in those, and joint `root` is at `middle`. What has no turn goes along with the joint above it.
+fn Figure.locals(f: Figure, turn: math.Quat, turns: Vec<math.Quat>, turned: Vec<Option<math.Quat>>, root: u64, middle: math.Vec3) -> Vec<Local> {
+    let out = f.rest()
+    let worlds: Vec<math.Mat4> = Vec.with_capacity(out.len())
+    let by: Vec<math.Quat> = Vec.with_capacity(out.len())
+    let back = turn.conjugate()
+    for j in 0..out.len() {
+        let above = f.joints[j].above
+        let over = if above == NONE { math.Quat.IDENTITY } else { by[above.to_u64()] }
+        let own = turned[j] ?? over
+        if turned[j] is .Some {
+            // Both in the axes of a body: how the joint above is turned now, and how this one shall be.
+            let up = if above == NONE { turn } else { over.mul(turns[above.to_u64()]) }
+            out[j].turn = up.conjugate().mul(own.mul(turns[j])).normalize_or_identity()
+        }
+        if j == root {
+            let to = back.mul_vec3(middle)
+            out[j].place = if above == NONE { to } else { (worlds[above.to_u64()].try_inverse() ?? math.Mat4.IDENTITY).transform_point3(to) }
+        }
+        let local = out[j].matrix()
+        worlds.push(if above == NONE { local } else { worlds[above.to_u64()].mul(local) })
+        by.push(own)
+    }
+    move out
+}
+
+/// The turn that brings the bone `from` to the way `to`, and what looked along `was` to `pole`.
+fn swung(from: math.Vec3, to: math.Vec3, was: math.Vec3, pole: math.Vec3) -> math.Quat {
+    quat_of(frame(to, pole).mul(frame(from, was).transpose())).normalize_or_identity()
+}
+
+/// The ways of the two bones of a leg from `hip`, so that they end at `aim`, or as near as they come, with the knee towards `pole`.
+fn reach(hip: math.Vec3, aim: math.Vec3, upper: f32, lower: f32, pole: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let to = aim.sub(hip)
+    let far = std.num.clamp(to.length(), (upper - lower).abs() + 0.02 * (upper + lower), (upper + lower) * 0.9995)
+    let down = if to.length() > 1.0e-6 { to.normalize_or_zero() } else { math.Vec3.NEG_Y }
+    let side = pole.sub(down.scale(pole.dot(down))).normalize_or_zero()
+    if side == math.Vec3.ZERO { side = down.cross(math.Vec3.X).normalize_or_zero() }
+    let along = (upper * upper - lower * lower + far * far) / (2.0 * far)
+    let aside = std.f32.sqrt(std.num.max(upper * upper - along * along, 0.0))
+    let knee = down.scale(along).add(side.scale(aside))
+    (knee.scale(1.0 / upper), down.scale(far).sub(knee).scale(1.0 / lower))
+}
+
+/// The turn that brings the bone `from` to the way `to`, and its front to `pole`.
+priv fn between(from: math.Vec3, to: math.Vec3, pole: math.Vec3) -> math.Quat {
+    quat_of(frame(to, pole).mul(frame(from, math.Vec3.NEG_Z).transpose())).normalize_or_identity()
+}
+
+priv fn frame(along: math.Vec3, front: math.Vec3) -> math.Mat3 {
+    let y = along.normalize_or_zero()
+    let z = front.sub(y.scale(front.dot(y))).normalize_or_zero()
+    if z == math.Vec3.ZERO { z = y.cross(math.Vec3.X).normalize_or_zero() }
+    math.Mat3.from_cols(y.cross(z), y, z)
+}
+
+/// Which part a joint is by its name: "mixamorig:LeftUpLeg", "thigh.L", "J_Bip_L_UpperLeg", "upperarm_l", "Bip01 L Thigh".
+fn part_of(name: str) -> Option<u64> {
+    let words = split(name)
+    for no in ["end", "twist", "roll", "ik", "pole", "target", "finger", "thumb", "index", "middle", "ring", "pinky", "little", "eye", "jaw", "hair", "breast", "tail", "ear", "nub"] {
+        if words.any({ w => w == no }) { return .None }
+    }
+    let has = Words { all: words }
+    let left = has.one(["left", "l"].to_vec())
+    let right = has.one(["right", "r"].to_vec())
+    if left || right {
+        let plus: u64 = if right { 4 } else { 0 }
+        let (up, low) = (has.one(["up", "upper"].to_vec()), has.one(["low", "lower", "fore"].to_vec()))
+        if has.one(["collar", "clavicle", "shoulder"].to_vec()) { return .Some(COLLAR + plus) }
+        if has.one(["forearm", "lowerarm", "elbow"].to_vec()) || (low && has.one(["arm"].to_vec())) { return .Some(COLLAR + 2 + plus) }
+        if has.one(["arm", "upperarm", "uparm"].to_vec()) { return .Some(COLLAR + 1 + plus) }
+        if has.one(["hand", "wrist"].to_vec()) { return .Some(COLLAR + 3 + plus) }
+        if has.one(["toe", "toes", "ball", "toebase"].to_vec()) { return .Some(LEG + 3 + plus) }
+        if has.one(["foot", "ankle"].to_vec()) { return .Some(LEG + 2 + plus) }
+        if has.one(["thigh", "upleg", "upperleg", "hip"].to_vec()) || (up && has.one(["leg"].to_vec())) { return .Some(LEG + plus) }
+        if has.one(["shin", "calf", "knee", "lowerleg", "leg"].to_vec()) { return .Some(LEG + 1 + plus) }
+        return .None
+    }
+    if has.one(["hips", "pelvis", "hip"].to_vec()) { return .Some(HIPS) }
+    if has.one(["head"].to_vec()) { return .Some(HEAD) }
+    if has.one(["neck"].to_vec()) { return .Some(NECK) }
+    if has.one(["chest", "upperchest"].to_vec()) { return .Some(CHEST) }
+    if has.one(["spine", "waist", "torso", "abdomen", "back"].to_vec()) { return .Some(WAIST) }
+    .None
+}
+
+priv struct Words { all: Vec<str> }
+priv fn Words.one(w: Words, list: Vec<str>) -> bool { w.all.any { x => list.contains(x) } }
+
+/// The words of a name in small letters: a new one begins at a capital after a small letter, and at everything that is no letter.
+priv fn split(name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let word: Vec<u8> = []
+    let small = false
+    for c in std.bytes.of_str(name) {
+        let large = c >= 65 && c <= 90
+        let letter = large || (c >= 97 && c <= 122)
+        if (!letter || (large && small)) && word.len() > 0 { out.push(std.text.from_utf8_lossy(word)); word.clear() }
+        if letter { word.push(if large { c + 32 } else { c }) }
+        small = letter && !large
+    }
+    if word.len() > 0 { out.push(std.text.from_utf8_lossy(word)) }
+    move out
+}
+
+/// The turn that a matrix with right angles and no size does.
+fn quat_of(m: math.Mat3) -> math.Quat {
+    let (a, b, c) = (m.x_axis, m.y_axis, m.z_axis)
+    let sum = a.x + b.y + c.z
+    if sum > 0.0 {
+        let k = std.f32.sqrt(sum + 1.0) * 2.0
+        return math.Quat.from_xyzw((b.z - c.y) / k, (c.x - a.z) / k, (a.y - b.x) / k, k * 0.25)
+    }
+    if a.x > b.y && a.x > c.z {
+        let k = std.f32.sqrt(std.num.max(1.0 + a.x - b.y - c.z, 0.0)) * 2.0
+        if !(k > 0.0) { return math.Quat.IDENTITY }
+        return math.Quat.from_xyzw(k * 0.25, (b.x + a.y) / k, (c.x + a.z) / k, (b.z - c.y) / k)
+    }
+    if b.y > c.z {
+        let k = std.f32.sqrt(std.num.max(1.0 + b.y - a.x - c.z, 0.0)) * 2.0
+        if !(k > 0.0) { return math.Quat.IDENTITY }
+        return math.Quat.from_xyzw((b.x + a.y) / k, k * 0.25, (c.y + b.z) / k, (c.x - a.z) / k)
+    }
+    let k = std.f32.sqrt(std.num.max(1.0 + c.z - a.x - b.y, 0.0)) * 2.0
+    if !(k > 0.0) { return math.Quat.IDENTITY }
+    math.Quat.from_xyzw((c.x + a.z) / k, (c.y + b.z) / k, k * 0.25, (a.y - b.x) / k)
+}

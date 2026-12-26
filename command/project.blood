@@ -1,0 +1,249 @@
+/// An open project: its values, its history, and the one path by which either can change.
+///
+/// A change is made in two halves. `plan_*` works on the values and answers with the change, or
+/// refuses and leaves everything as it was. The host then writes the change to disk and calls
+/// `settle`, or `abandon` if writing failed. Nothing can see the values in between.
+namespace command
+
+@derive(std.Json, Eq, Show)
+pub struct Edit {
+    pub key: str
+    pub before: Option<str>
+    pub after: Option<str>
+    /// The change that owned the key before, and the one that owns it after.
+    pub was: u64
+    pub to: u64
+}
+
+/// A new entity and the name the request gave it.
+@derive(std.Json, Eq, Show)
+pub struct Made {
+    @std.Json(rename: "as") pub alias: str
+    pub entity: str
+    pub scene: str
+}
+
+@derive(std.Json, Copy, Eq, Show)
+@std.Json(rename_all: "lowercase")
+pub enum What { Edit, Undo, Redo }
+
+@derive(std.Json, Eq, Show)
+pub struct Change {
+    pub revision: u64
+    /// Milliseconds since 1970.
+    pub at: i64 = 0
+    pub by: str
+    /// `human`, `agent`, `script` or `disk`.
+    pub kind: str
+    pub label: str = ""
+    /// The client's own id for the request, so that asking twice changes things once.
+    pub request: str = ""
+    pub what: What = .Edit
+    /// The change that was undone or redone.
+    pub target: u64 = 0
+    pub made: Vec<Made> = []
+    pub edits: Vec<Edit>
+}
+
+/// Who is asking.
+pub struct Who { pub name: str, pub kind: str, pub at: i64 = 0, pub request: str = "" }
+
+pub struct Project {
+    pub tree: doc.Tree
+    pub types: core.Types
+    /// Change number n is at n - 1.
+    pub changes: Vec<Change> = []
+    /// For each change, the undo that took it back, or 0.
+    undone: Vec<u64> = []
+    requests: std.Map<str, u64>
+    rng: std.rand.Rng
+}
+
+pub fn Project.new(seed: u64) -> Project {
+    Project { tree: doc.Tree.new(), types: core.Types.engine(), requests: std.Map.new(), rng: std.rand.seeded(seed) }
+}
+
+pub fn Project.revision(p: Project) -> u64 { p.changes.len() }
+
+pub fn Project.change(p: Project, revision: u64) -> Option<Change> {
+    if revision == 0 || revision > p.changes.len() { return .None }
+    .Some(p.changes[revision - 1].clone())
+}
+
+pub fn Project.is_undone(p: Project, revision: u64) -> bool { revision > 0 && revision <= p.undone.len() && p.undone[revision - 1] != 0 }
+
+/// The change an earlier request with this id made.
+pub fn Project.by_request(p: Project, request: str) -> Option<Change> {
+    if request.len() == 0 { return .None }
+    let .Some(rev) = p.requests.get_view(request) else { return .None }
+    p.change(rev.to_owned())
+}
+
+pub fn Project.author(p: Project, revision: u64) -> str {
+    if revision == 0 || revision > p.changes.len() { return "" }
+    p.changes[revision - 1].by.clone()
+}
+
+/// Work in progress on one request.
+pub struct Plan {
+    /// Every write in order. A key can be here more than once.
+    edits: Vec<Edit> = []
+    made: Vec<Made> = []
+    by: str
+    /// Someone else's changes after this revision are in the way.
+    base: u64
+    /// Whether to look for them at all.
+    careful: bool = true
+    written: std.Set<str>
+    /// By the key of a parent: every entity that has, or had, that parent since the request began. Read once per
+    /// document, when somebody first asks for a family, because a scene can have many thousands.
+    kin: std.Map<str, Vec<str>>
+    kin_of: std.Set<str>
+    /// The highest number behind each name, by document and name, for the names of copies. Read when the first copy in a document is made.
+    numbers: std.Map<str, u64>
+    numbers_of: std.Set<str>
+}
+
+fn Plan.new(who: Who, base: u64, careful: bool) -> Plan { Plan { by: who.name.clone(), base, careful, written: std.Set.new(), kin: std.Map.new(), kin_of: std.Set.new(), numbers: std.Map.new(), numbers_of: std.Set.new() } }
+
+/// The only function that writes a value.
+fn Project.put(mut p: Project, mut plan: Plan, key: str, value: Option<str>) fails { core.Refused } {
+    let before = p.tree.get(key)
+    if before == value { return }
+    if plan.careful && !plan.written.contains(key) {
+        let rev = p.tree.rev(key)
+        if rev > plan.base && p.author(rev) != plan.by {
+            let now = if before is .Some(v) { "It is now ${v}" } else { "It is gone now" }
+            fail core.Refused.one(p.say(key), "${p.author(rev)} changed this at revision ${rev}, and you last saw revision ${plan.base}. ${now}", "Send the command again if you still want your value")
+        }
+    }
+    plan.written.insert(key.clone())
+    p.tree.write(key, value)
+    if value is .Some(v) { if plan.kin_of.len() > 0 && std.text.ends_with(key, "@parent") {
+        let k = doc.Key.parse(key)
+        if core.unquoted(v) is .Some(up) { plan.kin.push_entry(doc.entity_key(k.doc, up), k.id.clone()) }
+    } }
+    plan.edits.push(Edit { key: key.clone(), before: before, after: value.clone(), was: 0, to: 0 })
+}
+
+fn Project.roll_back(mut p: Project, plan: Plan) {
+    for i in 0..plan.edits.len() {
+        let e = plan.edits[plan.edits.len() - 1 - i]
+        p.tree.write(e.key, e.before)
+    }
+}
+
+/// One edit per key, sorted, without those that ended where they began.
+fn Project.finish(p: Project, plan: Plan, who: Who, label: str) -> Change {
+    let first: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    for i in 0..plan.edits.len() { if !first.contains(plan.edits[i].key) { first.insert(plan.edits[i].key.clone(), i) } }
+    let revision = p.revision() + 1
+    let edits: Vec<Edit> = []
+    first.for_each { key, i =>
+        let after = p.tree.get(key)
+        if after != plan.edits[i].before {
+            edits.push(Edit { key: key.clone(), before: plan.edits[i].before.clone(), after, was: p.tree.owner(key), to: revision })
+        }
+    }
+    Change { revision, at: who.at, by: who.name.clone(), kind: who.kind.clone(), label: label.clone(), request: who.request.clone(), made: plan.made.clone(), edits }
+}
+
+/// Makes a planned change final. Also how the journal is replayed.
+pub fn Project.settle(mut p: Project, move c: Change) {
+    for e in c.edits {
+        p.tree.write(e.key, e.after)
+        p.tree.mark(e.key, c.revision, e.to)
+    }
+    p.undone.push(0)
+    match c.what {
+        .Undo => p.undone[c.target - 1] = c.revision
+        .Redo => p.undone[c.target - 1] = 0
+        .Edit => ()
+    }
+    if c.request.len() > 0 { p.requests.insert(c.request.clone(), c.revision) }
+    p.changes.push(move c)
+}
+
+/// Takes a planned change back.
+pub fn Project.abandon(mut p: Project, c: Change) { for e in c.edits { p.tree.write(e.key, e.before) } }
+
+/// Runs the commands of one request.
+pub fn Project.plan(mut p: Project, commands: Vec<std.json.Value>, who: Who, label: str, base: u64) -> Change fails { core.Refused } {
+    let plan = Plan.new(who, base, true)
+    for i in 0..commands.len() {
+        try { p.run(mut plan, read(commands[i])?)? } catch {
+            core.Refused { problems } => {
+                p.roll_back(plan)
+                fail core.Refused { problems: problems.map { q => core.Problem { command: .Some(i), ..q.clone() } } }
+            }
+        }
+    }
+    try { p.tidy(mut plan)? } catch { core.Refused { problems } => { p.roll_back(plan); fail core.Refused { problems } } }
+    let problems = p.broken_by(plan)
+    if problems.len() > 0 {
+        p.roll_back(plan)
+        fail core.Refused { problems }
+    }
+    p.finish(plan, who, label)
+}
+
+/// Takes in files that changed outside the engine: the keys each held before, and the keys it holds now.
+pub fn Project.plan_files(mut p: Project, files: Vec<(Vec<(str, str)>, Vec<(str, str)>)>, who: Who, label: str) -> Change fails { core.Refused } {
+    let plan = Plan.new(who, p.revision(), false)
+    for f in files {
+        let now: std.Map<str, str> = std.Map.new()
+        for kv in f.1 { now.insert(kv.0.clone(), kv.1.clone()) }
+        for kv in f.0 { if !now.contains(kv.0) { p.put(mut plan, kv.0, .None)? } }
+        let old: std.Map<str, str> = std.Map.new()
+        for kv in f.0 { old.insert(kv.0.clone(), kv.1.clone()) }
+        for kv in f.1 { if (old.get(kv.0) ?? "") != kv.1 { p.put(mut plan, kv.0, .Some(kv.1.clone()))? } }
+    }
+    // What was inside something the file no longer has goes with it.
+    let i: u64 = 0
+    while i < plan.edits.len() {
+        let e = plan.edits[i].clone()
+        i += 1
+        if e.after is .Some { continue }
+        let k = doc.Key.parse(e.key)
+        if k.attr.len() > 0 || k.field.len() > 0 || k.doc == "project" { continue }
+        for inner in p.inside(e.key, k) { p.put(mut plan, inner, .None)? }
+    }
+    // And what the file still has needs its entity and component, even if they were just deleted here.
+    for j in 0..plan.edits.len() {
+        if plan.edits[j].after is .None { continue }
+        let k = doc.Key.parse(plan.edits[j].key)
+        if k.id.len() == 0 { continue }
+        if !p.tree.live(k.doc) { p.put(mut plan, k.doc, .Some("true"))? }
+        if !p.tree.live(doc.entity_key(k.doc, k.id)) { p.put(mut plan, doc.entity_key(k.doc, k.id), .Some("true"))? }
+        if k.component.len() > 0 && !p.tree.live(doc.component_key(k.doc, k.id, k.component)) { p.put(mut plan, doc.component_key(k.doc, k.id, k.component), .Some("true"))? }
+    }
+    p.finish(plan, who, label)
+}
+
+/// Live keys inside a document, an entity or a component.
+fn Project.inside(p: Project, key: str, k: doc.Key) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefixes: Vec<str> = if k.component.len() > 0 { ["${key}/"] } else if k.id.len() > 0 { ["${key}@", "${key}:", "${key}."] } else { ["${key}#"] }
+    for prefix in prefixes { for kv in p.tree.under(prefix) { out.push(kv.0.clone()) } }
+    out
+}
+
+/// A key as people read it: `Guard (k3f9x2ab7q) Light.intensity in scenes/level-1`.
+pub fn Project.say(p: Project, key: str) -> str {
+    let k = doc.Key.parse(key)
+    if k.id.len() == 0 { return if k.attr.len() > 0 { "project setting ${k.attr}" } else { k.doc.clone() } }
+    let what = if k.field.len() > 0 { " ${k.component}.${k.field}" } else if k.component.len() > 0 { " ${k.component}" } else if k.attr.len() > 0 { " ${k.attr}" } else { "" }
+    let name = p.tree.name(k.doc, k.id)
+    let who = if name == k.id { name } else { "${name} (${k.id})" }
+    "${who}${what} in ${k.doc}"
+}
+
+/// A fresh id: 50 random bits in letters that are hard to mix up.
+fn Project.new_id(mut p: Project, d: str) -> str {
+    let letters = "0123456789abcdefghjkmnpqrstvwxyz"
+    loop {
+        let id = ""
+        for _i in 0..10 { let n = p.rng.below(32); id.push(letters[n..n + 1]) }
+        if p.tree.slots.get_view(doc.entity_key(d, id)) is .None { return id }
+    }
+}

@@ -1,0 +1,125 @@
+/// Colours, type and small pieces shared by all panels. Greys are neutral on purpose, so that they do not tint how a
+/// scene is seen. Orange is what you selected, violet is what somebody else did, both here and in the 3D view.
+namespace editor
+
+pub struct Ink {
+    /// Behind everything, and the bottom panel.
+    pub back: ui.Color
+    pub panel: ui.Color
+    /// Something to press.
+    pub raised: ui.Color
+    /// Somewhere to type.
+    pub well: ui.Color
+    pub hover: ui.Color
+    /// What opens over the window.
+    pub top: ui.Color
+    pub text: ui.Color
+    pub soft: ui.Color
+    pub faint: ui.Color
+    pub mine: ui.Color
+    pub mine_back: ui.Color
+    /// Text on orange.
+    pub on_mine: ui.Color
+    pub other: ui.Color
+    pub bad: ui.Color
+    pub red: ui.Color
+    pub green: ui.Color
+    pub blue: ui.Color
+}
+
+fn rgb(hex: u32) -> ui.Color { ui.Color.from_rgb(hex, 1.0) }
+
+pub fn ink() -> Ink {
+    Ink {
+        back: rgb(0x151618), panel: rgb(0x1F2023), raised: rgb(0x2D2F34), well: rgb(0x141517), hover: rgb(0x292B2F), top: rgb(0x2B2D31)
+        text: rgb(0xEDEEF0), soft: rgb(0xB1B4BB), faint: rgb(0x868A93)
+        mine: rgb(0xFF9A3D), mine_back: rgb(0x46331F), on_mine: rgb(0x241507), other: rgb(0xB394FF), bad: rgb(0xFF6B5E)
+        red: rgb(0xF0655B), green: rgb(0x86C958), blue: rgb(0x5C9DF5)
+    }
+}
+
+/// While the game runs, the whole window is warm, so that nobody takes the running game for the scene they are building.
+pub fn Editor.ink(e: Editor) -> Ink {
+    if e.run is .None { return ink() }
+    Ink { back: rgb(0x1F1813), panel: rgb(0x2C231B), raised: rgb(0x43362A), well: rgb(0x1C1611), hover: rgb(0x382C22), top: rgb(0x3A2E24), mine_back: rgb(0x5A3D1F), ..ink() }
+}
+
+pub fn size(pt: f32, face: u8) -> ui.Font { ui.Font.sized(pt, face) }
+
+pub fn words(mut v: ui.View<Msg>, pt: f32, face: u8, color: ui.Color) -> ui.StyleId {
+    v.style(ui.Style { font: size(pt, face), color: .Some(color) })
+}
+
+pub fn mark(mut v: ui.View<Msg>, key: str, symbol: str, pt: f32, color: ui.Color) {
+    v.system_symbol(key, symbol, pt + 5.0, pt, 1, ui.IconTint.Color { color })
+}
+
+/// An icon that does something. `on` shows that it is in use, `label` is shown when the pointer rests on it, with its key in brackets.
+pub fn tap(k: Ink, mut v: ui.View<Msg>, key: str, symbol: str, label: str, on: bool, move msg: Msg) {
+    let st = v.style(ui.Style {
+        radius: 7.0, bg: .Some(if on { k.mine_back } else { ui.Color.clear() }), hover_bg: .Some(if on { k.mine_back } else { k.raised }), pressed_bg: .Some(if on { k.mine_back } else { k.raised })
+    })
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        mark(mut v, "i", symbol, 13.0, if on { k.mine } else { k.soft })
+    }
+    v.describe(0, label)
+}
+
+/// The same while it cannot be used.
+fn idle(k: Ink, mut v: ui.View<Msg>, key: str, symbol: str) {
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v => mark(mut v, "i", symbol, 13.0, k.faint.with_alpha(0.45)) }
+}
+
+/// The heading of a panel.
+pub fn title(k: Ink, mut v: ui.View<Msg>, text: str) {
+    let st = words(mut v, 12.0, ui.FACE_SEMIBOLD, k.text)
+    v.text("title", text, st)
+}
+
+pub fn gap(mut v: ui.View<Msg>, key: str, pt: f32) { v.spacer(key, .Fixed(pt), .Fixed(pt)) }
+
+/// `number` for a narrow box: about four digits.
+fn brief(n: f64) -> str {
+    let size: f64 = if n.abs() >= 1000.0 { 1.0 } else if n.abs() >= 100.0 { 10.0 } else if n.abs() >= 10.0 { 100.0 } else { 1000.0 }
+    let short = (n * size).round() / size
+    // Never 0 for something that is not.
+    if short == 0.0 && n.abs() >= 0.0001 { number(n) } else { number(short) }
+}
+
+/// A number as people write it: up to four decimals, no trailing zeros.
+pub fn number(n: f64) -> str {
+    let scaled = (n.abs() * 10000.0 + 0.5).floor()
+    let whole = (scaled / 10000.0).floor()
+    if whole > 1.0e12 { return "${n}" }
+    let part = (scaled - whole * 10000.0).to_u64()
+    let out = if n < 0.0 && scaled > 0.0 { "-" } else { "" }
+    out.push("${whole.to_u64()}")
+    if part > 0 {
+        let digits = "${10000 + part}"
+        let end = digits.len()
+        while digits.byte(end - 1) == '0' { end -= 1 }
+        out.push(".")
+        out.push(digits[1..end])
+    }
+    out
+}
+
+/// `main_scene` and `scenes/night-garden` as a person would write them.
+pub fn plain(name: str) -> str {
+    let from: u64 = 0
+    for i in 0..name.len() { if name.byte(i) == '/' { from = i + 1 } }
+    let out = ""
+    let first = true
+    for i in from..name.len() {
+        let b = name.byte(i)
+        let c = if b == '_' || b == '-' { " " } else { name[i..i + 1].clone() }
+        out.push(if first { std.text.upper(c) } else { c })
+        first = false
+    }
+    out
+}
+
+test "numbers read well" {
+    assert number(3.0) == "3" && number(0.1) == "0.1" && number(-2.50001) == "-2.5" && number(-0.00001) == "0" && number(1000.0) == "1000"
+}

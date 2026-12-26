@@ -1,0 +1,174 @@
+namespace play
+
+priv fn slab(x: f32, y: f32, z: f32, wide: f32, high: f32, deep: f32) -> str { "{\"Transform\":{\"position\":[${x},${y},${z}],\"scale\":[${wide},${high},${deep}]},\"Mesh\":{\"model\":\"cube\"}}" }
+/// A body of 0.7 by 1.7 by 0.7 m that stands on the floor at height `y`.
+priv fn beast(x: f32, y: f32, z: f32, how: str, more: str) -> str { "{\"Transform\":{\"position\":[${x},${y + 0.85},${z}],\"scale\":[0.7,1.7,0.7]},\"Mesh\":{\"model\":\"cube\"},\"Creature\":{${how}}${more}}" }
+priv fn rule_of(g: Game, n: u64) -> str { let b: view Brain = g.brains[n]; if b.rule == NONE { "" } else { b.rules[b.rule.to_u64()].text.clone() } }
+
+/// The floor of `FLOOR`, and a wall of 12 m across it at z = -5.
+const WALLED: Vec<(str, str)> = [("floor", FLOOR), ("wall", r#"{"Transform":{"position":[0,1.5,-5],"scale":[12,3,0.4]},"Mesh":{"model":"cube"}}"#)]
+
+test "a hunter hears and finds the player behind a wall, goes round it and never through it" {
+    let g = provide { std.sys.Host } { start([WALLED[0].clone(), WALLED[1].clone(), ("me", ME), ("wolf", beast(0.0, 0.0, -10.0, r#""rules":["sees foe: chase","remembers foe: search","called: look there","else: stand"]"#, ""))]) }
+    go(mut g, 1.5, Input {})
+    // Looking at the wall it sees nothing.
+    assert rule_of(g, 0) == "else: stand" && !g.brains[0].eyes[0].sees && count(g, "noticed") == 0
+    // Somebody calls it to where the player is.
+    g.brains[0].called = g.steps
+    g.brains[0].call = math.Vec3.ZERO
+    let widest: f32 = 0.0
+    for _ in 0..steps_of(12.0) {
+        g.step(Input {})
+        let p = g.hunters[0].walker.feet
+        widest = std.num.max(widest, p.x.abs())
+        assert p.x.abs() > 6.0 || (p.z + 5.0).abs() > 0.2
+        if g.state != .Playing { break }
+    }
+    assert widest > 6.0 && widest < 7.5 && count(g, "noticed") > 0 && g.state == .Lost
+}
+
+test "it crosses a bridge, and stays on its side when there is none" {
+    for bridge in [true, false] {
+        let things: Vec<(str, str)> = [("here", slab(0.0, -0.5, 0.0, 12.0, 1.0, 8.0)), ("there", slab(0.0, -0.5, -14.0, 12.0, 1.0, 8.0)), ("me", ME), ("wolf", beast(3.0, 0.0, -14.0, r#""angle":360,"sees":40"#, ""))]
+        if bridge { things.push(("bridge", slab(-4.0, -0.1, -7.0, 1.6, 0.2, 8.0))) }
+        let g = provide { std.sys.Host } { start(things) }
+        for _ in 0..steps_of(9.0) { g.step(Input {}); if g.state != .Playing { break } }
+        let p = g.hunters[0].walker.feet
+        assert p.y.abs() < 0.05 && !g.gone[g.hunters[0].of]
+        assert (g.state == .Lost) == bridge && (p.z > -4.0) == bridge
+    }
+}
+
+test "a door is no way until it is open" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("left", slab(-10.6, 1.5, -5.0, 19.0, 3.0, 0.4)), ("right", slab(10.6, 1.5, -5.0, 19.0, 3.0, 0.4)), ("me", ME)
+        ("door", r#"{"Transform":{"position":[0,1.5,-5],"scale":[2.2,3,0.3]},"Mesh":{"model":"cube"},"Mover":{"by":[0,3.2,0],"seconds":0.5,"starts":"signal","signal":"open"}}"#)
+        ("wolf", beast(2.0, 0.0, -9.0, r#""rules":["sees foe: chase","called: look there","else: stand"],"forgets":60"#, ""))]) }
+    go(mut g, 1.0, Input {})
+    g.brains[0].called = g.steps
+    g.brains[0].call = math.Vec3.ZERO
+    go(mut g, 3.0, Input {})
+    assert g.hunters[0].walker.feet.z < -5.0
+    g.brains[0].called = g.steps
+    g.brains[0].call = math.Vec3.ZERO
+    g.brains[0].wait = 0
+    g.send("open")
+    for _ in 0..steps_of(6.0) { g.step(Input {}); if g.state != .Playing { break } }
+    assert g.state == .Lost
+}
+
+test "a door that an Animation opens is a way too" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("left", slab(-10.6, 1.5, -5.0, 19.0, 3.0, 0.4)), ("right", slab(10.6, 1.5, -5.0, 19.0, 3.0, 0.4)), ("me", ME)
+            ("door", r#"{"Transform":{"position":[0,1.5,-5],"scale":[2.2,3,0.3]},"Mesh":{"model":"cube"},"Animation":{"tracks":[{"keys":[{"at":0,"value":[0,1.5,-5]},{"at":3,"value":[0,1.5,-5]},{"at":3.5,"value":[0,4.7,-5]}]}],"repeat":"once"}}"#)
+            ("wolf", beast(2.0, 0.0, -9.0, r#""rules":["sees foe: chase","called: look there","else: stand"],"forgets":60"#, ""))])
+        for again in 0..2 {
+            g.brains[0].called = g.steps + 1; g.brains[0].call = math.Vec3.ZERO; g.brains[0].wait = 0
+            go(mut g, 2.5, Input {})
+            if again == 0 { assert g.hunters[0].walker.feet.z < -5.0 }
+            g.brains[0].wait = 0
+        }
+        go(mut g, 5.0, Input {})
+        assert g.state == .Lost
+    }
+}
+
+/// A yard with everybody in it.
+priv fn yard() -> Vec<(str, str)> {
+    [("floor", FLOOR), ("wall", slab(0.0, 1.5, -5.0, 12.0, 3.0, 0.4)), ("me", r#"{"Transform":{"position":[0,0,3]},"Player":{},"Health":{"points":50}}"#)
+        ("wolf", beast(-8.0, 0.0, -9.0, r#""mind":"hunter""#, ",\"Health\":{\"points\":3}")), ("wolf2", beast(-9.5, 0.0, -9.0, r#""mind":"hunter""#, ""))
+        ("guard", beast(4.0, 0.0, -9.0, r#""mind":"guard""#, r#","Path":{"points":[[0,0,-4],[-6,0,-4]],"pause":0.5}"#)), ("dog", beast(1.0, 0.0, 5.0, r#""mind":"friend","harm":1"#, ""))
+        ("deer", beast(12.0, 0.0, 8.0, r#""mind":"herd","foes":"player, wolf""#, "")), ("deer2", beast(13.0, 0.0, 10.0, r#""mind":"herd","foes":"player, wolf""#, "")), ("cow", beast(-12.0, 0.0, 12.0, r#""mind":"calm""#, "")), ("hare", beast(-6.0, 0.0, 9.0, r#""mind":"shy""#, ""))]
+}
+
+test "the same input gives the same creatures" {
+    let a = provide { std.sys.Host } { start(yard()) }
+    let b = provide { std.sys.Host } { start(yard()) }
+    for n in 0..steps_of(20.0) {
+        let i = Input { forward: if n % 500 < 200 { 1.0 } else { 0.0 }, turn: if n % 700 > 500 { 1.5 } else { 0.0 } }
+        a.step(i)
+        b.step(i)
+        for k in 0..a.hunters.len() { assert a.hunters[k].walker.feet == b.hunters[k].walker.feet && a.brains[k].rule == b.brains[k].rule }
+    }
+    assert a.chance.state == b.chance.state && count(a, "noticed") > 0
+}
+
+test "creatures go on as they were when a game was saved, also those that were made or changed while it played" {
+    provide { std.sys.Host } {
+        let g = { let all = yard(); all.push(("gate", r#"{"Transform":{"position":[-9,1.5,-5],"scale":[3,3,0.3]},"Mesh":{"model":"cube"},"Mover":{"by":[0,3.2,0],"seconds":1,"starts":"always","repeat":"back","pause":2}}"#))
+            all.push(("crate", box_at(-9.0, 6.0, -7.0, ",\"Body\":{}")))
+            making(all, [("prefabs/rat", [("rat", beast(0.0, 0.0, 0.0, r#""mind":"hunter","forgets":3"#, ""))])]) }
+        let a = made_now(mut g, "prefabs/rat", math.Vec3.new(14.0, 0.0, -12.0), math.Quat.from_rotation_y(0.7))
+        give(mut g, "crate", "Health", "{}")
+        for k in 0..6u64 {
+            go(mut g, 1.13, Input { forward: if k % 2 == 0 { 0.6 } else { -0.6 }, turn: 1.5 })
+            if k == 2 { let _ = made_now(mut g, "prefabs/rat", math.Vec3.new(-14.0, 0.0, 12.0), math.Quat.IDENTITY); g.ask([.Remove { of: a.to_u32() }]) }
+            if k == 3 { g.ask([.Set { of: of(g, "hare"), component: "Creature", field: "runs", value: "7" }]) }
+            let n = next_day(g)?
+            assert n.brains.len() == g.brains.len()
+            same_after(mut g, mut n, 2.0, Input { forward: 0.7, turn: -2.5 })
+            assert g.state == .Playing
+            for b in 0..g.brains.len() { assert g.brains[b].of == n.brains[b].of && (g.gone[g.brains[b].of] || g.brains[b].rule == n.brains[b].rule) }
+        }
+    }
+}
+
+test "two hundred creatures of all kinds among walls" {
+    provide { std.sys.Host } {
+        let all: Vec<(str, str)> = [("floor", slab(0.0, -0.5, 0.0, 90.0, 1.0, 90.0)), ("me", r#"{"Player":{},"Health":{"points":100000}}"#)]
+        for i in 0..80u64 { let (x, z) = ((i % 9).to_f32() * 9.5 - 38.0, (i / 9).to_f32() * 9.5 - 38.0); all.push(("w${i}", if i % 2 == 0 { slab(x, 1.5, z, 6.0, 3.0, 0.4) } else { slab(x, 1.5, z, 0.4, 3.0, 6.0) })) }
+        let kinds: Vec<str> = ["hunter", "guard", "shy", "calm", "herd", "hunter", "herd", "friend"]
+        for i in 0..200u64 { all.push(("c${i}", beast((i % 15).to_f32() * 5.6 - 39.0, 0.0, (i / 15).to_f32() * 5.6 - 35.0, "\"mind\":\"${kinds[i % 8]}\",\"side\":\"${kinds[i % 8]}\"", ""))) }
+        let g = start(all)
+        let s = g.copy.clone()
+        let (whole, minds): (Vec<u64>, Vec<u64>) = ([], [])
+        for n in 0..900u64 {
+            let from = std.sys.Clock.now()
+            g.step(Input { forward: 0.5, turn: 0.8 })
+            let mid = std.sys.Clock.now()
+            g.live(s)
+            whole.push(mid - from)
+            minds.push(std.sys.Clock.now() - mid)
+        }
+        let first = whole[0]
+        whole.sort()
+        minds.sort()
+        let busy: u64 = 0
+        for b in g.brains { if b.eyes[0].sees { busy += 1 } }
+        std.sys.Stdio.eprintln("200 creatures, microseconds, best tenth, middle, worst: whole step ${whole[90] / 1000}, ${whole[450] / 1000}, ${whole[899] / 1000}; creatures only ${minds[90] / 1000}, ${minds[450] / 1000}, ${minds[899] / 1000}; first step ${first / 1000}; ${busy} see a foe at the end, ${count(g, "noticed")} times noticed")
+        for h in g.hunters { assert g.gone[h.of] || h.walker.feet.y.abs() < 0.1 }
+    }
+}
+
+test "a friend of the player fights the wolf, and leaves the deer in peace that only runs from it" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", ME), ("dog", beast(1.0, 0.0, 1.0, r#""mind":"friend","angle":360"#, ""))
+            ("deer", beast(4.0, 0.0, -2.0, r#""mind":"herd","foes":"player, dog","home":2"#, ""))])
+        go(mut g, 5.0, Input {})
+        assert g.brains.find_index({ b => b.against_player && b.attacks }) is .None && !g.told().news.any({ n => n.what == "attacked" }) && count(g, "hurt") == 0
+        let g = start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,0]},"Player":{},"Health":{"points":50}}"#), ("dog", beast(1.0, 0.0, 1.0, r#""mind":"friend","angle":360"#, "")), ("wolf", beast(7.0, 0.0, -4.0, r#""mind":"hunter""#, ",\"Health\":{\"points\":2}"))])
+        go(mut g, 12.0, Input {})
+        assert g.gone[of(g, "wolf").to_u64()]
+    }
+}
+
+test "an animal is as wide as it is, whichever way it stands, and bites with its nose" {
+    provide { std.sys.Host } {
+        // 0.4 metres wide and 1.6 long, looking to a corner.
+        let g = start([("floor", FLOOR), ("me", ME), ("wolf", r#"{"Transform":{"position":[6,0.4,6],"rotation":[0,45,0],"scale":[0.4,0.8,1.6]},"Mesh":{"model":"cube"},"Creature":{"mind":"hunter","angle":360}}"#)])
+        assert std.f32.abs(g.hunters[0].walker.radius - 0.2) < 0.01 && std.f32.abs(g.hunters[0].nose - 0.6) < 0.01
+        let nearest: f32 = 9.0
+        while g.lives > 0.0 && g.state == .Playing && g.steps < 900 { g.step(Input {}); nearest = std.num.min(nearest, level(g.hunters[0].walker.feet.sub(g.walker.feet))) }
+        // It got the player, and its body never went into them.
+        assert g.state == .Lost && nearest > 0.95
+    }
+}
+
+test "who hides stands behind something, where the player does not see it" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", ME), ("wall", slab(3.0, 1.5, -8.0, 5.0, 3.0, 0.4))
+            ("hare", beast(3.0, 0.0, -5.5, r#""mind":"shy","angle":360,"rules":["sees foe: hide","remembers foe: hide","else: stand"]"#, ""))])
+        go(mut g, 5.0, Input {})
+        let k = g.hunters[0].walker
+        assert !g.is_clear(g.walker.feet.add(math.Vec3.new(0.0, 1.6, 0.0)), k.feet.add(math.Vec3.new(0.0, k.height * 0.6, 0.0)), PLAYER, k.tag) && k.feet.z < -8.0
+    }
+}

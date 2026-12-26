@@ -1,0 +1,113 @@
+namespace play
+
+const LAND: str = r#"{"Transform":{"position":[0,-0.25,0],"scale":[400,0.5,400]},"Mesh":{},"Body":{"kind":"still","friction":0.9}}"#
+
+/// A car of parts: a floor and four wheels, 2.2 metres to the right of the player, looking the same way.
+fn garage(vehicle: str, more: Vec<(str, str)>) -> stage.Scene {
+    let all: Vec<(str, str)> = [("floor", LAND), ("me", ME), ("car", r#"{"Transform":{"position":[2.2,0.35,0]},"Vehicle":VV}"#.replace("VV", vehicle))
+        ("car/chassis", r#"{"Transform":{"position":[0,0.3,0],"scale":[1.7,0.4,4.0]},"Mesh":{}}"#)]
+    for (id, x, z) in [("wheel_a", "-0.85", "-1.3"), ("wheel_b", "0.85", "-1.3"), ("wheel_c", "-0.85", "1.3"), ("wheel_d", "0.85", "1.3")] {
+        all.push(("car/${id}", r#"{"Transform":{"position":[XX,0,ZZ],"rotation":[0,0,90],"scale":[0.7,0.25,0.7]},"Mesh":{"model":"cylinder"}}"#.replace("XX", x).replace("ZZ", z)))
+    }
+    for x in more { all.push(x.clone()) }
+    scene(all)
+}
+
+test "Vehicle: in with the use key, off, around a bend, over a coin, and out again on the left" {
+    let s = garage("{}", [("coin", COIN.replace("[0,0.8,ZZ]", "[2.2,0.8,-14]")), ("far", COIN.replace("ZZ", "90"))])
+    provide { std.sys.Host } {
+        let g = Game.start(s, models_of(s))
+        go(mut g, 0.5, Input {})
+        assert at(g, s, "car").distance(math.Vec3.new(2.2, 0.35, 0.0)) < 0.06
+        let all = g.offers()
+        assert all.len() == 1 && all[0].does == .Ride && all[0].key && s.things[all[0].of.to_u64()].id == "car"
+        // The picture does not jump while the player does.
+        let eye = g.view(1.0, 16.0, 9.0).eye
+        go(mut g, 0.02, Input { use: true })
+        assert g.seat is .Some && g.view(0.5, 16.0, 9.0).eye.distance(eye) < 0.5
+        assert g.offers()[0].does == .Leave
+        go(mut g, 3.0, Input { forward: 1.0 })
+        let there = at(g, s, "car")
+        assert there.z < -14.0 && (there.x - 2.2).abs() < 0.5 && g.points == 2.0
+        // The wheel goes along beside it, and has turned.
+        assert at(g, s, "wheel_a").distance(there) < 1.7 && (g.now[s.find("wheel_a") ?? 0].transform_vector3(math.Vec3.X).normalize_or_zero().y).abs() < 0.999
+        go(mut g, 1.2, Input { forward: 0.5, right: 1.0 })
+        assert at(g, s, "car").x > 4.0 && rest_of(yaw_of(g.now[s.find("car") ?? 0])) < -20.0
+        go(mut g, 4.0, Input { jump: true })
+        go(mut g, 0.02, Input { use: true })
+        go(mut g, 0.3, Input {})
+        let away = flat(g.walker.feet.sub(at(g, s, "car"))).length()
+        assert g.seat is .None && g.walker.on_ground && away > 1.0 && away < 2.0
+        // Nobody inside: it stays where it is.
+        let parked = at(g, s, "car")
+        go(mut g, 2.0, Input { forward: 1.0 })
+        assert at(g, s, "car").distance(parked) < 0.02 && g.walker.feet.distance(parked) > 4.0
+    }
+}
+
+test "Vehicle: a model without wheels drives as well, and one on its roof is put upright" {
+    let s = scene([("floor", LAND), ("me", ME), ("van", r#"{"Transform":{"position":[0,1,-6],"scale":[1.8,2,4.4]},"Mesh":{},"Vehicle":{"driver":"player"}}"#)])
+    provide { std.sys.Host } {
+        let g = Game.start(s, models_of(s))
+        assert g.seat is .Some && g.look.boom > 4.0
+        go(mut g, 2.0, Input { forward: 1.0 })
+        assert at(g, s, "van").z < -12.0
+        go(mut g, 3.0, Input { jump: true })
+        g.ask([Ask.Put { of: (s.find("van") ?? 0).to_u32(), place: at(g, s, "van").add(math.Vec3.Y), turn: math.Quat.from_rotation_z(3.1) }])
+        go(mut g, 2.0, Input {})
+        assert g.now[s.find("van") ?? 0].transform_vector3(math.Vec3.Y).y < 0.0
+        go(mut g, 4.0, Input {})
+        assert g.now[s.find("van") ?? 0].transform_vector3(math.Vec3.Y).y > 1.9
+    }
+}
+
+test "Vehicle: a drive goes on after loading as if nothing had been" {
+    let s = garage(r#"{"driver":"player","fast":90}"#, [("wall", box_at(2.0, 1.0, -60.0, ""))])
+    provide { std.sys.Host } {
+        let g = Game.start(s, models_of(s))
+        go(mut g, 2.0, Input { forward: 1.0, right: 0.2 })
+        let text = std.json.encode(g.kept())
+        let n = Game.start(s, models_of(s))
+        let lost = n.take_back(std.json.decode<Saved>(text)?, models_of(s))?
+        assert lost.len() == 0 && n.seat is .Some && std.json.encode(n.kept()) == text
+        for _k in 0..60 { g.step(Input { forward: 1.0 }); n.step(Input { forward: 1.0 }) }
+        assert at(g, s, "car").distance(at(n, s, "car")) < 0.15
+    }
+}
+
+test "Vehicle: copies of a car each drive on their own wheels, and code gives and takes a Vehicle" {
+    let box = r#"{"Transform":{"position":[8,0.6,0],"scale":[1.6,1.2,3.4]},"Mesh":{}}"#
+    provide { std.sys.Host } {
+        let g = making([("floor", LAND), ("me", ME), ("box", box)], [("prefabs/cart", [("cart", r#"{"Transform":{"position":[0,1,0],"scale":[1.6,1.2,3.4]},"Mesh":{},"Vehicle":{}}"#)])])
+        let s = g.copy.clone()
+        for x in [-6.0f32, -12.0] { g.ask([Ask.Make { prefab: "prefabs/cart", place: math.Vec3.new(x, 0.62, 0.0), turn: math.Quat.IDENTITY, name: "", ticket: 1 }]) }
+        go(mut g, 1.0, Input {})
+        assert g.wagons.len() == 2 && g.wagons.len() * 4 == g.rims.len()
+        for w in g.wagons { assert (stage.origin(g.now[w.of]).y - 0.6).abs() < 0.08 && g.world.wheels(w.car).len() == 4 }
+        let box = (s.find("box") ?? 0).to_u32()
+        g.ask([Ask.Give { of: box, component: "Vehicle", values: "{}" }])
+        go(mut g, 0.5, Input {})
+        assert g.wagons.len() == 3 && g.world.wheels(g.wagons[2].car).len() == 4
+        g.ask([Ask.Take { of: box, component: "Vehicle" }])
+        go(mut g, 0.5, Input {})
+        assert g.world.wheels(g.wagons[2].car).len() == 0 && at(g, s, "box").distance(math.Vec3.new(8.0, 0.6, 0.0)) < 0.1
+    }
+}
+
+test "Vehicle: go_to drives around a corner between walls, and stops at the end" {
+    let walls: Vec<(str, str)> = []
+    // A road that goes 30 metres straight ahead, and then to the right.
+    for (n, x, z, wide, deep) in [("a", -3.0f32, -14.0f32, 0.4f32, 46.0f32), ("b", 7.4, -9.0, 0.4, 36.0), ("c", 18.0, -37.0, 42.0, 0.4), ("d", 23.0, -27.0, 31.0, 0.4)] {
+        walls.push((n.clone(), r#"{"Transform":{"position":[XX,1,ZZ],"scale":[WW,2,DD]},"Mesh":{}}"#.replace("XX", "${x}").replace("ZZ", "${z}").replace("WW", "${wide}").replace("DD", "${deep}")))
+    }
+    let s = garage(r#"{"driver":"player"}"#, walls)
+    provide { std.sys.Host } {
+        let g = Game.start(s, models_of(s))
+        let t = Trip { thing: .None, point: math.Vec3.new(32.0, 0.0, -32.0) }
+        let steps = 0u64
+        while steps < 1200 && !(g.walker.feet.distance(t.point) < 3.5 && g.pace.length() < 2.0) { let i = g.drive_to(g.copy, mut t); g.step(i); steps += 1
+        }
+        assert g.walker.feet.distance(t.point) < 3.5
+        assert steps < 780
+    }
+}

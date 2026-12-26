@@ -1,0 +1,282 @@
+/// The window the app begins with: open a recent project, or start one.
+namespace editor
+
+struct Start {
+    note: str = ""
+    asked: StartMsg = .Nothing
+    recent: Vec<Recent> = []
+    /// The line the arrow keys are on: first the recent projects, then the ways to begin, then opening another one.
+    at: u64 = 0
+    /// Who the first changes of a new project are by.
+    me: str = "someone"
+}
+
+@derive(Eq, Show)
+enum StartMsg { Nothing, Open, New { kind: str }, Go { root: str }, Move { by: i32 }, Take }
+
+/// A project opened before.
+@derive(Eq, Show, std.Json)
+pub struct Recent { pub root: str, pub name: str = "" }
+
+/// The picture of a project in this window, twice as sharp as it is shown.
+const COVER_W: u32 = 208
+const COVER_H: u32 = 132
+const RECENTS: u64 = 20
+const SHOWN: u64 = 5
+const START_W: f32 = 820.0
+const START_H: f32 = 500.0
+
+fn read_recent() -> Vec<Recent> needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text(own_file("recent.json"))? } catch { _ => return [] }
+    let all = try { std.json.decode<Vec<Recent>>(text)? } catch { _ => return [] }
+    let there: Vec<Recent> = []
+    for r in all { if client.is_project(r.root) { there.push(r.clone()) } }
+    there
+}
+
+/// Puts a project at the top of the list.
+fn remember(root: str, name: str) needs { std.sys.Host } {
+    let all: Vec<Recent> = [Recent { root: root.clone(), name: name.clone() }]
+    for r in read_recent() { if r.root != root && all.len() < RECENTS { all.push(r.clone()) } }
+    write_own("recent.json", std.json.encode(all))
+}
+
+/// Keeps a small picture of the whole scene with the project, where the engine keeps what it can make again.
+fn Editor.keep_cover(e: Editor, mut r: render.Renderer) needs { std.sys.Host, render.Native } {
+    let .Some(f) = e.cover_frame() else { return }
+    let pixels: Vec<u8> = []
+    if (try r.draw(f, COVER_W * 2, COVER_H * 2, mut pixels)) is .Ok(_) { e.write_cover(pixels) }
+}
+
+/// The same while somebody works, without waiting for it: `take_picture` writes it.
+fn Editor.ask_cover(mut e: Editor, mut r: render.Renderer) needs { render.Native } {
+    let .Some(f) = e.cover_frame() else { return }
+    match try r.ask(f, COVER_W * 2, COVER_H * 2, .Picture) {
+        .Ok(true) => e.aside = .Some(.Cover)
+        .Ok(false) => { e.cover_old = true; e.cover_due = e.now + 1_000_000_000 }
+        .Err(_) => ()
+    }
+}
+
+fn Editor.cover_frame(e: Editor) -> Option<render.Frame> {
+    if e.run is .Some(_) || e.shown.places.len() != e.scenery.things.len() { return .None }
+    let .Some(box) = stage.bounds(e.scenery, e.forms, e.shown, []) else { return .None }
+    let (w, h) = (COVER_W * 2, COVER_H * 2)
+    let eye = stage.Eye {}
+    eye.frame(box, w.to_f32(), h.to_f32())
+    eye.distance = std.f32.max(eye.distance * 0.8, 4.0)
+    let shown = stage.build(e.scenery, e.forms, eye.view(w.to_f32(), h.to_f32()), [], stage.Marks {})
+    .Some(shown.frame)
+}
+
+fn Editor.write_cover(e: Editor, pixels: Vec<u8>) needs { std.sys.Host } {
+    try { std.sys.Fs.write_atomic("${e.root}/.engine/cover", halved(pixels, [], COVER_W.to_u64(), COVER_H.to_u64()))? } catch { _ => () }
+}
+
+/// The project's folder, or nothing when the window is closed. For checks without a hand on the mouse,
+/// `VEIN_START_SHOT=picture VEIN_START_FOLDER=folder VEIN_START_KIND=game` starts a project there, and
+/// `VEIN_START_KEYS="down down enter"` presses keys first.
+pub fn choose_project() -> Option<str> needs { std.sys.Host, std.sys.Stdio, ui.WindowHost, ui.desktop.Host } {
+    let shot = std.sys.Env.var("VEIN_START_SHOT")
+    let look = if shot is .Some(_) { ui.SurfaceMode.Headless {} } else { ui.SurfaceMode.Standard { unified_toolbar: true, min_w_pt: 700.0, min_h_pt: START_H } }
+    let sh = ui.Window.open(START_W, START_H, "Vein Engine", ui.tokens.Theme.Dark, look)
+    if !sh.is_open() { std.sys.Stdio.eprintln("Cannot open a window here"); return .None }
+    let s = Start { recent: read_recent(), me: std.sys.Env.var_non_empty("USER") ?? "someone" }
+    for i in 0..std.num.min(SHOWN, s.recent.len()) {
+        let p = try { std.sys.Fs.read("${s.recent[i].root}/.engine/cover")? } catch { _ => continue }
+        if p.len() != COVER_W.to_u64() * COVER_H.to_u64() * 4 { continue }
+        if ui.ExternalSlot.new(i.to_u32() + 1) is .Some(slot) { let _ = sh.upload_external(slot, p, COVER_W.to_u64(), COVER_H.to_u64(), .Bgra8) }
+    }
+    let w = ui.Scene.new<StartMsg>(START_W, START_H)
+    let ev = Vec.filled<ui.engine.HostEvent>(64, ui.engine.HostEvent { kind: 0, mods: 0, a: 0, b: 0, t_ns: 0 })
+    let text = ui.OutlineText {}
+    let turns: u64 = 0
+    let keys = std.text.split(std.sys.Env.var("VEIN_START_KEYS") ?? "", " ").filter { k => k.len() > 0 }
+    loop {
+        w.invalidate()
+        let kind = w.step_host_with(s, mut sh, draw_start)
+        let _ = sh.present(mut w, kind, false)
+        turns += 1
+        if turns > 10 && turns % 4 == 0 && keys.len() > 0 { let _ = sh.post_event(ui.engine.EV_KEY, 0, match keys[0] { "down" => 63233, "up" => 63232, _ => 13 }, 0); keys = keys[1..keys.len()].to_vec() }
+        if shot is .Some(file) { if turns > 20 && keys.len() == 0 && turns % 4 == 3 { let _ = sh.screenshot(file); sh.close(); return match std.sys.Env.var("VEIN_START_FOLDER") { .Some(f) => s.begin(f, std.sys.Env.var("VEIN_START_KIND") ?? "empty"), .None => .None } } }
+        if !(s.asked is .Nothing) {
+            let what = std.mem.replace<StartMsg>(mut s.asked, .Nothing)
+            if s.answer(what) is .Some(folder) { sh.close(); return .Some(folder) }
+            continue
+        }
+        if !sh.poll_inputs_with(60, mut ev, mut w, mut s, text, draw_start, on_start) { sh.close(); return .None }
+    }
+}
+
+/// The ways to begin: which starter, its name, what it holds, and its icon.
+fn kinds() -> Vec<(str, str, str, str)> {
+    [
+        ("game", "Small game", "Islands in the sky with coins, lava, a lift and a gate to reach", "gamecontroller"),
+        ("room", "Room to walk in", "Four walls, light, and a few things to push around", "door.left.hand.open"),
+        ("empty", "Empty", "Nothing yet. Light and sky come with the first object", "square.dashed"),
+    ]
+}
+
+fn on_start(mut s: Start, move msg: StartMsg, move cmds: ui.Cmds<StartMsg>) -> ui.Cmds<StartMsg> {
+    let mine = std.num.min(SHOWN, s.recent.len())
+    match move msg {
+        .Move { by } => s.at = std.num.clamp(s.at.to_i64() + by.to_i64(), 0, (mine + kinds().len()).to_i64()).to_u64()
+        .Take => s.asked = if s.at < mine { .Go { root: s.recent[s.at].root.clone() } } else if s.at < mine + kinds().len() { .New { kind: kinds()[s.at - mine].0.clone() } } else { .Open }
+        other => s.asked = other
+    }
+    move cmds
+}
+
+fn Start.answer(mut s: Start, what: StartMsg) -> Option<str> needs { std.sys.Host, ui.desktop.Host } {
+    s.note = ""
+    if what is .Go { root } { if client.is_project(root) { return .Some(root.clone()) }; s.note = "There is no project in ${last_part(root)} any more"; return .None }
+    if what is .New { kind } {
+        let options = ui.desktop.SaveFileOptions { title: .Some("New project"), prompt: .Some("Create"), default_name: .Some("My game") }
+        let folder = try { ui.desktop.save_file(options)? } catch { _ => { s.note = "The file window cannot be opened"; return .None } }
+        let .Some(folder) = folder else { return .None }
+        return s.begin(folder, kind)
+    }
+    let options = ui.desktop.OpenFileOptions { title: .Some("Open a project"), prompt: .Some("Open"), can_choose_files: false, can_choose_directories: true }
+    let list = (try { ui.desktop.open_files(options)? } catch { _ => { s.note = "The file window cannot be opened"; return .None } }) ?? []
+    if list.len() == 0 { return .None }
+    if client.is_project(list[0]) { return .Some(list[0].clone()) }
+    s.note = "There is no project in ${last_part(list[0])}"
+    .None
+}
+
+/// Starts a project in a folder that does not exist yet, or is empty, with what its kind begins with.
+fn Start.begin(mut s: Start, folder: str, kind: str) -> Option<str> needs { std.sys.Host } {
+    if (std.sys.Fs.exists(folder) ?? true) && !is_empty(folder) { s.note = "${last_part(folder)} has other things in it. Choose another name"; return .None }
+    let root = try { client.create_project(folder, last_part(folder))? } catch { core.Refused { problems } => { s.note = if problems.len() > 0 { problems[0].reason.clone() } else { "The project cannot be created" }; return .None } }
+    let first = starter(kind)
+    if first.len() > 0 {
+        let c = client.Connection.new(root, s.me, "human")
+        let reply = c.ask("apply", "{\"commands\":${first},\"label\":\"Begin\"}")
+        c.close()
+        // An empty project is still a project.
+        if !reply.ok { s.note = if reply.problems.len() > 0 { reply.problems[0].reason.clone() } else { "The first scene could not be made" } }
+    }
+    .Some(root)
+}
+
+/// Nothing in it but what the Mac itself puts there.
+fn is_empty(folder: str) -> bool needs { std.sys.Host } {
+    let names = try { std.sys.Fs.list(folder)? } catch { _ => return false }
+    for n in names { if !n.name.starts_with(".") { return false } }
+    true
+}
+
+fn last_part(path: str) -> str {
+    let parts = std.text.split(path, "/").filter { p => p.len() > 0 }
+    if parts.len() == 0 { "" } else { parts[parts.len() - 1].clone() }
+}
+
+/// The folder a project is in, short: `Documents/Games`.
+fn place_of(root: str) -> str {
+    let parts = std.text.split(root, "/").filter { p => p.len() > 0 }
+    if parts.len() < 2 { return "" }
+    let from = if parts.len() > 3 && parts[0] == "Users" { 2 } else { 0 }
+    let own = parts[from..parts.len() - 1].to_vec()
+    std.text.join(if own.len() > 3 { own[own.len() - 3..own.len()].to_vec() } else { own }, "/")
+}
+
+fn draw_start(s: Start, mut v: ui.View<StartMsg>) {
+    let k = ink()
+    let base = v.style(ui.Style { bg: .Some(k.panel) })
+    let mine = std.num.min(SHOWN, s.recent.len())
+    v.row("start", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+        if mine > 0 {
+            let well = v.style(ui.Style { bg: .Some(k.back) })
+            v.col("recent", ui.Box { w: .Fill, h: .Fill, gap: 2.0, pad: ui.Insets { left: 14.0, top: 52.0, right: 14.0, bottom: 14.0 }, style: well }) { mut v =>
+                heads(k, mut v, "Recent")
+                for i in 0..mine { project_line(s, i, mut v) }
+            }
+        }
+        v.col("new", ui.Box { w: if mine > 0 { .Fixed(392.0) } else { .Fill }, h: .Fill, align: .Center, pad: ui.Insets { left: 16.0, top: 52.0, right: 16.0, bottom: 18.0 } }) { mut v =>
+            v.col("in", ui.Box { w: .Fixed(360.0), h: .Fill, gap: 4.0 }) { mut v =>
+                heads(k, mut v, "Start something new")
+                for i in 0..kinds().len() { kind_line(s, i, mine + i, mut v) }
+                v.space()
+                if s.note.len() > 0 {
+                    let small = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.bad) })
+                    v.text_box("note", s.note, .Fill, .Fixed(20.0), small)
+                }
+                let on = s.at == mine + kinds().len()
+                let light = ui.Color.over_srgb(k.raised, k.text, 0.08)
+                let st = v.style(ui.Style { radius: 9.0, bg: .Some(if on { light } else { k.raised }), hover_bg: .Some(light) })
+                v.row("open", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, justify: .Center, gap: 8.0, style: st }) { mut v =>
+                    v.on_click(.Open)
+                    v.system_symbol("i", "folder", 18.0, 13.0, 1, ui.IconTint.Color { color: k.soft })
+                    let t = v.style(ui.Style { font: ui.Font.sized(13.0, ui.FACE_MEDIUM), color: .Some(k.text) })
+                    v.text("t", "Open a project from a folder", t)
+                }
+            }
+        }
+    }
+    v.key(ui.KeyIn.Down, ui.Mods {}, .Move { by: 1 })
+    v.key(ui.KeyIn.Up, ui.Mods {}, .Move { by: -1 })
+    v.key(ui.KeyIn.Enter, ui.Mods {}, .Take)
+}
+
+fn heads(k: Ink, mut v: ui.View<StartMsg>, text: str) {
+    let st = v.style(ui.Style { font: ui.Font.sized(19.0, ui.FACE_SEMIBOLD), color: .Some(k.text) })
+    v.row("h", ui.Box { h: .Fixed(38.0), pad: ui.Insets { left: 8.0, top: 0.0, right: 0.0, bottom: 0.0 } }) { mut v => v.text("t", text, st) }
+}
+
+fn project_line(s: Start, i: u64, mut v: ui.View<StartMsg>) {
+    let k = ink()
+    let r = s.recent[i]
+    let on = s.at == i
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { k.raised } else { k.panel }) })
+    v.row_ix(i, ui.Box { h: .Fixed(76.0), align: .Center, gap: 13.0, pad: ui.Insets.xy(8.0, 0.0), style: st }) { mut v =>
+        v.on_click(.Go { root: r.root.clone() })
+        let frame = v.style(ui.Style { radius: 7.0, bg: .Some(k.raised), clip_children: true })
+        v.stack("p", ui.Box { w: .Fixed(96.0), h: .Fixed(61.0), style: frame }) { mut v =>
+            // Shows through where there is no picture yet.
+            v.col("none", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v => v.system_symbol("i", "cube", 24.0, 18.0, 1, ui.IconTint.Color { color: k.faint }) }
+            if ui.ExternalSlot.new(i.to_u32() + 1) is .Some(slot) { v.image("pic", ui.Size { w: 96.0, h: 61.0 }, ui.ImageId.external(slot)) }
+        }
+        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let a = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(k.text) })
+            let b = v.style(ui.Style { font: ui.Font.sized(12.0, ui.FACE_REGULAR), color: .Some(k.faint) })
+            v.text_box("a", if r.name.len() > 0 { r.name } else { last_part(r.root) }, .Fill, .Fixed(19.0), a)
+            v.text_box("b", place_of(r.root), .Fill, .Fixed(16.0), b)
+        }
+    }
+}
+
+fn kind_line(s: Start, i: u64, at: u64, mut v: ui.View<StartMsg>) {
+    let k = ink()
+    let on = s.at == at
+    let way = kinds()[i].clone()
+    let st = v.style(ui.Style { radius: 10.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(if on { k.raised } else { k.hover }) })
+    v.row(way.0, ui.Box { h: .Fixed(76.0), align: .Center, gap: 14.0, pad: ui.Insets { left: 8.0, top: 0.0, right: 14.0, bottom: 0.0 }, style: st }) { mut v =>
+        v.on_click(.New { kind: way.0.clone() })
+        let well = v.style(ui.Style { radius: 10.0, bg: .Some(k.back) })
+        v.col("i", ui.Box { w: .Fixed(52.0), h: .Fixed(52.0), align: .Center, justify: .Center, style: well }) { mut v => v.system_symbol("m", way.3, 27.0, 21.0, 1, ui.IconTint.Color { color: k.text }) }
+        v.col("t", ui.Box { w: .Fill, h: .Hug, gap: 1.0 }) { mut v =>
+            let a = v.style(ui.Style { font: ui.Font.sized(14.0, ui.FACE_MEDIUM), color: .Some(k.text) })
+            let b = v.style(ui.Style { font: ui.Font { line_height: 16.0, ..ui.Font.sized(12.0, ui.FACE_REGULAR) }, color: .Some(k.soft) })
+            v.text("a", way.1, a)
+            v.text_box("b", way.2, .Fill, .Hug, b)
+        }
+    }
+}
+
+test "a project begins in a new or an empty folder, and never among other files" {
+    provide { std.sys.Host } {
+        let place = std.test.TempDir.with_prefix("start")?
+        let dir = place.path().clone()
+        defer { std.test.TempDir.close_quiet(move place) }
+        let s = Start {}
+        assert s.begin("${dir}/My game", "empty") is .Some(_)
+        assert client.is_project("${dir}/My game")
+        std.sys.write_text("${dir}/note.txt", "mine")?
+        assert s.begin(dir, "empty") is .None && s.note.len() > 0
+        assert !client.is_project(dir)
+    }
+}
+
+test "where a project is, in short" {
+    assert place_of("/Users/me/Documents/Games/Hello") == "Documents/Games" && place_of("/a/b/c/d/e") == "b/c/d"
+}

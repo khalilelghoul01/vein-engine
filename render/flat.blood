@@ -1,0 +1,155 @@
+/// Flat pictures in the world: sprites, letters, the tiles of a map. They are see-through where their picture is, and are put in order with everything else
+/// that is. See flat.c for how the graphics card draws them.
+namespace render
+
+/// A rectangle with a part of a picture on it, for `Frame.flats`. It is seen from both sides.
+@derive(Copy)
+pub struct Flat {
+    /// From `Renderer.flat_image`. 0 is plain white.
+    pub picture: u32 = 0
+    pub middle: math.Vec3 = math.Vec3.ZERO
+    /// From its left to its right edge, and from the lower to the upper one.
+    pub right: math.Vec3 = math.Vec3 { x: 1.0, y: 0.0, z: 0.0 }
+    pub up: math.Vec3 = math.Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// Which part of the picture: left, top, right, bottom, from 0 to 1.
+    pub part: [f32; 4] = [0.0, 0.0, 1.0, 1.0]
+    /// Multiplied with the picture, linear, and how much of it is there.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    pub alpha: f32 = 1.0
+    /// Takes light, and throws and takes shadow. Without it shows the very colours of its file, whatever the camera is set to.
+    pub lit: bool = false
+    /// How many times its own colour it shines, on top of the light it takes. Above 0 it is light, and not the colours of its file.
+    pub glow: f32 = 0.0
+    /// Hard edges between the pixels of the picture.
+    pub pixels: bool = false
+    /// Its own four edges are smoothed. Not for tiles, which would let through what is behind them where they meet.
+    pub edges: bool = true
+    /// The picture holds distances to the edge of a letter, over so many of its pixels. 0 is a picture like any other.
+    pub letters: f32 = 0.0
+    /// As in `Item`.
+    pub tag: u32 = 0
+    pub mark: u32 = 0
+    /// Belongs to the one before it, as the letters of a word do: they come together in the order from far to near, as far away as the first.
+    pub along: bool = false
+    /// For what lies on another flat picture, as words on a sign: the middle of that one, and how far in front of it this is. It then comes before or behind it by
+    /// the side one looks from. Their own middles would say something else from the side.
+    pub base: Option<math.Vec3> = .None
+    pub off: math.Vec3 = math.Vec3.ZERO
+}
+
+/// In `Through.model`: flat pictures. `item` is the first and `piece` how many.
+const FLAT: u64 = 0xffffffff
+const FLATS: u32 = 64
+
+/// Copies a picture for `Flat.picture` to the graphics card: red, green, blue, alpha, as an image file has them, top row first. Give it back with `drop_image`.
+pub fn Renderer.flat_image(r: Renderer, rgba: [u8], w: u32, h: u32) -> u32 needs { Native } fails { Error } {
+    let id = Native.flat_picture(r.gpu, rgba, w, h, 1)
+    if id == 0 { fail problem() }
+    id
+}
+
+/// The same for numbers that are no colours, as the distances in `Flat.letters` are.
+pub fn Renderer.flat_numbers(r: Renderer, rgba: [u8], w: u32, h: u32) -> u32 needs { Native } fails { Error } {
+    let id = Native.flat_picture(r.gpu, rgba, w, h, 0)
+    if id == 0 { fail problem() }
+    id
+}
+
+/// One line of words as `Flat`s show them, in heights of a capital letter.
+pub struct Letters {
+    pub wide: f32 = 0.0
+    /// It is read from the right.
+    pub right_first: bool = false
+    /// Letter by letter, eight numbers each: the left edge, the middle of its height above the foot of the line, how wide and how high it is, and `Flat.part`.
+    pub letters: Vec<f32> = []
+}
+
+/// Over so many pixels of their picture the distances of letters reach, for `Flat.letters`.
+pub const LETTERS: f32 = 16.0
+
+/// Puts words into a line, in the letters of the system. The same words give the same places for as long as the program runs.
+pub fn line_of(words: str) -> Letters needs { Native } {
+    let room = Vec.filled<f32>(4 + 8 * (words.len() + 4), 0.0)
+    let text = std.bytes.of_str(words)
+    let n = Native.letters(text, mut room).to_u64()
+    if 4 + n * 8 > room.len() { room = Vec.filled<f32>(4 + 8 * n, 0.0); let _ = Native.letters(text, mut room) }
+    Letters { wide: room[0], right_first: room[1] > 0.0, letters: Vec.from_fn(n * 8, { k => room[4 + k] }) }
+}
+
+/// The picture with the letters of all lines so far, for `Flat.picture`. 0 before the first line. It keeps its number.
+pub fn Renderer.letters(r: Renderer) -> u32 needs { Native } { Native.flat_letters(r.gpu) }
+
+/// A picture with nothing but flat ones in it, seen without perspective, needs no looks put together: each is sharp by itself, and its pixels stay where they are.
+/// Metres across one pixel then, else 0.
+fn Frame.drawn_once(f: Frame, h: u32) -> f32 {
+    if f.flats.len() == 0 || f.projection.w_axis.w.abs() <= 0.5 { return 0.0 }
+    if f.items.any({ i => !i.unseen }) || f.plants.len() + f.many.len() + f.waters.len() + f.air.len() + f.bent.len() > 0 { return 0.0 }
+    2.0 / (f.projection.y_axis.y.abs() * h.to_f32())
+}
+
+/// Moves the camera onto whole pixels when one of the pictures has hard ones: so all of them keep their form while it goes along. For whoever makes the frame, at
+/// the end, with the size of the picture.
+pub fn Frame.on_pixels(mut f: Frame, w: u32, h: u32) {
+    let once = f.drawn_once(h)
+    if once <= 0.0 || !f.flats.any({ x => x.pixels }) { return }
+    let x: f32 = if w % 2 == 1 { 0.5 } else { 0.0 }
+    let y: f32 = if h % 2 == 1 { 0.5 } else { 0.0 }
+    f.view_from.w_axis.x = (std.f32.round(f.view_from.w_axis.x / once - x) + x) * once
+    f.view_from.w_axis.y = (std.f32.round(f.view_from.w_axis.y / once - y) + y) * once
+}
+
+priv fn Flat.fine(x: Flat) -> bool { x.middle.is_finite() && x.right.is_finite() && x.up.is_finite() && x.alpha > 0.0 }
+
+priv fn Flat.write(x: Flat, mut out: Vec<f32>) {
+    let what = (if x.lit { 1u32 } else { 0 }) | (if x.pixels { 2u32 } else { 0 }) | (if x.edges { 4u32 } else { 0 }) | (if x.letters > 0.0 { 8u32 } else { 0 })
+    out.append_copy([
+        x.middle.x, x.middle.y, x.middle.z, 0.0, x.right.x, x.right.y, x.right.z, 0.0, x.up.x, x.up.y, x.up.z, 0.0,
+        x.part[0], x.part[1], x.part[2], x.part[3], x.color[0], x.color[1], x.color[2], std.num.min(x.alpha, 1.0),
+        std.num.max(x.glow, 0.0), x.letters, 0.0, 0.0,
+        std.f32.from_bits(what), std.f32.from_bits(x.picture), std.f32.from_bits(x.tag), std.f32.from_bits(x.mark % 4),
+    ])
+}
+
+/// Those that the camera sees go in among the see-through things, words as a whole.
+fn Plan.see_flats(mut p: Plan, f: Frame, l: Lens, s: [math.Vec4; 6], near: f32, far: f32) -> (f32, f32) {
+    let (near, far) = (near, far)
+    let open = false
+    for i in 0..f.flats.len() {
+        let x: view Flat = f.flats[i]
+        if !x.fine() { open = false; continue }
+        let half = math.Vec3.new((x.right.x.abs() + x.up.x.abs()) * 0.5, (x.right.y.abs() + x.up.y.abs()) * 0.5, (x.right.z.abs() + x.up.z.abs()) * 0.5)
+        let hidden = false
+        for q in s {
+            if q.x * x.middle.x + q.y * x.middle.y + q.z * x.middle.z + q.w + q.x.abs() * half.x + q.y.abs() * half.y + q.z.abs() * half.z < 0.0 { hidden = true; break }
+        }
+        if !x.along { open = false }
+        if hidden { open = open && x.along; if !open { continue } }
+        let away = x.middle.sub(l.eye).dot(l.forward)
+        let deep = half.x * l.forward.x.abs() + half.y * l.forward.y.abs() + half.z * l.forward.z.abs()
+        near = near.min(away - deep)
+        far = far.max(away + deep)
+        if open { p.through[p.through.len() - 1].piece += 1; continue }
+        let depth = if x.base is .Some(m) { m.sub(l.eye).dot(l.forward) - (if l.eye.sub(m).dot(x.off) < 0.0 { -x.off.length() } else { x.off.length() }) } else { away }
+        // Rounded, so that those on one plane keep the order they came in.
+        p.through.push(Through { depth: std.f32.round(depth * 1024.0) / 1024.0, item: i.to_u32(), model: FLAT, piece: 1, mirrored: false })
+        open = true
+    }
+    (near, far)
+}
+
+/// One entry of the order. Neighbours are drawn together.
+fn Plan.lay_flats(mut p: Plan, f: Frame, t: Through) {
+    let first = (p.flats.len() / 28).to_u32()
+    for k in t.item.to_u64()..t.item.to_u64() + t.piece { f.flats[k].write(mut p.flats) }
+    let count = t.piece.to_u32()
+    p.flats_seen += count
+    let n = p.draws.len()
+    if n >= 8 { if p.draws[n - 8] == FLATS && p.draws[n - 3] + p.draws[n - 2] == first { p.draws[n - 2] += count; return } }
+    p.draws.append_copy([FLATS, 0, 0, 0, 0, first, count, 0])
+}
+
+/// All that throw a shadow, behind those the camera sees.
+fn Plan.cast_flats(mut p: Plan, f: Frame) {
+    if !f.lamps.any({ l => l.shadows }) { return }
+    for x in f.flats { if x.lit && x.glow < PURE_LIGHT && x.fine() { x.write(mut p.flats) } }
+}

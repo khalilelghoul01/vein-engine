@@ -1,0 +1,105 @@
+/// A saved game with the real compiler, as in `whole_tests.blood`.
+namespace code
+
+priv const KEEPER: str = r#"namespace code
+
+@derive(game.Component)
+struct Counter {
+    n: i64 = 0
+    priv friend: game.Entity = game.NOBODY
+    priv fine: f64 = 0.0
+    priv home: game.Vec3 = game.at(0.0, 0.0, 0.0)
+}
+fn Counter.start(mut c: Counter, me: game.Entity, mut s: game.Scene) { c.friend = s.find("Two"); c.fine = 1234567.891 }
+fn Counter.step(mut c: Counter, me: game.Entity, mut s: game.Scene) {
+    c.n += 1
+    c.home = s.home(me)
+    if c.n == 6 { s.put(me, game.at(0.0, 0.0, 4.0)) }
+}
+fn start(mut s: game.Scene) { s.watch("starts", (s.kept<i32>("starts") ?? 0) + 1); s.keep("starts", (s.kept<i32>("starts") ?? 0) + 1) }
+fn step(mut s: game.Scene) {
+    let best = s.kept<i32>("best") ?? 0
+    s.watch("best", best)
+    if best < 3 { s.keep("best", best + 1) }
+    s.keep("exact", 1234567.891f64)
+    s.keep("name", "a \"b\" \\ c")
+    s.keep("place", game.at(1.5, -2.0, 1.0e-7))
+    s.keep("on", true)
+    s.keep("gone", 1i32)
+    s.forget("gone")
+    s.keep("who", s.find("Two"))
+    let right = s.kept<f64>("exact") == .Some(1234567.891) && s.kept<str>("name") == .Some("a \"b\" \\ c") && s.kept<game.Vec3>("place") == .Some(game.at(1.5, -2.0, 1.0e-7))
+    let wrong = s.kept<str>("on") is .Some || s.kept<i32>("gone") is .Some || s.kept<i32>("who") is .Some
+    s.watch("right", right && s.kept<bool>("on") == .Some(true) && !wrong)
+    s.watch("games", "${s.saved_games().len} ${if s.saved_games().len > 0 { s.saved_games()[0].title } else { "" }}")
+    if s.time > 0.04 && s.time < 0.06 { s.keep("much", s.name(s.find("One"))); s.save(); s.save_as("2"); s.load("2") }
+}
+"#
+
+priv fn watched(g: play.Game, name: str) -> str { for w in g.watched { if w.name == name { return w.value.clone() } }; "" }
+
+priv fn through_text(s: play.Saved) -> play.Saved { std.json.decode<play.Saved>(std.json.encode(s)) catch { _ => play.Saved {} } }
+
+priv fn goes_back(mut g: play.Game, s: play.Saved, models: stage.Models) -> bool { (try g.take_back(s, models)) is .Ok(_) }
+
+test "a saved game brings back what the code knows, also into a scene and code that were changed" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/saving-test"
+        let file = "${root}/src/counter.blood"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text(file, KEEPER)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"One","components":{"Counter":{"n":5}}},"b":{"name":"Two","components":{}},"c":{"name":"Three","components":{"Counter":{}}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        for p in check(root).problems { std.sys.Stdio.eprintln("${p.at} ${p.reason}. ${p.fix}") }
+        let r = start(m, root)?
+        let models = stage.Models.new(root)
+        let g = play.Game.start(stage.Scene.of(m, "scenes/one"), models)
+        r.shelf([keep.Card { slot: "1", title: "Far, 2 of 3", at: 1790000000, played: 61.5 }])
+        for _ in 0..5 { g.step(play.Input {}); r.step(mut g) }
+        assert why(r) == ""
+        assert watched(g, "right") == "true"
+        assert watched(g, "games") == "1 Far, 2 of 3"
+        assert watched(g, "starts") == "1"
+        assert values_of(r, g, "One") == r#"{"n":10,"friend":1,"fine":1234567.891,"home":{"x":0.0,"y":0.0,"z":0.0}}"#
+        assert g.saves == ["auto", "2"] && g.loads == .Some("2")
+        let state = r.state(mut g)
+        let game_then = through_text(g.kept())
+        r.stop()
+
+        // Another day: the scene has a new thing in front, one less at the end, and the code a field more.
+        write_code(file, std.text.replace(KEEPER, "    n: i64 = 0\n", "    word: str = \"new\"\n    n: i64 = 0\n"))
+        let m2 = mirror.Mirror.new()
+        let scene2 = r#"{"format":1,"entities":{"0":{"name":"Zero","components":{"Counter":{}}},"a":{"name":"One","components":{"Counter":{"n":5}}},"b":{"name":"Two","components":{}}}}"#
+        for (k, v) in doc.read("scenes/one", scene2, m2.types)? { m2.tree.write(k, .Some(v.clone())) }
+        let q = start(m2, root)?
+        let h = play.Game.start(stage.Scene.of(m2, "scenes/one"), models)
+        // In a window the program may still be at work on the game before, whose answer counts no more.
+        for _ in 0..2 { h.step(play.Input {}); let t = h.told(); q.tell(mut h, t); if h.steps < 2 { while !q.answer(mut h, PATIENCE_NS) {} } }
+        assert q.awaited()
+        assert goes_back(mut h, game_then, models)
+        q.restore(mut h, state)
+        h.step(play.Input {}); q.step(mut h)
+        assert why(q) == ""
+        // One goes on, with its friend under the friend's new number and the place it came to first. Zero is new.
+        assert values_of(q, h, "One") == r#"{"word":"new","n":11,"friend":2,"fine":1234567.891,"home":{"x":0.0,"y":0.0,"z":0.0}}"#
+        assert values_of(q, h, "Zero") == r#"{"word":"new","n":1,"friend":2,"fine":1234567.891,"home":{"x":0.0,"y":0.0,"z":0.0}}"#
+        h.step(play.Input {})
+        assert watched(h, "right") == "true"
+        // The beginning of the whole game does not come again, and what was kept goes on.
+        assert watched(h, "starts") == ""
+        assert watched(h, "best") == "3"
+
+        // A saved game from before there was any code, or one that cannot be read: the code begins anew.
+        assert goes_back(mut h, game_then, models)
+        q.restore(mut h, "")
+        h.step(play.Input {}); q.step(mut h)
+        // It knows no other first place than where the thing is now.
+        assert values_of(q, h, "One") == r#"{"word":"new","n":6,"friend":2,"fine":1234567.891,"home":{"x":0.0,"y":0.0,"z":4.0}}"#
+        h.step(play.Input {})
+        assert watched(h, "starts") == "2"
+        q.stop()
+    }
+}

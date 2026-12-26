@@ -1,0 +1,145 @@
+namespace stage
+
+priv fn number_text(v: core.Vec3) -> str { std.json.encode(v) }
+
+priv fn write_place(mut t: doc.Tree, id: str, up: str, at: core.Transform) {
+    t.write(doc.entity_key("scenes/s", id), .Some("true"))
+    if up.len() > 0 { t.write(doc.attr_key("scenes/s", id, "parent"), .Some("\"${up}\"")) }
+    t.write(doc.component_key("scenes/s", id, "Transform"), .Some("true"))
+    t.write(doc.field_key("scenes/s", id, "Transform", "position"), .Some(number_text(at.position)))
+    t.write(doc.field_key("scenes/s", id, "Transform", "rotation"), .Some(number_text(at.rotation)))
+    t.write(doc.field_key("scenes/s", id, "Transform", "scale"), .Some(number_text(at.scale)))
+}
+
+priv fn random_place(mut d: Dice, uneven: bool) -> core.Transform {
+    let k = d.real(0.4, 3.0)
+    core.Transform {
+        position: core.Vec3 { x: d.real(-3.0, 3.0), y: d.real(-3.0, 3.0), z: d.real(-3.0, 3.0) }
+        rotation: core.Vec3 { x: d.real(-180.0, 180.0), y: d.real(-180.0, 180.0), z: d.real(-180.0, 180.0) }
+        scale: if uneven { core.Vec3 { x: d.real(0.3, 3.0), y: d.real(0.3, 3.0), z: d.real(0.3, 3.0) } } else { core.Vec3 { x: if d.below(3) == 0 { -k } else { k }, y: k, z: k } }
+    }
+}
+
+priv fn pixel(v: View, p: math.Vec3) -> (f32, f32) { let .Some((x, y, _)) = v.place(p) else { assert false; return (0.0, 0.0) }; (x, y) }
+
+/// Writes a result into the project, as the editor's command does, and reads the scene again.
+priv fn check_applied(mut m: mirror.Mirror, d: Drag) -> Scene {
+    for (id, t) in d.result() {
+        m.tree.write(doc.field_key("scenes/s", id, "Transform", "position"), .Some(number_text(t.position)))
+        m.tree.write(doc.field_key("scenes/s", id, "Transform", "rotation"), .Some(number_text(t.rotation)))
+        m.tree.write(doc.field_key("scenes/s", id, "Transform", "scale"), .Some(number_text(t.scale)))
+    }
+    let s = Scene.of(m, "scenes/s")
+    let places = s.places([])
+    for (id, place) in d.over() { assert close(places[s.find(id) ?? 0], place) }
+    s
+}
+
+test "what is dragged ends under the pointer, inside turned, mirrored and unevenly scaled parents" {
+    let models = Models.new("")
+    let tried: u64 = 0
+    for seed in 0..60 {
+        let dice = Dice { n: seed * 31 + 7 }
+        let uneven = seed % 2 == 0
+        let m = mirror.Mirror.new()
+        write_place(mut m.tree, "a", "", random_place(mut dice, uneven))
+        write_place(mut m.tree, "b", "a", random_place(mut dice, uneven))
+        write_place(mut m.tree, "c", "b", random_place(mut dice, uneven))
+        write_place(mut m.tree, "d", "c", core.Transform {})
+        let s = Scene.of(m, "scenes/s")
+        let at = origin(s.places([])[s.find("c") ?? 0])
+        let eye = Eye { target: at, yaw: dice.real(-180.0, 180.0), pitch: dice.real(-80.0, 80.0), distance: dice.real(4.0, 20.0), flat: seed % 5 == 0 }
+        let v = eye.view(1280.0, 720.0)
+        let shown = build(s, models, v, [], Marks {})
+        // The child goes along with its parent and is not moved itself.
+        let chosen: Vec<str> = ["d", "c"]
+        for local in [false, true] {
+            let .Some(g) = gizmo(s, shown, chosen, .Move, local, v) else { assert false; return }
+            for grip in [Grip.X, .Y, .Z, .YZ, .ZX, .XY] {
+                if g.use(grip) < 0.5 { continue }
+                let from = at
+                let way = math.Vec3.ZERO
+                if grip is .X | .Y | .Z { from = from.add(g.axis(grip).scale(g.size * 0.6)); way = g.axis(grip).scale(dice.real(-1.0, 1.0)) }
+                else { let (p, q) = g.square(grip); from = from.add(p.add(q).scale(g.size * 0.3)); way = p.scale(dice.real(-1.0, 1.0)).add(q.scale(dice.real(-1.0, 1.0))) }
+                let (x, y) = pixel(v, from)
+                let d = g.grab(tag_of(grip), v, x, y)
+                let (x2, y2) = pixel(v, from.add(way))
+                d.to(v, x2 + 300.0, y2 - 200.0, false)
+                d.to(v, x2, y2, false)
+                assert d.over().len() == 1 && d.over()[0].0 == "c"
+                assert origin(d.over()[0].1).distance(at.add(way)) < 0.004
+                let again = m.clone()
+                check_applied(mut again, d)
+                tried += 1
+            }
+            let .Some(turn) = gizmo(s, shown, chosen, .Turn, local, v) else { assert false; return }
+            for grip in [Grip.X, .Y, .Z, .Screen] {
+                let axis = turn.axis(grip)
+                // Rings seen from their edge follow the edge, which is only close to this.
+                if axis.dot(v.toward(at)).abs() < 0.4 { continue }
+                let (level, _) = front(axis, v.toward(at))
+                let r = if grip == .Screen { turn.size * OUTER } else { turn.size }
+                let a = dice.real(-1.2, 1.2)
+                let (x, y) = pixel(v, on_ring(at, axis, level, r, a))
+                let d = turn.grab(tag_of(grip), v, x, y)
+                // More than half around, on the way there.
+                for part in 1..=8 { let (px, py) = pixel(v, on_ring(at, axis, level, r, a + part.to_f32() * 0.5)); d.to(v, px, py, false) }
+                assert (d.angle - 4.0).abs() < 0.01
+                let old = shown.places[s.find("c") ?? 0]
+                if !uneven {
+                    let want = math.Mat4.from_axis_angle(axis, d.angle).mul(math.Mat4.from_translation(at.neg()).mul(old))
+                    let got = math.Mat4.from_translation(at.neg()).mul(d.over()[0].1)
+                    for p in [math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { assert want.transform_vector3(p).distance(got.transform_vector3(p)) < 0.003 * old.transform_vector3(p).length() }
+                }
+                let again = m.clone()
+                check_applied(mut again, d)
+                tried += 1
+            }
+        }
+        let .Some(g) = gizmo(s, shown, chosen, .Scale, false, v) else { assert false; return }
+        for grip in [Grip.X, .Y, .Z] {
+            if g.use(grip) < 0.5 { continue }
+            let (x, y) = pixel(v, at.add(g.axis(grip).scale(g.size * 0.9)))
+            let d = g.grab(tag_of(grip), v, x, y)
+            let (x2, y2) = pixel(v, at.add(g.axis(grip).scale(g.size * 1.35)))
+            d.to(v, x2, y2, false)
+            // The side of the object the arm lies on grew with it.
+            let p = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z][number_of(grip).to_u64()]
+            let (old, new) = (shown.places[s.find("c") ?? 0].transform_vector3(p), d.over()[0].1.transform_vector3(p))
+            assert new.distance(old.scale(1.5)) < 0.01 * old.length()
+            let again = m.clone()
+            check_applied(mut again, d)
+            tried += 1
+        }
+    }
+    assert tried > 500
+}
+
+test "a pan and a zoom keep the point under the pointer, a frame shows everything, and transform undoes matrix" {
+    for seed in 0..40 {
+        let dice = Dice { n: seed + 3 }
+        let e = Eye { target: math.Vec3.new(dice.real(-9.0, 9.0), 1.0, 2.0), yaw: dice.real(-180.0, 180.0), pitch: dice.real(-90.0, 90.0), distance: dice.real(1.0, 40.0), flat: seed % 4 == 0 }
+        let v = e.view(900.0, 700.0)
+        let p = v.ray(200.0, 550.0).at(e.distance * 0.7)
+        let moved = e
+        moved.pan(p, 640.0, 90.0, 900.0, 700.0)
+        let (x, y) = pixel(moved.view(900.0, 700.0), p)
+        assert (x - 640.0).abs() < 0.1 && (y - 90.0).abs() < 0.1
+        let nearer = e
+        nearer.zoom(3.0, p)
+        let (x, y) = pixel(nearer.view(900.0, 700.0), p)
+        assert (x - 200.0).abs() < 0.1 && (y - 550.0).abs() < 0.1
+        let b = math.Aabb.new(math.Vec3.new(-3.0, 0.0, 5.0), math.Vec3.new(dice.real(-2.0, 9.0), dice.real(1.0, 4.0), 6.0))
+        let all = e
+        all.frame(b, 900.0, 700.0)
+        let most: f32 = 0.0
+        for c in corners(b) {
+            let (x, y) = pixel(all.view(900.0, 700.0), c)
+            most = std.num.max(most, std.num.max((x / 450.0 - 1.0).abs(), (y / 350.0 - 1.0).abs()))
+        }
+        assert most < 0.95 && most > 0.5
+        let t = matrix(random_place(mut dice, seed % 2 == 0))
+        let u = matrix(transform(t))
+        for q in [math.Vec3.ZERO, math.Vec3.X, math.Vec3.Y, math.Vec3.Z] { assert t.transform_point3(q).distance(u.transform_point3(q)) < 0.002 }
+    }
+}

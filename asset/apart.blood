@@ -1,0 +1,80 @@
+/// Importing through a second process, so that nothing in a strange file can stop or fill up this one.
+namespace asset
+
+priv const PATIENCE_NS: u64 = 120_000_000_000
+
+/// Work on a model that a second process does. `forms`: make the coarser forms of a model that is in the project, instead of importing.
+pub struct Errand {
+    pub file: str
+    pub forms: bool
+    child: std.sys.IoChild
+}
+
+/// Starts it and comes back at once. `file` is a full path, or one from the project's folder. Only inside the `engine` program.
+pub fn send_errand(root: str, file: str, forms: bool) -> Errand needs { std.sys.Host } fails { core.Refused } {
+    try {
+        let child = start(if forms { forms_command(root, file)? } else { import_command(root, file, "", false)? })?
+        Errand { file: file.clone(), forms, child }
+    } catch { std.sys.IoError { kind, .. } => fail wrong(file, "cannot be read: ${kind.message()}") }
+}
+
+fn start(cmd: std.sys.Command) -> std.sys.IoChild needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true, detached: false })?
+}
+
+/// Whether it is done, without waiting.
+pub fn Errand.done(mut e: Errand) -> bool { match try e.child.try_wait() { .Ok(x) => x is .Some(_), .Err(_) => true } }
+
+/// The end of an import. Waits, if it is not done.
+pub fn Errand.imported(move e: Errand) -> Imported needs { std.sys.Host } fails { core.Refused } {
+    let Errand { file, forms: _, child } = move e
+    let answer = try { std.sys.IoChild.close(move child)? } catch { std.sys.IoError { kind, .. } => fail wrong(file, "cannot be imported: ${kind.message()}") }
+    answer_of(file, answer)?
+}
+
+/// The end of any errand whose answer nobody needs.
+pub fn Errand.close(move e: Errand) needs { std.sys.Host } { let Errand { file: _, forms: _, child } = move e; let _ = try std.sys.IoChild.close(move child) }
+
+/// Stops it halfway. The project stays as it was: an import puts its files in place only at the end.
+pub fn Errand.stop(move e: Errand) needs { std.sys.Host } { let Errand { file: _, forms: _, child } = move e; std.sys.IoChild.abort(move child) }
+
+fn import_command(root: str, file: str, name: str, replace: bool) -> std.sys.Command needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["import", full_path(root, file), "replace=${replace}", "--project=${root}", "--json"]
+    if name.len() > 0 { cmd.args.push("as=${name}") }
+    cmd.timeout_ns = PATIENCE_NS
+    cmd
+}
+
+fn forms_command(root: str, model: str) -> std.sys.Command needs { std.sys.Host } fails { std.sys.IoError } {
+    let cmd = std.sys.command(std.sys.Process.self_path()?)
+    cmd.args = ["import", model.clone(), "forms=true", "--project=${root}", "--json"]
+    cmd.timeout_ns = PATIENCE_NS
+    cmd
+}
+
+/// `import`, done by the `engine` program that is running now. `file` is a full path, or one from the project's folder.
+pub fn import_apart(root: str, file: str, name: str, replace: bool) -> Imported needs { std.sys.Host } fails { core.Refused } {
+    let e = Errand { file: file.clone(), forms: false, child: try { start(import_command(root, file, name, replace)?)? } catch { std.sys.IoError { kind, .. } => fail wrong(file, "cannot be imported: ${kind.message()}") } }
+    Errand.imported(move e)?
+}
+
+fn answer_of(file: str, answer: std.sys.Output) -> Imported fails { core.Refused } {
+    if answer.timed_out { fail wrong(file, "took more than ${PATIENCE_NS / 60_000_000_000} minutes to read, so the import was stopped") }
+    let text = std.text.from_utf8_lossy(answer.stdout)
+    if answer.status is .Code(0) { if (try std.json.decode<Imported>(text)).ok() is .Some(done) { return done } }
+    if answer.status is .Code(1) { if (try std.json.decode<Vec<core.Problem>>(text)).ok() is .Some(problems) { fail core.Refused { problems } } }
+    fail core.Refused.one(file, "made the import stop halfway, so the file is probably damaged. Nothing was changed", "Export it again, as .glb if possible")
+}
+
+/// `prepare`, done by the `engine` program that is running now. `load` finds the result. Failing changes nothing.
+pub fn prepare_apart(root: str, model: str) -> bool needs { std.sys.Host } {
+    let answer = try { std.sys.run_bytes(forms_command(root, model)?, 65_536)? } catch { std.sys.IoError { .. } => return false }
+    !answer.timed_out && answer.status is .Code(0)
+}
+
+priv fn full_path(root: str, file: str) -> str needs { std.sys.Host } {
+    if file.starts_with("/") { return file.clone() }
+    if file.starts_with("~/") { return "${std.sys.Env.var("HOME") ?? ""}${file[1..file.len()]}" }
+    "${root}/${file}"
+}

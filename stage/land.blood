@@ -1,0 +1,290 @@
+/// What a Scatter stands on and what is in its way, taken from the models themselves: one finds exactly the ground that one sees and walks on.
+namespace stage
+
+/// Triangles in squares on a map, looked at from above.
+struct Net {
+    x: f32 = 0.0
+    z: f32 = 0.0
+    /// Metres of a square, and how many there are.
+    side: f32 = 1.0
+    wide: i64 = 0
+    long: i64 = 0
+    /// Where the triangles of each square begin in `inside`. One more than there are squares.
+    first: Vec<u32> = []
+    inside: Vec<u32> = []
+    /// Nine numbers each, wound so that the side one can stand on is in front.
+    points: Vec<f32> = []
+    /// The entity it belongs to.
+    of: Vec<u32> = []
+}
+
+/// A part of the map, seen from above.
+@derive(Copy)
+struct Piece { x0: f32, z0: f32, x1: f32, z1: f32 }
+
+struct Land { ground: Net, stands: Net, waters: Vec<(math.Mat4, core.Water)> }
+
+/// The ground at one place: how high, how much it rises along x and z, and whose it is.
+@derive(Copy)
+struct Ground { y: f32, x: f32, z: f32, of: u32 }
+
+/// Members stand on the ground nearest below their Scatter, and it may lie this much above it.
+const ABOVE: f32 = 1.5
+/// What stands on something reaches down to it, or nearly.
+const TOUCHING: f32 = 0.3
+/// What is higher than this above the ground leaves room for what grows below.
+const OVERHEAD: f32 = 2.0
+/// More triangles of one thing than this are too many to look at: then its box counts. A model that was imported never comes near it, as
+/// `Models.form` gives a lighter form of it.
+const HEAVY: u64 = 400000
+
+/// `on`: only this entity and what is under it is ground.
+fn land_of(s: Scene, m: Models, places: Vec<math.Mat4>, on: str, piece: Piece, clear: f32) -> Land {
+    let count = s.things.len()
+    let moves: Vec<bool> = Vec.filled(count, false)
+    let chosen: Vec<bool> = Vec.filled(count, false)
+    let all: Vec<(u64, math.Aabb)> = []
+    let waters: Vec<(math.Mat4, core.Water)> = []
+    for i in 0..count {
+        let t: view Thing = s.things[i]
+        if s.parent(i) is .Some(up) { moves[i] = moves[up]; chosen[i] = chosen[up] }
+        if goes(t.parts) { moves[i] = true }
+        if on.len() > 0 && t.name == on { chosen[i] = true }
+        if t.parts.water is .Some(w) { waters.push((places[i], w)) }
+        if moves[i] { continue }
+        let .Some(mesh) = t.parts.mesh else { continue }
+        if !mesh.visible { continue }
+        let box = m.box(mesh.model)
+        if box.is_empty() { continue }
+        let b = math.Aabb.EMPTY
+        for c in corners(box) { b = b.expand(places[i].transform_point3(c)) }
+        if !b.is_finite() || b.max.x < piece.x0 || b.min.x > piece.x1 || b.max.z < piece.z0 || b.min.z > piece.z1 { continue }
+        all.push((i, b))
+    }
+    // The widest first: what stands on something is smaller than that.
+    all.sort_by({ a, b => if spread(a.1) > spread(b.1) { .Less } else if spread(a.1) < spread(b.1) { .Greater } else if a.0 < b.0 { .Less } else { .Greater } })
+    let ground = Net {}
+    let stands = Net {}
+    let under: Vec<(u64, math.Aabb)> = []
+    for (i, b) in all {
+        // 0: ground. 1: it stands on some. 2: it hangs above some, which a bridge does and a cloud.
+        let how: u32 = 0
+        if on.len() > 0 { if !chosen[i] { how = 1 } }
+        if how == 0 {
+            let at = b.center()
+            for (k, big) in under {
+                if at.x < big.min.x || at.x > big.max.x || at.z < big.min.z || at.z > big.max.z { continue }
+                for h in heights(s, m, places, k, at.x, at.z) {
+                    if h >= b.min.y - TOUCHING && h <= b.min.y + (b.max.y - b.min.y) * 0.75 + TOUCHING { how = 1 } else if h < b.min.y && how == 0 { how = 2 }
+                }
+            }
+        }
+        if how != 1 { under.push((i, b)); ground.lay(s, m, places, i, b, piece, 0.0) }
+        if how != 0 { stands.lay(s, m, places, i, b, piece, clear) }
+    }
+    ground.sort(piece, 0.0)
+    stands.sort(piece, clear)
+    Land { ground, stands, waters }
+}
+
+fn spread(b: math.Aabb) -> f32 { (b.max.x - b.min.x) * (b.max.z - b.min.z) }
+
+/// Whether it leaves its place while the scene plays, by itself or because somebody takes it.
+fn goes(p: Parts) -> bool {
+    let falls = if p.body is .Some(b) { b.kind == .Falling } else { false }
+    falls || p.player is .Some || p.pickup is .Some || p.holdable is .Some || p.chaser is .Some || p.follow is .Some || p.mover is .Some || p.spin is .Some
+        || p.swing is .Some || p.path is .Some || p.look_at is .Some || p.vehicle is .Some || p.soft is .Some || p.swarm is .Some
+}
+
+/// Every height at which a vertical line meets a thing from above.
+fn heights(s: Scene, m: Models, places: Vec<math.Mat4>, i: u64, x: f32, z: f32) -> Vec<f32> {
+    let out: Vec<f32> = []
+    let .Some(mesh) = s.things[i].parts.mesh else { return out }
+    let .Some((points, corners)) = m.form(mesh.model) else { return out }
+    // Ground knows its height at every place without a search through all of its triangles.
+    if is_terrain(mesh.model) && !turned_over(places[i]) { if on_terrain(points, places[i], x, z) is .Some((y, _)) { out.push(y) }; return out }
+    let world: Vec<f32> = Vec.with_capacity(points.len())
+    for k in 0..points.len() / 3 { let p = places[i].transform_point3(math.Vec3.new(points[k * 3], points[k * 3 + 1], points[k * 3 + 2])); world.append_copy([p.x, p.y, p.z]) }
+    let flip = turned_over(places[i])
+    for k in 0..corners.len() / 3 {
+        let (a, b, c) = (corners[k * 3].to_u64() * 3, corners[k * 3 + 1].to_u64() * 3, corners[k * 3 + 2].to_u64() * 3)
+        let nine: [f32; 9] = [world[a], world[a + 1], world[a + 2], world[b], world[b + 1], world[b + 2], world[c], world[c + 1], world[c + 2]]
+        if under_point(nine, x, z) is .Some((y, up, _, _)) { if up != flip { out.push(y) } }
+    }
+    out
+}
+
+/// A mirrored model has its triangles the other way round.
+fn turned_over(m: math.Mat4) -> bool {
+    let (x, y, z) = (m.x_axis, m.y_axis, m.z_axis)
+    x.x * (y.y * z.z - y.z * z.y) - x.y * (y.x * z.z - y.z * z.x) + x.z * (y.x * z.y - y.y * z.x) < 0.0
+}
+
+/// How high a triangle is above that place, whether one sees its front from above, and how much it rises along x and z.
+fn under_point(t: [f32; 9], x: f32, z: f32) -> Option<(f32, bool, f32, f32)> {
+    let (ax, ay, az) = (t[3] - t[0], t[4] - t[1], t[5] - t[2])
+    let (bx, by, bz) = (t[6] - t[0], t[7] - t[1], t[8] - t[2])
+    let area = az * bx - ax * bz
+    if area > -1.0e-9 && area < 1.0e-9 { return .None }
+    let (px, pz) = (x - t[0], z - t[2])
+    let u = (pz * bx - px * bz) / area
+    let v = (az * px - ax * pz) / area
+    if u < -1.0e-5 || v < -1.0e-5 || u + v > 1.00001 { return .None }
+    .Some((t[1] + u * ay + v * by, area > 0.0, (az * by - ay * bz) / area, (ay * bx - ax * by) / area))
+}
+
+fn Net.nine(n: Net, k: u32) -> [f32; 9] {
+    let at = k.to_u64() * 9
+    let p: view Vec<f32> = n.points
+    [p[at], p[at + 1], p[at + 2], p[at + 3], p[at + 4], p[at + 5], p[at + 6], p[at + 7], p[at + 8]]
+}
+
+/// Adds the triangles of a thing that lie in the piece or no farther from it than `reach`.
+fn Net.lay(mut n: Net, s: Scene, m: Models, places: Vec<math.Mat4>, i: u64, box: math.Aabb, piece: Piece, reach: f32) {
+    let .Some(mesh) = s.things[i].parts.mesh else { return }
+    let .Some((points, corners)) = m.form(mesh.model) else { return }
+    if corners.len() / 3 > HEAVY {
+        let (a, b) = (box.min, box.max)
+        n.points.append_copy([a.x, b.y, a.z, a.x, b.y, b.z, b.x, b.y, b.z, a.x, b.y, a.z, b.x, b.y, b.z, b.x, b.y, a.z])
+        n.of.append_copy([i.to_u32(), i.to_u32()])
+        return
+    }
+    let place = places[i]
+    let world: Vec<f32> = Vec.with_capacity(points.len())
+    for k in 0..points.len() / 3 { let p = place.transform_point3(math.Vec3.new(points[k * 3], points[k * 3 + 1], points[k * 3 + 2])); world.append_copy([p.x, p.y, p.z]) }
+    let flip = turned_over(place)
+    for k in 0..corners.len() / 3 {
+        let a = corners[k * 3].to_u64() * 3
+        let b = corners[k * 3 + if flip { 2 } else { 1 }].to_u64() * 3
+        let c = corners[k * 3 + if flip { 1 } else { 2 }].to_u64() * 3
+        if std.num.max(world[a], std.num.max(world[b], world[c])) < piece.x0 - reach || std.num.min(world[a], std.num.min(world[b], world[c])) > piece.x1 + reach { continue }
+        if std.num.max(world[a + 2], std.num.max(world[b + 2], world[c + 2])) < piece.z0 - reach || std.num.min(world[a + 2], std.num.min(world[b + 2], world[c + 2])) > piece.z1 + reach { continue }
+        n.points.append_copy([world[a], world[a + 1], world[a + 2], world[b], world[b + 1], world[b + 2], world[c], world[c + 1], world[c + 2]])
+        n.of.push(i.to_u32())
+    }
+}
+
+/// Sorts the triangles into squares. No square is smaller than half of `reach`, so that a look around touches only a few.
+fn Net.sort(mut n: Net, piece: Piece, reach: f32) {
+    let count = n.of.len()
+    if count == 0 { return }
+    let (x0, z0, x1, z1): (f32, f32, f32, f32) = (1.0e30, 1.0e30, -1.0e30, -1.0e30)
+    for k in 0..count * 3 {
+        x0 = std.num.min(x0, n.points[k * 3]); x1 = std.num.max(x1, n.points[k * 3])
+        z0 = std.num.min(z0, n.points[k * 3 + 2]); z1 = std.num.max(z1, n.points[k * 3 + 2])
+    }
+    x0 = std.num.max(x0, piece.x0); z0 = std.num.max(z0, piece.z0); x1 = std.num.min(x1, piece.x1); z1 = std.num.min(z1, piece.z1)
+    if x1 < x0 || z1 < z0 { return }
+    let area = (x1 - x0 + 0.01) * (z1 - z0 + 0.01)
+    let side = std.num.max((area / std.num.min(count, 250000).to_f32()).sqrt(), std.num.max(reach * 0.5, 0.05))
+    n.x = x0; n.z = z0; n.side = side
+    n.wide = ((x1 - x0) / side).floor().to_i64() + 1
+    n.long = ((z1 - z0) / side).floor().to_i64() + 1
+    n.first = Vec.filled((n.wide * n.long).to_u64() + 1, 0)
+    let spans: Vec<(i64, i64, i64, i64)> = Vec.with_capacity(count)
+    for k in 0..count {
+        let t = n.nine(k.to_u32())
+        let q = n.around(std.num.min(t[0], std.num.min(t[3], t[6])), std.num.min(t[2], std.num.min(t[5], t[8])), std.num.max(t[0], std.num.max(t[3], t[6])), std.num.max(t[2], std.num.max(t[5], t[8])))
+        spans.push(q)
+        for j in q.1..q.3 { for i in q.0..q.2 { n.first[(j * n.wide + i).to_u64()] += 1 } }
+    }
+    let sum: u32 = 0
+    for c in 0..n.first.len() { let here = n.first[c]; n.first[c] = sum; sum += here }
+    n.inside = Vec.filled(sum.to_u64(), 0)
+    let next = n.first.clone()
+    for k in 0..count {
+        let q = spans[k]
+        for j in q.1..q.3 { for i in q.0..q.2 {
+            let c = (j * n.wide + i).to_u64()
+            n.inside[next[c].to_u64()] = k.to_u32()
+            next[c] += 1
+        } }
+    }
+}
+
+/// The squares that such a rectangle touches: from, and up to but without. None when it lies beside the map.
+fn Net.around(n: Net, x0: f32, z0: f32, x1: f32, z1: f32) -> (i64, i64, i64, i64) {
+    let most: f32 = 1.0e9
+    let a = std.num.clamp((x0 - n.x) / n.side, -1.0, most).floor().to_i64()
+    let b = std.num.clamp((z0 - n.z) / n.side, -1.0, most).floor().to_i64()
+    let c = std.num.clamp((x1 - n.x) / n.side, -1.0, most).floor().to_i64()
+    let d = std.num.clamp((z1 - n.z) / n.side, -1.0, most).floor().to_i64()
+    (std.num.max(a, 0), std.num.max(b, 0), std.num.min(c + 1, n.wide), std.num.min(d + 1, n.long))
+}
+
+/// The ground there for a Scatter at height `from`: the first below it, or else the lowest above it.
+fn Land.at(l: Land, x: f32, z: f32, from: f32) -> Option<Ground> {
+    let n: view Net = l.ground
+    let q = n.around(x, z, x, z)
+    if q.0 >= q.2 || q.1 >= q.3 { return .None }
+    let c = (q.1 * n.wide + q.0).to_u64()
+    let best: Option<Ground> = .None
+    for e in n.first[c]..n.first[c + 1] {
+        let k = n.inside[e.to_u64()]
+        let .Some((y, up, rx, rz)) = under_point(n.nine(k), x, z) else { continue }
+        if !up { continue }
+        let better = if best is .Some(b) {
+            if y <= from + ABOVE { b.y > from + ABOVE || y > b.y } else { y < b.y }
+        } else { true }
+        if better { best = .Some(Ground { y, x: rx, z: rz, of: n.of[k.to_u64()] }) }
+    }
+    best
+}
+
+/// Whether nothing is closer than `clear`, and the place is not inside of something.
+fn Land.free(l: Land, x: f32, z: f32, g: Ground, clear: f32) -> bool {
+    for (place, w) in l.waters { if g.y < origin(place).y - 0.05 && lies_over(place, w, x, z) { return false } }
+    let n: view Net = l.stands
+    if n.of.len() == 0 || n.wide == 0 { return true }
+    let q = n.around(x - clear, z - clear, x + clear, z + clear)
+    let lowest: f32 = 1.0e30
+    let within = false
+    for j in q.1..q.3 { for i in q.0..q.2 {
+        let c = (j * n.wide + i).to_u64()
+        for e in n.first[c]..n.first[c + 1] {
+            let k = n.inside[e.to_u64()]
+            if n.of[k.to_u64()] == g.of { continue }
+            let t = n.nine(k)
+            if std.num.max(t[1], std.num.max(t[4], t[7])) < g.y - TOUCHING { continue }
+            if under_point(t, x, z) is .Some((y, up, _, _)) { if y > g.y - TOUCHING && y < lowest { lowest = y; within = up } }
+            if std.num.min(t[1], std.num.min(t[4], t[7])) > g.y + OVERHEAD { continue }
+            if beside_triangle(t, x, z) <= clear * clear { return false }
+        }
+    } }
+    !within
+}
+
+/// Whether it lies under water there. A river goes down with its Water, and stones may stand in it.
+fn Land.drowned(l: Land, x: f32, z: f32, y: f32, stone: bool) -> bool {
+    for (place, w) in l.waters {
+        if (stone && w.kind == .River) || !lies_over(place, w, x, z) { continue }
+        let (o, b) = (origin(place), place.z_axis)
+        let falls = if w.kind == .River { ((x - o.x) * b.x + (z - o.z) * b.z) * b.y / std.num.max(b.x * b.x + b.z * b.z, 1.0e-6) } else { 0.0 }
+        if y < o.y + falls - 0.05 { return true }
+    }
+    false
+}
+
+fn lies_over(place: math.Mat4, w: core.Water, x: f32, z: f32) -> bool {
+    if w.kind == .Sea { return true }
+    let (a, b, o) = (place.x_axis, place.z_axis, place.w_axis)
+    let area = a.x * b.z - a.z * b.x
+    if area > -1.0e-9 && area < 1.0e-9 { return false }
+    let (px, pz) = (x - o.x, z - o.z)
+    let u = (px * b.z - pz * b.x) / area
+    let v = (a.x * pz - a.z * px) / area
+    u.abs() <= w.width * 0.5 && v.abs() <= w.length * 0.5
+}
+
+/// How far that place is from a triangle, seen from above, squared. 0 below it.
+fn beside_triangle(t: [f32; 9], x: f32, z: f32) -> f32 {
+    if under_point(t, x, z) is .Some(_) { return 0.0 }
+    std.num.min(beside_line(t[0], t[2], t[3], t[5], x, z), std.num.min(beside_line(t[3], t[5], t[6], t[8], x, z), beside_line(t[6], t[8], t[0], t[2], x, z)))
+}
+fn beside_line(ax: f32, az: f32, bx: f32, bz: f32, x: f32, z: f32) -> f32 {
+    let (dx, dz) = (bx - ax, bz - az)
+    let long = dx * dx + dz * dz
+    let t = if long > 0.0 { std.num.clamp(((x - ax) * dx + (z - az) * dz) / long, 0.0, 1.0) } else { 0.0 }
+    let (ex, ez) = (ax + dx * t - x, az + dz * t - z)
+    ex * ex + ez * ez
+}

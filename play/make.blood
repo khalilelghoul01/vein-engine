@@ -1,0 +1,385 @@
+/// Things that are made while the scene plays: copies of prefabs, for a Spawner or for game code.
+///
+/// Every prefab that may be asked for is worked out before the first step, as a little game of its own: its mould. A copy only takes what lies
+/// ready there to another place, so that thousands in a second do not make a step late. What is gone leaves its place to a later copy.
+namespace play
+
+struct Mould {
+    /// The prefab as if it were a scene, with everything `build` finds out about one, or nothing for a prefab that is not there.
+    one: Vec<Game>
+    /// Where its first thing stands in the prefab.
+    root: Pose = Pose {}
+    /// Copies that are gone, whose places can be given out again.
+    free: Vec<u64> = []
+}
+
+/// One copy: which things of the scene it is, and where its part of every list begins.
+struct Copied {
+    mould: u64
+    first: u64
+    /// Where it was asked for.
+    at: Pose = Pose {}
+    /// The Spawner that made it, in `nests`.
+    by: Option<u64> = .None
+    fallers: u64
+    drivers: u64
+    hunters: u64
+    knobs: u64
+    questions: u64
+    pads: u64
+    ladders: u64
+    boards: u64
+    doors: u64
+    exits: u64
+    airs: u64
+    eyes: u64
+    guns: u64
+    ties: u64
+    clocks: u64
+    dangers: u64
+    nests: u64
+    wagons: u64
+    rims: u64
+    reels: u64
+    plots: u64
+    /// Code changed something about it, so it does not look like its prefab any more.
+    changed: bool = false
+}
+
+/// A Spawner and how far it is.
+@derive(Copy)
+struct Nest {
+    of: u64
+    kit: u64 = 0
+    begun: bool = false
+    /// Counts up to 1 for each copy.
+    due: f32 = 1.0
+    made: u64 = 0
+    there: u64 = 0
+    /// How many Pickups of its copies the player has collected.
+    found: u64 = 0
+}
+
+/// Chance that can be written down: one number says where it is.
+@derive(Copy)
+struct Dice { state: u64 = 88172645463325252 }
+
+/// From 0 up to 1.
+fn Dice.roll(mut d: Dice) -> f32 {
+    d.state = d.state ^ (d.state << 13)
+    d.state = d.state ^ (d.state >> 7)
+    d.state = d.state ^ (d.state << 17)
+    (d.state >> 40).to_f32() / 16777216.0
+}
+
+/// How a copy that is asked for at `at` is moved there from where it stands in the mould, and the place of its first thing.
+fn Mould.way(m: Mould, at: Pose) -> Pose { Pose { place: at.place.sub(at.turn.mul_vec3(m.root.place)), turn: at.turn } }
+fn Mould.first_place(m: Mould, at: Pose) -> math.Mat4 { if m.one.len() == 0 { math.Mat4.IDENTITY } else { m.way(at).matrix().mul(m.one[0].copy.things[0].local) } }
+
+/// Numbers from here on are things of the scene itself, seen from a mould.
+const OUTSIDE: u64 = 1099511627776
+/// So many things at once, and no more: beyond that a mistake in code would fill the memory.
+const MOST_THINGS: u64 = 200000
+/// Room for so many more things is there from the beginning.
+const ROOM: u64 = 50000
+/// Steps until the place of something that is gone is given out again, so that nobody takes the new one for the old one.
+const REST: u64 = 10
+/// Copies of one Spawner in one step.
+const MOST_IN_A_STEP: u64 = 500
+
+/// Prepares a copy of every prefab that may be asked for.
+fn Game.cast_moulds(mut g: Game, s: stage.Scene, models: stage.Models) {
+    for n in 0..s.kits.len() {
+        if s.kits[n].things.len() == 0 { g.moulds.push(Mould { one: [] }); continue }
+        let alone = stage.Scene.new(s.kits[n].name)
+        alone.things = s.kits[n].things.clone()
+        let one = set_up(alone, models, true, g.groups)
+        // A shot has no body, and is moved by hand.
+        if s.kits[n].name.starts_with(stage.SHOT) { one.solids = []; one.casts = []; one.solid = [NONE]; one.bulky = [false]; one.moves = [true] }
+        g.groups = one.groups.clone()
+        for (name, size) in one.models.entries() { if !g.models.contains(name) { g.models.insert(name.clone(), size) } }
+        for (image, wide) in one.cards.entries() { g.cards.insert(image.clone(), wide) }
+        // Names are looked for in the prefab first, and then in the scene.
+        for k in 0..one.drivers.len() { if alone.things[one.drivers[k].of].parts.look_at is .Some(p) { if one.drivers[k].eye == .Nobody { one.drivers[k].eye = g.outside_by(s, p.target) } } }
+        for k in 0..one.hunters.len() { if alone.things[one.hunters[k].of].parts.follow is .Some(p) { if one.hunters[k].whom == .Nobody { one.hunters[k].whom = g.outside_by(s, p.target) } } }
+        for k in 0..one.doors.len() {
+            let .Some(p) = alone.things[one.doors[k].of].parts.portal else { continue }
+            if one.doors[k].to is .Some || p.to.len() == 0 { continue }
+            if s.things.find_index({ t => t.name == p.to }) is .Some(to) {
+                let (low, middle) = arrival(s, models, g.now, to)
+                one.doors[k] = Door { of: one.doors[k].of, to: .Some(to + OUTSIDE), low, middle }
+            }
+        }
+        for k in 0..one.ties.len() {
+            if one.ties[k].to != .Nothing { continue }
+            if g.hook_of(s, NONE.to_u64(), one.ties[k].made.to) is .Thing { n: to } { one.ties[k].to = .Thing { n: to + OUTSIDE } }
+        }
+        for k in 0..one.nests.len() { one.nests[k].kit = kit_of(s, alone.things[one.nests[k].of]) }
+        // All copies play the same time lines.
+        for k in 0..one.reels.len() { one.reels[k].tape += g.tapes.len() }
+        g.tapes.append_move(std.mem.take(mut one.tapes))
+        for x in one.news { if x.what == "said" { g.news.push(x.clone()) } }
+        g.adopt(mut one)
+        let root = pose_of(one.now[0])
+        g.moulds.push(Mould { one: [move one], root })
+    }
+    if g.moulds.any({ m => m.one.len() > 0 }) { g.make_room() }
+    for k in 0..g.nests.len() {
+        let n = g.nests[k].of
+        g.nests[k].kit = kit_of(s, s.things[n])
+        // What a Spawner makes in all is there to be found from the beginning. Without an end, nobody ever has everything.
+        if g.nests[k].kit >= g.moulds.len() { continue }
+        let .Some(p) = s.things[n].parts.spawner else { continue }
+        let total = std.num.clamp(p.total, 0.0, 1000000.0)
+        for t in s.kits[g.nests[k].kit].things {
+            if t.parts.pickup is .Some(x) { g.most += x.points * total; g.to_find += if total > 0.0 { total.to_u64() } else { 1 } }
+        }
+    }
+}
+
+/// Room for what will be made, so that no list has to be copied as a whole in the middle of a game.
+priv fn Game.make_room(mut g: Game) {
+    g.copy.make_room(ROOM)
+    g.before.reserve(ROOM); g.now.reserve(ROOM); g.gone.reserve(ROOM); g.stirred.reserve(ROOM); g.role.reserve(ROOM); g.prize.reserve(ROOM); g.bumped.reserve(ROOM)
+    g.solid.reserve(ROOM); g.bulky.reserve(ROOM); g.frail.reserve(ROOM); g.life.reserve(ROOM); g.calm.reserve(ROOM); g.moves.reserve(ROOM); g.part_of.reserve(ROOM); g.born.reserve(ROOM)
+    g.moving.reserve(ROOM); g.solids.reserve(ROOM); g.empty.reserve(ROOM); g.copies.reserve(ROOM)
+}
+
+fn kit_of(s: stage.Scene, t: stage.Thing) -> u64 { if t.parts.spawner is .Some(p) { s.kit(p.prefab) ?? NONE.to_u64() } else { NONE.to_u64() } }
+
+fn Game.outside_by(g: Game, s: stage.Scene, name: str) -> Whom { match g.whom_by(s, name) { .Thing { n } => .Thing { n: n + OUTSIDE }, w => w } }
+
+priv fn moved(n: u64, first: u64) -> u64 { if n >= OUTSIDE { n - OUTSIDE } else { n + first } }
+priv fn moved_one(w: Whom, first: u64) -> Whom { match w { .Thing { n } => .Thing { n: moved(n, first) }, _ => w } }
+priv fn next_to(n: u32, first: u64) -> u32 { if n == NONE { NONE } else { n + first.to_u32() } }
+
+/// Around a box that was turned.
+priv fn moved_box(b: math.Aabb, by: math.Mat4) -> math.Aabb {
+    if b.is_empty() { return b }
+    let out = math.Aabb.EMPTY
+    for c in stage.corners(b) { out = out.expand(by.transform_point3(c)) }
+    out
+}
+
+/// Puts something at a place in a list, or at its end.
+priv fn lay<T>(mut list: Vec<T>, n: u64, move x: T) { if n < list.len() { list[n] = move x } else { list.push(move x) } }
+
+/// Makes a copy with its first thing at `at`, turned by it, and says which number that is.
+fn Game.make(mut g: Game, mut s: stage.Scene, n: u64, at: Pose, name: str, ticket: u32, by: Option<u64>) -> Option<u64> {
+    let i = g.copy_out(mut s, n, at, by) ?? return .None
+    if name.len() > 0 { s.things[i].name = name.clone(); g.touched(i) }
+    g.came[g.came.len() - 1].ticket = ticket
+    g.whisper("made", i, at.place, 1.0)
+    .Some(i)
+}
+
+/// The same without a sound: for shots, of which there are many.
+fn Game.copy_out(mut g: Game, mut s: stage.Scene, n: u64, at: Pose, by: Option<u64>) -> Option<u64> {
+    if n >= g.moulds.len() { return .None }
+    let moulds = std.mem.take(mut g.moulds)
+    let first: Option<u64> = .None
+    if moulds[n].one.len() > 0 {
+        let again: Option<u64> = .None
+        if moulds[n].free.len() > 0 {
+            again = .Some(moulds[n].free[moulds[n].free.len() - 1])
+            moulds[n].free.truncate(moulds[n].free.len() - 1)
+        }
+        if again is .Some || g.now.len() + moulds[n].one[0].now.len() <= MOST_THINGS { first = .Some(g.pour(mut s, n, moulds[n].one[0], moulds[n].root, at, again, by)) }
+        else if !g.full { g.full = true; g.tell(s, .None, News { what: "said", level: .Warning, text: "There are ${MOST_THINGS} things, and no more are made" }) }
+    }
+    g.moulds = move moulds
+    let .Some(i) = first else { return .None }
+    g.came.push(Came { of: i.to_u32(), ticket: 0, prefab: s.kits[n].name.clone() })
+    .Some(i)
+}
+
+/// Takes everything of the mould to its new place. `again` is a copy that is gone, whose place it gets.
+priv fn Game.pour(mut g: Game, mut s: stage.Scene, n: u64, one: Game, root: Pose, at: Pose, again: Option<u64>, by: Option<u64>) -> u64 {
+    let count = one.now.len()
+    let c = if again is .Some(k) { g.copies[k].clone() } else {
+        Copied {
+            mould: n, first: g.now.len(), fallers: g.fallers.len(), drivers: g.drivers.len(), hunters: g.hunters.len(), knobs: g.knobs.len(), questions: g.questions.len(), pads: g.pads.len(), ladders: g.ladders.len()
+            boards: g.boards.len(), doors: g.doors.len(), exits: g.exits.len(), airs: g.airs.len(), eyes: g.eyes.len(), dangers: g.dangers.len(), nests: g.nests.len(), reels: g.reels.len(), plots: g.plots.len()
+            wagons: g.wagons.len(), rims: g.rims.len(), guns: g.guns.len(), ties: g.ties.len(), clocks: g.clocks.len()
+        }
+    }
+    c.by = by
+    c.at = at
+    let me = again ?? g.copies.len()
+    if again is .None { let _ = s.add_copy(n) } else if c.changed { s.renew(n, c.first); c.changed = false }
+    let first = c.first
+    let to = Pose { place: at.place.sub(at.turn.mul_vec3(root.place)), turn: at.turn }
+    let by_how = to.matrix()
+    s.put(first, by_how.mul(one.copy.things[0].local))
+    for i in 0..count {
+        let k = first + i
+        let now = by_how.mul(one.now[i])
+        let role: Role = match one.role[i] {
+            .Falls { n } => .Falls { n: n + c.fallers }
+            .Driven { n } => .Driven { n: n + c.drivers }
+            .Hunts { n } => .Hunts { n: n + c.hunters }
+            .Rolls { n } => .Rolls { n: n + c.rims }
+            _ => .Rides
+        }
+        if again is .None {
+            g.before.push(now); g.now.push(now); g.gone.push(false); g.stirred.push(true); g.role.push(role); g.prize.push(next_to(one.prize[i], first)); g.bumped.push(0)
+            g.solid.push(NONE); g.bulky.push(one.bulky[i]); g.frail.push(next_to(one.frail[i], first)); g.life.push(one.life[i]); g.calm.push(0); g.moves.push(one.moves[i]); g.part_of.push(me.to_u32()); g.born.push(now)
+            if one.moves[i] { g.moving.push(k) }
+        } else {
+            g.before[k] = now; g.now[k] = now; g.gone[k] = false; g.stirred[k] = true; g.role[k] = role; g.prize[k] = next_to(one.prize[i], first); g.bumped[k] = 0
+            g.frail[k] = next_to(one.frail[i], first); g.life[k] = one.life[i]; g.calm[k] = 0; g.born[k - g.base] = now
+        }
+    }
+    for k in 0..one.solids.len() {
+        let x = one.solids[k]
+        let of = x.of + first
+        let carried = x.carried || g.moves[of]
+        let body = g.world.add(moved_body(one.casts[k], to, first, if carried { .Carried } else { .Still }))
+        g.keep(Solid { body, of, at: x.at, carried })
+    }
+    for (k, cast) in one.drops {
+        let f = one.fallers[k]
+        let body = g.world.add(moved_body(cast, to, first, .Falling))
+        let pose = to.then(f.pose)
+        lay(mut g.fallers, c.fallers + k, Faller { of: f.of + first, body, first: pose, start: by_how.mul(f.start), pose })
+    }
+    for k in 0..one.drivers.len() {
+        let d = one.drivers[k]
+        let of = d.of + first
+        let local = s.things[of].local
+        lay(mut g.drivers, c.drivers + k, Driver { of, box: moved_box(d.box, by_how), local, aim: pose_of(local).turn, eye: moved_one(d.eye, first), ..d })
+    }
+    for k in 0..one.hunters.len() {
+        let h = one.hunters[k].clone()
+        h.of += first
+        h.start = by_how.mul(h.start)
+        h.feet = by_how.transform_point3(h.feet)
+        h.walker.feet = h.feet
+        h.walker.tag += first.to_u32()
+        h.whom = moved_one(h.whom, first)
+        lay(mut g.hunters, c.hunters + k, move h)
+    }
+    for b in one.brains { g.add_brain(b.of + first, b.hunter + c.hunters) }
+    for k in one.strides { g.add_stride(k.of + first, k.walker + first) }
+    for k in 0..one.knobs.len() { lay(mut g.knobs, c.knobs + k, Knob { of: one.knobs[k].of + first, box: moved_box(one.knobs[k].box, by_how) }) }
+    for k in 0..one.questions.len() { let q = one.questions[k]; lay(mut g.questions, c.questions + k, Question { of: q.of + first, at: q.at + first }) }
+    for k in 0..one.pads.len() { lay(mut g.pads, c.pads + k, Site { of: one.pads[k].of + first, box: one.pads[k].box }) }
+    for k in 0..one.ladders.len() { lay(mut g.ladders, c.ladders + k, Site { of: one.ladders[k].of + first, box: one.ladders[k].box }) }
+    for k in 0..one.boards.len() { lay(mut g.boards, c.boards + k, Board { spot: Site { of: one.boards[k].spot.of + first, box: one.boards[k].spot.box } }) }
+    for k in 0..one.doors.len() {
+        let d = one.doors[k].clone()
+        lay(mut g.doors, c.doors + k, Door { of: d.of + first, to: if d.to is .Some(t) { .Some(moved(t, first)) } else { .None }, low: d.low, middle: d.middle })
+    }
+    for k in 0..one.exits.len() { lay(mut g.exits, c.exits + k, Exit { of: one.exits[k].of + first }) }
+    for k in 0..one.airs.len() {
+        let of = one.airs[k].of + first
+        lay(mut g.airs, c.airs + k, Air { of, body: g.solids[g.solid[of].to_u64()].body, box: one.airs[k].box, field: physics.Field {} })
+    }
+    for k in 0..one.eyes.len() {
+        let e: view Beam = one.eyes[k]
+        let without: Vec<u32> = Vec.with_capacity(e.without.len())
+        for t in e.without { without.push(if t == GROUND { GROUND } else { t + first.to_u32() }) }
+        lay(mut g.eyes, c.eyes + k, Beam { of: e.of + first, on: e.on, without: move without })
+    }
+    for k in 0..one.guns.len() {
+        let u: view Gun = one.guns[k]
+        let without: Vec<u32> = Vec.with_capacity(u.without.len())
+        for t in u.without { without.push(if t == GROUND { GROUND } else { t + first.to_u32() }) }
+        lay(mut g.guns, c.guns + k, Gun { of: u.of + first, who: u.who + first, without: move without })
+    }
+    for k in 0..one.clocks.len() { lay(mut g.clocks, c.clocks + k, Clock { of: one.clocks[k].of + first }) }
+    for k in 0..one.ties.len() {
+        let t: view Tie = one.ties[k]
+        lay(mut g.ties, c.ties + k, Tie { of: t.of + first, to: match t.to { .Thing { n: to } => .Thing { n: moved(to, first) }, x => x }, made: t.made.clone() })
+    }
+    for k in 0..one.dangers.len() { let (of, box) = one.dangers[k]; lay(mut g.dangers, c.dangers + k, (of + first, moved_box(box, by_how))) }
+    for k in 0..one.nests.len() { lay(mut g.nests, c.nests + k, Nest { of: one.nests[k].of + first, kit: one.nests[k].kit }) }
+    for k in 0..one.rims.len() {
+        let r = one.rims[k]
+        let middle = by_how.transform_point3(r.middle)
+        lay(mut g.rims, c.rims + k, Rim { of: if r.of == GONE { GONE } else { r.of + first }, wagon: r.wagon + c.wagons, start: by_how.mul(r.start), middle, pose: Pose { place: middle }, ..r })
+    }
+    for k in 0..one.wagons.len() {
+        let w = one.wagons[k]
+        lay(mut g.wagons, c.wagons + k, Wagon { of: w.of + first, n: w.n + c.fallers, first: w.first + c.rims, ..w })
+        g.put_on_wheels(s, c.wagons + k)
+    }
+    for k in 0..one.reels.len() { lay(mut g.reels, c.reels + k, Reel { of: one.reels[k].of + first, tape: one.reels[k].tape }) }
+    for k in 0..one.plots.len() { lay(mut g.plots, c.plots + k, Plot { of: one.plots[k].of + first }) }
+    for i in one.goals { if !g.goals.contains(i + first) { g.goals.push(i + first) } }
+    if one.minds { g.minds = true }
+    if one.has_goal { g.has_goal = true }
+    if one.has_holdable { g.has_holdable = true }
+    for k in 0..one.ties.len() { g.tie_here(s, c.ties + k) }
+    g.wets.known = std.num.min(g.wets.known, first)
+    lay(mut g.copies, me, move c)
+    if one.softs.len() > 0 { g.hang_copy(s, one, by_how, first) }
+    if one.frags.len() + one.bombs.len() > 0 { g.arm_copy(s, one, first) }
+    if one.actors.len() > 0 { g.cast_copy(one, first) }
+    first
+}
+
+priv fn moved_body(cast: physics.Body, to: Pose, first: u64, kind: physics.Kind) -> physics.Body {
+    let b = cast.clone()
+    let p = to.then(Pose { place: b.place, turn: b.turn })
+    b.place = p.place
+    b.turn = p.turn
+    b.tag += first.to_u32()
+    b.kind = kind
+    b
+}
+
+/// Something is different about it now than in the project, or about its prefab.
+fn Game.touched(mut g: Game, i: u64) { if i >= g.base { g.copies[g.part_of[i - g.base].to_u64()].changed = true } else { let _ = g.altered.insert(i) } }
+
+/// The first thing of a copy is gone, and with it the copy.
+fn Game.leave_place(mut g: Game, i: u64) {
+    let k = g.part_of[i - g.base].to_u64()
+    if g.copies[k].first != i { return }
+    if g.copies[k].by is .Some(n) { if g.nests[n].there > 0 { g.nests[n].there -= 1 } }
+    g.resting.push((k, g.steps))
+}
+
+/// Every Spawner that has something to make in this step, and the places of copies that are gone for long enough.
+fn Game.hatch(mut g: Game, mut s: stage.Scene) {
+    if g.resting.len() > 0 {
+        let now = g.steps
+        // Where pieces of the old one still lie, there is no room for a new one.
+        for n in 0..(if g.wrecks.len() > 0 { g.resting.len() } else { 0 }) {
+            let k = g.resting[n].0
+            let first = g.copies[k].first
+            if g.in_pieces(first, first + g.moulds[g.copies[k].mould].one[0].now.len()) { g.resting[n].1 = now }
+        }
+        for (k, since) in g.resting { if now - since >= REST { let m = g.copies[k].mould; g.moulds[m].free.push(k) } }
+        g.resting.retain { x => now - x.1 < REST }
+    }
+    for n in 0..g.nests.len() {
+        let x = g.nests[n]
+        if g.gone[x.of] { continue }
+        let .Some(p) = s.things[x.of].parts.spawner.clone() else { continue }
+        if !x.begun { if p.signal.len() > 0 && !g.hears(p.signal) { continue }; g.nests[n].begun = true; x.begun = true }
+        if g.state != .Playing || x.kit >= g.moulds.len() { continue }
+        let total = std.num.clamp(p.total, 0.0, 1000000000.0).to_u64()
+        let most = std.num.clamp(p.most, 0.0, 200000.0).to_u64()
+        if total > 0 && x.made >= total { continue }
+        // Full: the time until the next one begins when there is room again.
+        if x.there >= most { g.nests[n].due = 0.0; continue }
+        let every = std.num.max(p.every * RATE.to_f32(), 0.0)
+        let due = if x.made == 0 { 1.0 } else if every < 0.001 { MOST_IN_A_STEP.to_f32() } else { x.due + 1.0 / every }
+        let done: u64 = 0
+        while due >= 0.9999 && done < MOST_IN_A_STEP && g.nests[n].there < most && (total == 0 || g.nests[n].made < total) {
+            due -= 1.0
+            done += 1
+            let at = pose_of(g.now[x.of])
+            if p.around > 0.0 {
+                // Even over the whole circle.
+                let a = g.chance.roll() * 360.0 * TURN
+                let far = std.f32.sqrt(g.chance.roll()) * p.around
+                at.place = at.place.add(math.Vec3.new(std.f32.sin(a) * far, 0.0, std.f32.cos(a) * far))
+            }
+            g.nests[n].made += 1
+            if g.make(mut s, x.kit, at, "", 0, .Some(n)) is .Some { g.nests[n].there += 1 } else { break }
+        }
+        g.nests[n].due = std.num.max(due, 0.0)
+    }
+}

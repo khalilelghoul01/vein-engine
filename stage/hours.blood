@@ -1,0 +1,99 @@
+/// What the hour of a Daytime does to the light of a scene: where sun and moon stand, what colour their light has after its way through the air, and
+/// what colour the sky is. The colours of the scene's own Sky, and of its sun, are those of the hour when the sun stands as high as in the scene: with a high
+/// sun that is the whole day, and with a low one the evening and the morning.
+namespace stage
+
+/// The colours of the sky as the sun goes down, for the sine of its height. Above the first, the scene's own colours are there alone.
+@derive(Copy)
+priv struct Hue { at: f32, own: f32, top: [f32; 3], horizon: [f32; 3], ground: [f32; 3] }
+
+const HUES: [Hue; 6] = [
+    Hue { at: 0.42, own: 1.0, top: [0.045, 0.17, 0.50], horizon: [0.52, 0.67, 0.83], ground: [0.08, 0.08, 0.07] },
+    Hue { at: 0.14, own: 0.45, top: [0.045, 0.125, 0.36], horizon: [0.78, 0.60, 0.45], ground: [0.075, 0.066, 0.058] },
+    Hue { at: 0.01, own: 0.0, top: [0.026, 0.056, 0.185], horizon: [0.62, 0.285, 0.135], ground: [0.032, 0.026, 0.026] },
+    Hue { at: -0.11, own: 0.0, top: [0.0170, 0.031, 0.096], horizon: [0.165, 0.100, 0.125], ground: [0.020, 0.018, 0.024] },
+    Hue { at: -0.22, own: 0.0, top: [0.0078, 0.0150, 0.0460], horizon: [0.045, 0.050, 0.095], ground: [0.0110, 0.0112, 0.0160] },
+    Hue { at: -0.40, own: 0.0, top: [0.0026, 0.0045, 0.0155], horizon: [0.0150, 0.0215, 0.0530], ground: [0.0052, 0.0054, 0.0085] },
+]
+
+/// The colour of a closed sky.
+const LEAD: [f32; 3] = [0.86, 0.95, 1.10]
+
+/// From this height on the sun of a scene is that of the day.
+const HIGH: f32 = 0.40
+
+fn between(v: f32, a: f32, b: f32) -> f32 { let t = std.num.clamp((v - a) / (b - a), 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+priv fn blend(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] { [a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t, a[2] + (b[2] - a[2]) * t] }
+priv fn brightness(c: [f32; 3]) -> f32 { c[0] * 0.2126 + c[1] * 0.7152 + c[2] * 0.0722 }
+
+/// `from`: the height of the sun that the scene's own colours belong to.
+priv fn hue(own: render.Surroundings, from: f32, y: f32) -> Hue {
+    let k = 0u64
+    while k + 1 < HUES.len() && y < HUES[k + 1].at { k += 1 }
+    let a = HUES[k]
+    let b = HUES[std.num.min(k + 1, HUES.len() - 1)]
+    let t = if y >= a.at || a.at == b.at { 0.0 } else { std.num.clamp((a.at - y) / (a.at - b.at), 0.0, 1.0) }
+    let away = (y - from) / 0.10
+    let part = if from >= HIGH { a.own + (b.own - a.own) * t } else { std.f32.exp(-away * away) * between(y, -0.03, 0.06) }
+    Hue { at: y, own: part, top: blend(blend(a.top, b.top, t), own.top, part), horizon: blend(blend(a.horizon, b.horizon, t), own.horizon, part), ground: blend(blend(a.ground, b.ground, t), own.ground, part) }
+}
+
+/// What is left of white light that comes in at this height, as the air on its way takes the blue out first.
+priv fn through_air(y: f32) -> [f32; 3] {
+    let high = std.f32.asin(std.num.clamp(y, 0.0, 1.0)) * 57.29578
+    let air = 1.0 / (std.num.max(y, 0.0) + 0.50572 * std.f32.pow(high + 6.07995, -1.6364))
+    [std.f32.exp(-0.040 * air), std.f32.exp(-0.098 * air), std.f32.exp(-0.225 * air)]
+}
+
+/// Towards the sun, up at 6 and down at 18. `noon`: towards it at noon.
+priv fn sun_at(hour: f32, noon: math.Vec3) -> math.Vec3 {
+    let flat = math.Vec3.new(noon.x, 0.0, noon.z).try_normalize() ?? math.Vec3.new(0.0, 0.0, 1.0)
+    let high = if noon.y >= HIGH { std.num.min(std.f32.asin(std.num.min(noon.y, 1.0)), 1.45) } else { 0.96 }
+    let angle = (hour - 6.0) / 12.0 * 3.14159265
+    let rise = math.Vec3.new(flat.z, 0.0, -flat.x)
+    rise.scale(std.f32.cos(angle)).add(flat.scale(std.f32.cos(high)).add(math.Vec3.Y.scale(std.f32.sin(high))).scale(std.f32.sin(angle)))
+}
+
+/// Changes sky and lamps to those of this hour. The first sun of the scene becomes the one that moves, or the moon by night: its direction is the one of noon, its
+/// colour and strength too. Without a sun there is one in the south.
+fn at_hour(k: core.Daytime, mut f: render.Frame) {
+    if !k.hour.is_finite() { return }
+    let first = f.lamps.find_index { x => x.kind is .Sun }
+    let own = if first is .Some(i) { f.lamps[i] } else { render.Lamp { kind: .Sun, direction: math.Vec3.new(0.0, -0.82, -0.57), color: [3.2, 3.08, 2.88], shadows: true } }
+    let noon = (own.direction.try_normalize() ?? math.Vec3.NEG_Y).neg()
+    let sun = sun_at(k.hour, noon)
+    let moon = sun_at(k.hour + 12.0, noon)
+    // Bad weather: the sky closes, and what the sun still sends comes from everywhere.
+    let bad = std.num.clamp(if k.weather.is_finite() { k.weather } else { 0.1 }, 0.0, 1.0)
+    let a = f.around
+    let much = std.num.clamp(a.clouds, 0.0, 1.0)
+    f.around.clouds = if bad < 0.1 { much * bad / 0.1 } else { much + (1.0 - much) * between(bad, 0.1, 0.75) }
+    let grey = between(bad, 0.35, 0.9)
+    let h = hue(a, noon.y, sun.y)
+    let lose = 1.0 - 0.55 * grey
+    for c in 0..3u64 {
+        let even = brightness(h.horizon) * 0.62 * lose
+        f.around.top[c] = h.top[c] + (even * LEAD[c] - h.top[c]) * grey * 0.85
+        f.around.horizon[c] = h.horizon[c] + (even * LEAD[c] * 1.08 - h.horizon[c]) * grey * 0.85
+        f.around.ground[c] = h.ground[c] * lose
+    }
+    // A picture of a sky is as it was taken. It only gets darker.
+    if a.picture.n > 0 { f.around.strength = a.strength * std.num.min((brightness(f.around.top) + brightness(f.around.horizon)) / std.num.max(brightness(a.top) + brightness(a.horizon), 1.0e-4), 1.0) }
+    // Its light through the air, compared with what the scene says for its own height.
+    let now = through_air(sun.y)
+    let then = through_air(std.num.max(noon.y, 0.05))
+    let day: [f32; 3] = [own.color[0] * now[0] / then[0], own.color[1] * now[1] / then[1], own.color[2] * now[2] / then[2]]
+    let pale = brightness(own.color) * 0.20
+    let night: [f32; 3] = [0.50 * pale, 0.66 * pale, pale]
+    let clear = 1.0 - 0.94 * grey
+    // Under the horizon it lights nothing here any more, but still the sky and the clouds, from below. The moon takes over when all of that is gone.
+    let set = between(sun.y, -0.16, -0.03)
+    let risen = between(moon.y, 0.12, 0.30)
+    let is_sun = sun.y > -0.16
+    let part = (if is_sun { set } else { risen }) * clear
+    let color = if is_sun { day } else { night }
+    f.around.star = .Some(render.Star { way: if is_sun { sun } else { moon }, color: [color[0] * part, color[1] * part, color[2] * part] })
+    let direct = (if is_sun { between(sun.y, -0.015, 0.045) } else { risen }) * clear
+    let lamp = render.Lamp { direction: (if is_sun { sun } else { moon }).neg(), color: [color[0] * direct, color[1] * direct, color[2] * direct], shadows: own.shadows && direct > 0.0, ..own }
+    if first is .Some(i) { f.lamps[i] = lamp } else { f.lamps.push(lamp) }
+}

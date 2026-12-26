@@ -1,0 +1,139 @@
+/// Writes the JSON Schema of a Blood type from its declaration: names, types, which fields may be
+/// left out, and the `///` comments. It reads the same `@std.Json(..)` attributes as the JSON
+/// reader, so the two cannot disagree. Blood 0.0.23 has no schema derive of its own; newer source
+/// does, so this file can go once that is released.
+namespace core
+
+@deriver(core.derive_shape, attr_owner: std.Json, uses: [core.shape_object, core.shape_choice, core.shape_one_of, core.shape_any])
+pub trait Shape {
+    fn shape() -> std.json.Value
+}
+
+@budget(max_steps: 4000000)
+pub fn derive_shape(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let b = std.meta.builder(s)
+    let info = std.meta.def_info(s, s.target)
+    let head = std.meta.def_attrs(s, s.target)
+    let doc = info.doc.clone()
+    let body = match info.shape {
+        .Struct { fields, .. } => record(mut b, s, fields, "", "", doc)?
+        .Enum { variants, .. } => {
+            let tag = std.meta.attr_str(head, "tag", "")?
+            let all = std.meta.attr_str(head, "rename_all", "")?
+            let names: Vec<std.meta.Expr> = []
+            let branches: Vec<std.meta.Expr> = []
+            for v in variants {
+                let own = std.meta.attr_str(v.attrs, "rename", "")?
+                let wire = if own.len() > 0 { move own } else if all == "lowercase" { std.text.lower(v.name) } else if all == "kebab-case" { kebab(v.name) } else { v.name.clone() }
+                names.push(std.meta.str_lit(mut b, wire))
+                if tag.len() > 0 { branches.push(record(mut b, s, v.fields, tag, wire, v.doc)?) }
+                else if v.fields.len() > 0 { fail std.meta.Refused { field: v.name.clone(), reason: "an enum with fields needs `tag`" } }
+            }
+            let d = std.meta.str_lit(mut b, doc)
+            if tag.len() > 0 {
+                let one_of = std.meta.declared_use(s, "core.shape_one_of")?
+                quote { $one_of([..$branches], $d) }
+            } else {
+                let choice = std.meta.declared_use(s, "core.shape_choice")?
+                quote { $choice([..$names], $d) }
+            }
+        }
+        _ => fail std.meta.Refused { field: "", reason: "core.Shape needs a struct or an enum" }
+    }
+    std.meta.emit_one(b, "shape", std.meta.OverflowMode.Default, body)
+}
+
+/// `TopLeft` as `top-left`.
+fn kebab(name: str) -> str {
+    let out = ""
+    for i in 0..name.len() {
+        let c = name[i..i + 1]
+        let small = std.text.lower(c)
+        out = if i > 0 && small != c { "${out}-${small}" } else { "${out}${small}" }
+    }
+    out
+}
+
+fn record(mut b: std.meta.Builder, s: std.meta.Schema, fields: Vec<std.meta.Field>, tag: str, wire: str, doc: str) -> std.meta.Expr fails { std.meta.Refused } {
+    let names: Vec<std.meta.Expr> = []
+    let docs: Vec<std.meta.Expr> = []
+    let needed: Vec<std.meta.Expr> = []
+    let shapes: Vec<std.meta.Expr> = []
+    let any = std.meta.declared_use(s, "core.shape_any")?
+    for f in fields {
+        let rename = std.meta.attr_str(f.attrs, "rename", "")?
+        names.push(std.meta.str_lit(mut b, if rename.len() > 0 { rename } else { f.name.clone() }))
+        docs.push(std.meta.str_lit(mut b, f.doc))
+        let optional = !(f.default is .Required) || std.meta.instance_item(s, f.ty, "std.Option") is .Some
+        needed.push(if optional { quote { false } } else { quote { true } })
+        shapes.push(if std.meta.attr_bool(f.attrs, "raw")? { quote { $any() } } else {
+            std.meta.trait_call_typed(mut b, s.trait_def, "shape", [f.ty], [])
+        })
+    }
+    let object = std.meta.declared_use(s, "core.shape_object")?
+    let t = std.meta.str_lit(mut b, tag)
+    let w = std.meta.str_lit(mut b, wire)
+    let d = std.meta.str_lit(mut b, doc)
+    quote { $object([..$names], [..$docs], [..$needed], [..$shapes], $t, $w, $d) }
+}
+
+pub fn shape_any() -> std.json.Value { object([]) }
+
+pub fn shape_object(names: Vec<str>, docs: Vec<str>, needed: Vec<bool>, shapes: Vec<std.json.Value>, tag: str, wire: str, doc: str) -> std.json.Value {
+    let props: Vec<(str, std.json.Value)> = []
+    let required: Vec<str> = []
+    if tag.len() > 0 {
+        props.push((tag.clone(), object([("const", text(wire))])))
+        required.push(tag.clone())
+    }
+    for i in 0..names.len() {
+        props.push((names[i].clone(), described(shapes[i], docs[i])))
+        if needed[i] { required.push(names[i].clone()) }
+    }
+    let out: Vec<(str, std.json.Value)> = [("type", text("object")), ("properties", object(move props))]
+    if required.len() > 0 { out.push(("required", list(required.map { r => text(r) }))) }
+    out.push(("additionalProperties", .Bool { value: false }))
+    described(object(move out), doc)
+}
+
+pub fn shape_choice(names: Vec<str>, doc: str) -> std.json.Value {
+    described(object([("type", text("string")), ("enum", list(names.map { n => text(n) }))]), doc)
+}
+
+pub fn shape_one_of(branches: Vec<std.json.Value>, doc: str) -> std.json.Value {
+    described(object([("oneOf", list(branches.clone()))]), doc)
+}
+
+/// Adds `doc` as the description, in front of one that is already there.
+fn described(schema: std.json.Value, doc: str) -> std.json.Value {
+    let line = std.text.trim(doc).replace("\n", " ")
+    if line.len() == 0 { return schema.clone() }
+    let out: Vec<(str, std.json.Value)> = [("description", text(line))]
+    if members(schema) is .Some(ms) { for m in ms { if m.0 != "description" { out.push((m.0.clone(), m.1.clone())) } } }
+    object(move out)
+}
+
+pub fn text(s: str) -> std.json.Value { .Str { value: s.clone() } }
+
+pub fn list(move items: Vec<std.json.Value>) -> std.json.Value { .List { items: items.items } }
+
+pub fn object(move fields: Vec<(str, std.json.Value)>) -> std.json.Value {
+    let keys: Vec<str> = []
+    let values: Vec<std.json.Value> = []
+    for (k, v) in move fields { keys.push(k); values.push(v) }
+    .Object { keys: keys.items, values: values.items }
+}
+
+fn typed(name: str) -> std.json.Value { object([("type", text(name))]) }
+
+impl Shape for bool { fn shape() -> std.json.Value { typed("boolean") } }
+impl Shape for str { fn shape() -> std.json.Value { typed("string") } }
+impl Shape for f32 { fn shape() -> std.json.Value { typed("number") } }
+impl Shape for f64 { fn shape() -> std.json.Value { typed("number") } }
+impl Shape for i32 { fn shape() -> std.json.Value { typed("integer") } }
+impl Shape for i64 { fn shape() -> std.json.Value { typed("integer") } }
+impl Shape for u32 { fn shape() -> std.json.Value { object([("type", text("integer")), ("minimum", std.json.Value.from_u64(0))]) } }
+impl Shape for u64 { fn shape() -> std.json.Value { object([("type", text("integer")), ("minimum", std.json.Value.from_u64(0))]) } }
+impl<T: Shape> Shape for Vec<T> { fn shape() -> std.json.Value { object([("type", text("array")), ("items", T.shape())]) } }
+/// A field that may be left out. Its own shape says what it holds when it is there.
+impl<T: Shape> Shape for Option<T> { fn shape() -> std.json.Value { T.shape() } }

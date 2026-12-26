@@ -1,0 +1,88 @@
+/// Nobody sees at once when water in a game does nothing, or goes on differently after a game was saved.
+namespace play
+
+const POOL: str = r#"{"Transform":{"position":[0,3,0]},"Water":{"width":12,"length":12,"deep":3,"waves":0}}"#
+
+test "what falls into a pool splashes and makes waves that run to its edge and die, and the player swims at the surface" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[4,2.2,4]},"Player":{}}"#), ("pool", POOL), ("crate", box_at(-2.0, 5.0, -2.0, ",\"Body\":{}"))])
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        go(mut g, 0.5, Input {})
+        // Nothing but the player is in the water, and it was there before the game began: calm water.
+        assert g.stirs().len() < 40 && g.level(0, -5.0, -5.0).abs() - 3.0 < 0.003
+        let (most, calm): (f32, f32) = (0.0, 0.0)
+        for _n in 0..180 { g.step(Input {}); most = std.num.max(most, (g.level(0, -5.0, -5.0) - 3.0).abs()) }
+        assert count(g, "splashed") >= 1 && g.stirs().len() > 0 && most > 0.01 && most < 0.6
+
+        // A game that was saved in the middle of it has the same water.
+        let n = Game.start(s, models)
+        let lost = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        assert lost.len() == 0
+        go(mut g, 1.0, Input {})
+        go(mut n, 1.0, Input {})
+        for x in [-5.0f32, 0.0, 3.0] { assert (g.level(0, x, 1.0) - n.level(0, x, 1.0)).abs() < 0.0005 }
+
+        go(mut g, 12.0, Input {})
+        for _n in 0..60 { g.step(Input {}); calm = std.num.max(calm, (g.level(0, -5.0, -5.0) - 3.0).abs()) }
+        assert calm < most * 0.35
+        // It has done nothing at all, and its head looks out.
+        let head = g.walker.feet.y + g.walker.height
+        assert g.wet > 0 && g.steps - g.wet < 3 && head > 3.2 && g.walker.feet.y < 2.6
+    }
+}
+
+test "a creature that wades makes waves, and is still in the water in a saved game" {
+    let wolf = r#"{"Transform":{"position":[-2,0,-2]},"Mesh":{"model":"cylinder"},"Chaser":{"speed":2,"sees":60}}"#
+    let shallow = r#"{"Transform":{"position":[0,0.8,0]},"Water":{"width":12,"length":12,"deep":0.8,"waves":0}}"#
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[14,0,-2]},"Player":{}}"#), ("pool", shallow), ("wolf", wolf)])
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        go(mut g, 1.0, Input {})
+        assert g.stirs().len() > 0 && g.wets.afloat.len() == 1 && g.wets.afloat[0].who >= CREATURES
+        let n = Game.start(s, models)
+        let lost = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        assert lost.len() == 0 && n.wets.afloat.len() == 1 && n.wets.afloat[0].who == g.wets.afloat[0].who
+    }
+}
+
+test "a crate floats in a pool as deep as it is heavy, and rides on the sea" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[15,0,15]},"Player":{}}"#), ("pool", POOL)
+        ("light", box_at(-3.0, 4.0, 0.0, ",\"Body\":{\"mass\":250}")), ("stone", box_at(3.0, 4.0, 0.0, ",\"Body\":{\"mass\":2400}"))])
+    let g = provide { std.sys.Host } { Game.start(s, models_of(s)) }
+    go(mut g, 12.0, Input {})
+    // A quarter of it is under water.
+    assert (at(g, s, "light").y - 3.25).abs() < 0.04 && (at(g, s, "stone").y - 0.5).abs() < 0.04
+    let sea = scene([("me", r#"{"Transform":{"position":[0,-0.6,0]},"Player":{}}"#), ("sea", r#"{"Water":{"kind":"sea","waves":1,"deep":40}}"#), ("crate", box_at(5.0, 0.5, 0.0, ",\"Body\":{\"mass\":300}"))])
+    let h = provide { std.sys.Host } { Game.start(sea, models_of(sea)) }
+    let (low, high, off): (f32, f32, f32) = (9.0, -9.0, 0.0)
+    go(mut h, 4.0, Input {})
+    for _n in 0..1200 {
+        h.step(Input {})
+        let p = at(h, sea, "crate")
+        low = std.num.min(low, p.y)
+        high = std.num.max(high, p.y)
+        off = std.num.max(off, (p.y - 0.2 - h.level(0, p.x, p.z)).abs())
+    }
+    assert high - low > 0.5 && off < 0.45
+    assert h.walker.feet.y > -2.6 && count(h, "died") == 0
+}
+
+test "a river runs under a bridge and around a pillar, and takes along what floats, the same way every time" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{"position":[15,0,15]},"Player":{}}"#)
+        ("river", r#"{"Transform":{"position":[0,1.5,0]},"Water":{"kind":"river","width":8,"length":30,"deep":1.5,"flow":1.2,"waves":0}}"#)
+        ("bridge", r#"{"Transform":{"position":[0,3.2,4],"scale":[12,0.3,1.5]},"Mesh":{"model":"cube"}}"#)
+        ("pillar", r#"{"Transform":{"position":[-2,1.5,0],"scale":[1.2,3,1.2]},"Mesh":{"model":"cube"}}"#)
+        ("crate", box_at(1.8, 1.8, 10.0, ",\"Body\":{\"mass\":250}"))])
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let (g, n) = (Game.start(s, models), Game.start(s, models))
+        let run: view render.Run = g.wets.runs[0].1
+        assert run.at(0.0, 4.0).deep > 1.2 && run.at(-2.0, 0.0).deep == 0.0 && run.at(1.0, 0.0).down < run.at(1.0, 12.0).down
+        go(mut g, 8.0, Input {})
+        go(mut n, 8.0, Input {})
+        let p = at(g, s, "crate")
+        assert p.z < 4.0 && (p.y - 0.25 - g.level(0, p.x, p.z)).abs() < 0.12 && at(n, s, "crate") == p
+    }
+}

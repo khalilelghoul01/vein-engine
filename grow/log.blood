@@ -1,0 +1,93 @@
+/// Trunks that fell.
+namespace grow
+
+const LOG_SALT: u32 = 15
+const LOG: [Gross; 5] = [
+    Gross { least: 0.0, sides: 26, coarse: 0.008, error: 0.0, fine: true },
+    Gross { least: 0.05, sides: 18, coarse: 0.016, error: 0.012 },
+    Gross { least: 0.09, sides: 10, coarse: 0.04, error: 0.035 },
+    Gross { least: 0.14, sides: 6, coarse: 0.10, error: 0.09 },
+    Gross { least: 0.30, sides: 4, coarse: 0.25, error: 0.22 },
+]
+
+/// Half of how thick the thick end is, and how long all of it is. It has sunk into the ground a little.
+fn log_size(p: core.Plant) -> (f32, f32) {
+    let r = height_of(p) / 1.68
+    let c = Chance.of(p.seed, LOG_SALT + 100)
+    (r, r * c.between(13.0, 21.0))
+}
+
+/// Lies along x, broken at both ends, with stubs of its boughs, and dry sticks around it.
+fn log(p: core.Plant, skin: asset.Picture) -> Cloth {
+    let h = height_of(p)
+    let (r, l) = log_size(p)
+    let c = Chance.of(p.seed, LOG_SALT)
+    let bent = std.f32.clamp(p.crooked, 0.0, 1.0)
+    let w = Wood {}
+    let turn = c.one() * std.f32.TAU
+    let last = NONE
+    let pieces: u32 = 16
+    for i in 0..=pieces {
+        let t = i.to_f32() / pieces.to_f32()
+        let thick = r * (1.0 - 0.42 * t) * (1.0 + 0.05 * std.f32.sin(t * 17.0 + turn))
+        let k = w.add(math.Vec3.new(l * (t - 0.5), thick * 0.68, (std.f32.sin(t * 3.6 + turn) - std.f32.sin(1.8 + turn)) * l * (0.02 + 0.09 * bent)), last)
+        w.knots[k.to_u64()].r = thick
+        if last != NONE { w.knots[last.to_u64()].on = k }
+        last = k
+    }
+    w.knots[0].bare = true
+    w.knots[last.to_u64()].bare = true
+    // Boughs stood at the thin end. Most broke off short in the fall, and none is left below.
+    let boughs = 4 + (c.one() * 4.0).to_u32()
+    for i in 0..boughs {
+        let t = 0.30 + 0.62 * (i.to_f32() + c.one()) / boughs.to_f32()
+        let on = (t * pieces.to_f32()).to_u32()
+        let q = w.knots[on.to_u64()]
+        let (sn, cs) = std.f32.sin_cos(-0.25 + (std.f32.PI + 0.5) * c.one())
+        let way = unit(math.Vec3.new(0.75, sn, cs), math.Vec3.Y)
+        let thin = q.r * c.between(0.16, 0.36)
+        let far = q.r * (if c.one() < 0.35 { c.between(2.5, 5.0) } else { c.between(0.5, 1.4) })
+        let steps: u32 = if far > q.r * 2.0 { 4 } else { 2 }
+        let at = q.at.add(way.scale(q.r * 0.7))
+        let from = on
+        for j in 1..=steps {
+            way = unit(way.add(c.way().scale(0.22)), way)
+            at = at.add(way.scale(far / steps.to_f32()))
+            at.y = at.y.max(thin)
+            let k = w.add(at, from)
+            w.knots[k.to_u64()].r = thin * (1.0 - 0.45 * j.to_f32() / steps.to_f32())
+            if j > 1 { w.knots[from.to_u64()].on = k }
+            from = k
+        }
+        w.knots[from.to_u64()].bare = true
+    }
+    // Sticks that came down with it.
+    let sticks: Vec<(Vec<Ring>, f32)> = []
+    for _ in 0..5 + (c.one() * 5.0).to_u32() {
+        let (sn, cs) = std.f32.sin_cos(c.one() * std.f32.TAU)
+        let thin = h * c.between(0.014, 0.045)
+        let long = h * c.between(0.8, 2.8)
+        let at = math.Vec3.new(l * c.between(-0.5, 0.55), thin * 0.7, (r + h * c.between(0.2, 1.7)) * (if c.one() < 0.5 { -1.0 } else { 1.0 }))
+        let bow = c.about() * 0.22
+        let rings: Vec<Ring> = []
+        for j in 0u32..5 {
+            let t = j.to_f32() / 4.0 - 0.5
+            let off = std.f32.cos(t * 3.0) * bow * long
+            rings.push(Ring { at: math.Vec3.new(at.x + cs * t * long - sn * off, at.y + c.one() * thin * 0.6, at.z + sn * t * long + cs * off), r: thin * (1.0 - 0.35 * (t + 0.5)), bough: 0.0, phase: 0.5 })
+        }
+        sticks.push((rings, thin))
+    }
+    let out = Cloth {}
+    // The picture goes around once, so that the moss in it is above.
+    let q = Bark { tile: 1000.0, deep: r * 0.16, raw: 0.25 }
+    let none = asset.Picture { w: 0, h: 0, rgba: [] }
+    for g in LOG {
+        w.bark(mut out, g, h, q, Foot {}, skin)
+        for (rings, thin) in sticks {
+            if thin < g.least * h * 0.5 { continue }
+            out.tube(if g.fine { curved(rings, 3) } else { rings.clone() }, if g.fine { 7 } else { 3 }, q, mut Run {}, Look { cap: true, tail: true }, none)
+        }
+        out.done(h * g.error)
+    }
+    out
+}

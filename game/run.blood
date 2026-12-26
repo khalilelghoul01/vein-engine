@@ -1,0 +1,358 @@
+/// What the program around a game's code does. The engine writes that program itself, so none of this is of use in a game.
+namespace game
+
+/// A world with nothing in it. The engine fills it with its first message.
+pub fn world() -> Scene { Scene { turn: Turn { known: std.Map.new() } } }
+
+fn Scene.begin(mut s: Scene, mut r: Reader) {
+    s.opening = r.yes()
+    s.chance = r.word().to_u64() + 88172645463325252
+    let rate = r.number()
+    if rate > 0.0 { s.step = 1.0 / rate }
+    s.things = []; s.ours = []; s.tables = []; s.early = []; s.met = []; s.moved = []; s.before = []
+    let n = r.word()
+    for of in 0..n {
+        s.ours.push(of)
+        let t = thing(mut r, of)
+        s.things.push(t)
+    }
+    let columns = r.word()
+    for _ in 0..columns {
+        let k = Before { name: r.text(), fields: [], rows: [] }
+        let fields = r.word()
+        for _ in 0..fields { k.fields.push(r.text()) }
+        let rows = r.word()
+        for _ in 0..rows { let who = r.word(); k.rows.push(Row { who, started: true, bytes: r.some() }) }
+        s.before.push(k)
+    }
+    let pairs = r.word()
+    for _ in 0..pairs { let a = r.word(); let b = r.word(); s.join(a, b) }
+    s.hear_memory(mut r)
+    s.hear_shelf(mut r)
+    s.status(mut r)
+}
+
+fn thing(mut r: Reader, of: u32) -> Thing {
+    let t = Thing { name: r.text(), of }
+    t.parent = r.word()
+    t.gone = r.yes()
+    t.place = r.place()
+    t.home = r.spot()
+    let parts = r.word()
+    for _ in 0..parts { let name = r.text(); let json = r.text(); t.parts.push((name, json)) }
+    t
+}
+
+fn Scene.join(mut s: Scene, a: u32, b: u32) {
+    let (i, k) = (a.to_u64(), b.to_u64())
+    if i >= s.things.len() || k >= s.things.len() { return }
+    if !s.things[i].touches.contains(b) { s.things[i].touches.push(b) }
+    if !s.things[k].touches.contains(a) { s.things[k].touches.push(a) }
+}
+fn Scene.part(mut s: Scene, a: u32, b: u32) {
+    let (i, k) = (a.to_u64(), b.to_u64())
+    if i >= s.things.len() || k >= s.things.len() { return }
+    s.things[i].touches.retain { t => t != b }
+    s.things[k].touches.retain { t => t != a }
+}
+
+/// The numbers and keys that every message brings.
+fn Scene.status(mut s: Scene, mut r: Reader) {
+    s.steps = r.word().to_u64()
+    s.time = s.steps.to_f32() * s.step
+    s.points = r.number()
+    s.health = r.number()
+    s.lives = r.number()
+    s.player = Entity { number: s.our(r.word()) }
+    let k = Keys { right: r.number(), forward: r.number() }
+    let bits = r.word()
+    k.jump = bits & 1 != 0; k.run = bits & 2 != 0; k.use = bits & 4 != 0; k.shoot = bits & 8 != 0
+    s.pressed = Keys {
+        right: if s.keys.right == 0.0 { k.right } else { 0.0 }, forward: if s.keys.forward == 0.0 { k.forward } else { 0.0 },
+        jump: k.jump && !s.keys.jump, run: k.run && !s.keys.run, use: k.use && !s.keys.use, shoot: k.shoot && !s.keys.shoot,
+    }
+    s.keys = k
+}
+
+/// Makes a component of the game known, in the order of the program.
+pub fn knows<T: Component>(mut s: Scene) { let _ = s.learn<T>(true) }
+
+/// What `about` says of all components, for the engine's first answer.
+pub fn ready(mut s: Scene, about: Vec<str>) { s.about = about.clone() }
+
+/// The answer to `HELLO`: which components there are.
+fn Scene.present(mut s: Scene) {
+    let line: Vec<u8> = []
+    open(mut line, READY)
+    word32(mut line, LINES)
+    let n: u32 = 0
+    for t in s.tables { if t.own { n += 1 } }
+    word32(mut line, n)
+    for t in s.tables {
+        if !t.own { continue }
+        words(mut line, t.name)
+        word32(mut line, t.fields.len().to_u32())
+        for f in t.fields { words(mut line, f) }
+        put_some(mut line, t.fresh)
+    }
+    words(mut line, "{${std.text.join(s.about, ",")}}")
+    close(mut line)
+    s.line = line
+}
+
+/// What stands in `schema.json`, for the inspector and for agents.
+pub fn about<T: Component>() -> str {
+    let bytes: Vec<u8> = []
+    let v = T.fresh()
+    T.write(v, mut bytes)
+    let all: Vec<u8> = []
+    named(T.fields(), bytes, mut all)
+    let at: u64 = 0
+    "\"${T.title()}\":{\"schema\":${T.shape()},\"defaults\":${to_json(all[0..all.len()], mut at)}}"
+}
+
+/// Tells the engine what the code wished for and waits for the next step. False when the game is over.
+pub fn next(mut s: Scene) -> bool needs { std.sys.Stdio, std.sys.Clock } {
+    loop {
+        let .Some(r) = talk(std.mem.take(mut s.line)) else { return false }
+        let kind = r.byte()
+        if kind == HELLO { s.again(mut r); s.present(); continue }
+        if kind != STEP { return false }
+        s.since = std.sys.Clock.now()
+        s.hear_step(mut r)
+        return true
+    }
+}
+
+/// The scene is another one, or was changed while it plays, or this program takes over from an older one.
+fn Scene.again(mut s: Scene, mut r: Reader) {
+    let own: Vec<(str, Vec<str>, Vec<u8>)> = []
+    for t in s.tables { if t.own { own.push((t.name.clone(), t.fields.clone(), t.fresh.clone())) } }
+    s.begin(mut r)
+    for o in own {
+        let t = Table { name: o.0.clone(), fields: o.1.clone(), own: true, fresh: o.2.clone() }
+        for k in s.before { if k.name == t.name { for x in k.rows { let _ = t.add(x.who, adapt(k.fields, x.bytes, t.fields, t.fresh), x.started, true) } } }
+        for i in 0..s.things.len() { s.fill(mut t, i) }
+        s.tables.push(t)
+    }
+    s.before = []
+}
+
+fn Scene.hear_step(mut s: Scene, mut r: Reader) {
+    s.first = s.opening
+    s.opening = false
+    for i in s.met { s.things[i.to_u64()].fresh.clear() }
+    s.met.clear()
+    s.calls.clear()
+    s.news.clear()
+    let moved = r.word()
+    for _ in 0..moved {
+        let i = s.our(r.word())
+        let p = r.place()
+        if i != NONE { s.things[i.to_u64()].place = p }
+    }
+    let came = r.word()
+    for _ in 0..came { s.welcome(mut r) }
+    let went = r.word()
+    for _ in 0..went { let i = s.our(r.word()); if i != NONE { s.things[i.to_u64()].gone = true } }
+    let touches = r.word()
+    for _ in 0..touches {
+        let a = s.our(r.word())
+        let b = s.our(r.word())
+        let begins = r.yes()
+        let ends = r.yes()
+        let at = r.spot()
+        let way = r.spot()
+        let hard = r.number()
+        if a == NONE || b == NONE { continue }
+        if begins {
+            s.join(a, b)
+            s.things[a.to_u64()].fresh.push(Touch { who: Entity { number: b }, at, way, hard })
+            s.things[b.to_u64()].fresh.push(Touch { who: Entity { number: a }, at, way: way.times(-1.0), hard })
+            s.met.push(a); s.met.push(b)
+        }
+        if ends { s.part(a, b) }
+    }
+    let calls = r.word()
+    for _ in 0..calls { s.calls.push(r.text()) }
+    let news = r.word()
+    for _ in 0..news { let what = r.text(); s.news.push(News { what, who: Entity { number: s.our(r.word()) } }) }
+    if r.yes() { s.hear_shelf(mut r) }
+    s.status(mut r)
+}
+
+/// Something new is in the scene. When the code made it, it already has a place among ours.
+fn Scene.welcome(mut s: Scene, mut r: Reader) {
+    let of = r.word()
+    let ticket = r.word()
+    let t = thing(mut r, of)
+    t.parent = s.our(t.parent)
+    while s.ours.len() <= of.to_u64() { s.ours.push(NONE) }
+    let i = s.things.len()
+    if ticket.to_u64() < s.things.len() && s.things[ticket.to_u64()].of == NONE {
+        i = ticket.to_u64()
+        t.gone = s.things[i].gone
+        t.late = std.mem.take(mut s.things[i].late)
+        if s.things[i].put { t.put = true; t.place = s.things[i].place }
+        s.things[i] = t
+    } else { s.things.push(t) }
+    s.ours[of.to_u64()] = i.to_u32()
+    for k in 0..s.tables.len() {
+        let table = std.mem.replace(mut s.tables[k], Table { name: "", fields: [], own: false, fresh: [] })
+        s.fill(mut table, i)
+        s.tables[k] = table
+    }
+}
+
+/// Before the code of a step runs.
+pub fn begin(mut s: Scene) {
+    s.out.clear()
+    s.turn = Turn { known: std.Map.new() }
+    // What was wished for things that the engine had not made yet.
+    for i in 0..s.ours.len() {
+        let k = s.ours[i]
+        if k == NONE || s.things[k.to_u64()].late.len() == 0 { continue }
+        let late = Reader.of(std.mem.take(mut s.things[k.to_u64()].late))
+        while late.left() > 0 {
+            let one = late.some()
+            for b in 0..4 { one[1 + b] = ((i.to_u32() >> (b.to_u32() * 8)) & 255).to_u8() }
+            s.out.push_bytes(one[0..one.len()])
+        }
+        for t in 0..s.tables.len() { if s.tables[t].own { s.report(t, k) } }
+    }
+    for (t, who) in std.mem.take(mut s.early) { if s.things[who.to_u64()].of != NONE { s.report(t.to_u64(), who) } }
+}
+
+/// True in the first step of a scene.
+pub fn first(s: Scene) -> bool { s.first }
+
+/// Runs `start` of a component for every entity that has it and did not start yet.
+pub fn starts<T: Component>(mut s: Scene, run: |mut T, Entity, mut Scene| -> ()) { s.each<T>(true, run) }
+/// Runs `step` of a component for every entity that has it.
+pub fn steps<T: Component>(mut s: Scene, run: |mut T, Entity, mut Scene| -> ()) { s.each<T>(false, run) }
+
+fn Scene.each<T: Component>(mut s: Scene, starting: bool, run: |mut T, Entity, mut Scene| -> ()) {
+    s.turn.site += 1
+    let site = s.turn.site
+    let t = s.table<T>()
+    let list: Vec<u32> = []
+    if s.turn.round == 0 { for r in s.tables[t].rows { if !starting || !r.started { list.push(r.who) } } }
+    else { for a in s.turn.todo { if a.0 == site { list.push(a.1) } } }
+    for i in list {
+        if s.things[i.to_u64()].gone { continue }
+        if s.turn.halt || s.things[i.to_u64()].waits { s.put_aside(site, i); continue }
+        let .Some(r) = s.tables[t].row(i) else { continue }
+        let at: u64 = 0
+        let v = T.read(s.tables[t].rows[r].bytes[0..s.tables[t].rows[r].bytes.len()], mut at)
+        s.busy_table = t; s.busy = i
+        s.note()
+        run(mut v, Entity { number: i }, mut s)
+        s.busy = NONE
+        if s.back() { s.put_aside(site, i); continue }
+        let .Some(now) = s.tables[t].row(i) else { continue }
+        if starting { s.tables[t].rows[now].started = true }
+        if s.things[i.to_u64()].gone { continue }
+        let said = s.out.len()
+        s.hold<T>(t, i, v)
+        // The engine has to know who started, so that a new program does not start them again.
+        if starting && s.tables[t].own && s.out.len() == said && s.things[i.to_u64()].of != NONE { s.report(t, i) }
+    }
+}
+
+/// Runs a function of the whole game.
+pub fn whole(mut s: Scene, starting: bool, run: |mut Scene| -> ()) {
+    s.turn.site += 1
+    let site = s.turn.site
+    if s.turn.round > 0 && !s.turn.todo.contains((site, NONE)) { return }
+    if s.turn.halt { s.turn.aside.push((site, NONE)); return }
+    s.note()
+    run(mut s)
+    if s.back() { s.turn.aside.push((site, NONE)); if starting { s.turn.halt = true } }
+}
+
+fn Scene.put_aside(mut s: Scene, site: u32, who: u32) {
+    s.turn.aside.push((site, who))
+    s.things[who.to_u64()].waits = true
+}
+
+fn Scene.note(mut s: Scene) {
+    s.pen = Pen {}
+    s.turn.undo.clear()
+    s.turn.mark = Mark { out: s.out.len(), things: s.things.len(), moved: s.moved.len(), said: s.said.len(), early: s.early.len(), chance: s.chance, points: s.points }
+}
+
+/// When the function that just ran asked something, everything it did is undone. True then.
+fn Scene.back(mut s: Scene) -> bool {
+    if s.turn.asked.len() == 0 { return false }
+    for q in std.mem.take(mut s.turn.asked) { s.turn.open.push(q.clone()) }
+    let undo = std.mem.take(mut s.turn.undo)
+    loop {
+        match try undo.pop() {
+            .Err(_) => break
+            .Ok(u) => match u {
+                .Place { who, place, put } => { s.things[who].place = place; s.things[who].put = put }
+                .Row { table, who, old } => match old {
+                    .Some(r) => { let k = s.tables[table].add(who, r.bytes.clone(), r.started, r.raw); s.tables[table].rows[k].started = r.started }
+                    .None => s.tables[table].lose(who)
+                }
+                .Gone { who } => s.things[who].gone = false
+                .Late { who, long } => s.things[who].late.truncate(long)
+                .Memory { name, old } => s.set_memory(name, old)
+            }
+        }
+    }
+    let m = s.turn.mark
+    s.out.truncate(m.out); s.things.truncate(m.things); s.moved.truncate(m.moved); s.said.truncate(m.said); s.early.truncate(m.early)
+    s.chance = m.chance; s.points = m.points
+    true
+}
+
+/// Asks the engine what the code wants to know. True: go through the step once more, for those who asked.
+pub fn asks(mut s: Scene) -> bool needs { std.sys.Stdio } {
+    if s.turn.aside.len() == 0 { return false }
+    for a in s.turn.aside { if a.1 != NONE { s.things[a.1.to_u64()].waits = false } }
+    s.turn.todo = std.mem.take(mut s.turn.aside)
+    s.turn.halt = false; s.turn.site = 0; s.turn.round += 1
+    let open = std.mem.take(mut s.turn.open)
+    let line: Vec<u8> = []
+    open_message(mut line, open)
+    let .Some(r) = talk(line) else { return false }
+    let _ = r.byte()
+    for q in open {
+        let hits: Vec<Hit> = []
+        let n = r.word()
+        for _ in 0..n { hits.push(Hit { who: Entity { number: s.our(r.word()) }, at: r.spot(), side: r.spot(), far: r.number() }) }
+        s.turn.known.insert(mark_of(q), s.turn.answers.len().to_u32())
+        s.turn.answers.push((q.clone(), hits))
+    }
+    true
+}
+fn open_message(mut line: Vec<u8>, questions: Vec<Vec<u8>>) {
+    open(mut line, ASK)
+    word32(mut line, questions.len().to_u32())
+    for q in questions { put_some(mut line, q) }
+    close(mut line)
+}
+
+/// After the code of a step has run: everything it wished for, as one message.
+pub fn finish(mut s: Scene) needs { std.sys.Clock } {
+    let line = std.mem.take(mut s.line)
+    open(mut line, DONE)
+    word32(mut line, (s.chance & 4294967295).to_u32())
+    word32(mut line, ((std.sys.Clock.now() - s.since) / 1000).to_u32())
+    let later: Vec<u32> = []
+    for i in s.moved {
+        let k = i.to_u64()
+        if s.things[k].gone || !s.things[k].put { continue }
+        if s.things[k].of == NONE { later.push(i); continue }
+        s.things[k].put = false
+        let p = s.things[k].place
+        line.push(PUT)
+        word32(mut line, s.things[k].of)
+        spot(mut line, p.at); spot(mut line, p.right); spot(mut line, p.up); spot(mut line, p.back)
+    }
+    s.moved = later
+    line.push_bytes(s.out[0..s.out.len()])
+    close(mut line)
+    s.line = line
+}

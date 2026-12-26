@@ -1,0 +1,81 @@
+namespace play
+
+priv fn light_of(g: Game, id: str) -> f32 { (g.copy.things[g.copy.find(id) ?? 0].parts.light.clone() ?? core.Light {}).intensity }
+priv fn tint_of(g: Game, id: str) -> core.Vec3 { (g.copy.things[g.copy.find(id) ?? 0].parts.mesh.clone() ?? core.Mesh {}).color }
+
+/// Up in one second, there for one, and down in the third, with a lamp under it that gets brighter meanwhile.
+const LIFT: str = r#"{"Transform":{"position":[0,0.1,0],"scale":[3,0.2,3]},"Mesh":{},"Animation":{"tracks":[
+    {"field":"Transform.position","keys":[{"at":0,"value":[0,0.1,0],"ease":"even"},{"at":1,"value":[0,2.1,0]},{"at":2,"value":[0,2.1,0]},{"at":3,"value":[0,0.1,0]}]},
+    {"of":"lamp","field":"Light.intensity","keys":[{"at":0,"value":[1],"ease":"even"},{"at":2,"value":[5]}]},
+    {"field":"Mesh.color","keys":[{"at":1.5,"value":[1,0,0],"ease":"jump"},{"at":2,"value":[0,0,1]}]}]}}"#
+
+test "an animation moves what stands on it, turns light and colour, and begins again" {
+    let g = provide { std.sys.Host } { start([("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0.2,0]},"Player":{}}"#), ("lift", LIFT), ("lift/lamp", r#"{"Transform":{},"Light":{"kind":"point"}}"#)]) }
+    g.step(Input {})
+    for _n in 0..30 { g.step(Input {}) }
+    assert (where_is(g, "lift").y - 1.1).abs() < 0.001 && (light_of(g, "lamp") - 2.0).abs() < 0.001 && tint_of(g, "lift").x == 1.0
+    assert (g.walker.feet.y - 1.2).abs() < 0.08 && g.walker.on_ground
+    for _n in 0..60 { g.step(Input {}) }
+    assert (where_is(g, "lift").y - 2.1).abs() < 0.001 && (g.walker.feet.y - 2.2).abs() < 0.03 && tint_of(g, "lift").z == 0.0
+    for _n in 0..45 { g.step(Input {}) }
+    assert light_of(g, "lamp") == 5.0 && tint_of(g, "lift").z == 1.0 && where_is(g, "lift").y < 2.0
+    // From its end it goes on at its beginning.
+    for _n in 0..75 { g.step(Input {}) }
+    assert (where_is(g, "lift").y - 1.1).abs() < 0.02 && light_of(g, "lamp") < 2.1
+}
+
+const DOOR: str = r#"{"Transform":{"position":[0,1,-3],"scale":[3,2,0.2]},"Mesh":{},"Animation":{"repeat":"back","signal":"open","sends":"opened","tracks":[
+    {"field":"Transform.position","keys":[{"at":0,"value":[0,1,-3]},{"at":0.5,"value":[0,4,-3]}]}]}}"#
+
+test "a door waits for its signal, opens, stays open in a saved game, and the next signal closes it" {
+    let s = scene([("floor", FLOOR), ("me", ME), ("door", DOOR), ("post", r#"{"Transform":{"position":[9,0,9]}}"#)])
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        go(mut g, 1.0, Input { forward: 1.0 })
+        assert where_is(g, "door").y == 1.0 && g.walker.feet.z > -2.8 && !g.altered.contains(g.copy.find("door") ?? 0)
+        g.ask([.Send { signal: "open" }])
+        go(mut g, 0.3, Input {})
+        // Kept in the middle of the way.
+        let text = std.json.encode(g.kept())
+        let n = Game.start(s, models)
+        assert n.take_back(std.json.decode<Saved>(text)?, models)?.len() == 0 && std.json.encode(n.kept()) == text
+        go(mut g, 0.5, Input {})
+        go(mut n, 0.5, Input {})
+        assert where_is(g, "door").y == 4.0 && where_is(n, "door").y == 4.0 && g.news.any({ x => x.what == "signal" && x.word == "opened" })
+        // Open for good: also when something else in the scene is changed by a person while it plays.
+        let new = s.clone()
+        new.put(new.find("post") ?? 0, math.Mat4.from_translation(math.Vec3.new(9.0, 1.0, 9.0)))
+        n.follow(new, models)
+        assert where_is(n, "door").y == 4.0 && where_is(n, "post").y == 1.0
+        go(mut n, 0.5, Input { forward: 1.0 })
+        assert where_is(n, "door").y == 4.0 && n.walker.feet.z < -3.0
+        n.ask([.Send { signal: "open" }])
+        go(mut n, 1.0, Input { forward: 1.0 })
+        assert where_is(n, "door").y == 1.0
+    }
+}
+
+test "copies play their own time line from their own place, and code can change the tracks" {
+    let bird = r#"{"Transform":{},"Animation":{"repeat":"once","tracks":[{"of":"wing","field":"Transform.rotation","keys":[{"at":0,"value":[0,0,0],"ease":"even"},{"at":1,"value":[0,0,720]}]},{"of":"nobody","field":"Transform.scale","keys":[{"at":0,"value":[1]}]}]}}"#
+    let g = provide { std.sys.Host } { making([("floor", FLOOR), ("me", ME)], [("prefabs/bird", [("bird", bird), ("bird/wing", box_at(1.0, 0.0, 0.0, ""))])]) }
+    assert g.news.any({ x => x.what == "said" && std.text.contains(x.text, "nobody") })
+    let a = make_one(mut g, "prefabs/bird", math.Vec3.new(5.0, 3.0, 0.0), math.Quat.IDENTITY)
+    go(mut g, 0.5, Input {})
+    let b = make_one(mut g, "prefabs/bird", math.Vec3.new(-5.0, 3.0, 0.0), math.Quat.IDENTITY)
+    let turned = (g.copy.things[a + 1].parts.transform ?? core.Transform {}).rotation.z
+    // Two whole turns, not none: half of the way is one.
+    assert (turned - 372.0).abs() < 13.0 && (g.copy.things[b + 1].parts.transform ?? core.Transform {}).rotation.z < 13.0
+    assert stage.origin(g.now[b + 1]).x < 0.0 && g.tapes.len() == 1
+    g.ask([.Set { of: b.to_u32(), component: "Animation", field: "tracks", value: r#"[{"field":"Transform.position","keys":[{"at":0,"value":[0,9,0]}]}]"# }])
+    go(mut g, 1.0, Input {})
+    assert stage.origin(g.now[b]).y == 9.0 && stage.origin(g.now[a]).y == 3.0 && (g.copy.things[a + 1].parts.transform ?? core.Transform {}).rotation.z == 720.0
+}
+
+test "each way from one key to the next begins and ends where the keys are" {
+    for e in [core.Ease.Smooth, core.Ease.Even, core.Ease.Bounce, core.Ease.Elastic] {
+        let k = Strip { of: 0, dial: .Number, ticks: [Tick { at: 0.0, value: math.Vec3.splat(2.0), ease: e }, Tick { at: 4.0, value: math.Vec3.splat(6.0), ease: e }] }
+        assert k.value(-1.0).x == 2.0 && k.value(0.0).x == 2.0 && k.value(4.0).x == 6.0 && k.value(9.0).x == 6.0
+        assert (k.value(0.004).x - 2.0).abs() < 0.1 && (k.value(3.996).x - 6.0).abs() < 0.1
+    }
+}

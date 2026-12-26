@@ -1,0 +1,116 @@
+/// Fog, mist, and the light in it: what a fog says, and the numbers that air.metal needs for it.
+namespace render
+
+@derive(Copy, Eq, Show)
+pub enum Space { Everywhere, Box, Ball }
+
+/// Air that one cannot see through as far as usual, and in which light shows.
+@derive(Copy)
+pub struct Air {
+    /// How many metres one sees through it: from there on, only a twentieth of the light of a thing arrives.
+    pub thick: f32 = 60.0
+    pub space: Space = .Everywhere
+    /// Where the box or the ball is: from -1 to 1 along its own axes.
+    pub within: math.Mat4 = math.Mat4.IDENTITY
+    /// How much of the box or the ball it takes until the fog has its full thickness, from 0 to 1.
+    pub edge: f32 = 0.35
+    /// It is thickest at this height and below.
+    pub floor: f32 = 0.0
+    /// How many metres above that it ends. 0 is everywhere the same.
+    pub top: f32 = 0.0
+    /// The colour of its drops. Light does the rest.
+    pub color: [f32; 3] = [1.0, 1.0, 1.0]
+    /// How strongly it lights up towards the sun and the lamps. 1 is as usual, 0 the same from all sides.
+    pub sun: f32 = 1.0
+    /// How much it comes in banks and shreds, from 0, even, to 1, with clear air between them.
+    pub patches: f32 = 0.0
+    /// How large such a bank is, in metres.
+    pub size: f32 = 12.0
+    /// How much they are drawn out and curl.
+    pub swirl: f32 = 0.5
+    /// Where they go, in metres per second.
+    pub drifts: math.Vec3 = math.Vec3.ZERO
+    /// The moment, in seconds: how far they have gone.
+    pub time: f64 = 0.0
+    /// How many fine specks float in it and shine in the light, from 0, none, to 1.
+    pub dust: f32 = 0.0
+}
+
+/// Where something went through the air. The fog closes behind it again within a few seconds.
+@derive(Copy)
+pub struct Wake {
+    pub from: math.Vec3
+    pub to: math.Vec3
+    /// How many seconds ago it was there.
+    pub from_ago: f32 = 0.0
+    pub to_ago: f32 = 0.0
+    /// Half as wide and half as high as what went there, in metres.
+    pub size: f32 = 0.4
+    pub tall: f32 = 0.4
+    /// How much it stirred, from 0 to 1.
+    pub much: f32 = 1.0
+}
+
+/// As far as the finely worked out part can reach, in metres: as far as the shadows of the sun.
+const AIR_FAR: f32 = 400.0
+const MOST_FOGS: u64 = 16
+const MOST_WAKES: u64 = 32
+/// Metres of the cube that specks fill, as in air.metal.
+const SPECKS_IN: f32 = 10.0
+
+/// Writes the fogs of a frame, 32 numbers for each, and returns how far they are to be worked out finely.
+fn lay_air(f: Frame, mut out: Vec<f32>, mut wakes: Vec<f32>, mut dust: Vec<f32>) -> f32 {
+    out.clear()
+    wakes.clear()
+    dust = [0.0, 0.0, 0.0, 0.0, 0.0]
+    let reach: f32 = 20.0
+    for a in f.air {
+        let count = out.len() / 32
+        if count >= MOST_FOGS { break }
+        let all = a.space is .Everywhere
+        let inside = if all { math.Mat4.IDENTITY } else { a.within.try_inverse() ?? continue }
+        if !(a.thick > 0.0) || !inside.is_finite() || !a.thick.is_finite() { continue }
+        if all { reach = reach.max(a.thick * 1.25) } else {
+            let m = a.within
+            let size = math.Vec3.new(m.x_axis.truncate().length(), m.y_axis.truncate().length(), m.z_axis.truncate().length()).length()
+            reach = reach.max(m.w_axis.truncate().distance(f.eye) + size)
+        }
+        let i = inside
+        // The pattern repeats after one, and holds four large forms each way.
+        let large = 0.25 / a.size.max(0.05)
+        let small = large * 3.7
+        let bank = gone(a.drifts, a.time, large)
+        let shred = gone(a.drifts.add(math.Vec3.new(0.05, 0.03, -0.04).scale(a.swirl)), a.time * 1.25, small)
+        out.append_copy([
+            i.x_axis.x, i.y_axis.x, i.z_axis.x, i.w_axis.x, i.x_axis.y, i.y_axis.y, i.z_axis.y, i.w_axis.y, i.x_axis.z, i.y_axis.z, i.z_axis.z, i.w_axis.z,
+            3.0 / a.thick, match a.space { .Everywhere => 0.0, .Box => 1.0, .Ball => 2.0 }, std.num.clamp(a.edge, 0.01, 1.0), a.sun.max(0.0),
+            a.color[0].max(0.0), a.color[1].max(0.0), a.color[2].max(0.0), std.num.clamp(a.dust, 0.0, 4.0),
+            a.floor, if a.top > 0.0 { 1.0 / a.top } else { 0.0 }, std.num.clamp(a.patches, 0.0, 1.0), std.num.clamp(a.swirl, 0.0, 2.0),
+            bank.x, bank.y, bank.z, large, shred.x, shred.y, shred.z, small,
+        ])
+        if a.dust > 0.0 && dust[4] <= 0.0 {
+            // Specks sink a little, and go where the air goes. All go the way of the first fog that has some.
+            let way = gone(a.drifts.neg().add(math.Vec3.new(-0.02, 0.012, 0.015)), a.time, 1.0 / SPECKS_IN)
+            let round = a.time / 64.0
+            dust = [way.x, way.y, way.z, (round - std.f64.floor(round)).to_f32(), std.num.clamp(a.dust, 0.0, 1.0)]
+        }
+    }
+    if out.len() > 0 {
+        for w in f.wakes {
+            if wakes.len() / 12 >= MOST_WAKES { break }
+            if !(w.size > 0.0) || !w.from.is_finite() || !w.to.is_finite() || !w.size.is_finite() || !(w.from_ago + w.to_ago + w.much + w.tall).is_finite() { continue }
+            wakes.append_copy([w.from.x, w.from.y, w.from.z, w.from_ago.max(0.0), w.to.x, w.to.y, w.to.z, w.to_ago.max(0.0), w.size, std.num.clamp(w.much, 0.0, 1.0), (w.tall - w.size).max(0.0), 0.0])
+        }
+    }
+    reach.min(AIR_FAR)
+}
+
+/// How far a pattern has moved, as a part of its size, so that it stays exact after hours.
+priv fn gone(way: math.Vec3, time: f64, scale: f32) -> math.Vec3 {
+    math.Vec3.new(gone_along(way.x * scale, time), gone_along(way.y * scale, time), gone_along(way.z * scale, time))
+}
+
+priv fn gone_along(speed: f32, time: f64) -> f32 {
+    let x = -speed.to_f64() * time
+    (x - std.f64.floor(x)).to_f32()
+}

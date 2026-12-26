@@ -1,0 +1,244 @@
+/// What touches what, and what comes of it: collecting, switches, checkpoints, winning.
+namespace play
+
+/// A Switch.
+struct Knob {
+    of: u64
+    /// Around it in the beginning.
+    box: math.Aabb
+    /// It was pressed in the step before, so that one touch is one signal.
+    down: bool = false
+    /// It worked once, and does not a second time.
+    done: bool = false
+}
+
+/// What does something when the player, or anything else, touches it.
+fn is_prize(p: stage.Parts) -> bool { lets_in(p) || p.switch is .Some || p.launcher is .Some }
+
+/// Those of them that nobody bumps into, unless they have a Body that says so.
+fn lets_in(p: stage.Parts) -> bool {
+    p.pickup is .Some || p.goal is .Some || p.hazard is .Some || p.harm is .Some || p.checkpoint is .Some || p.portal is .Some || p.passage is .Some
+}
+
+/// The entity behind a number of the world of physics.
+fn Game.whom(g: Game, tag: u32) -> Option<u64> {
+    if tag == PLAYER { g.played } else if tag == 0 || tag.to_u64() > g.now.len() { .None } else { .Some(tag.to_u64() - 1) }
+}
+
+/// The entity a body belongs to.
+fn Game.whose(g: Game, b: physics.BodyId) -> u64 {
+    for x in g.solids { if x.body == b { return x.of } }
+    for f in g.fallers { if f.body == b { return f.of } }
+    NOBODY.to_u64()
+}
+
+/// Everything that touches, in the latest step. The player is in none of the pairs, what it touches is in the second list.
+fn Game.who_touches(g: Game) -> (Vec<(u64, u64)>, Vec<u64>) {
+    let pairs: Vec<(u64, u64)> = []
+    let met: Vec<u64> = []
+    let felt = g.world.touched_by(g.body_tag())
+    // Whoever drives touches what the wheels are on.
+    if g.seat is .Some(k) { for r in g.world.wheels(g.wagons[k.wagon].car) { if r.on_ground { felt.push(r.on) } } }
+    for t in felt { if g.whom(t) is .Some(i) { if !g.gone[i] && !met.contains(i) { met.push(i) } } }
+    if g.minds {
+        for t in g.world.touches() {
+            if t.b == PLAYER { continue }
+            if g.whom(t.a) is .Some(a) { if g.whom(t.b) is .Some(b) { if !g.gone[a] && !g.gone[b] && (g.prize[a] != NONE || g.prize[b] != NONE) { pairs.push((a, b)) } } }
+        }
+    }
+    // Those who walk do not feel each other in the world of physics.
+    let me = g.walker
+    for h in g.hunters {
+        if !g.hunts(h) || met.contains(h.of) { continue }
+        let d = h.walker.feet.sub(me.feet)
+        let near = std.f32.sqrt(d.x * d.x + d.z * d.z) < h.walker.radius + me.radius + NEARLY
+        if near && d.y < me.height + NEARLY && d.y > -h.walker.height - NEARLY { met.push(h.of) }
+    }
+    (move pairs, move met)
+}
+
+/// What bumped hard enough to be heard.
+fn Game.listen(mut g: Game) {
+    for b in g.world.bumps() {
+        if b.when != .Begins || b.speed < 0.6 || b.a == PLAYER || b.b == PLAYER { continue }
+        let .Some(i) = g.whom(b.b) else { continue }
+        g.whisper("knocked", i, b.at, b.speed)
+    }
+}
+
+fn Game.judge(mut g: Game, s: stage.Scene, i: Input) {
+    let (pairs, met) = g.who_touches()
+    // Something it stands on or in may belong to a Mover that waits for that.
+    for i in met {
+        let up: Option<u64> = .Some(i)
+        while up is .Some(n) {
+            if g.role[n] is .Driven { n: d } {
+                if s.things[n].parts.mover is .Some(m) { if m.starts == .Touch { g.drivers[d].go.begun = true } }
+                if s.things[n].parts.swing is .Some(m) { if m.starts == .Touch { g.drivers[d].sway.begun = true } }
+            }
+            up = s.parent(n)
+        }
+    }
+    let pressed = match g.mind_prompts(s, i) { .Free => i.use && !g.using, .Taken => false, .Now => true }
+    g.using = i.use
+    if g.knobs.len() > 0 { g.try_knobs(s, pairs, met) }
+    if pressed || g.boards.len() > 0 { g.use_it(s, pressed) }
+    if i.click is .Some(p) { g.click_on(s, p) }
+    if g.doors.len() + g.pads.len() > 0 {
+        g.pass_on(s, pairs)
+        g.leave_portals(met)
+    }
+    if g.exits.len() > 0 && g.heard.len() > 0 { g.open_exits(s) }
+    if g.minds { g.sting(s, pairs, met) }
+    if g.eyes.len() > 0 { g.look_along(s) }
+    let hurt = false
+    for i in met {
+        if g.state != .Playing { break }
+        // Something before it in the list may have brought the player away, or taken this out.
+        if g.gone[i] { continue }
+        let alive = g.role[i] is .Falls { .. } | .Hunts { .. }
+        if alive && (g.bumped[i] == 0 || g.steps - g.bumped[i] > 30) { g.tell(s, .Some(i), News { what: "bumped", strength: g.pace.length() }) }
+        g.bumped[i] = g.steps
+        if g.prize[i] != NONE { g.meet(s, g.prize[i].to_u64(), mut hurt) }
+    }
+    g.met = move met
+    if !hurt { g.harm = std.num.max(g.harm - DT, 0.0) }
+    if g.state == .Playing && g.walker.feet.y < g.lowest { g.perish(s, "You fell down", .None) }
+    if g.state == .Playing { g.reach_goals(s) }
+    if g.played is .Some(p) { g.health = std.num.max(g.life[p], 0.0) }
+}
+
+/// The player is at something that does something.
+fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
+    let p: view stage.Parts = s.things[prize].parts
+    let name = s.things[prize].name.clone()
+    if p.pickup is .Some(k) {
+        if g.gone[prize] { return }
+        g.points += k.points
+        if k.key.len() > 0 && !g.keys.contains(k.key) { g.keys.push(k.key.clone()) }
+        g.tell(s, .Some(prize), News { what: "collected", points: k.points, word: k.key.clone() })
+        if k.heals > 0.0 { g.heal(s, k.heals) }
+        g.take_out(s, prize)
+        // What code made is not part of what there is to find: only the code knows whether more will come.
+        // The same goes for a Spawner without an end, or the first coin would be all of them.
+        let nest: Option<u64> = if prize < g.base { .None } else { g.copies[g.part_of[prize - g.base].to_u64()].by }
+        let counts = if nest is .Some(n) {
+            let of = g.nests[n].of
+            of < g.base && (if s.things[of].parts.spawner is .Some(x) { x.total > 0.0 } else { false })
+        } else { prize < g.base }
+        if counts && g.to_find > 0 { g.to_find -= 1 }
+        if counts { if nest is .Some(n) { g.nests[n].found += 1 } else { g.found.push(prize) } }
+        if counts && g.to_find == 0 && !g.has_goal { g.end(s, .Won, "Everything is collected", .Some(prize)) }
+        if g.state != .Playing { return }
+    }
+    // What the player sits in is thrown by itself: see `pass_on`.
+    if p.launcher is .Some && g.seat is .None { if g.played is .Some(me) { g.launch(s, prize, me) } }
+    if p.portal is .Some && g.seat is .None { if g.played is .Some(me) { g.go_through(s, prize, me); return } }
+    if p.checkpoint is .Some && g.back.of != Option.Some(prize) {
+        g.back = Back { of: .Some(prize), yaw: g.look.yaw }
+        g.tell(s, .Some(prize), News { what: "checkpoint" })
+    }
+    // Where it stood, not where it flew by.
+    if g.back.of == Option.Some(prize) && (g.walker.on_ground || !g.back.stood) {
+        if g.now[prize].try_inverse() is .Some(m) { g.back.at = m.transform_point3(g.walker.feet); g.back.stood = g.walker.on_ground }
+    }
+    if p.hazard is .Some(k) {
+        if !hurt { g.harm += DT; hurt = true }
+        if g.harm > k.patience { g.perish(s, if p.chaser is .Some { "${name} caught you" } else { "You touched ${name}" }, .Some(prize)); return }
+    }
+    if p.passage is .Some(k) { g.go_into(s, prize, k) }
+    if p.goal is .Some(k) && g.next is .None {
+        if g.toward(k.points) >= k.points {
+            if k.next.len() > 0 && !g.stuck { g.leave(s, Onward { scene: k.next.clone() }, .Some(prize), "You reached ${name}"); return }
+            g.end(s, .Won, "You reached ${name}", .Some(prize))
+        }
+        else if g.steps - g.refused > 120 || g.refused == 0 { g.tell(s, .Some(prize), News { what: "too_early", points: k.points - g.toward(k.points) }) }
+        if g.state == .Playing { g.refused = g.steps }
+    }
+}
+
+/// Goals send their signal as soon as the player has the points.
+fn Game.reach_goals(mut g: Game, s: stage.Scene) {
+    for i in g.goals.clone() {
+        if g.reached.contains(i) { continue }
+        if s.things[i].parts.goal is .Some(k) { if k.sends.len() > 0 && g.toward(k.points) >= k.points { g.reached.push(i); g.call(s, k.sends, .Some(i)) } }
+    }
+}
+
+/// Sends a signal and says so.
+fn Game.call(mut g: Game, s: stage.Scene, word: str, by: Option<u64>) {
+    if word.len() == 0 { return }
+    g.tell(s, by, News { what: "signal", word: word.clone(), text: word.clone() })
+    g.send(word)
+}
+
+/// Which Switches are pressed now without a key.
+fn Game.try_knobs(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>, met: Vec<u64>) {
+    for n in 0..g.knobs.len() {
+        let of = g.knobs[n].of
+        if g.gone[of] { continue }
+        let .Some(k) = s.things[of].parts.switch else { continue }
+        let down = false
+        match k.when {
+            .Touch => { down = met.any { i => g.prize[i] == of.to_u32() } }
+            .Near => { down = g.nears(of, g.knobs[n].box) }
+            .Press => continue
+            .Weight => {
+                down = met.any { i => g.prize[i] == of.to_u32() }
+                for (a, b) in pairs { if (g.prize[a] == of.to_u32() && g.alive(b)) || (g.prize[b] == of.to_u32() && g.alive(a)) { down = true } }
+            }
+        }
+        let was = g.knobs[n].down
+        g.knobs[n].down = down
+        if down && !was { g.press_knob(s, n) }
+    }
+}
+
+/// Whether something falls or walks by itself.
+fn Game.alive(g: Game, i: u64) -> bool { g.role[i] is .Falls { .. } | .Hunts { .. } | .Played }
+
+fn Game.press_knob(mut g: Game, s: stage.Scene, n: u64) {
+    if g.knobs[n].done || g.state != .Playing { return }
+    let of = g.knobs[n].of
+    let .Some(k) = s.things[of].parts.switch else { return }
+    if k.needs.len() > 0 && !g.keys.contains(k.needs) { g.tell(s, .Some(of), News { what: "locked", word: k.needs.clone() }); return }
+    g.knobs[n].done = k.once
+    g.tell(s, .Some(of), News { what: "switched" })
+    g.call(s, k.sends, .Some(of))
+}
+
+fn Game.end(mut g: Game, s: stage.Scene, how: State, why: str, by: Option<u64>) {
+    g.state = how
+    g.reason = why.clone()
+    g.tell(s, by, News { what: if how == .Won { "won" } else { "lost" }, text: why.clone() })
+}
+
+/// Takes an entity and everything under it out of the game.
+fn Game.take_out(mut g: Game, s: stage.Scene, i: u64) { for n in i..s.end(i) { g.take_out_at(n) } }
+
+/// Takes its own bodies out, except one that falls, and frees their places.
+fn Game.drop_solids(mut g: Game, i: u64) {
+    let n = g.solid[i]
+    g.solid[i] = NONE
+    while n != NONE {
+        let x = g.solids[n.to_u64()]
+        g.redraw(x.body)
+        g.world.remove(x.body)
+        g.solids[n.to_u64()].of = GONE
+        g.empty.push(n)
+        n = x.next
+    }
+}
+
+fn Game.take_out_at(mut g: Game, i: u64) {
+    if g.gone[i] { return }
+    g.gone[i] = true
+    g.went.push(i.to_u32())
+    g.drop_solids(i)
+    g.drop_soft(i)
+    match g.role[i] {
+        .Falls { n } => { g.fallers[n].lost = true; g.world.remove(g.fallers[n].body) }
+        _ => ()
+    }
+    if i >= g.base { g.leave_place(i) }
+}

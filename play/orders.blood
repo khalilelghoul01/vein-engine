@@ -1,0 +1,96 @@
+/// What the code of a game may ask of creatures: a way, whether somebody is noticed, to go somewhere, to be frightened.
+namespace play
+
+/// Who asks for a way that nobody walks.
+const ASKS: u32 = 0xffff_fffe
+/// For how long a fright lasts, in steps.
+const FRIGHT: u64 = 420
+
+/// The way for somebody as large as the player, around everything solid and over bridges: the places where it turns, and its end. Nothing when there is none.
+///
+/// The answer is there at once, so the first one in a large scene takes as long as its map does: about 40 ms for 100 by 160 metres.
+pub fn Game.path(mut g: Game, from: math.Vec3, to: math.Vec3) -> Vec<math.Vec3> {
+    let s = std.mem.replace(mut g.copy, stage.Scene.new(""))
+    g.begin_life(s)
+    g.copy = move s
+    let k = g.ground_for(g.walker, 0.0)
+    g.life_of_all.answer = .None
+    g.grounds[k].ask(ASKS, from, to)
+    // Every round makes tiles or goes on with the search, so this is only for what cannot be.
+    for _ in 0..2000 { g.tend(k, TILES_A_STEP); if g.life_of_all.answer is .Some { break } }
+    g.grounds[k].forget(ASKS)
+    let .Some(f) = move g.life_of_all.answer.take() else { return [] }
+    if !f.whole { return [] }
+    mind.Way { gates: f.gates, end: f.end }.corners(from)
+}
+
+/// Whether a creature sees somebody now. For its foes and for whom its rules speak of it is what it goes by itself, with the moment it needs; for everybody else a look.
+pub fn Game.notices(g: Game, who: u32, whom: u32) -> bool {
+    if !g.there(who) || !g.there(whom) { return false }
+    let .Some(n) = g.brain_of(who.to_u64()) else { return false }
+    let b: view Brain = g.brains[n]
+    let .Some(c) = b.written else { return false }
+    let of: Whom = if g.played == Option.Some(whom.to_u64()) { .Player } else { .Thing { n: whom.to_u64() } }
+    for e in b.eyes { if e.of == of && e.sees { return true } }
+    // One of those it watches for: it has not noticed it.
+    if of == .Player { if b.eyes.any({ e => e.words.contains(PLAYER_WORD) }) { return false } }
+    if of is .Thing { n: t } { if g.brain_of(t) is .Some(m) { if b.eyes.any({ e => g.is_meant(b, false, e, m) }) { return false } } }
+    let h: view Hunter = g.hunters[b.hunter]
+    let (at, tall, _, tag) = g.body_of(of)
+    let d = at.sub(h.walker.feet)
+    if d.length() > c.sees { return false }
+    let yaw = (yaw_of(h.start) + h.turned) * TURN
+    let ahead = (-d.x * std.f32.sin(yaw) - d.z * std.f32.cos(yaw)) / std.num.max(level(d), 0.001)
+    if level(d) > 1.3 + h.walker.radius && ahead < std.f32.cos(std.num.clamp(c.angle, 0.0, 360.0) * 0.5 * TURN) { return false }
+    g.is_clear(h.walker.feet.add(math.Vec3.Y.scale(h.walker.height * 0.9)), at.add(math.Vec3.Y.scale(tall * 0.6)), h.walker.tag, tag)
+}
+
+/// Sends a creature somewhere.
+fn Game.send_to(mut g: Game, of: u64, place: math.Vec3) {
+    let .Some(n) = g.brain_of(of) else { return }
+    if g.brains[n].sent == Option.Some(place) { return }
+    g.brains[n].sent = .Some(place)
+    g.brains[n].shut = 0
+    g.brains[n].there = false
+}
+
+/// Everybody within `far` metres runs, except for friends of the player.
+fn Game.scare(mut g: Game, at: math.Vec3, far: f32) {
+    for n in 0..g.brains.len() {
+        if g.gone[g.brains[n].of] || g.hunters[g.brains[n].hunter].ended { continue }
+        if g.hunters[g.brains[n].hunter].walker.feet.distance(at) > far { continue }
+        if g.copy_mind(g.brains[n]) == .Friend { continue }
+        g.brains[n].scared = g.steps + FRIGHT
+        g.brains[n].fright = at
+    }
+}
+
+fn Game.copy_mind(g: Game, b: Brain) -> core.Mind { if b.written is .Some(c) { c.mind } else { .Calm } }
+
+/// Fright and orders come before its rules. True when one of them counted.
+fn Game.sent_or_scared(mut g: Game, s: stage.Scene, n: u64, mut b: Brain, c: core.Creature) -> bool {
+    let now = g.steps
+    if b.scared == 0 && b.sent is .None { return false }
+    // Whatever rule comes after this begins anew.
+    b.rule = NONE
+    b.lands = 0
+    b.wait = 0
+    b.aim = .None
+    b.slot = .None
+    if b.scared > now { g.run_from(n, mut b, c, b.fright); return true }
+    if b.scared > 0 { b.scared = 0; b.goes = false; b.there = false }
+    let .Some(to) = b.sent else { return false }
+    g.head_for(n, mut b, to, 0.5, false)
+    if b.there {
+        b.sent = .None
+        g.tell(s, .Some(b.of), News { what: "arrived", place: to })
+        return false
+    }
+    if now < b.shut && b.asked == 0 && !b.straight {
+        b.sent = .None
+        b.goes = false
+        g.tell(s, .Some(b.of), News { what: "lost_way", place: to })
+        return false
+    }
+    true
+}

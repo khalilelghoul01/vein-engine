@@ -1,0 +1,449 @@
+/// The console: what the game, the engine and typed commands say, and a line to type in.
+///
+/// It scrolls by whole rows and stays at the newest one until somebody scrolls up. Only the rows that show are ever built.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum Level {
+    /// Happens all the time, as jumping and landing. Left out unless somebody wants it.
+    Quiet
+    /// What a person typed, and what came back.
+    Typed, Answer
+    Note, Warning, Error
+}
+
+pub struct Told {
+    /// Seconds of the game, or the time of day.
+    pub when: str = ""
+    pub level: Level
+    pub text: str
+    /// The object it is about.
+    pub id: str = ""
+    pub name: str = ""
+    /// The file of the code that said it.
+    pub file: str = ""
+    /// How often the same was said in a row.
+    pub times: u64 = 1
+}
+
+/// One row on the screen: a line, or a part of a long one.
+@derive(Copy)
+struct Strip { line: u64, from: u64, to: u64 }
+
+pub struct Console {
+    pub lines: Vec<Told> = []
+    /// What is in the box, and what was typed before, the latest last.
+    pub typed: str = ""
+    pub old: Vec<str> = []
+    /// How far back in `old` the arrow keys are. 0 is the box itself.
+    pub back: u64 = 0
+    /// The suggestion the arrow keys are on, from 1. 0 is none.
+    pub chosen: u64 = 0
+    pub seek: str = ""
+    pub notes: bool = true
+    pub warnings: bool = true
+    pub errors: bool = true
+    pub quiet: bool = false
+    /// A new game leaves the old lines there.
+    pub keep: bool = false
+    /// An error pauses the game.
+    pub halt: bool = false
+    /// Errors since somebody last looked.
+    pub unseen: u64 = 0
+    /// For the loop: typed and not done yet.
+    pub asks: Vec<str> = []
+    /// Rows above the newest one that shows.
+    up: f32 = 0.0
+    strips: Vec<Strip> = []
+    across: u64 = 0
+    rows: u64 = 0
+    stale: bool = false
+    /// News of the running game that were taken in, and its step then.
+    heard: u64 = 0
+    steps: u64 = 0
+    runs: bool = false
+    /// What was wrong in the files when it was last said.
+    wrong: str = ""
+}
+
+pub enum ConsoleAct {
+    Type { text: str }
+    Send
+    /// Arrow keys: the suggestions, or what was typed before.
+    Arrow { by: i32 }
+    Complete
+    Take { at: u64 }
+    Seek { text: str }
+    Show { level: Level }
+    Clear
+    Keep
+    Halt
+    Scroll { by: f32 }
+    /// Opens it with the cursor in the box.
+    Open
+}
+
+const MOST_LINES: u64 = 4000
+const STRIP: f32 = 20.0
+const ASK_H: f32 = 36.0
+/// Width of a letter in the console's font, and what stands left and right of the words.
+const LETTER: f32 = 6.93
+const BESIDE: f32 = 128.0
+
+pub fn Console.tell(mut c: Console, move t: Told) {
+    c.stale = true
+    if t.level is .Error { c.unseen += 1 }
+    let n = c.lines.len()
+    if n > 0 && !(t.level is .Typed) && !(t.level is .Answer) {
+        let last: view Told = c.lines[n - 1]
+        if last.level == t.level && last.text == t.text && last.id == t.id { c.lines[n - 1].times += 1; c.lines[n - 1].when = t.when.clone(); return }
+    }
+    if n >= MOST_LINES { c.lines = c.lines.slice(MOST_LINES / 4, n) }
+    if t.level is .Typed { c.up = 0.0 }
+    c.lines.push(t)
+}
+
+pub fn Console.answer(mut c: Console, text: str) { for l in std.text.lines(text) { if l.trim().len() > 0 { c.tell(Told { level: .Answer, text: l.clone() }) } } }
+
+/// Which lines show, cut into rows of `across` letters.
+fn Console.sift(mut c: Console, across: u64, rows: u64) {
+    c.rows = rows
+    if c.stale || c.across != across {
+        c.stale = false
+        c.across = across
+        let before = c.strips.len()
+        let seek = std.text.lower(c.seek.trim())
+        let out: Vec<Strip> = []
+        for i in 0..c.lines.len() {
+            let l: view Told = c.lines[i]
+            let on = match l.level { .Quiet => c.quiet, .Note => c.notes, .Warning => c.warnings, .Error => c.errors, .Typed | .Answer => true }
+            if !on || (seek.len() > 0 && !std.text.contains(std.text.lower("${l.text} ${l.name}"), seek)) { continue }
+            for (from, to) in wrap(l.text, across) { out.push(Strip { line: i, from, to }) }
+        }
+        c.strips = move out
+        // Somebody who reads further up keeps the place.
+        if c.up > 0.0 && c.strips.len() > before { c.up += (c.strips.len() - before).to_f32() }
+    }
+    let most = if c.strips.len() > rows { (c.strips.len() - rows).to_f32() } else { 0.0 }
+    c.up = std.f32.clamp(c.up, 0.0, most)
+}
+
+/// Where a line is broken so that no part has more than `most` letters: at a space, if one is not too far back.
+fn wrap(text: str, most: u64) -> Vec<(u64, u64)> {
+    if text.len() <= most { return [(0, text.len())] }
+    let out: Vec<(u64, u64)> = []
+    let from: u64 = 0
+    let letters: u64 = 0
+    let space: u64 = 0
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        // The later bytes of a letter outside ASCII.
+        if b >= 0x80 && b < 0xC0 { continue }
+        if letters == most {
+            let cut = if space > from + most / 2 { space } else { i }
+            out.push((from, cut))
+            from = if cut == space { cut + 1 } else { cut }
+            letters = 0
+            for j in from..i { let c = text.byte(j); if c < 0x80 || c >= 0xC0 { letters += 1 } }
+        }
+        if b == ' ' { space = i }
+        letters += 1
+    }
+    out.push((from, text.len()))
+    out
+}
+
+test "long lines break at spaces" {
+    assert wrap("one two three", 20) == [(0, 13)]
+    assert wrap("one two three", 8) == [(0, 7), (8, 13)]
+    assert wrap("abcdefghij", 4) == [(0, 4), (4, 8), (8, 10)]
+    assert wrap("éééééé", 3) == [(0, 6), (6, 12)]
+}
+
+test "the same said again is one line, and reading further up keeps the place" {
+    let c = Console {}
+    for _i in 0..3 { c.tell(Told { level: .Note, text: "Bump" }) }
+    assert c.lines.len() == 1 && c.lines[0].times == 3
+    for i in 0..50 { c.tell(Told { level: .Note, text: "Line ${i}" }) }
+    c.sift(80, 10)
+    c.up = 20.0
+    let top = c.strips[c.strips.len() - 30].line
+    for i in 0..7 { c.tell(Told { level: .Warning, text: "More ${i}" }) }
+    c.sift(80, 10)
+    assert c.up == 27.0 && c.strips[c.strips.len() - 37].line == top
+    c.warnings = false
+    c.stale = true
+    c.sift(80, 10)
+    assert c.strips.len() == 51
+}
+
+/// Says something in the console.
+pub fn Editor.tell(mut e: Editor, level: Level, text: str, id: str) {
+    let when = if e.run is .Some(r) { "${clock(r.game.seconds())}.${(r.game.seconds() * 10.0).floor().to_u64() % 10}" } else { "" }
+    let name = if id.len() > 0 { if e.scenery.find(id) is .Some(i) { e.scenery.things[i].name.clone() } else { "" } } else { "" }
+    e.console.tell(Told { when, level, text: text.clone(), id: id.clone(), name })
+    if level is .Error && e.console.halt { if move e.run.take() is .Some(r) { r.paused = true; r.caught = false; e.run = .Some(r) } }
+}
+
+/// Takes in what the running game says, and what is wrong with the files. Once per picture.
+fn Editor.hear(mut e: Editor) {
+    let news: Vec<play.News> = []
+    let begins = false
+    match e.run {
+        .Some(r) => {
+            begins = !e.console.runs || r.game.age() < e.console.steps || r.game.news.len() < e.console.heard
+            let from = if begins { 0 } else { e.console.heard }
+            news = r.game.news.slice(from, r.game.news.len())
+            e.console.heard = r.game.news.len()
+            e.console.steps = r.game.age()
+        }
+        .None => if e.console.runs { e.tell(.Note, "Stopped after ${clock(e.console.steps.to_f32() / play.RATE.to_f32())}", "") }
+    }
+    e.console.runs = e.run is .Some(_)
+    if begins && !e.console.keep { e.console.lines = []; e.console.up = 0.0; e.console.unseen = 0; e.console.stale = true }
+    for n in news {
+        let (level, text) = in_console(n, plain(e.scene))
+        let at = n.at
+        e.tell(level, text, n.id)
+        let last = e.console.lines.len() - 1
+        e.console.lines[last].when = "${clock(at)}.${(at * 10.0).floor().to_u64() % 10}"
+        e.console.lines[last].file = n.file.clone()
+    }
+    let wrong = std.text.join(e.problems.map { p => "${p.at}: ${p.reason}" }, "\n")
+    if wrong != e.console.wrong {
+        for p in e.problems { if !std.text.contains(e.console.wrong, "${p.at}: ${p.reason}") { e.tell(.Error, "${if p.at.len() > 0 { "${p.at}: " } else { "" }}${p.reason}${if p.fix.len() > 0 { ". ${p.fix}" } else { "" }}", ""); if is_surface(p.at) { let last = e.console.lines.len() - 1; e.console.lines[last].file = std.text.split(p.at, ":")[0].clone() } } }
+        if wrong.len() == 0 { e.tell(.Note, "All files can be read again", "") }
+        e.console.wrong = wrong
+    }
+    if e.dock is .Console && !e.sizes.folded && !e.bare { e.console.unseen = 0 }
+    e.console.sift(std.f32.max(20.0, (e.words_w() - BESIDE) / LETTER).to_u64(), std.f32.max(1.0, (e.dock_h - TABS_H - ASK_H) / STRIP).to_u64())
+}
+
+/// Something that happened in a game, in the words of the console.
+fn in_console(n: play.News, scene: str) -> (Level, str) {
+    let points = "${number(n.points.to_f64())} ${if n.points == 1.0 { "point" } else { "points" }}"
+    match n.what {
+        "started" | "entered" => (.Note, "${scene} begins")
+        "left" => (.Note, "${if n.text.len() > 0 { n.text.clone() } else if n.name.len() > 0 { "Through ${n.name}" } else { "On" }} to ${plain(n.word)}")
+        "closed" => (.Note, "${n.name} is closed until the signal ${n.word}")
+        "collected" => (.Note, "Collected ${n.name}${if n.points != 0.0 { ", ${points}" } else { "" }}")
+        "won" => (.Note, "Won${if n.name.len() > 0 { " at ${n.name}" } else { "" }}")
+        "lost" => (.Warning, "Lost${if n.text.len() > 0 { ": ${n.text}" } else if n.name.len() > 0 { ", because of ${n.name}" } else { "" }}")
+        "too_early" => (.Note, "At ${n.name} with ${points} missing")
+        "said" => (match n.level { .Note => .Note, .Warning => .Warning, .Error => .Error }, "${n.text}${if n.file.len() > 0 { "  (${n.file}:${n.line})" } else { "" }}")
+        "signal" => (.Note, "Signal ${n.word}${if n.name.len() > 0 { " from ${n.name}" } else { "" }}")
+        "switched" => (.Note, "Switched ${n.name}")
+        "locked" => (.Warning, "${n.name} needs the key ${n.word}")
+        "died" => (.Warning, "A life is gone, ${number(n.points.to_f64())} left")
+        "hurt" => (.Note, "${if n.name.len() > 0 { "${n.name} hurt" } else { "Hurt" }}${if n.word.len() > 0 { " by ${n.word}" } else { "" }}, ${number(n.points.to_f64())}")
+        "healed" => (.Note, "Healed by ${number(n.points.to_f64())}")
+        "broke" => (.Note, "${n.name} broke")
+        "got_in" => (.Note, "Got into ${n.name}")
+        "got_out" => (.Note, "Got out of ${n.name}")
+        "arrived" => (.Quiet, "${n.name} is there")
+        "lost_way" => (.Note, "${n.name} finds no way there")
+        "noticed" => (.Quiet, "${n.name} noticed ${n.word}")
+        "checkpoint" => (.Note, "Checkpoint ${n.name}")
+        "jumped" => (.Quiet, "Jumped")
+        "landed" => (.Quiet, "Landed${if n.name.len() > 0 { " on ${n.name}" } else { "" }}")
+        "bumped" => (.Quiet, "Bumped into ${n.name}")
+        _ => (.Note, "${plain(n.what)}${if n.name.len() > 0 { " ${n.name}" } else { "" }}")
+    }
+}
+
+fn Editor.on_console(mut e: Editor, move act: ConsoleAct, mut cmds: ui.Cmds<Msg>) {
+    match move act {
+        .Type { text } => { e.console.typed = text; e.console.back = 0; e.console.chosen = 0 }
+        .Send => {
+            let all = e.offered()
+            if e.console.chosen > 0 && e.console.chosen <= all.len() { e.console.typed = all[e.console.chosen - 1].whole.clone(); e.console.chosen = 0; return }
+            let text = e.console.typed.trim().clone()
+            e.console.typed = ""
+            e.console.back = 0
+            if text.len() == 0 { return }
+            let secret = std.text.starts_with(std.text.lower(text), "password ")
+            if !secret && (e.console.old.len() == 0 || e.console.old[e.console.old.len() - 1] != text) { e.console.old.push(text.clone()) }
+            e.console.asks.push(text)
+        }
+        .Arrow { by } => {
+            let n = e.offered().len()
+            if e.console.back == 0 && n > 0 {
+                // The list stands above the box, the nearest line first.
+                e.console.chosen = std.num.clamp(e.console.chosen.to_i64() - by.to_i64(), 0, n.to_i64()).to_u64()
+                return
+            }
+            e.console.back = std.num.clamp(e.console.back.to_i64() - by.to_i64(), 0, e.console.old.len().to_i64()).to_u64()
+            e.console.typed = if e.console.back == 0 { "" } else { e.console.old[e.console.old.len() - e.console.back].clone() }
+        }
+        .Complete => { let all = e.offered(); if all.len() > 0 { e.console.typed = all[if e.console.chosen > 0 { e.console.chosen - 1 } else { 0 }].whole.clone(); e.console.chosen = 0; e.console.back = 0 }; cmds.focus(console_box()) }
+        .Take { at } => { let all = e.offered(); if at < all.len() { e.console.typed = all[at].whole.clone(); e.console.chosen = 0 }; cmds.focus(console_box()) }
+        .Seek { text } => { e.console.seek = text; e.console.stale = true; e.console.up = 0.0 }
+        .Show { level } => {
+            match level { .Note => e.console.notes = !e.console.notes, .Warning => e.console.warnings = !e.console.warnings, .Error => e.console.errors = !e.console.errors, _ => e.console.quiet = !e.console.quiet }
+            e.console.stale = true
+            e.console.up = 0.0
+        }
+        .Clear => { e.console.lines = []; e.console.up = 0.0; e.console.unseen = 0; e.console.stale = true }
+        .Keep => e.console.keep = !e.console.keep
+        .Halt => e.console.halt = !e.console.halt
+        .Scroll { by } => e.console.up += by / STRIP
+        .Open => {
+            e.dock = .Console
+            e.sizes.folded = false
+            // Room for a few lines, for whoever did not make the panel larger already.
+            if e.sizes.dock < CONSOLE_H { e.sizes.dock = CONSOLE_H }
+            e.bare = false
+            if move e.run.take() is .Some(r) { r.caught = false; e.run = .Some(r) }
+            cmds.focus(console_box())
+        }
+    }
+}
+
+fn console_box() -> ui.Id { ui.key("root").child("page").child("middle").child("centre").child("dock").child("pane").child("console").child("side").child("ask").child("line") }
+
+/// The width of the list, beside the values that are watched.
+fn Editor.words_w(e: Editor) -> f32 { e.view_w - (if e.watched().len() > 0 { WATCH_W } else { 0.0 }) }
+
+const WATCH_W: f32 = 230.0
+const CONSOLE_H: f32 = 270.0
+
+fn Ink.of_level(k: Ink, l: Level) -> ui.Color { match l { .Error => k.bad, .Warning => rgb(0xF2C14E), .Note => k.soft, _ => k.faint } }
+fn sign_of(l: Level) -> str { match l { .Error => "exclamationmark.octagon.fill", .Warning => "exclamationmark.triangle.fill", .Note => "info.circle", .Typed => "terminal", _ => "" } }
+
+/// Search, and which kinds of lines show. Stands in the row of the tabs.
+fn console_tools(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let c = e.console
+    if e.view_w > 720.0 { v.row("find", ui.Box { w: .Fixed(150.0), h: .Hug }) { mut v => seek_box(k, mut v, "f", "Find in the console", c.seek, 26.0, k.panel, |move text| Msg.Console { act: .Seek { text } }) }; gap(mut v, "g", 4.0) }
+    level_tap(k, mut v, "errors", .Error, counted(c, .Error), c.errors, "Errors")
+    level_tap(k, mut v, "warnings", .Warning, counted(c, .Warning), c.warnings, "Warnings")
+    level_tap(k, mut v, "notes", .Note, counted(c, .Note), c.notes, "Notes")
+    gap(mut v, "g2", 4.0)
+    tap(k, mut v, "set", "slider.horizontal.3", "How the console behaves", e.menu is .Console, .Open { menu: .Console })
+    tap(k, mut v, "clear", "trash", "Empty the console", false, .Console { act: .Clear })
+}
+
+fn counted(c: Console, l: Level) -> u64 { let n: u64 = 0; for t in c.lines { if t.level == l { n += t.times } }; n }
+
+fn level_tap(k: Ink, mut v: ui.View<Msg>, key: str, l: Level, n: u64, on: bool, name: str) {
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.raised), pad: ui.Insets.xy(7.0, 0.0) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 5.0, style: st }) { mut v =>
+        v.on_click(.Console { act: .Show { level: l } })
+        mark(mut v, "i", sign_of(l), 11.5, if !on || n == 0 { k.faint.with_alpha(if on { 1.0 } else { 0.45 }) } else { k.of_level(l) })
+        let t = words(mut v, 12.0, ui.FACE_MEDIUM, if on { if n > 0 { k.text } else { k.faint } } else { k.faint.with_alpha(0.45) })
+        v.text("n", if n > 999 { "999" } else { "${n}" }, t)
+    }
+    v.describe(0, if on { "${name}. Press to hide them" } else { "${name} are hidden. Press to show them" })
+}
+
+fn console(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let c = e.console
+    v.row("console", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("side", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+            // Without a fill, even one nobody sees, the pointer is not over it and the wheel does nothing.
+            let wide = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+            v.col("lines", ui.Box { w: .Fill, h: .Fill, justify: .End, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 0.0 }, style: wide }) { mut v =>
+                if c.strips.len() == 0 {
+                    let t = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+                    v.row("none", ui.Box { h: .Fill, align: .Center, justify: .Center }) { mut v => v.text("t", if c.lines.len() > 0 { "Nothing here fits the search" } else { "What the game says shows here. Type help below to see what you can do" }, t) }
+                    return
+                }
+                let last = c.strips.len() - c.up.round().to_u64()
+                for i in (if last > c.rows { last - c.rows } else { 0 })..last { strip(e, k, mut v, i) }
+            }
+            // Belongs to the box that has just ended.
+            v.on_input(|move i| match i.kind {
+                .Wheel { dy, precise, .. } => .Send(Msg.Console { act: .Scroll { by: 0.0 - (if precise { dy } else { dy * 3.0 }) } })
+                _ => .Pass
+            })
+            ask(e, k, mut v)
+        }
+        if e.watched().len() > 0 { watches(e, k, mut v) }
+    }
+}
+
+fn strip(e: Editor, k: Ink, mut v: ui.View<Msg>, i: u64) {
+    let s = e.console.strips[i]
+    let l: view Told = e.console.lines[s.line]
+    let first = s.from == 0
+    let known = l.id.len() > 0
+    let light = ui.Color.over_srgb(k.back, k.text, 0.05)
+    let st = v.style(ui.Style { radius: 6.0, bg: .Some(if known && e.picked.contains(l.id) { k.mine_back.with_alpha(0.55) } else { ui.Color.clear() }), hover_bg: .Some(if known { light } else { ui.Color.clear() }), pad: ui.Insets.xy(8.0, 0.0) })
+    v.row_ix(i, ui.Box { h: .Fixed(STRIP), align: .Center, gap: 8.0, style: st }) { mut v =>
+        if known { v.on_click(.Pick { id: l.id.clone(), more: false }) }
+        let small = words(mut v, 11.0, ui.FACE_TABULAR_MONO, k.faint)
+        v.text_box("w", if first { l.when } else { "" }, .Fixed(44.0), .Fixed(16.0), small)
+        v.row("s", ui.Box { w: .Fixed(16.0), h: .Fill, align: .Center, justify: .Center }) { mut v => if first && sign_of(l.level).len() > 0 { mark(mut v, "i", sign_of(l.level), 10.5, k.of_level(l.level)) } }
+        let color = match l.level { .Typed => k.text, .Answer => k.soft, .Error => k.bad, .Quiet => k.faint, _ => k.text }
+        let t = words(mut v, 11.5, ui.FACE_MONO, color)
+        v.text_box("t", l.text[s.from..s.to], .Fill, .Fixed(16.0), t)
+        if first && l.times > 1 {
+            let back = v.style(ui.Style { corners: .Capsule, bg: .Some(k.raised), pad: ui.Insets.xy(7.0, 0.0) })
+            v.row("n", ui.Box { w: .Hug, h: .Fixed(16.0), align: .Center, style: back }) { mut v => let n = words(mut v, 10.5, ui.FACE_SEMIBOLD, k.soft); v.text("t", "${l.times}", n) }
+        }
+    }
+    if l.file.len() > 0 {
+        let path = l.file.clone()
+        v.on_input(|move i| match i.kind { .Down { clicks, .. } => if clicks == 2 { .Send(Msg.Mind { act: .Open { path: path.clone() } }) } else { .Pass }, _ => .Pass })
+        v.describe(0, "A double click opens ${l.file}")
+    }
+}
+
+fn ask(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    v.row("ask", ui.Box { w: .Fill, h: .Fixed(ASK_H), align: .Center, pad: ui.Insets { left: 10.0, top: 2.0, right: 10.0, bottom: 6.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 8.0, bg: .Some(k.panel), color: .Some(if e.console.typed.len() > 0 { k.text } else { k.faint }), caret_ink: .Some(k.mine), font: size(12.0, if e.console.typed.len() > 0 { ui.FACE_MONO } else { ui.FACE_REGULAR }), pad: ui.Insets.xy(11.0, 0.0) })
+        v.field("line", "Type a command, or an object's name: help, speed 0.25, Player.position (Cmd J)", e.console.typed, ui.FieldSpec { h: .Fixed(28.0), style: st }, |move text| Msg.Console { act: .Type { text } })
+        v.on_key(ui.KeyIn.Enter, ui.Mods {}, .Console { act: .Send })
+        v.on_key(ui.KeyIn.Tab, ui.Mods {}, .Console { act: .Complete })
+        v.on_key(ui.KeyIn.Up, ui.Mods {}, .Console { act: .Arrow { by: -1 } })
+        v.on_key(ui.KeyIn.Down, ui.Mods {}, .Console { act: .Arrow { by: 1 } })
+        v.on_key(ui.KeyIn.Escape, ui.Mods {}, .Leave)
+    }
+}
+
+/// Values somebody wants to keep in sight, beside the lines.
+fn watches(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    v.scroll("watches", ui.Box { w: .Fixed(WATCH_W), h: .Fill, gap: 2.0, pad: ui.Insets { left: 6.0, top: 2.0, right: 14.0, bottom: 8.0 } }) { mut v =>
+        for w in e.watched() {
+            let over = v.hover_within(watch_id(w.0))
+            v.row(w.0, ui.Box { h: .Fixed(22.0), align: .Center, gap: 8.0 }) { mut v =>
+                let a = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+                let b = words(mut v, 11.5, ui.FACE_MONO, k.text)
+                v.text_box("a", w.0, .Fill, .Fixed(16.0), a)
+                v.text("b", w.1, b)
+                if over && e.debug.watched.contains(w.0) { quick(k, mut v, "x", "xmark", "Stop watching it", .Debug { act: .Unwatch { what: w.0.clone() } }) }
+            }
+        }
+    }
+}
+
+fn watch_id(what: str) -> ui.Id { ui.key("root").child("page").child("middle").child("centre").child("dock").child("pane").child("console").child("watches").child(what) }
+
+/// Suggestions over the box, the best one nearest to it.
+fn suggestions(e: Editor, mut v: ui.View<Msg>) {
+    if !(e.dock is .Console) || e.sizes.folded || e.bare || e.console.typed.len() == 0 || e.console.back > 0 || e.typing is .None || !(e.menu is .None) { return }
+    let list = e.offered()
+    if list.len() == 0 { return }
+    let k = e.ink()
+    let holder = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("offers", ui.Box { w: .Fill, h: .Fill, justify: .End, style: holder, pad: ui.Insets { left: e.left_w + 10.0, top: 0.0, right: 0.0, bottom: ASK_H + 2.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 11.0, bg: .Some(k.top), pad: ui.Insets.all(5.0), shadow_blur: 26.0, shadow_dy: 8.0, shadow_alpha: 0.45 })
+        v.col("list", ui.Box { w: .Fixed(std.f32.min(470.0, e.view_w - 20.0)), h: .Hug, style: st }) { mut v =>
+            for n in 0..list.len() {
+                let i = list.len() - 1 - n
+                let on = e.console.chosen == i + 1
+                let light = ui.Color.over_srgb(k.top, k.text, 0.09)
+                let row = v.style(ui.Style { radius: 7.0, bg: .Some(if on { light } else { ui.Color.clear() }), hover_bg: .Some(light), pad: ui.Insets.xy(8.0, 0.0) })
+                v.row_ix(i, ui.Box { h: .Fixed(26.0), align: .Center, gap: 12.0, style: row }) { mut v =>
+                    v.on_click(.Console { act: .Take { at: i } })
+                    let a = words(mut v, 12.0, ui.FACE_MONO, k.text)
+                    let b = words(mut v, 11.5, ui.FACE_REGULAR, k.faint)
+                    v.text("a", list[i].shown, a)
+                    v.text_box("b", list[i].note, .Fill, .Fixed(16.0), b)
+                    if i == 0 && e.console.chosen == 0 { keycap(k, mut v, "k", "Tab") }
+                }
+            }
+        }
+    }
+}

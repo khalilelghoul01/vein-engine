@@ -1,0 +1,306 @@
+/// Solid things that fall, bump, slide and carry each other. It knows nothing about projects, only shapes and places.
+/// The same calls in the same order always give the same result.
+namespace physics
+
+/// Around the thing's own middle, in metres, scale worked in.
+pub enum Shape {
+    Box { half: math.Vec3 }
+    Ball { radius: f32 }
+    /// Upright along y. `half` is half the straight part, without the round ends.
+    Capsule { radius: f32, half: f32 }
+    /// Upright along y. `half` is half its height.
+    Cylinder { radius: f32, half: f32 }
+    /// Any surface. Never falls by itself. Three numbers per point, three points per triangle, both sides solid.
+    Surface { points: Vec<f32>, corners: Vec<u32> }
+    /// One of those that `World.learn` knows, around its middle of weight.
+    Lump { n: u32 }
+}
+
+@derive(Copy, Eq, Show)
+pub enum Kind {
+    /// Never moves, unless `World.put` moves it at once.
+    Still
+    /// Goes where `World.carry` sends it, and pushes and carries what is in its way.
+    Carried
+    Falling
+}
+
+/// 0 is nothing.
+@derive(Copy, Eq, Show)
+pub struct BodyId { pub n: u32 = 0 }
+
+pub struct Body {
+    pub kind: Kind = .Still
+    pub shape: Shape
+    pub place: math.Vec3 = math.Vec3.ZERO
+    pub turn: math.Quat = math.Quat.IDENTITY
+    /// Kilograms. 0 works it out from the size.
+    pub mass: f32 = 0.0
+    pub friction: f32 = 0.6
+    pub bounce: f32 = 0.1
+    /// Never tips over.
+    pub upright: bool = false
+    /// Stays in the plane it was put in, x and y, and only turns in it: for games seen from the side.
+    pub flat: bool = false
+    /// Tells who touches it and lets everything through.
+    pub ghost: bool = false
+    /// The caller's own number, for `Touch`.
+    pub tag: u32 = 0
+    /// 1 falls as usual, 0 floats.
+    pub gravity: f32 = 1.0
+    /// How quickly it loses its speed, from 0 to 1. At 0.5 most of it is gone after a second, at 1 it is stuck as in honey.
+    pub drag: f32 = 0.02
+    /// Its speed in the beginning, in metres per second.
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    /// What it belongs to, from 1 to 63. 0 is nothing.
+    pub group: u32 = 0
+    /// The groups it goes through, one bit each: see `bit_of`. Two bodies go through each other when one of them ignores the other. Ghosts
+    /// do not notice what they ignore.
+    pub ignores: u64 = 0
+    /// For so many steps it goes through others with the same tag that are loose as well: the pieces of what has just burst are not in each
+    /// other's way.
+    pub loose: u32 = 0
+}
+
+@derive(Copy)
+pub struct Hit { pub tag: u32, pub body: BodyId, pub point: math.Vec3, pub normal: math.Vec3, pub far: f32 }
+
+/// Whose line it is.
+@derive(Copy, Eq, Show)
+pub enum EdgeKind { Still, Carried, Awake, Asleep, Ghost, Walker, Joint, Bump }
+
+/// One line of `World.outline`. A bump goes from where they touch towards the thing whose tag it has.
+@derive(Copy)
+pub struct Edge { pub a: math.Vec3, pub b: math.Vec3, pub tag: u32, pub kind: EdgeKind }
+
+/// Two things that touch, or a ghost with something in it. The smaller tag comes first.
+@derive(Copy, Eq, Show)
+pub struct Touch { pub a: u32, pub b: u32 }
+
+@derive(Copy, Eq, Show)
+pub enum When { Begins, Lasts, Ends }
+
+/// What happened between two tags in the last step, for harm, sound and dust. The smaller tag comes first.
+@derive(Copy)
+pub struct Bump {
+    pub a: u32
+    pub b: u32
+    pub when: When
+    /// Where they touch most. For an end it is where they did.
+    pub at: math.Vec3
+    /// From the second to the first, length 1. Up when one of them is a ghost.
+    pub way: math.Vec3
+    /// How fast they came at each other, in metres per second: how loud it is. About 0 for what lies there.
+    pub speed: f32
+    /// How fast they slide along each other, in metres per second: scraping.
+    pub slide: f32
+    /// How hard they pushed in this step, in kilograms times metres per second. Divided by the length of the step it is the force in newtons.
+    pub push: f32
+}
+
+/// What is different inside a ghost: wind, water, the moon.
+@derive(Copy)
+pub struct Field {
+    /// In metres per second each second, in the world's directions.
+    pub push: math.Vec3 = math.Vec3.ZERO
+    /// Times the usual gravity.
+    pub gravity: f32 = 1.0
+    /// As `Body.drag`: from 0, nothing, to 1, honey.
+    pub slows: f32 = 0.0
+}
+
+/// Somebody a blast reached.
+@derive(Copy)
+pub struct Blown {
+    pub tag: u32
+    /// 1 in the middle of the blast, 0 at its edge, for harm.
+    pub share: f32
+    /// The speed it got. Walkers only get to know it: it is for the caller to add it to `Walker.velocity`.
+    pub speed: math.Vec3
+}
+
+@derive(Copy, Eq, Show)
+pub enum JointKind { Fixed, Hinge, Ball, Slider, Rope, Spring }
+
+/// Holds a falling body to another one, or to the world. Everything is said in the world's directions, as things are when it is made.
+@derive(Copy)
+pub struct Joint {
+    /// `Fixed` as if glued, `Hinge` turns around `axis`, `Ball` turns every way, `Slider` moves along `axis` without turning, `Rope` is only a
+    /// longest distance, `Spring` pulls back to `length`.
+    pub kind: JointKind = .Hinge
+    pub body: BodyId
+    /// What it is held to. 0 is the world.
+    pub to: BodyId = BodyId {}
+    /// The point that holds. A rope and a spring are fixed to `body` here.
+    pub at: math.Vec3
+    /// Where the other end of a rope or a spring is fixed to `to`. The others hold at one point and do not look at it.
+    pub end: math.Vec3 = math.Vec3.ZERO
+    pub axis: math.Vec3 = math.Vec3.Y
+    /// Of a rope and a spring, in metres. 0 is how far the ends are apart now.
+    pub length: f32 = 0.0
+    /// The lowest and highest angle in radians, or place in metres, counted from now. Both 0 is without an end.
+    pub from: f32 = 0.0
+    pub until: f32 = 0.0
+    /// Drives a hinge or a slider, in radians or metres per second. 0 is loose.
+    pub motor: f32 = 0.0
+    /// The most the motor pushes, in newton metres or newtons. 0 is as much as moving both takes.
+    pub power: f32 = 0.0
+    /// Breaks at this many newtons. 0 never breaks.
+    pub breaks: f32 = 0.0
+    /// How often a spring swings in a second, and how soon it stops: 0 never, 1 at once.
+    pub swings: f32 = 1.5
+    pub calms: f32 = 0.15
+    /// Whether the two still bump into each other. A door overlaps its frame, so usually not.
+    pub bumps: bool = false
+    /// The caller's own number, for `World.broken`.
+    pub tag: u32 = 0
+}
+
+/// 0 is nothing.
+@derive(Copy, Eq, Show)
+pub struct JointId { pub n: u32 = 0 }
+
+/// How a joint is now.
+@derive(Copy, Eq, Show)
+pub struct Hold {
+    /// The angle of a hinge in radians, the place of a slider or the length of a rope or spring in metres.
+    pub now: f32 = 0.0
+    /// How fast that changes, per second.
+    pub speed: f32 = 0.0
+    /// What it holds back, in newtons.
+    pub force: f32 = 0.0
+}
+
+/// A wheel under a car, as it is when the car stands on level ground.
+@derive(Copy)
+pub struct Wheel {
+    /// Its middle, in the world.
+    pub at: math.Vec3
+    pub radius: f32 = 0.35
+    /// It turns to the side. When no wheel does, the two sides are driven at different speeds, like those of a tank.
+    pub steers: bool = false
+    /// The engine turns it.
+    pub drives: bool = true
+}
+
+/// Wheels under a falling body.
+pub struct Car {
+    pub body: BodyId
+    /// Any number. When all are in one line it keeps its balance and leans into bends, like a bike.
+    pub wheels: Vec<Wheel>
+    /// Where its front is, in the world's directions.
+    pub ahead: math.Vec3 = math.Vec3.NEG_Z
+    /// Metres per second at most.
+    pub fast: f32 = 38.9
+    /// Seconds from 0 to 100 km/h, when the tyres can take it.
+    pub pull: f32 = 7.0
+    /// From 0, ice, to 1, a race car. Also depends on the friction of what it drives on.
+    pub grip: f32 = 0.7
+    /// From 0, soft, to 1, hard springs.
+    pub hard: f32 = 0.4
+}
+
+/// 0 is nothing.
+@derive(Copy, Eq, Show)
+pub struct CarId { pub n: u32 = 0 }
+
+/// What a driver does.
+@derive(Copy, Eq, Show)
+pub struct Drive {
+    /// From -1, backwards, to 1. Against the way it goes it brakes first.
+    pub gas: f32 = 0.0
+    /// From 0 to 1. It never blocks the wheels.
+    pub brake: f32 = 0.0
+    /// From -1, left, to 1, right.
+    pub steer: f32 = 0.0
+    /// Blocks the wheels that do not steer: that is how one slides around a corner.
+    pub hand: bool = false
+}
+
+/// How a wheel is now.
+@derive(Copy)
+pub struct Rolling {
+    /// Its middle.
+    pub place: math.Vec3
+    /// How it is turned compared to when the car was made: this times the turn it had then.
+    pub turn: math.Quat
+    pub on_ground: bool
+    /// The tag of what it rolls on, and where it touches it.
+    pub on: u32
+    pub touch: math.Vec3
+    /// How fast it slides over the ground, in metres per second: from about 1 on it leaves marks and squeals.
+    pub slip: f32
+    /// Newtons it carries.
+    pub load: f32
+}
+
+@derive(Copy, Eq, Show)
+pub enum SoftKind { Cloth, Jelly, Rope }
+
+/// Which corners of something soft are held. `Top` is the upper edge, and all around for a cloth that lies flat, like a trampoline. `Corners` are
+/// the two upper ones, or all four when it lies flat. `Ends` are the first and last of a rope.
+@derive(Copy, Eq, Show)
+pub enum Held { Top, Corners, Left, Ends, Middle, None }
+
+/// A thing that bends. It is given as a mesh in the world, and its corners are what moves: a cloth with four corners stays a board. About 32
+/// along its longer side look right, and `finer` makes them. It bumps into bodies and walkers, not into itself or other soft things.
+pub struct Soft {
+    /// `Cloth` is a sheet, `Jelly` keeps its volume, `Rope` hangs between its ends.
+    pub kind: SoftKind = .Cloth
+    /// Three numbers per corner, in the world, and three corners per triangle.
+    pub points: Vec<f32>
+    pub corners: Vec<u32>
+    pub held: Held = .Top
+    /// What holds it: it goes along with this body. 0 is the world.
+    pub to: BodyId = BodyId {}
+    /// From 0, silk, to 1, leather.
+    pub stiff: f32 = 0.3
+    /// Kilograms, all of it.
+    pub mass: f32 = 1.0
+    /// How much the wind moves it, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Tears where it is pulled this many times its length. 0 never tears, and a jelly does not either.
+    pub tears: f32 = 0.0
+}
+
+/// 0 is nothing.
+@derive(Copy, Eq, Show)
+pub struct SoftId { pub n: u32 = 0 }
+
+/// A soft thing as it is drawn: `World.soft_shape` fills it.
+pub struct SoftShape {
+    pub id: SoftId = SoftId {}
+    /// Three numbers per corner: where it is in the world, and which way the surface looks there.
+    pub points: Vec<f32> = []
+    pub normals: Vec<f32> = []
+    /// How often it tore so far. Only then are there new corners, after those that were given, and other triangles.
+    pub tears: u32 = 0
+    pub corners: Vec<u32> = []
+    /// For each new corner the one that was given of which it is a copy, for its place in the picture.
+    pub from: Vec<u32> = []
+    /// Which state of it this is.
+    pub moved: u32 = 0
+    pub late: f32 = 0.0
+}
+
+/// Somebody who walks: an upright capsule that climbs steps, slides along walls, is carried by what it stands on and
+/// pushes what falls.
+pub struct Walker {
+    /// Where its feet are.
+    pub feet: math.Vec3
+    pub radius: f32 = 0.3
+    pub height: f32 = 1.75
+    pub velocity: math.Vec3 = math.Vec3.ZERO
+    pub on_ground: bool = false
+    /// The highest step it climbs, in metres.
+    pub step: f32 = 0.35
+    pub tag: u32 = 0
+    /// What it stands on, for being carried.
+    pub under: BodyId = BodyId {}
+    /// As in `Body`.
+    pub group: u32 = 0
+    pub ignores: u64 = 0
+}
+
+/// The bit of a group in `ignores`. For several, join them with `|`.
+pub fn bit_of(group: u32) -> u64 { if group == 0 || group > 63 { 0 } else { 1u64 << group } }

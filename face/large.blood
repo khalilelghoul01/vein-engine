@@ -1,0 +1,184 @@
+/// The map over the whole picture. It grows out of the small one and goes back into it, and meanwhile the game stands still.
+namespace face
+
+/// Metres from its middle to its upper edge, at least.
+const NEAREST: f32 = 6.0
+/// Its sharpest drawing is so many pixels wide.
+const CHART_WIDE: f32 = 2560.0
+const MOST_LARGE: u64 = 3000
+
+@derive(Copy)
+struct Large {
+    /// The entity with the Minimap.
+    of: u32
+    open: bool = true
+    t: f32 = 0.0
+    /// The place in its middle, in metres of the world, and how far it is from there to the upper edge: now, and soon.
+    x: f32
+    z: f32
+    reach: f32
+    to: f32
+    most: f32
+    /// There is nothing beyond.
+    low: (f32, f32)
+    high: (f32, f32)
+    /// It goes on for a moment when the hand lets go of it.
+    vx: f32 = 0.0
+    vz: f32 = 0.0
+    held: bool = false
+    /// Back to the player.
+    home: bool = false
+    /// Where the small one was, and how far that one showed.
+    from: Area
+    small: f32
+    /// Nothing is over the player's head.
+    outside: bool
+}
+
+/// The first map of the scene that a key opens, and that letter.
+fn Face.opening(f: Face, s: stage.Scene) -> Option<(u32, str)> {
+    for p in f.parts { if p.sort == .Minimap { if s.things[p.of.to_u64()].parts.minimap is .Some(k) { let key = std.text.upper(k.opens.trim()); if key.len() > 0 { return .Some((p.of, key)) } } } }
+    .None
+}
+
+/// Whether that key went down.
+fn went_down(key: str, now: u32, was: u32) -> bool {
+    let n = key.byte(0)
+    if key.len() != 1 || n < 'A' || n > 'Z' { return false }
+    let bit = 1u32 << (n - 'A').to_u32()
+    now & bit != 0 && was & bit == 0
+}
+
+/// Opens the large map, or closes it. `false` when there is none.
+fn Face.unfold(mut f: Face, s: stage.Scene) -> bool {
+    if f.large is .Some(o) { f.large = .Some(Large { open: !o.open, ..o }); return true }
+    let .Some((of, _)) = f.opening(s) else { return false }
+    let .Some(k) = s.things[of.to_u64()].parts.minimap else { return false }
+    let all = if f.stand.len() == s.things.len() { f.stand.clone() } else { s.places([]) }
+    let at = f.m.feet
+    let (low, high) = land(s, all, at)
+    // What nobody knows yet is no reason to go there, and nobody should see how far it goes.
+    if k.discover { for t in f.trails { if t.scene == s.doc { if t.reach() is .Some((l, h)) { low = (std.num.max(low.0, l.0), std.num.max(low.1, l.1)); high = (std.num.min(high.0, h.0), std.num.min(high.1, h.1)) } } } }
+    let wide = f.size.w / std.num.max(f.size.h, 1.0)
+    let most = std.num.max(std.num.max((high.1 - low.1) * 0.5, (high.0 - low.0) * 0.5 / std.num.max(wide, 0.1)) * 1.1, std.num.max(k.reach, NEAREST))
+    let reach = std.num.min(std.num.max(k.reach * 2.0, 20.0), most)
+    let from = if f.small.w > 0.0 { f.small } else { Area { x: f.size.w * 0.5, y: f.size.h * 0.5, w: 1.0, h: 1.0 } }
+    f.large = .Some(Large { of, x: at.x, z: at.z, reach, to: reach, most, low, high, from, small: std.num.max(k.reach, 0.5), outside: !roofed(s, all, at, f.m.tall) })
+    true
+}
+
+/// How far the scene goes, x and z.
+priv fn land(s: stage.Scene, all: Vec<math.Mat4>, at: math.Vec3) -> ((f32, f32), (f32, f32)) {
+    let (low, high) = ((at.x - 10.0, at.z - 10.0), (at.x + 10.0, at.z + 10.0))
+    for i in 0..s.things.len() {
+        let .Some(m) = s.things[i].parts.mesh else { continue }
+        if !m.visible { continue }
+        let p = all[i].w_axis
+        let (a, b, c) = (all[i].x_axis, all[i].y_axis, all[i].z_axis)
+        let (rx, rz) = ((a.x.abs() + b.x.abs() + c.x.abs()) * 0.5, (a.z.abs() + b.z.abs() + c.z.abs()) * 0.5)
+        // A sky, or something lost far out, is no land.
+        if std.num.max(rx, rz) > 3000.0 || (p.x - at.x).abs() > 8000.0 || (p.z - at.z).abs() > 8000.0 { continue }
+        low = (std.num.min(low.0, p.x - rx), std.num.min(low.1, p.z - rz))
+        high = (std.num.max(high.0, p.x + rx), std.num.max(high.1, p.z + rz))
+    }
+    (low, high)
+}
+
+/// Whether a box or a plate lies over the player's head, as in a room.
+priv fn roofed(s: stage.Scene, all: Vec<math.Mat4>, at: math.Vec3, tall: f32) -> bool {
+    for i in 0..s.things.len() {
+        let .Some(m) = s.things[i].parts.mesh else { continue }
+        if !m.visible || (m.model != "cube" && m.model != "plane") { continue }
+        let .Some(back) = all[i].try_inverse() else { continue }
+        let a = back.transform_point3(at.add(math.Vec3.new(0.0, tall, 0.0)))
+        let d = back.transform_vector3(math.Vec3.new(0.0, 1.0, 0.0))
+        // Up from the head, in the box's own measure.
+        let (near, far): (f32, f32) = (0.0, 60.0)
+        for (p, v, h) in [(a.x, d.x, 0.5f32), (a.y, d.y, if m.model == "cube" { 0.5f32 } else { 0.001f32 }), (a.z, d.z, 0.5f32)] {
+            if v.abs() < 1.0e-7 { if p.abs() > h { far = -1.0 }; continue }
+            let (x, y) = ((-h - p) / v, (h - p) / v)
+            near = std.num.max(near, std.num.min(x, y))
+            far = std.num.min(far, std.num.max(x, y))
+        }
+        if near <= far { return true }
+    }
+    false
+}
+
+/// The large map goes on by `dt` seconds, with what the person does: drag it, push it with the keys, and come closer with the wheel.
+fn Face.wander(mut f: Face, s: stage.Scene, dt: f32, h: Hands, was: Hands) {
+    let can = f.m.state == .Playing && f.m.film is .None && !f.closing() && !f.bare
+    if f.opening(s) is .Some((_, key)) { if went_down(key, h.letters, was.letters) && (f.large is .Some || (can && !f.menu(s))) { let _ = f.unfold(s) } }
+    let .Some(now) = f.large else { return }
+    let o = now
+    if !can || o.of.to_u64() >= s.things.len() { o.open = false }
+    o.t = toward(o.t, if o.open { 1.0 } else { 0.0 }, dt / if o.open { 0.34 } else { 0.22 })
+    if o.t <= 0.0 && !o.open { f.large = .None; return }
+    if o.open {
+        let half = std.num.max(f.size.h * 0.5, 1.0)
+        let per = o.reach / half
+        let x: f32 = if h.right == h.left { 0.0 } else if h.right { 1.0 } else { -1.0 }
+        let z: f32 = if h.up == h.down { 0.0 } else if h.down { 1.0 } else { -1.0 }
+        let pulls = h.mouse && h.press
+        if pulls && !was.press { o.held = true; o.vx = 0.0; o.vz = 0.0 }
+        if !pulls { o.held = false }
+        if x != 0.0 || z != 0.0 || o.held || h.wheel != 0.0 { o.home = false }
+        if (h.space && !was.space) || (h.ok && !was.ok) { o.home = true }
+        if o.held && was.press {
+            let (dx, dz) = ((was.x - h.x) * per, (was.y - h.y) * per)
+            o.x += dx
+            o.z += dz
+            if dt > 0.0 { o.vx = ease(o.vx, dx / dt, 25.0, dt); o.vz = ease(o.vz, dz / dt, 25.0, dt) }
+        } else {
+            let fast = o.reach * 1.5
+            let rate: f32 = if x != 0.0 || z != 0.0 { 9.0 } else { 6.0 }
+            o.vx = ease(o.vx, x * fast, rate, dt)
+            o.vz = ease(o.vz, z * fast, rate, dt)
+            o.x += o.vx * dt
+            o.z += o.vz * dt
+        }
+        if h.wheel != 0.0 { o.to = std.num.clamp(o.to * std.f32.exp(-h.wheel * 0.2), NEAREST, std.num.max(o.most, NEAREST)) }
+        let reach = ease(o.reach, o.to, 14.0, dt)
+        // What is under the pointer stays there.
+        if h.mouse && !o.home { let k = (o.reach - reach) / half; o.x += (h.x - f.size.w * 0.5) * k; o.z += (h.y - half) * k }
+        o.reach = reach
+        if o.home { o.vx = 0.0; o.vz = 0.0; o.x = ease(o.x, f.m.feet.x, 8.0, dt); o.z = ease(o.z, f.m.feet.z, 8.0, dt) }
+        o.x = std.num.clamp(o.x, o.low.0, o.high.0)
+        o.z = std.num.clamp(o.z, o.low.1, o.high.1)
+    }
+    f.large = .Some(o)
+}
+
+fn between(a: f32, b: f32, t: f32) -> f32 { a + (b - a) * t }
+
+/// Draws it over everything else.
+fn Face.show_large(mut f: Face, s: stage.Scene, v: stage.View, gone: Vec<bool>, mut l: List) needs { Native } {
+    let .Some(o) = f.large else { return }
+    let .Some(k) = s.things[o.of.to_u64()].parts.minimap else { return }
+    // Nothing under it can be pressed.
+    l.spots.clear()
+    if o.t <= 0.0 { return }
+    let u = unit(v.w, v.h)
+    let e = 1.0 - (1.0 - o.t) * (1.0 - o.t) * (1.0 - o.t)
+    let a = Area { x: between(o.from.x, 0.0, e), y: between(o.from.y, 0.0, e), w: between(o.from.w, v.w, e), h: between(o.from.h, v.h, e) }
+    let round = (if k.round { o.from.w * 0.5 } else { o.from.w * 0.12 }) * (1.0 - e) * (1.0 + e * 2.0)
+    let all = if f.stand.len() == s.things.len() { f.stand.clone() } else { s.places([]) }
+    let (feet, ahead) = (f.m.feet, f.m.ahead)
+    // A map that turned with the player comes to lie with north at the top.
+    let turned: f32 = if k.turns { std.f32.atan2(ahead.x, -ahead.z) * (1.0 - e) } else { 0.0 }
+    let reach = o.small * std.f32.pow(o.reach / o.small, e)
+    let g = Ground { feet: math.Vec3.new(between(feet.x, o.x, e), feet.y, between(feet.z, o.z, e)), ux: std.f32.sin(turned), uz: -std.f32.cos(turned), reach, wide: a.w / std.num.max(a.h, 1.0) }
+    l.box(a, core.Vec3 { x: 0.045, y: 0.052, z: 0.068 }, 0.6 + 0.4 * e, round, 0.0)
+    let less = std.num.min(1.0, CHART_WIDE / std.num.max(v.w, v.h))
+    let c = Cut { most: MOST_LARGE, w: (v.w * less).round(), h: (v.h * less).round() }
+    if o.outside { c.over = 400.0; c.deep = 400.0; c.rise = std.num.clamp(o.reach * 0.12, 2.5, 30.0); c.fall = c.rise * 3.0; c.vivid = 0.62; c.shade = 0.55 }
+    l.chart.clear()
+    l.lay_chart(s, g, a, round, all, gone, c)
+    if k.discover { f.veil_over(s, g, a, round, mut l) }
+    f.signs(s, g, a, false, round, all, gone, k.discover, e, mut l)
+    f.stands(g, a, feet, ahead, between(1.55, 2.1, e) * u, mut l)
+    let on = e * e
+    let keys: Vec<(str, str)> = [("${f.letter_of("w")} ${f.letter_of("a")} ${f.letter_of("s")} ${f.letter_of("d")}", "Move"), ("Scroll", "Zoom"), ("Space", "Back to you"), (f.letter_of(k.opens), "Close")]
+    let _ = f.strip(keys, on, false, u, mut l)
+    l.read("large map")
+}

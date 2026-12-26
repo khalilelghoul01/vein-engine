@@ -1,0 +1,218 @@
+/// The one program per project that holds it open, orders all changes and writes the files.
+///
+/// What survives a crash, and why:
+///
+/// The journal is the truth. A change is confirmed only after its line is safely on disk, so after a crash
+/// the journal holds every confirmed change, and at most one that nobody was told about. The next host flushes
+/// the journal before it answers anybody, because it does tell about that one.
+///
+/// For every file, `.engine/base/` holds the text the host last read from it or wrote to it: the
+/// part of the file the journal already knows. So at start:
+///   file equals base    nobody touched the file. If the project says something else, the journal is
+///                       ahead, and the file is simply written.
+///   file differs        somebody edited it. Only the difference between base and file is taken in, so
+///                       what the journal knows and the file does not have yet stays.
+///
+/// Writing a file and its base are two steps, so a third text says which of them happened:
+///   1. new text to a temporary file next to the file     2. the same text to `base/FILE.next`
+///   3. swap the temporary file and the file              4. rename `FILE.next` over the base
+///   5. delete the temporary file
+/// Dead before 2: there is no `.next`, and the temporary file means nothing. Dead between 2 and 3: the
+/// temporary file still equals `.next`, so the swap did not happen and the old base holds. Dead between 3
+/// and 4: the temporary file holds what the file was, so the swap happened: `.next` becomes the base, and
+/// if what came out was not the old base, somebody saved it in that instant and it is taken in. Dead after 4:
+/// only the temporary file is left to delete. The `.next` itself comes into place by a rename, so it is never half there.
+///
+/// Deleting a file: `.next` says "deleted", the file is renamed to the temporary file, and if it holds what the
+/// base says, the temporary file, the base and `.next` go away, in this order. Dead before the rename: the
+/// file is still there and is deleted again. Dead after it: a temporary file that differs from the base is an edit
+/// made in that instant and comes back. Otherwise the deletion is finished.
+///
+/// Taking in an edit goes journal first, then base. Dead in between: the same difference is found again,
+/// but the project has it already, so nothing is recorded twice.
+///
+/// `.engine/written` holds the newest revision that may be in the files. If the journal ends before it,
+/// someone damaged the journal, and what the files have more is taken in rather than overwritten.
+namespace host
+
+pub struct Host {
+    root: str
+    root_id: Option<std.sys.FileId> = .None
+    project: command.Project
+    journal: Journal
+    files: Vec<File> = []
+    by_path: std.Map<str, u64>
+    /// When to bring the files up to date, or 0.
+    flush_at: u64 = 0
+    written: u64 = 0
+    late: Vec<Late> = []
+    late_count: u64 = 0
+    /// Files whose names cannot be used, and texts that were put aside.
+    odd: Vec<core.Problem> = []
+    kept: Vec<core.Problem> = []
+    /// The problems the subscribers know, as JSON.
+    told: str = "[]"
+    /// Why the project could not be opened. Then nothing works and nothing is written.
+    failed: Vec<core.Problem> = []
+    conns: Vec<Conn> = []
+    stopping: bool = false
+    /// `wire.program_date` when this host started.
+    program: i64 = 0
+}
+
+const DEFAULT_IDLE_MS: u64 = 30_000
+
+/// Serves the project in `root` until nobody has used it for a while. Answers the exit code.
+pub fn run(root: str) -> u8 needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals, std.sys.Stdio } {
+    // First, since the file may be replaced later.
+    let program = wire.program_date()
+    std.sys.Process.ignore_sigpipe()
+    let locked = try { take_lock(root)? } catch {
+        std.sys.IoError { kind, path } => {
+            if kind is .WouldBlock { return 0 }
+            std.sys.Stdio.eprintln("engine host: cannot lock ${root}: ${path} ${kind}")
+            return 1
+        }
+    }
+    let code = try { hold(root, program)?; 0 } catch {
+        std.sys.IoError { kind, path } => { std.sys.Stdio.eprintln("engine host: ${path}: ${kind}"); 1 }
+    }
+    std.sys.close_quiet(move locked)
+    code
+}
+
+/// The lock lasts as long as the descriptor, so a dead host never holds it.
+fn take_lock(root: str) -> std.os.Fd needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.make_dir_all("${root}/.engine")?
+    let path = "${root}/.engine/host.lock"
+    loop {
+        let fd = std.sys.Fs.open(path, .ReadWriteCreate)?
+        let mine = try { std.sys.Fs.lock(fd, .ExclusiveNonBlocking)?; std.sys.Fs.stat_fd(fd)?.file_id() }
+        match mine {
+            .Err(e) => { std.sys.close_quiet(move fd); fail e }
+            .Ok(id) => {
+                // Somebody may have deleted the file between opening and locking it.
+                if id is .Some && id_at(path) == id { return move fd }
+                std.sys.close_quiet(move fd)
+            }
+        }
+    }
+}
+
+fn hold(root: str, program: i64) needs { std.sys.Fs, std.sys.Clock, std.sys.Env, std.sys.Net, std.sys.Unix, std.sys.Poll, std.sys.Process, std.sys.Random, std.sys.Signals } fails { std.sys.IoError } {
+    let socket = wire.socket_path(root)
+    let idle = std.num.parse_u64(std.sys.Env.var("VEIN_IDLE_MS") ?? "") ?? DEFAULT_IDLE_MS
+    private_folder(wire.run_dir())?
+    // Only the holder of the lock gets here, so a socket that is still there belongs to a dead host.
+    remove_quiet(socket)
+    let listener = std.os.into_raw(std.sys.Unix.listen_with_mode(socket, 128, 384)?)
+    let h = open(root)
+    h.program = program
+    let served = try h.serve(listener, idle)
+    h.finish()
+    remove_quiet(socket)
+    h.hang_up_all()
+    close_socket(listener)
+    if h.journal.fd >= 0 { std.sys.close_quiet(std.os.from_raw(h.journal.fd)) }
+    served?
+}
+
+fn private_folder(path: str) needs { std.sys.Fs } fails { std.sys.IoError } {
+    make_room(path)?
+    let made = try std.sys.Fs.create_dir_mode(path, 448)
+    if made is .Err(e) { if e.kind is .Exists { } else { fail e } }
+    let fd = std.sys.Fs.open(path, .Read)?
+    let done = try std.sys.set_file_mode(fd, 448)
+    std.sys.close_quiet(move fd)
+    done?
+}
+
+fn seed() -> u64 needs { std.sys.Random } {
+    let n: u64 = 0
+    for b in std.sys.Random.bytes(8) ?? [] { n = (n << 8) | b.to_u64() }
+    n
+}
+
+pub fn Host.new(root: str, seed: u64) -> Host {
+    Host { root: root.clone(), project: command.Project.new(seed), journal: Journal { path: "${root}/.engine/journal.jsonl", fd: -1, len: 0, id: .None }, by_path: std.Map.new() }
+}
+
+/// Opens the project, or says why not. A host that failed to open never writes.
+pub fn open(root: str) -> Host needs { std.sys.Fs, std.sys.Clock, std.sys.Random } {
+    let h = Host.new(root, seed())
+    try { h.load()? } catch {
+        core.Refused { problems } => { h.failed = problems }
+        std.sys.IoError { kind, path } => { h.failed = [core.Problem { at: path, reason: "the project cannot be opened: ${kind}" }] }
+    }
+    h
+}
+
+fn Host.load(mut h: Host) needs { std.sys.Fs, std.sys.Clock } fails { core.Refused, std.sys.IoError } {
+    let old = std.sys.Fs.exists(h.journal.path)?
+    if !old && !std.sys.Fs.exists(h.full("project.json"))? {
+        fail core.Refused.one(h.root, "there is no project here: project.json is missing", "Make one with `engine new`")
+    }
+    h.root_id = id_at(h.root)
+    let fd = std.sys.Fs.open(h.journal.path, .ReadWriteCreate)?
+    let size = try std.sys.Fs.size(fd)
+    let id = try { std.sys.Fs.stat_fd(fd)?.file_id() } catch { std.sys.IoError { .. } => .None }
+    h.journal.id = id
+    h.journal.fd = std.os.into_raw(move fd)
+    let size = size?
+    match replay(std.sys.Fs.read(h.journal.path)?, mut h.project) {
+        .Damaged(reason) => fail core.Refused.one(".engine/journal.jsonl", "the project cannot be opened: ${reason}", "Repair the line, or move the .engine folder away to start a new history from the files")
+        .Good(keep) => {
+            h.journal.len = keep
+            if size > 0 { h.settle_journal(keep, size)? }
+        }
+    }
+    let base = h.full(".engine/base")
+    if h.project.revision() == 0 {
+        // Without a history nothing about the files is known, whatever is left in `base`.
+        std.sys.Fs.remove_tree(base)?
+        remove_quiet(h.full(".engine/written"))
+    }
+    std.sys.Fs.make_dir_all(base)?
+    // The game's component types come first, because the scenes are checked against them.
+    h.load_bases()?
+    h.look()
+}
+
+/// Takes the unfinished last line off the journal, and flushes the rest. The host before may have died between
+/// writing its last line and flushing it. From now on that change counts as confirmed, so a power cut must not take it.
+fn Host.settle_journal(mut h: Host, keep: u64, size: u64) needs { std.sys.Fs } fails { std.sys.IoError } {
+    let fd = std.os.from_raw(h.journal.fd)
+    let done = try { if keep < size { std.sys.Fs.truncate(fd, keep)? }; std.sys.Fs.sync(fd, .Stable)? }
+    let _ = std.os.into_raw(move fd)
+    done?
+}
+
+/// Makes a planned change final: on disk first, then in the project, then for everybody who listens.
+/// When it cannot be written, it never happened.
+pub fn Host.commit(mut h: Host, move c: command.Change) needs { std.sys.Fs, std.sys.Clock } fails { core.Refused } {
+    try { h.journal.append("${std.json.encode(c)}\n")? } catch {
+        core.Refused { problems } => { h.project.abandon(c); fail core.Refused { problems } }
+    }
+    let docs: std.Set<str> = std.Set.new()
+    for e in c.edits { let k = doc.Key.parse(e.key); docs.insert(k.doc) }
+    let shown = c.clone()
+    h.project.settle(move c)
+    for d in docs.items_view() {
+        let i = h.file(doc.file_of(d))
+        h.mark(i, true)
+    }
+    if (h.conns.find_index { x => x.listening }) is .Some {
+        h.broadcast("{\"event\":\"change\",\"change\":${std.json.Value.encode(h.project.show_change(shown, 20))}}")
+    }
+}
+
+/// Writes all that is left to write.
+fn Host.finish(mut h: Host) needs { std.sys.Fs, std.sys.Clock } {
+    if h.failed.len() > 0 { return }
+    // An edit from outside can get in the way of a write, so give it a few rounds.
+    for _round in 0..5 {
+        h.look()
+        h.flush()
+        if h.flush_at == 0 { return }
+    }
+}

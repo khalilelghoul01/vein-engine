@@ -1,0 +1,153 @@
+/// Looking a second ahead, for `go_to`: where a ferry or a saw is going to be, when to step on, and when to let something pass.
+namespace play
+
+/// Steps between two looks, and how many looks. Together a second.
+const GLANCE: u64 = 5
+const GLANCES: u64 = 12
+
+/// Something that hurts and moves: around it now, and how far it will have come at each look.
+struct Threat { of: u64, box: math.Aabb, by: Vec<math.Vec3> }
+
+/// The nearest one with a Mover or a Path that this belongs to.
+fn Game.moved_by(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
+    let at: Option<u64> = .Some(i)
+    while at is .Some(k) {
+        if g.role[k] is .Driven { n } { if s.things[k].parts.mover is .Some || s.things[k].parts.path is .Some { return .Some(n) } }
+        at = s.parent(k)
+    }
+    .None
+}
+
+/// The nearest one with a Mover that this belongs to.
+fn Game.mover_of(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
+    let at: Option<u64> = .Some(i)
+    while at is .Some(k) {
+        if g.role[k] is .Driven { n } { if s.things[k].parts.mover is .Some { return .Some(n) } }
+        at = s.parent(k)
+    }
+    .None
+}
+
+/// Whether it goes to and fro by itself, now or once somebody steps on it. A door does not, nor what waits for a signal or has arrived for good.
+fn Game.restless(g: Game, s: stage.Scene, n: u64) -> bool {
+    let d = g.drivers[n]
+    if s.things[d.of].parts.path is .Some(p) { return !g.gone[d.of] && p.points.len() > 0 && !d.trail.done && (d.trail.begun || p.signal.len() == 0) }
+    let .Some(m) = s.things[d.of].parts.mover else { return false }
+    if g.gone[d.of] || g.way_of(s, d).length() < 0.3 { return false }
+    match m.starts {
+        .Always | .Walks => m.repeat != .Once || d.go.along < 1.0
+        .Touch => m.repeat != .Once || d.go.along < 1.0
+        .Signal => d.go.begun && (m.repeat == .Again || (d.go.along > 0.0 && d.go.along < 1.0))
+        .Near => false
+    }
+}
+
+/// How far a Mover or a Path will have moved it in so many steps.
+fn Game.drift(g: Game, s: stage.Scene, n: u64, steps: u64) -> math.Vec3 {
+    let d = g.drivers[n]
+    if s.things[d.of].parts.path is .Some(p) {
+        let t = d.trail
+        for _k in 0..steps { t.advance(p, false) }
+        let by = t.place(p).0.sub(d.trail.place(p).0)
+        // Its metres are along the directions of its parent.
+        return if s.parent(d.of) is .Some(u) { pose_of(g.now[u]).turn.mul_vec3(by) } else { by }
+    }
+    let .Some(m) = s.things[d.of].parts.mover else { return math.Vec3.ZERO }
+    if m.starts == .Near { return math.Vec3.ZERO }
+    let w = d.go
+    for _k in 0..steps { advance(mut w, m.repeat, m.starts, m.seconds, m.pause, false, false) }
+    g.way_of(s, d).scale(w.part(m.repeat) - d.go.part(m.repeat))
+}
+
+/// Whether it stays about where it is for so many steps, which is long enough to get on or off.
+fn Game.settled(g: Game, s: stage.Scene, n: u64, steps: u64) -> bool {
+    for k in 1..steps / 10 + 1 { if g.drift(s, n, k * 10).length() > 0.3 { return false } }
+    true
+}
+
+/// What the player stands on, if that moves by itself.
+fn Game.ferry(g: Game, s: stage.Scene) -> Option<u64> {
+    let .Some(hit) = g.world.cast(g.walker.feet.add(math.Vec3.new(0.0, 0.2, 0.0)), math.Vec3.NEG_Y, 0.5, g.unseen_ghosts()) else { return .None }
+    if hit.tag == 0 || hit.tag.to_u64() > g.now.len() { return .None }
+    let .Some(n) = g.mover_of(s, hit.tag.to_u64() - 1) else { return .None }
+    if g.restless(s, n) { .Some(n) } else { .None }
+}
+
+/// The floors that will not be there any more by the time somebody comes: those that move, except the one to go to and the one below the feet.
+fn Game.shaky(g: Game, s: stage.Scene, t: Trip) -> Vec<(u64, u64)> {
+    let out: Vec<(u64, u64)> = []
+    let below = g.ferry(s)
+    for n in 0..g.drivers.len() {
+        let of = g.drivers[n].of
+        if !g.restless(s, n) || below == Option.Some(n) || (t.onto && t.thing == Option.Some(of)) { continue }
+        out.push((of, s.end(of)))
+    }
+    out
+}
+
+/// Everything that hurts and is moved by a Mover or a Path, with where it will be.
+fn Game.threats(g: Game, s: stage.Scene, t: Trip) -> Vec<Threat> {
+    let out: Vec<Threat> = []
+    for (i, b) in g.dangers {
+        if g.gone[i] { continue }
+        if t.thing is .Some(n) { if i >= n && i < s.end(n) { continue } }
+        let .Some(n) = g.moved_by(s, i) else { continue }
+        if !g.restless(s, n) { continue }
+        let moved = stage.origin(g.now[i]).sub(stage.origin(g.made_place(i)))
+        let box = math.Aabb.new(b.min.add(moved), b.max.add(moved))
+        // Too far away to matter within a second.
+        if g.walker.feet.distance(g.walker.feet.clamp(box.min, box.max)) > 30.0 { continue }
+        let by: Vec<math.Vec3> = []
+        for k in 0..GLANCES + 1 { by.push(g.drift(s, n, k * GLANCE)) }
+        out.push(Threat { of: i, box, by })
+    }
+    out
+}
+
+/// At how many looks somebody who goes on like this is hit, and by what first.
+priv fn Game.hits(g: Game, threats: Vec<Threat>, speed: math.Vec3) -> (u64, Option<u64>) {
+    let many: u64 = 0
+    let first: Option<u64> = .None
+    let r = g.walker.radius + NEARLY + 0.1
+    for k in 0..GLANCES + 1 {
+        let p = g.walker.feet.add(speed.scale((k * GLANCE).to_f32() * DT))
+        for x in threats {
+            let (low, high) = (x.box.min.add(x.by[k]), x.box.max.add(x.by[k]))
+            if p.x > low.x - r && p.x < high.x + r && p.z > low.z - r && p.z < high.z + r && p.y < high.y + NEARLY && p.y + g.walker.height > low.y - NEARLY {
+                many += 1
+                if first is .None { first = .Some(x.of) }
+            }
+        }
+    }
+    (many, first)
+}
+
+/// The same keys, unless something would come and hit the player: then it stands and lets it pass, or gets out of its way.
+fn Game.beware(g: Game, s: stage.Scene, mut t: Trip, i: Input) -> Input {
+    if !g.walker.on_ground || g.dangers.len() == 0 { return i }
+    let threats = g.threats(s, t)
+    if threats.len() == 0 { return i }
+    let who = g.who(s)
+    let (sin, cos) = (std.f32.sin((g.look.yaw - i.turn) * TURN), std.f32.cos((g.look.yaw - i.turn) * TURN))
+    let way = math.Vec3.new(i.right * cos - i.forward * sin, 0.0, -i.right * sin - i.forward * cos)
+    let fast = who.speed * (if i.run { who.run } else { 1.0 })
+    let (least, by) = g.hits(threats, way.scale(fast))
+    if least == 0 { return i }
+    if by is .Some(n) { t.why = "waiting for ${g.label(s, n.to_u32() + 1)} to pass" }
+    // Waiting for it is no reason to look for another way.
+    t.late = 0
+    let best = i
+    let (still, _) = g.hits(threats, math.Vec3.ZERO)
+    if still < least { best = Input { turn: i.turn }; least = still }
+    if least == 0 { return best }
+    let ahead = if way.length() > 0.1 { way.normalize_or_zero() } else { g.gaze() }
+    for turn in [180.0f32, 90.0, -90.0, 135.0, -135.0] {
+        if who.view == .Side && turn != 180.0 { continue }
+        let to = flat(math.Quat.from_rotation_y(turn * TURN).mul_vec3(ahead)).normalize_or_zero()
+        let (free, _) = g.free_way(s, t, to, 0.8, g.walker.step + 0.02)
+        if free < 0.75 || g.ground_at(s, t, g.walker.feet.add(to.scale(0.6)), g.walker.step + 0.1, 1.2) is .None { continue }
+        let (many, _) = g.hits(threats, to.scale(who.speed * who.run))
+        if many < least { least = many; best = g.press(who, to, 1.0, Input { run: true }) }
+    }
+    best
+}

@@ -1,0 +1,92 @@
+/// What floats must float on the waves that are seen. If the two sums ever differ, nothing fails: boats only hang in the air a little. So they are compared here.
+namespace render
+
+/// How high the card draws the water at these places: thin plates are moved up and down until they are just hidden, seen from straight above.
+fn drawn(mut r: Renderer, w: Water, stirs: Vec<Stir>, places: Vec<(f32, f32)>, wide: f32, plate: ModelId, low: f32, high: f32) -> Vec<f32> needs { Native } fails { Error } {
+    let (from, to): (Vec<f32>, Vec<f32>) = (Vec.filled(places.len(), low), Vec.filled(places.len(), high))
+    let ids: Vec<u32> = []
+    let (eye, side) = (math.Vec3.new(0.0, 200.0, 0.0), 1024u32)
+    for _ in 0u32..11 {
+        let f = Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Z), projection: math.Mat4.orthographic_rh_zo(0.0 - wide, wide, 0.0 - wide, wide, 1.0, 400.0), eye }
+        f.waters.push(w)
+        f.stirs = stirs.clone()
+        for k in 0..places.len() {
+            let at = math.Vec3.new(places[k].0, (from[k] + to[k]) * 0.5 - 0.5, places[k].1)
+            f.items.push(Item { model: plate, tag: 100 + k.to_u32(), world: math.Mat4.from_translation(at).mul(math.Mat4.from_scale(math.Vec3.new(wide * 0.006, 1.0, wide * 0.006))) })
+        }
+        r.tags(f, side, side, mut ids)?
+        for k in 0..places.len() {
+            let p = f.projection.mul(f.view_from).transform_point3(math.Vec3.new(places[k].0, 0.0, places[k].1))
+            let (x, y) = (((p.x * 0.5 + 0.5) * side.to_f32()).to_u64(), ((0.5 - p.y * 0.5) * side.to_f32()).to_u64())
+            let middle = (from[k] + to[k]) * 0.5
+            if ids[y * side.to_u64() + x] == 100 + k.to_u32() { to[k] = middle } else { from[k] = middle }
+        }
+    }
+    let out: Vec<f32> = []
+    for k in 0..places.len() { out.push((from[k] + to[k]) * 0.5) }
+    out
+}
+
+/// How high the waves are in the middle, how much the two differ in the middle, and at most.
+fn differ(seen: Vec<f32>, told: Vec<f32>) -> [f32; 3] {
+    let (sum, all, most): (f32, f32, f32) = (0.0, 0.0, 0.0)
+    for k in 0..seen.len() {
+        let d = seen[k] - told[k]
+        sum += d * d
+        all += seen[k] * seen[k]
+        most = most.max(d.abs())
+    }
+    let n = seen.len().to_f32()
+    [std.f32.sqrt(all / n), std.f32.sqrt(sum / n), most]
+}
+
+fn compare() -> ([f32; 3], [f32; 3]) needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let plate = r.put(asset.shape("cube") ?? asset.Model {})?
+    let places: Vec<(f32, f32)> = []
+    for k in 0u32..60 { places.push((std.f32.sin(k.to_f32() * 12.9) * 0.9, std.f32.sin(k.to_f32() * 7.7 + 1.0) * 0.9)) }
+
+    // A sea with waves of two metres, a while after the beginning.
+    let sea = Water { kind: .Sea, place: math.Vec3.ZERO, waves: 2.0, deep: 40.0, time: 4321.7, tag: 7 }
+    let s = Swell.of(sea)
+    s.set(sea.time)
+    let at: Vec<(f32, f32)> = []
+    for p in places { at.push((p.0 * 150.0, p.1 * 150.0)) }
+    let told: Vec<f32> = []
+    for p in at { told.push(s.above(p.0, p.1)) }
+    let sea_differs = differ(drawn(mut r, sea, [], at, 150.0, plate, -4.0, 4.0)?, told)
+
+    // A pool, turned, in which something falls and swims away.
+    let pool = Water { kind: .Pool, place: math.Vec3.new(1.0, 0.0, -2.0), turn: 0.4, width: 16.0, length: 9.0, deep: 2.0, waves: 0.0, time: 12.0, tag: 7 }
+    let b = Basin.of(pool)
+    let stirs: Vec<Stir> = []
+    let was = math.Vec3.new(-2.0, 0.0, -1.0)
+    for n in 0u32..120 {
+        let t = n.to_f32() / 60.0
+        let now = math.Vec3.new(-2.0 + t * 1.5, 0.0, -1.0 + std.f32.sin(t))
+        let next = Stir { water: 7, was, now, wide: 0.9, took: if n == 0 { 0.0 } else { 0.8 }, takes: 0.8, at: 10.0 + (n + 1).to_f64() / 60.0 }
+        stirs.push(next)
+        let ((x, z), (from_x, from_z)) = (pool.own(now), pool.own(was))
+        b.pass(1.0 / 60.0)
+        b.stir(x + 8.0, z + 4.5, from_x + 8.0, from_z + 4.5, next.wide, next.took, next.takes)
+        was = now
+    }
+    at.clear()
+    told.clear()
+    for p in places {
+        let q = pool.place.add(math.Quat.from_rotation_y(pool.turn).mul_vec3(math.Vec3.new(p.0 * 7.5, 0.0, p.1 * 4.0)))
+        at.push((q.x, q.z))
+        let (x, z) = pool.own(q)
+        told.push(b.above(x + 8.0, z + 4.5))
+    }
+    let pool_differs = differ(drawn(mut r, pool, stirs, at, 10.0, plate, -0.6, 0.6)?, told)
+    r.close()
+    (sea_differs, pool_differs)
+}
+
+test "water: what floats floats on the waves that are seen" {
+    let (sea, pool) = provide { Native } { compare()? }
+    // The small ripples of the sea are left out on purpose: four centimetres in waves of two metres.
+    assert sea[0] > 0.3 && sea[1] < 0.06
+    assert pool[0] > 0.02 && pool[1] < 0.001
+}

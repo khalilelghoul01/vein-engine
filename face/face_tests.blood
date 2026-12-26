@@ -1,0 +1,240 @@
+namespace face
+
+/// Entities with their components as JSON. `panel/name` hangs under `panel`.
+priv fn scene(things: Vec<(str, str)>) -> stage.Scene {
+    let m = mirror.Mirror.new()
+    m.tree.write("scenes/s", .Some("true"))
+    for (path, text) in things {
+        let parts = std.text.split(path, "/")
+        let id = parts[parts.len() - 1].clone()
+        m.tree.write(doc.entity_key("scenes/s", id), .Some("true"))
+        m.tree.write(doc.attr_key("scenes/s", id, "name"), .Some("\"${id}\""))
+        if parts.len() > 1 { m.tree.write(doc.attr_key("scenes/s", id, "parent"), .Some("\"${parts[0]}\"")) }
+        for (name, v) in core.members(std.json.Value.parse(text) ?? .Null) ?? [] {
+            m.tree.write(doc.component_key("scenes/s", id, name), .Some("true"))
+            for (field, x) in core.members(v) ?? [] { m.tree.write(doc.field_key("scenes/s", id, name, field), .Some(std.json.Value.encode(x))) }
+        }
+    }
+    stage.Scene.of(m, "scenes/s")
+}
+
+priv fn view(w: f32, h: f32) -> stage.View { stage.view_at(math.Vec3 { x: 0.0, y: 2.0, z: 8.0 }, math.Vec3.ZERO, 50.0, w, h) }
+/// As the project does it: it refuses to set what is not there, and to add what is.
+priv fn apply(mut s: stage.Scene, x: Change) {
+    assert x.fresh == !(s.things[x.of.to_u64()].parts.list().any { p => p.0 == x.component })
+    if x.fresh { assert s.give(x.of.to_u64(), x.component) }
+    assert s.set(x.of.to_u64(), x.component, x.field, x.value)
+}
+priv fn top(l: List, s: stage.Scene, id: str) -> f32 { if l.area(of(s, id)) is .Some(a) { a.y } else { -1.0 } }
+priv fn of(s: stage.Scene, id: str) -> u32 { (s.find(id) ?? 999).to_u32() }
+
+/// A list, as a person sees it for so many seconds with the same hands.
+priv fn watch(mut f: Face, s: stage.Scene, v: stage.View, seconds: f32, h: Hands) -> Vec<Deed> needs { Native } {
+    let out: Vec<Deed> = []
+    for _i in 0..(seconds * 60.0).to_u64() {
+        let _ = f.list(s, v, [], [])
+        out.append_move(f.pass(s, 1.0 / 60.0, h))
+    }
+    let _ = f.list(s, v, [], [])
+    out
+}
+
+const MENU: Vec<(str, str)> = [
+    ("menu", r#"{"Panel":{"signal":"pause","holds":true}}"#), ("menu/title", r#"{"Text":{"text":"Paused","size":6}}"#)
+    ("menu/quit", r#"{"Button":{"text":"Quit","does":"quit"}}"#), ("menu/on", r#"{"Button":{"text":"Go on","does":"close"}}"#)
+    ("menu/new", r#"{"Button":{"text":"Start again","does":"restart"}}"#), ("open", r#"{"Transform":{"position":[1,1,0]},"Button":{"text":"Menu","sends":"pause"}}"#)
+]
+
+test "a menu opens by a signal, holds the game, and is used with keys" {
+    provide { Native } {
+        let s = scene(MENU)
+        let v = view(1920.0, 1080.0)
+        let f = Face.new(s)
+        assert watch(mut f, s, v, 0.5, Hands {}).len() == 0
+        assert f.buttons() == ["Menu"] && !f.holds(s)
+        // Without a menu the keys belong to the game: Enter only lights the button.
+        assert watch(mut f, s, v, 0.05, Hands { ok: true }).len() == 0
+        let _ = watch(mut f, s, v, 4.0, Hands {})
+        // The signal of a button opens the panel at once, and does not close it again when the game tells of it one step later.
+        assert f.press(s, "menu")? == [Deed.Send { signal: "pause" }]
+        assert f.holds(s) && f.menu(s)
+        f.step(s, Moment { signals: ["pause"] })
+        assert f.holds(s)
+        // Enter is still held down from before: that presses nothing.
+        assert watch(mut f, s, v, 0.6, Hands { ok: true }).len() == 0
+        let _ = watch(mut f, s, v, 0.1, Hands {})
+        // The words are above, the way back comes first and quitting last. What lies behind the menu cannot be pressed.
+        assert f.buttons() == ["Go on", "Start again", "Quit"]
+        let _ = watch(mut f, s, v, 0.05, Hands { down: true })
+        let _ = watch(mut f, s, v, 0.05, Hands {})
+        assert watch(mut f, s, v, 0.05, Hands { ok: true }) == [Deed.Again]
+        // By the pointer: down and up on the same one.
+        let l = f.list(s, v, [], [])
+        let .Some(a) = l.area(of(s, "quit")) else { assert false; return }
+        let _ = watch(mut f, s, v, 0.05, Hands { mouse: true, x: a.x + 5.0, y: a.y + 5.0, press: true })
+        assert watch(mut f, s, v, 0.05, Hands { mouse: true, x: a.x + 5.0, y: a.y + 5.0 }) == [Deed.Quit]
+        // Escape closes it, and has nothing to do after that.
+        let deeds: Vec<Deed> = []
+        assert f.back(s, mut deeds) && !f.holds(s) && !f.back(s, mut deeds) && deeds.len() == 0
+        match try f.press(s, "Fly") {
+            .Ok(_) => assert false
+            .Err(e) => assert e.problems[0].fix.contains("Go on")
+        }
+    }
+}
+
+test "the end can be a panel of the scene, or the usual one" {
+    provide { Native } {
+        let v = view(1280.0, 720.0)
+        let s = scene([("p", r#"{"Panel":{"signal":"won"}}"#), ("p/t", r#"{"Text":{"text":"Well done, {points}"}}"#)])
+        let f = Face.new(s)
+        f.step(s, Moment { points: 3.0 })
+        f.step(s, Moment { points: 3.0, state: .Won })
+        f.settle(s)
+        assert f.list(s, v, [], []).words == ["Well done, 3"]
+        let f = Face.new(s)
+        f.step(s, Moment { state: .Lost, reason: "You fell down" })
+        let _ = watch(mut f, s, v, 1.5, Hands {})
+        let l = f.list(s, v, [], [])
+        assert l.words.contains("Game over") && l.words.contains("You fell down")
+        assert watch(mut f, s, v, 0.05, Hands { space: true }) == [Deed.Again]
+    }
+}
+
+test "parts keep their distance from the edge in every shape of the picture" {
+    provide { Native } {
+        let s = scene([
+            ("a", r#"{"Panel":{"at":"top-right","width":60}}"#), ("a/t", r#"{"Text":{"text":"A sentence that is much too long for one line in a panel that is not very wide","size":3}}"#)
+            ("b", r#"{"Transform":{"position":[1,-1,0]},"Button":{"text":"Down here"}}"#), ("c", r#"{"Panel":{"at":"bottom-left","shift":[2,3,0]}}"#), ("c/x", r#"{"Bar":{}}"#)
+        ])
+        let shapes: Vec<(f32, f32)> = [(1920.0, 1080.0), (900.0, 560.0), (590.0, 1278.0)]
+        for (w, h) in shapes {
+            let l = still(s, view(w, h), [])
+            for (_, a) in l.areas { assert a.x >= 8.0 && a.y >= 8.0 && a.x + a.w <= w - 8.0 && a.y + a.h <= h - 8.0 }
+            let .Some(p) = l.area(of(s, "a")) else { assert false; return }
+            let .Some(t) = l.area(of(s, "t")) else { assert false; return }
+            assert t.x >= p.x && t.x + t.w <= p.x + p.w + 1.0 && t.y > p.y && t.y + t.h < p.y + p.h
+        }
+        // The engine's own hints go out of the way of a button that stands where they would.
+        let one = scene([("a", r#"{"Transform":{"position":[0,-1,0]},"Button":{"text":"Menu"}}"#)])
+        let f = Face.new(one)
+        f.hint([("Shift", "Run")], 5.0)
+        let _ = watch(mut f, one, view(1280.0, 720.0), 1.0, Hands {})
+        let l = f.list(one, view(1280.0, 720.0), [], [])
+        let .Some(b) = l.area(0) else { assert false; return }
+        assert (l.pieces.filter { p => p.kind == .Words }).len() == 3
+        assert (l.pieces.filter { p => p.kind == .Words && b.meets(Area { x: p.x, y: p.y, w: p.w, h: p.h }) }).len() == 1
+        assert still(scene([("a", r#"{"Mesh":{}}"#)]), view(800.0, 600.0), []).pieces.len() == 0
+    }
+}
+
+test "what is dragged lies where the pointer let go" {
+    provide { Native } {
+        let s = scene([
+            ("p", r#"{"Panel":{"at":"middle"}}"#), ("p/one", r#"{"Text":{"text":"One","size":3}}"#), ("p/two", r#"{"Text":{"text":"Two","size":2}}"#), ("p/three", r#"{"Bar":{}}"#)
+            ("free", r#"{"Transform":{"position":[0,0,0]},"Text":{"text":"Alone","place":"screen","size":3}}"#)
+        ])
+        let v = view(1600.0, 900.0)
+        let drags: Vec<(str, f32, f32)> = [("p", 500.0, -200.0), ("p", -90.0, 40.0), ("free", -300.0, 120.0)]
+        for (id, dx, dy) in drags {
+            let c = s.clone()
+            let l = still(c, v, [])
+            let .Some(a) = l.area(of(c, id)) else { assert false; return }
+            for x in dragged(c, v, l, of(c, id), dx, dy) { apply(mut c, x) }
+            let .Some(b) = still(c, v, []).area(of(c, id)) else { assert false; return }
+            // Within what it snaps to.
+            assert (b.x - a.x - dx).abs() < 16.0 && (b.y - a.y - dy).abs() < 16.0
+        }
+        // The last one of a column to the top.
+        let l = still(s, v, [])
+        for x in dragged(s, v, l, of(s, "three"), 0.0, -300.0) { apply(mut s, x) }
+        let l = still(s, v, [])
+        assert top(l, s, "three") < top(l, s, "one") && top(l, s, "one") < top(l, s, "two")
+    }
+}
+
+test "the small map is only drawn anew after a step of the game" {
+    provide { Native } {
+        let s = scene([("map", r#"{"Minimap":{}}"#), ("box", r#"{"Transform":{"scale":[4,1,4]},"Mesh":{}}"#)])
+        let v = view(800.0, 600.0)
+        let f = Face.new(s)
+        f.step(s, Moment {})
+        let places = s.places([])
+        let a = f.list(s, v, places, [])
+        assert a.chart.len() == 1
+        let box = of(s, "box").to_u64()
+        let moved = places[box]
+        moved.w_axis.x += 3.0
+        places[box] = moved
+        assert f.list(s, v, places, []).chart[0].rows == a.chart[0].rows
+        f.step(s, Moment {})
+        assert f.list(s, v, places, []).chart[0].rows != a.chart[0].rows
+    }
+}
+
+test "what a thing asks stays inside of the picture, goes away softly, and can be read" {
+    provide { Native } {
+        let s = scene([("chest", r#"{"Mesh":{}}"#)])
+        let f = Face.new(s)
+        let places: Vec<(f32, f32, f32)> = [(0.0, 2.0, 8.0), (0.0, 0.4, 0.9), (3.0, 1.0, -4.0), (0.0, 1.0, -3.0)]
+        for (x, y, z) in places {
+            // Looks away from it in the last two.
+            let v = stage.view_at(math.Vec3 { x, y, z }, math.Vec3 { x: 0.0, y: 0.0, z: if z < 0.0 { -20.0 } else { 0.0 } }, 50.0, 590.0, 1280.0)
+            f.step(s, Moment { asks: [Ask { of: of(s, "chest"), low: math.Vec3.splat(-0.5), high: math.Vec3.splat(0.5), title: "Old chest", answers: [Answer { key: "e", words: "Open" }] }] })
+            for _i in 0..20u64 { let _ = f.list(s, v, s.places([]), []); let _ = f.pass(s, 1.0 / 60.0, Hands {}) }
+            let l = f.list(s, v, s.places([]), [])
+            assert l.words.contains("E: Open") && l.words.contains("Old chest")
+            for p in l.pieces { if p.kind == .Box { assert p.x > -12.0 && p.y > -12.0 && p.x + p.w < 602.0 && p.y + p.h < 1292.0 } }
+        }
+        f.step(s, Moment { news: [Event { what: "locked", word: "red" }] })
+        let _ = f.pass(s, 0.05, Hands {})
+        let v = view(900.0, 560.0)
+        assert f.list(s, v, s.places([]), []).pieces.len() > 0
+        for _i in 0..12u64 { let _ = f.pass(s, 1.0 / 60.0, Hands {}) }
+        assert f.floats.len() == 0
+    }
+}
+
+test "a name belongs to its own thing, and gives way to a nearer one" {
+    provide { Native } {
+        let over = r#"{"Panel":{"place":"over","opacity":0}}"#
+        let s = scene([
+            ("wolf", r#"{"Transform":{"position":[0,0,2]},"Mesh":{},"Health":{"points":4}}"#), ("wolf/one", over.clone()), ("one/name", r#"{"Text":{"text":"{name}"}}"#), ("one/life", r#"{"Bar":{}}"#)
+            ("bear", r#"{"Transform":{"position":[0.3,-1.34,-4]},"Mesh":{}}"#), ("bear/two", over), ("two/other", r#"{"Text":{"text":"{name}"}}"#)
+        ])
+        let f = Face.new(s)
+        let v = view(1600.0, 900.0)
+        let shown = s.places([])
+        assert f.has_health == false && f.hung.len() == 2
+        f.step(s, Moment {})
+        let l = f.list(s, v, shown, [])
+        assert l.words.contains("wolf") && !l.words.contains("bear")
+        // Beside each other there is room for both, softly.
+        shown[of(s, "bear").to_u64()].w_axis.x = 5.0
+        for _i in 0..20u64 { let _ = f.list(s, v, shown, []); let _ = f.pass(s, 1.0 / 60.0, Hands {}) }
+        assert f.list(s, v, shown, []).words.contains("bear")
+        assert f.list(s, v, shown, []).area(of(s, "one")) is .Some
+    }
+}
+
+test "where the player was is known, comes back from a saved game, and nothing else is" {
+    let t = Trail { scene: "a" }
+    t.walk(1.0, 1.0, 6.0)
+    t.walk(-41.0, 1.0, 6.0)
+    assert t.known(1.0, 1.0) && t.known(-41.0, 5.0) && t.known(6.0, 1.0) && !t.known(-20.0, 1.0) && !t.known(1.0, 11.0)
+    let v = Veil {}
+    t.pass(9.0)
+    t.veil((-60.0, -20.0), (20.0, 20.0), mut v)
+    assert shade_at(v, 1.0, 1.0) > 240 && shade_at(v, -41.0, 1.0) > 240 && shade_at(v, -20.0, 1.0) == 0
+    let stamp = v.stamp
+    t.veil((-60.0, -20.0), (20.0, 20.0), mut v)
+    assert v.stamp == stamp
+    let f = Face { trails: [t.clone(), Trail { scene: "b" }] }
+    let g = Face {}
+    g.recall(f.trodden())
+    assert g.trails.len() == 1 && g.trails[0].scene == "a" && g.trails[0].known(-41.0, 5.0) && !g.trails[0].known(-20.0, 1.0)
+    g.recall("a\n1 x 7;;5\nb")
+    assert g.trails.len() == 1
+}
+
+priv fn shade_at(v: Veil, x: f32, z: f32) -> u8 { v.pixels[(((square(z) - v.z) / v.by) * v.n + (square(x) - v.x) / v.by).to_u64()] }

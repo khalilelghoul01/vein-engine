@@ -1,0 +1,338 @@
+namespace render_demo
+
+pub fn names() -> Vec<str> { ["day", "night", "spheres", "many", "marks", "grid", "top", "materials", "garden", "room", "wall", "closed", "empty"] }
+
+struct Kit { cube: render.ModelId, sphere: render.ModelId, plane: render.ModelId, cylinder: render.ModelId, crate: render.ModelId, leaf: render.ModelId, glass: render.ModelId }
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native } fails { render.Error } {
+    Kit {
+        cube: r.put(shape("cube"))?
+        sphere: r.put(shape("sphere"))?
+        plane: r.put(shape("plane"))?
+        cylinder: r.put(shape("cylinder"))?
+        crate: r.put(crate())?
+        leaf: r.put(leaf())?
+        glass: r.put(glass())?
+    }
+}
+
+fn shape(name: str) -> asset.Model { asset.shape(name) ?? asset.Model {} }
+
+/// Tiles with a normal map and shiny joints.
+fn crate() -> asset.Model {
+    let m = shape("cube")
+    let n: u32 = 256
+    let color: Vec<u8> = []
+    let normal: Vec<u8> = []
+    let orm: Vec<u8> = []
+    for y in 0..n {
+        for x in 0..n {
+            let fx = (x % 64).to_f32() - 32.0
+            let fy = (y % 64).to_f32() - 32.0
+            let edge = fx.abs().max(fy.abs())
+            let joint = edge > 28.0
+            let light = (x / 64 + y / 64) % 2 == 0
+            if joint { color.append_copy([70, 66, 62, 255]) } else if light { color.append_copy([196, 120, 70, 255]) } else { color.append_copy([172, 98, 56, 255]) }
+            let bend = std.f32.clamp((edge - 24.0) / 5.0, 0.0, 1.0)
+            let nx = if fx.abs() >= fy.abs() { bend * fx.signum() * 0.7 } else { 0.0 }
+            let ny = if fx.abs() < fy.abs() { -bend * fy.signum() * 0.7 } else { 0.0 }
+            if joint { normal.append_copy([128, 128, 255, 255]) } else { normal.append_copy([(128.0 + nx * 127.0).to_u8(), (128.0 + ny * 127.0).to_u8(), 215, 255]) }
+            orm.append_copy([if joint { 120u8 } else { 255u8 }, if joint { 240u8 } else { 90u8 }, 0, 255])
+        }
+    }
+    m.pictures = [asset.Picture { w: n, h: n, rgba: color }, asset.Picture { w: n, h: n, rgba: normal }, asset.Picture { w: n, h: n, rgba: orm }]
+    m.materials = [asset.Material { color_map: .Some(0), normal_map: .Some(1), orm_map: .Some(2), roughness: 1.0 }]
+    m
+}
+
+/// A sheet with round holes, seen from both sides.
+fn leaf() -> asset.Model {
+    let m = shape("plane")
+    let color: Vec<u8> = []
+    for y in 0u32..256 {
+        for x in 0u32..256 {
+            let fx = (x % 64).to_f32() - 31.5
+            let fy = (y % 64).to_f32() - 31.5
+            let r = std.f32.sqrt(fx * fx + fy * fy)
+            color.append_copy([90, 150, 50, std.f32.clamp((r - 22.0) * 40.0 + 128.0, 0.0, 255.0).to_u8()])
+        }
+    }
+    m.pictures = [asset.Picture { w: 256, h: 256, rgba: color }]
+    m.materials = [asset.Material { color_map: .Some(0), cutoff: 0.5, two_sided: true }]
+    m
+}
+
+fn glass() -> asset.Model {
+    let m = shape("cube")
+    m.materials = [asset.Material { color: [0.25, 0.6, 0.75, 0.35], roughness: 0.05, see_through: true }]
+    m
+}
+
+fn at(x: f32, y: f32, z: f32) -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(x, y, z)) }
+fn box_at(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> math.Mat4 { at(x, y, z).mul(math.Mat4.from_scale(math.Vec3.new(w, h, d))) }
+
+/// A colour as a person picks it, 0 to 255, made linear.
+fn rgb(r: f32, g: f32, b: f32) -> [f32; 3] { [std.f32.pow(r / 255.0, 2.2), std.f32.pow(g / 255.0, 2.2), std.f32.pow(b / 255.0, 2.2)] }
+
+fn camera(eye: math.Vec3, to: math.Vec3, aspect: f32) -> render.Frame {
+    render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(1.0, aspect, 0.1, 1000.0), eye }
+}
+
+fn sun(x: f32, y: f32, z: f32, k: f32) -> render.Lamp {
+    render.Lamp { kind: .Sun, direction: math.Vec3.new(x, y, z).normalize_or_zero(), color: [1.0 * k, 0.95 * k, 0.86 * k], shadows: true }
+}
+
+fn build(scene: str, k: Kit, aspect: f32) -> render.Frame {
+    match scene {
+        "night" => night(k, aspect)
+        "spheres" => spheres(k, aspect)
+        "many" => many(k, aspect)
+        "marks" => marks(k, aspect)
+        "grid" => grid(k, aspect)
+        "top" => top(k, aspect)
+        "materials" => materials(k, aspect)
+        "garden" => garden(k, aspect)
+        "room" => room(k, aspect)
+        "wall" => wall(k, aspect)
+        "closed" => closed(k, aspect)
+        "empty" => camera(math.Vec3.new(0.0, 2.0, 8.0), math.Vec3.ZERO, aspect)
+        _ => day(k, aspect)
+    }
+}
+
+/// A few houses, trees and people-high things on a floor.
+fn village(mut f: render.Frame, k: Kit) {
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 60.0, 1.0, 60.0), color: rgb(140.0, 160.0, 110.0), tag: 1 })
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.01, 4.0, 3.0, 1.0, 52.0), color: rgb(190.0, 178.0, 160.0), tag: 2 })
+    let walls: [[f32; 3]; 4] = [rgb(236.0, 228.0, 212.0), rgb(214.0, 120.0, 92.0), rgb(110.0, 150.0, 190.0), rgb(240.0, 196.0, 96.0)]
+    for n in 0u32..8 {
+        let side: f32 = if n % 2 == 0 { -1.0 } else { 1.0 }
+        let z = 8.0 - (n / 2).to_f32() * 8.0
+        let x = side * 6.0
+        let high = 3.0 + (n * 7 % 4).to_f32() * 0.6
+        f.items.push(render.Item { model: k.cube, world: box_at(x, high * 0.5, z, 5.0, high, 5.0), color: walls[(n * 3 % 4).to_u64()], tag: 10 + n })
+        f.items.push(render.Item { model: k.cube, world: box_at(x, high + 0.12, z, 5.6, 0.24, 5.6), color: rgb(92.0, 74.0, 66.0), tag: 10 + n })
+        f.items.push(render.Item { model: k.cube, world: box_at(x - side * 2.5, 1.0, z, 0.12, 2.0, 1.0), color: rgb(70.0, 54.0, 46.0), tag: 10 + n })
+        for q in 0u32..2 {
+            f.items.push(render.Item { model: k.cube, world: box_at(x - side * 2.5, 1.7, z - 1.6 + q.to_f32() * 3.2, 0.08, 0.9, 0.8), color: rgb(60.0, 84.0, 110.0), roughness: 0.1, tag: 10 + n })
+        }
+    }
+    for n in 0u32..7 {
+        let side: f32 = if n % 2 == 0 { -1.0 } else { 1.0 }
+        let z = 12.0 - n.to_f32() * 5.0
+        f.items.push(render.Item { model: k.cylinder, world: box_at(side * 2.4, 0.9, z, 0.25, 1.8, 0.25), color: rgb(110.0, 82.0, 60.0), tag: 30 + n })
+        f.items.push(render.Item { model: k.sphere, world: box_at(side * 2.4, 2.4, z, 1.7, 1.9, 1.7), color: rgb(86.0, 140.0, 70.0), tag: 30 + n })
+    }
+    f.items.push(render.Item { model: k.crate, world: box_at(-0.9, 0.4, 9.0, 0.8, 0.8, 0.8).mul(math.Mat4.from_rotation_y(0.5)), tag: 40 })
+    f.items.push(render.Item { model: k.crate, world: box_at(-0.7, 1.1, 9.0, 0.6, 0.6, 0.6).mul(math.Mat4.from_rotation_y(0.9)), tag: 41 })
+    f.items.push(render.Item { model: k.sphere, world: box_at(0.6, 0.35, 9.4, 0.7, 0.7, 0.7), color: rgb(220.0, 60.0, 50.0), roughness: 0.25, tag: 42 })
+}
+
+fn day(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(4.2, 3.4, 15.5), math.Vec3.new(-0.6, 1.0, 3.0), aspect)
+    village(mut f, k)
+    f.lamps = [sun(-0.55, -0.75, -0.42, 1.6)]
+    f.around.fog = 220.0
+    f
+}
+
+fn night(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(4.2, 3.4, 15.5), math.Vec3.new(-0.6, 1.0, 3.0), aspect)
+    village(mut f, k)
+    f.around = render.Surroundings { top: [0.003, 0.006, 0.02], horizon: [0.012, 0.02, 0.045], ground: [0.004, 0.004, 0.006], strength: 1.0, fog: 60.0 }
+    f.lamps = [render.Lamp { kind: .Sun, direction: math.Vec3.new(0.4, -0.7, -0.5).normalize_or_zero(), color: [0.03, 0.04, 0.07], shadows: true }]
+    for n in 0u32..6 {
+        let side: f32 = if n % 2 == 0 { 1.0 } else { -1.0 }
+        let z = 11.0 - n.to_f32() * 5.0
+        f.items.push(render.Item { model: k.cylinder, world: box_at(side * 1.7, 1.3, z, 0.08, 2.6, 0.08), color: rgb(50.0, 50.0, 55.0), tag: 50 + n })
+        f.items.push(render.Item { model: k.sphere, world: box_at(side * 1.7, 2.7, z, 0.28, 0.28, 0.28), color: [1.0, 0.72, 0.38], glow: 6.0, tag: 50 + n })
+        f.lamps.push(render.Lamp { kind: .Point, position: math.Vec3.new(side * 1.7, 2.7, z), color: [3.2, 2.1, 1.0], range: 9.0, shadows: n < 2 })
+    }
+    f.lamps.push(render.Lamp { kind: .Spot, position: math.Vec3.new(-3.0, 4.5, 12.0), direction: math.Vec3.new(0.45, -1.0, -0.6).normalize_or_zero(), color: [6.0, 12.0, 22.0], range: 14.0, angle: 0.7, shadows: true })
+    f
+}
+
+fn spheres(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(0.0, 3.2, 9.6), math.Vec3.new(0.0, 1.9, 0.0), aspect)
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 40.0, 1.0, 40.0), color: rgb(150.0, 150.0, 155.0) })
+    for row in 0u32..4 {
+        for col in 0u32..8 {
+            let color = match row { 0 => rgb(230.0, 60.0, 50.0), 1 => rgb(245.0, 245.0, 245.0), 2 => [1.0f32, 0.71, 0.29], _ => [0.95f32, 0.93, 0.88] }
+            f.items.push(render.Item { model: k.sphere, world: box_at(col.to_f32() * 1.15 - 4.0, 0.5 + row.to_f32() * 1.12, 0.0, 1.0, 1.0, 1.0), color, metallic: if row >= 2 { 1.0 } else { 0.0 }, roughness: col.to_f32() / 7.0, tag: row * 8 + col + 1 })
+        }
+    }
+    f.lamps = [sun(-0.5, -0.8, -0.6, 1.6)]
+    f
+}
+
+/// 2,000 objects, one sun with shadows and 16 lamps.
+fn many(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(0.0, 14.0, 34.0), math.Vec3.new(0.0, 0.0, 4.0), aspect)
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 120.0, 1.0, 120.0), color: rgb(120.0, 124.0, 130.0), tag: 1 })
+    let models: [render.ModelId; 4] = [k.cube, k.sphere, k.cylinder, k.crate]
+    for n in 0u32..2000 {
+        let x = (n % 50).to_f32() * 0.9 - 22.0
+        let z = 22.0 - (n / 50).to_f32() * 0.95
+        let s = 0.35 + (n * 37 % 11).to_f32() * 0.03
+        let h = n * 73 % 360
+        let c = rgb(120.0 + (h % 130).to_f32(), 90.0 + (h * 3 % 150).to_f32(), 80.0 + (h * 7 % 160).to_f32())
+        f.items.push(render.Item { model: models[(n * 7 % 4).to_u64()], world: box_at(x, s * 0.5, z, s, s, s).mul(math.Mat4.from_rotation_y(n.to_f32())), color: c, metallic: if n % 9 == 0 { 1.0 } else { 0.0 }, roughness: 0.2 + (n % 5).to_f32() * 0.2, tag: n + 2 })
+    }
+    f.lamps = [sun(-0.5, -0.7, -0.45, 1.3)]
+    for n in 0u32..16 {
+        let c = rgb(if n % 3 == 0 { 255.0 } else { 90.0 }, if n % 3 == 1 { 255.0 } else { 120.0 }, if n % 3 == 2 { 255.0 } else { 60.0 })
+        f.lamps.push(render.Lamp { kind: if n % 4 == 0 { .Spot } else { .Point }, position: math.Vec3.new((n % 8).to_f32() * 5.5 - 19.0, 2.0, 16.0 - (n / 8).to_f32() * 14.0), color: [c[0] * 9.0, c[1] * 9.0, c[2] * 9.0], range: 7.0, angle: 1.4, shadows: n % 4 == 0 })
+    }
+    f
+}
+
+fn marks(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(2.5, 2.6, 7.5), math.Vec3.new(0.0, 0.8, 0.0), aspect)
+    f.grid = true
+    f.items = [
+        render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 14.0, 1.0, 14.0), color: rgb(150.0, 150.0, 150.0), tag: 1 }
+        // One thing made of three parts, half behind a wall.
+        render.Item { model: k.cylinder, world: box_at(-2.0, 0.6, 0.0, 0.3, 1.2, 0.3), color: rgb(120.0, 90.0, 70.0), tag: 2, mark: 1 }
+        render.Item { model: k.sphere, world: box_at(-2.0, 1.7, 0.0, 1.4, 1.4, 1.4), color: rgb(90.0, 150.0, 80.0), tag: 2, mark: 1 }
+        render.Item { model: k.cube, world: box_at(-1.4, 0.2, 0.3, 0.8, 0.4, 0.8), color: rgb(200.0, 180.0, 90.0), tag: 2, mark: 1 }
+        render.Item { model: k.cube, world: box_at(-1.4, 0.6, 1.6, 1.0, 1.2, 0.2), color: rgb(220.0, 220.0, 225.0), tag: 3 }
+        render.Item { model: k.cube, world: box_at(0.6, 0.5, 0.0, 1.0, 1.0, 1.0), color: rgb(90.0, 130.0, 210.0), tag: 4, mark: 2 }
+        render.Item { model: k.sphere, world: box_at(2.4, 0.5, 0.0, 1.0, 1.0, 1.0), color: rgb(210.0, 90.0, 80.0), tag: 5, mark: 3 }
+        render.Item { model: k.leaf, world: at(0.8, 1.0, -2.0).mul(math.Mat4.from_rotation_x(1.2)).mul(math.Mat4.from_scale(math.Vec3.new(2.0, 1.0, 2.0))), tag: 6, mark: 1 }
+    ]
+    f.lamps = [sun(-0.5, -0.8, -0.45, 1.5)]
+    let to = math.Vec3.new(0.6, 0.5, 0.0)
+    let colors: [[f32; 4]; 3] = [[0.86, 0.06, 0.09, 1.0], [0.2, 0.68, 0.06, 1.0], [0.05, 0.24, 0.92, 1.0]]
+    let ways: [math.Vec3; 3] = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+    for i in 0u64..3 {
+        let end = to.add(ways[i].scale(1.3))
+        f.lines.push(render.Line { a: to, b: end, color: colors[i], width: 3.0, on_top: true })
+        f.handles.push(render.Handle { model: k.cube, world: box_at(end.x, end.y, end.z, 0.13, 0.13, 0.13), color: colors[i], tag: 1001 + i.to_u32() })
+    }
+    f.handles.push(render.Handle { model: k.cube, world: box_at(to.x + 0.35, to.y + 0.35, to.z, 0.35, 0.35, 0.01), color: [0.05, 0.24, 0.92, 0.4], tag: 1004 })
+    // The frame of a lamp's reach, partly hidden.
+    for n in 0u32..32 {
+        let a = n.to_f32() * 0.19635
+        let b = a + 0.19635
+        f.lines.push(render.Line { a: math.Vec3.new(2.4 + std.f32.cos(a), 0.5, std.f32.sin(a)), b: math.Vec3.new(2.4 + std.f32.cos(b), 0.5, std.f32.sin(b)), color: [1.0, 0.8, 0.2, 1.0] })
+    }
+    f
+}
+
+fn grid(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(9.0, 5.0, 13.0), math.Vec3.new(0.0, 0.5, 0.0), aspect)
+    f.grid = true
+    f.items = [
+        render.Item { model: k.cube, world: box_at(0.0, 0.5, 0.0, 1.0, 1.0, 1.0), color: rgb(230.0, 230.0, 230.0), tag: 1 }
+        render.Item { model: k.sphere, world: box_at(2.0, 0.5, 1.0, 1.0, 1.0, 1.0), color: rgb(230.0, 120.0, 60.0), tag: 2 }
+        render.Item { model: k.cylinder, world: box_at(-2.0, 0.5, 1.0, 1.0, 1.0, 1.0), color: rgb(80.0, 140.0, 220.0), tag: 3 }
+    ]
+    f.lamps = [sun(-0.5, -0.8, -0.45, 1.5)]
+    f
+}
+
+fn top(k: Kit, aspect: f32) -> render.Frame {
+    let f = day(k, aspect)
+    let eye = math.Vec3.new(0.0, 100.0, 0.0)
+    f.view_from = math.Mat4.look_to_rh(eye, math.Vec3.NEG_Y, math.Vec3.NEG_Z)
+    f.projection = math.Mat4.orthographic_rh_zo(-20.0 * aspect, 20.0 * aspect, -20.0, 20.0, 0.1, 1000.0)
+    f.eye = eye
+    f.grid = true
+    f
+}
+
+fn materials(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(0.5, 1.9, 5.2), math.Vec3.new(0.0, 0.8, 0.0), aspect)
+    f.items = [
+        render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 30.0, 1.0, 30.0), color: rgb(170.0, 165.0, 158.0), tag: 1 }
+        render.Item { model: k.crate, world: box_at(-1.9, 0.6, 0.0, 1.2, 1.2, 1.2).mul(math.Mat4.from_rotation_y(0.6)), tag: 2 }
+        render.Item { model: k.leaf, world: at(-0.2, 0.8, -0.6).mul(math.Mat4.from_rotation_x(1.5)).mul(math.Mat4.from_scale(math.Vec3.new(1.6, 1.0, 1.6))), tag: 3 }
+        render.Item { model: k.glass, world: box_at(1.4, 0.6, 0.0, 1.2, 1.2, 1.2).mul(math.Mat4.from_rotation_y(0.4)), tag: 4 }
+        render.Item { model: k.glass, world: box_at(2.1, 0.4, 0.9, 0.8, 0.8, 0.8), color: [1.0, 0.4, 0.3], tag: 5 }
+        render.Item { model: k.sphere, world: box_at(1.4, 0.5, -1.4, 1.0, 1.0, 1.0), color: rgb(240.0, 170.0, 60.0), tag: 6 }
+        render.Item { model: k.sphere, world: box_at(0.0, 0.3, 1.1, 0.6, 0.6, 0.6), color: [0.2, 0.9, 1.0], glow: 3.0, tag: 7 }
+        // Turned inside out by a negative scale: must look like any other box.
+        render.Item { model: k.crate, world: box_at(-0.9, 0.25, 1.4, -0.5, 0.5, 0.5), tag: 8 }
+        render.Item { model: render.ModelId { n: 999 }, world: math.Mat4.IDENTITY, tag: 9 }
+    ]
+    f.lamps = [sun(0.5, -0.8, -0.5, 1.5)]
+    f
+}
+
+/// Like the sample project: a dark garden with the grid on, a floor at 0 and nothing beside it.
+fn garden(k: Kit, aspect: f32) -> render.Frame {
+    let f = night(k, aspect)
+    let eye = math.Vec3.new(24.0, 16.0, 40.0)
+    f.view_from = math.Mat4.look_at_rh(eye, math.Vec3.new(0.0, 0.0, 4.0), math.Vec3.Y)
+    f.eye = eye
+    f.around.fog = 0.0
+    f.grid = true
+    f
+}
+
+/// A bright room: white walls, light from the window side, a table with things on it.
+fn room(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(3.6, 2.2, 6.4), math.Vec3.new(-0.3, 0.9, 0.0), aspect)
+    f.grid = true
+    let white = rgb(242.0, 240.0, 235.0)
+    f.items = [
+        render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 8.0, 1.0, 8.0), color: rgb(196.0, 160.0, 122.0), roughness: 0.55, tag: 1 }
+        render.Item { model: k.cube, world: box_at(0.0, 1.5, -4.05, 8.2, 3.0, 0.1), color: white, tag: 2 }
+        render.Item { model: k.cube, world: box_at(-4.05, 0.5, 0.0, 0.1, 1.0, 8.0), color: white, tag: 3 }
+        render.Item { model: k.cube, world: box_at(-4.05, 2.8, 0.0, 0.1, 0.4, 8.0), color: white, tag: 3 }
+        render.Item { model: k.cube, world: box_at(-4.05, 1.8, -3.0, 0.1, 1.6, 2.0), color: white, tag: 3 }
+        render.Item { model: k.cube, world: box_at(-4.05, 1.8, 3.0, 0.1, 1.6, 2.0), color: white, tag: 3 }
+        render.Item { model: k.cube, world: box_at(0.0, 0.76, 0.0, 2.4, 0.08, 1.2), color: rgb(240.0, 238.0, 232.0), roughness: 0.3, tag: 4 }
+        render.Item { model: k.crate, world: box_at(-0.6, 1.0, 0.1, 0.4, 0.4, 0.4).mul(math.Mat4.from_rotation_y(0.4)), tag: 5 }
+        render.Item { model: k.sphere, world: box_at(0.1, 0.96, 0.2, 0.32, 0.32, 0.32), color: rgb(226.0, 74.0, 58.0), roughness: 0.2, tag: 6 }
+        render.Item { model: k.sphere, world: box_at(0.6, 1.0, -0.1, 0.4, 0.4, 0.4), color: [0.95, 0.93, 0.88], metallic: 1.0, roughness: 0.15, tag: 7 }
+        render.Item { model: k.glass, world: box_at(0.95, 0.95, 0.35, 0.3, 0.3, 0.3), tag: 8 }
+        render.Item { model: k.cube, world: box_at(-2.6, 0.3, -2.4, 2.2, 0.6, 1.0), color: rgb(94.0, 122.0, 140.0), tag: 9 }
+        render.Item { model: k.cube, world: box_at(-2.6, 0.75, -2.85, 2.2, 0.9, 0.2), color: rgb(94.0, 122.0, 140.0), tag: 9 }
+    ]
+    for n in 0u32..4 {
+        f.items.push(render.Item { model: k.cylinder, world: box_at(if n % 2 == 0 { -1.05 } else { 1.05 }, 0.36, if n < 2 { -0.45 } else { 0.45 }, 0.07, 0.72, 0.07), color: rgb(60.0, 52.0, 48.0), tag: 4 })
+    }
+    f.around = render.Surroundings { top: [0.2, 0.42, 0.75], horizon: [0.75, 0.84, 0.92], ground: [0.32, 0.31, 0.3] }
+    f.lamps = [sun(0.8, -0.62, -0.3, 1.8)]
+    f
+}
+
+/// A plain wall and a plain floor from close by, in light that comes nearly along them: what is uneven shows here first.
+fn wall(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(-1.6, 1.5, 1.7), math.Vec3.new(0.9, 0.75, 0.0), aspect)
+    f.items = [
+        render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 24.0, 1.0, 24.0), color: rgb(150.0, 146.0, 138.0), roughness: 0.8, tag: 1 }
+        render.Item { model: k.cube, world: box_at(2.0, 1.5, -0.1, 12.0, 3.0, 0.2), color: rgb(226.0, 214.0, 192.0), roughness: 0.85, tag: 2 }
+        render.Item { model: k.cube, world: at(0.55, 0.35, 0.75).mul(math.Mat4.from_rotation_y(0.7)).mul(math.Mat4.from_rotation_z(1.5708)).mul(math.Mat4.from_scale(math.Vec3.new(0.7, 0.6, 0.6))), color: rgb(94.0, 122.0, 140.0), roughness: 0.6, tag: 3 }
+        render.Item { model: k.sphere, world: box_at(0.5, 0.86, 0.72, 0.32, 0.32, 0.32), color: [0.95, 0.93, 0.88], metallic: 1.0, roughness: 0.08, tag: 4 }
+        render.Item { model: k.sphere, world: box_at(-0.35, 0.18, 0.55, 0.36, 0.36, 0.36), color: rgb(196.0, 62.0, 48.0), roughness: 0.4, tag: 5 }
+    ]
+    f.around = render.Surroundings { top: [0.2, 0.42, 0.75], horizon: [0.75, 0.84, 0.92], ground: [0.32, 0.31, 0.3] }
+    f.lamps = [sun(0.95, -0.32, -0.2, 2.2)]
+    f
+}
+
+/// A closed room with two windows and the sun on its floor, in the middle of wide ground: all its light comes in through the windows and goes from wall to wall.
+fn closed(k: Kit, aspect: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(3.0, 1.6, 3.4), math.Vec3.new(-1.5, 1.4, -2.0), aspect)
+    f.projection = math.Mat4.perspective_rh_zo(0.95, aspect, 0.05, 2000.0)
+    let wall: [f32; 3] = [0.62, 0.58, 0.52]
+    f.items = [
+        render.Item { model: k.plane, world: math.Mat4.from_scale(math.Vec3.new(2000.0, 1.0, 2000.0)), color: [0.10, 0.12, 0.05], roughness: 0.95, tag: 1, ground: true }
+        render.Item { model: k.cube, world: box_at(0.0, 3.1, 0.0, 9.0, 0.2, 9.0), color: wall, tag: 2 }
+        render.Item { model: k.cube, world: box_at(0.0, 1.5, 4.4, 9.0, 3.2, 0.2), color: wall, tag: 3 }
+        render.Item { model: k.cube, world: box_at(4.4, 1.5, 0.0, 0.2, 3.2, 9.0), color: wall, tag: 4 }
+        render.Item { model: k.cube, world: box_at(0.0, 1.5, -4.4, 9.0, 3.2, 0.2), color: wall, tag: 5 }
+        render.Item { model: k.cube, world: box_at(-4.4, 0.4, 0.0, 0.2, 1.0, 9.0), color: wall, tag: 6 }
+        render.Item { model: k.cube, world: box_at(-4.4, 2.8, 0.0, 0.2, 0.6, 9.0), color: wall, tag: 7 }
+        render.Item { model: k.cube, world: box_at(0.0, 0.4, -1.5, 1.6, 0.8, 0.9), color: [0.3, 0.16, 0.08], tag: 8 }
+    ]
+    for z in [-3.6f32, 0.0, 3.6] { f.items.push(render.Item { model: k.cube, world: box_at(-4.4, 1.7, z, 0.2, 1.8, if z == 0.0 { 1.4 } else { 1.8 }), color: wall, tag: 9 }) }
+    for z in [-1.7f32, 1.7] {
+        f.items.push(render.Item { model: k.cube, world: box_at(-4.4, 1.7, z, 0.08, 1.8, 0.06), color: wall, tag: 10 })
+        f.items.push(render.Item { model: k.cube, world: box_at(-4.4, 1.7, z, 0.08, 0.06, 2.0), color: wall, tag: 10 })
+    }
+    f.lamps = [render.Lamp { kind: .Sun, direction: math.Vec3.new(0.797, -0.530, -0.290).normalize_or_zero(), color: [3.6, 3.2, 2.6], shadows: true }]
+    f
+}

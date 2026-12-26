@@ -1,0 +1,124 @@
+/// Prefabs that copies are made of while the scene plays, read together with the scene, so that nothing has to be read or worked out in the
+/// middle of a game.
+namespace stage
+
+/// One prefab as things, the first one on top of the others. Empty when there is no such prefab.
+pub struct Kit { pub name: str, pub things: Vec<Thing> = [] }
+
+/// Which prefabs game code may ask for, besides those that a Spawner of the scene names.
+pub fn Scene.want(mut s: Scene, m: mirror.Mirror, names: Vec<str>) {
+    if s.wants == names { return }
+    s.wants = names.clone()
+    s.stock(m.tree)
+}
+
+pub fn Scene.kit(s: Scene, name: str) -> Option<u64> { s.kits.find_index { k => k.name == name && k.things.len() > 0 } }
+
+/// Whether a Spawner names a prefab that is not there yet, or a Shooter has shots that look like no other.
+fn Scene.lacks(s: Scene) -> bool {
+    for t in s.things {
+        if t.parts.spawner is .Some(p) { if p.prefab.len() > 0 && !s.stocked(p.prefab) { return true } }
+        if t.parts.shooter is .Some(p) { if !s.stocked(shot_look(p).name()) { return true } }
+    }
+    false
+}
+
+/// What the names of kits begin with that are shots.
+pub const SHOT: str = "~shot"
+
+/// How the shots of a Shooter look. All Shooters whose shots look the same share a kit.
+@derive(Copy, Eq)
+pub struct ShotLook { pub wide: f32 = 0.18, pub long: f32 = 0.18, pub color: core.Vec3 = core.Vec3 {} }
+
+/// A ball. A fast one is drawn out along its way, as the eye sees it.
+pub fn shot_look(k: core.Shooter) -> ShotLook {
+    let wide = std.num.clamp(k.size, 0.01, 20.0)
+    ShotLook { wide, long: wide * std.num.clamp(k.speed / 30.0, 1.0, 10.0), color: k.color }
+}
+
+pub fn ShotLook.name(l: ShotLook) -> str { "${SHOT} ${l.wide} ${l.long} ${l.color.x} ${l.color.y} ${l.color.z}" }
+pub fn ShotLook.size(l: ShotLook) -> math.Vec3 { math.Vec3.new(l.wide, l.wide, l.long) }
+pub fn ShotLook.parts(l: ShotLook) -> Parts {
+    Parts { transform: .Some(core.Transform { scale: core.Vec3 { x: l.wide, y: l.wide, z: l.long } }), mesh: .Some(core.Mesh { model: "sphere", color: l.color, glow: 4.0 }) }
+}
+
+fn Scene.stocked(s: Scene, name: str) -> bool { s.kits.any { k => k.name == name } }
+
+/// Reads every prefab that may be asked for, and those that they ask for themselves.
+fn Scene.stock(mut s: Scene, t: doc.Tree) {
+    let names = s.wants.clone()
+    named_in(s.things, mut names)
+    s.kits = []
+    let n: u64 = 0
+    while n < names.len() {
+        let kit = Kit { name: names[n].clone() }
+        if doc.is_prefab(kit.name) && t.live(kit.name) {
+            let one = Scene.new(kit.name)
+            one.read_things(t)
+            named_in(one.things, mut names)
+            // A copy is one thing with everything under it. What else lies beside the first one belongs to nobody.
+            if one.things.len() > 0 { one.things.truncate(one.end(0)); kit.things = move one.things }
+        }
+        s.kits.push(move kit)
+        n += 1
+    }
+    let looks: Vec<ShotLook> = []
+    for i in s.things { if i.parts.shooter is .Some(k) { looks.push(shot_look(k)) } }
+    for i in s.kits { for t in i.things { if t.parts.shooter is .Some(k) { looks.push(shot_look(k)) } } }
+    for l in looks {
+        if s.stocked(l.name()) { continue }
+        let parts = l.parts()
+        s.kits.push(Kit { name: l.name(), things: [Thing { id: "shot", name: "Shot", local: local_of(parts), parts, parent: NONE, end: 1 }] })
+    }
+}
+
+fn named_in(things: Vec<Thing>, mut names: Vec<str>) {
+    for t in things { if t.parts.spawner is .Some(p) { if p.prefab.len() > 0 && !names.contains(p.prefab) { names.push(p.prefab.clone()) } } }
+}
+
+/// Puts another copy of a kit at the end of the scene, and says where its first thing is. Its id is `~` with its number, and those of the others
+/// are that, a dot and their own. So `find` needs no list for them, which would have to grow in the middle of a game.
+pub fn Scene.add_copy(mut s: Scene, kit: u64) -> u64 {
+    let first = s.things.len()
+    let mark = "~${first}"
+    let shift = first.to_u32()
+    for i in 0..s.kits[kit].things.len() {
+        let t = s.kits[kit].things[i].clone()
+        t.id = if i == 0 { mark.clone() } else { "${mark}.${t.id}" }
+        t.parent = if t.parent == NONE { NONE } else { t.parent + shift }
+        t.end += shift
+        s.things.push(move t)
+    }
+    first
+}
+
+/// Keeps room for so many more things, so that the list is never copied as a whole while somebody plays. Room that is not used costs nothing.
+pub fn Scene.make_room(mut s: Scene, more: u64) { s.things.reserve(more) }
+
+/// Makes the copy at `first` as good as new, so that it can come back as another one.
+pub fn Scene.renew(mut s: Scene, kit: u64, first: u64) {
+    for i in 0..s.kits[kit].things.len() {
+        s.things[first + i].parts = s.kits[kit].things[i].parts.clone()
+        s.things[first + i].name = s.kits[kit].things[i].name.clone()
+        s.things[first + i].local = s.kits[kit].things[i].local
+    }
+}
+
+/// The number of a thing that was made while the scene plays, by its id.
+fn Scene.find_made(s: Scene, id: str) -> Option<u64> {
+    let first = std.num.parse_u64(std.text.split(id.strip_prefix("~") ?? "", ".")[0]) ?? return .None
+    if first >= s.things.len() { return .None }
+    for n in first..s.end(first) { if s.things[n].id == id { return .Some(n) } }
+    .None
+}
+
+/// Puts one thing at the end that no prefab describes, such as a shot.
+pub fn Scene.add_thing(mut s: Scene, id: str, name: str, move parts: Parts) -> u64 {
+    let n = s.things.len()
+    s.at.insert(id.clone(), n.to_u32())
+    s.things.push(Thing { id: id.clone(), name: name.clone(), local: local_of(parts), parts: move parts, parent: NONE, end: n.to_u32() + 1 })
+    n
+}
+
+/// Leaves only the first `count` things.
+pub fn Scene.cut(mut s: Scene, count: u64) { s.things.truncate(count) }

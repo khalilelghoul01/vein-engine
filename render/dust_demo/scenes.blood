@@ -1,0 +1,338 @@
+namespace dust_demo
+
+fn names() -> Vec<str> { ["sparks", "embers", "dust", "many", "mist", "fire", "fires", "near", "smoke", "steam", "rain", "snow", "splash", "leaves", "confetti", "bubbles", "magic", "electric", "explosion", "burst", "roof", "puff", "small", "numbers", "forms", "wind", "trails", "inside", "pieces", "prints"] }
+
+struct Kit { cube: render.ModelId, ball: render.ModelId, plane: render.ModelId, tube: render.ModelId, stone: render.ModelId, coin: render.ModelId }
+
+fn shape(name: str) -> asset.Model { asset.shape(name) ?? asset.Model {} }
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native, asset.Cook } fails { render.Error } {
+    // A coin is a flat piece of a tube, and a stone a ball with dents.
+    let coin = shape("cylinder")
+    coin.materials[0].metallic = 1.0
+    coin.materials[0].roughness = 0.3
+    let stone = shape("sphere")
+    let i: u64 = 0
+    while i < coin.vertices.len() { coin.vertices[i + 1] *= 0.13; i += asset.STRIDE }
+    i = 0
+    while i < stone.vertices.len() {
+        let (x, y, z) = (stone.vertices[i], stone.vertices[i + 1], stone.vertices[i + 2])
+        let k = 0.8 + 0.16 * std.f32.sin(x * 7.0 + 2.0 * std.f32.sin(y * 5.0)) * std.f32.cos(z * 6.0 + y * 3.0)
+        stone.vertices[i] = x * k * 1.2
+        stone.vertices[i + 1] = y * k * 0.75
+        stone.vertices[i + 2] = z * k
+        i += asset.STRIDE
+    }
+    asset.measure(mut coin)
+    asset.measure(mut stone)
+    let k = Kit { cube: r.put(shape("cube"))?, ball: r.put(shape("sphere"))?, plane: r.put(shape("plane"))?, tube: r.put(shape("cylinder"))?, stone: r.put(stone)?, coin: r.put(coin)? }
+    r.crowd_model(k.stone, stone, 8192)?
+    r.crowd_model(k.coin, coin, 8192)?
+    r.print(1, print({ (x, y) -> f32 => { let h = x * x + (y * 1.1 - 0.12 - 0.62 * std.f32.sqrt(x.abs())) * (y * 1.1 - 0.12 - 0.62 * std.f32.sqrt(x.abs())); 0.62 - h } }, [225, 30, 60]))?
+    r.print(2, print({ (x, y) -> f32 => { let a = std.f32.atan2(x, y) * 5.0 / 6.2831853; let u = (a - std.f32.floor(a) - 0.5).abs() * 2.0; 0.38 + 0.55 * u * u - std.f32.sqrt(x * x + y * y) } }, [255, 214, 90]))?
+    k
+}
+
+/// A picture of one form: `inside` is above 0 within it, for places from -1 to 1.
+fn print(inside: fn(f32, f32) -> f32, color: [u8; 3]) -> Vec<u8> {
+    let out: Vec<u8> = []
+    for y in 0..render.DUST_PRINT { for x in 0..render.DUST_PRINT {
+        let half = render.DUST_PRINT.to_f32() * 0.5
+        let d = inside((x.to_f32() + 0.5) / half - 1.0, 1.0 - (y.to_f32() + 0.5) / half)
+        out.append_copy([color[0], color[1], color[2], ((d * 60.0 + 0.5).clamp(0.0, 1.0) * 255.0).to_u8()])
+    } }
+    out
+}
+
+fn at(x: f32, y: f32, z: f32) -> math.Mat4 { math.Mat4.from_translation(math.Vec3.new(x, y, z)) }
+fn box_at(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> math.Mat4 { at(x, y, z).mul(math.Mat4.from_scale(math.Vec3.new(w, h, d))) }
+fn turned(x: f32, y: f32, z: f32, axis: math.Vec3, degrees: f32) -> math.Mat4 { at(x, y, z).mul(math.Mat4.from_axis_angle(axis, degrees / 57.29578)) }
+fn sized(m: math.Mat4, w: f32, h: f32, d: f32) -> math.Mat4 { m.mul(math.Mat4.from_scale(math.Vec3.new(w, h, d))) }
+
+fn grey(k: f32) -> [f32; 3] { [k, k * 0.97, k * 0.93] }
+
+fn camera(eye: math.Vec3, to: math.Vec3, wide: f32, aspect: f32) -> render.Frame {
+    render.Frame { view_from: math.Mat4.look_at_rh(eye, to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(wide / 57.29578, aspect, 0.05, 300.0), eye }
+}
+
+fn thing(mut f: render.Frame, model: render.ModelId, world: math.Mat4, color: [f32; 3], rough: f32, metallic: f32) {
+    f.items.push(render.Item { model, world, color, roughness: rough, metallic, tag: f.items.len().to_u32() + 1, ground: true })
+}
+
+/// `walk`: seconds that the camera has moved. `count`: how many fly at once, for `many`.
+fn build(scene: str, k: Kit, aspect: f32, seconds: f64, walk: f32, count: u32) -> render.Frame {
+    match scene {
+        "embers" => embers(k, aspect, seconds, walk)
+        // The same in thick fog, which has to take light from what flies farther away.
+        "mist" => { let f = embers(k, aspect, seconds, walk); f.air.push(render.Air { thick: 7.0, time: seconds }); f }
+        "fire" => { let f = embers(k, aspect, seconds, walk); f.dust[0] = render.Dust { kind: .Fire, world: at(0.0, 0.12, 0.0), size: 0.7, time: seconds, tag: 1, wind: math.Vec3.new(0.2, 0.0, 0.05) }; if f.dust[0].lamp() is .Some(l) { f.lamps[0] = l }; f }
+        "roof" => {                                          // smoke gathers under it and creeps out at its sides
+            let f = embers(k, aspect, seconds, walk)
+            f.dust[0] = render.Dust { kind: .Fire, world: at(0.0, 0.12, 0.0), size: 0.7, time: seconds, tag: 1 }
+            thing(mut f, k.cube, box_at(0.0, 2.5, 0.0, 3.4, 0.1, 3.0), [0.2, 0.14, 0.09], 0.9, 0.0)
+            for (x, z) in [(-1.6f32, -1.4f32), (1.6, -1.4), (-1.6, 1.4), (1.6, 1.4)] { thing(mut f, k.cube, box_at(x, 1.25, z, 0.1, 2.5, 0.1), [0.16, 0.11, 0.07], 0.9, 0.0) }
+            if f.dust[0].lamp() is .Some(l) { f.lamps[0] = l }
+            f
+        }
+        "puff" => {                                          // what a crate kicks up that has just fallen
+            let f = stand(k, aspect, seconds, walk, .Puff, 1.15)
+            thing(mut f, k.cube, box_at(1.6, 0.5, 0.6, 1.0, 1.0, 1.0), [0.42, 0.27, 0.13], 0.8, 0.0)
+            f.dust[0] = render.Dust { kind: .Puff, world: at(1.6, 0.02, 0.6), size: 1.15, amount: 1.4, speed: 1.1, time: seconds - std.f64.floor(seconds / 2.0) * 2.0, begins: true, seed: std.f64.floor(seconds / 2.0).to_u32() + 1, tag: std.f64.floor(seconds / 2.0).to_u32() + 1 }
+            f
+        }
+        "numbers" => {                                       // the same smoke, each time with another number
+            let f = dark(k, aspect, seconds, walk, .Smoke, 0.35)
+            f.dust.clear()
+            f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.4, -0.7, -0.5).normalize_or_zero(), color: [3.0, 2.8, 2.5], shadows: true })
+            let one = render.Dust { kind: .Smoke, size: 0.3, time: seconds }
+            let all: Vec<render.Dust> = [one, one, one, one, one, one, one, one]
+            all[1].life = 0.4; all[2].scale = 0.45; all[3].grows = 0.1; all[4].spread = 4.0; all[5].gravity = 3.0; all[6].swirl = 3.5; all[7].amount = 0.25
+            for i in 0..8 { all[i].world = at(i.to_f32() * 0.95 - 3.3, 0.1, 0.0); all[i].tag = i.to_u32() + 1; f.dust.push(all[i]) }
+            f
+        }
+        "inside" => {                                        // the worst case: a camera in the middle of thick smoke
+            let f = stand(k, aspect, seconds, walk, .Smoke, 1.5)
+            f.dust.clear()
+            for i in 0..5 { f.dust.push(render.Dust { kind: .Smoke, world: at(-2.0 + i.to_f32(), 0.0, 1.6 - 0.5 * i.to_f32()), size: 1.6, amount: 1.6, time: seconds, tag: i.to_u32() + 1, seed: i.to_u32() }) }
+            let c = camera(math.Vec3.new(walk * 0.1, 1.9, 1.4), math.Vec3.new(0.0, 1.9, -2.0), 62.0, aspect)
+            f.view_from = c.view_from; f.projection = c.projection; f.eye = c.eye
+            f
+        }
+        "pieces" => {                                        // stones that something threw out, and coins
+            let f = stand(k, aspect, seconds, walk, .Burst, 0.5)
+            f.dust.clear()
+            let t = seconds - std.f64.floor(seconds / 3.0) * 3.0
+            f.dust.push(render.Dust { kind: .Explosion, world: at(-1.3, 0.1, 0.0), size: 0.5, speed: 0.9, time: t, begins: true, tag: 1, seed: 3, model: k.stone, scale: 1.1, color: [0.34, 0.3, 0.26] })
+            f.dust.push(render.Dust { kind: .Splash, world: at(1.1, 0.05, 0.2), size: 0.25, time: seconds, tag: 2, model: k.coin, scale: 0.7, life: 2.4, amount: 1.2, color: [1.0, 0.66, 0.2] })
+            f
+        }
+        "prints" => {                                        // hearts that rise, leaves that are hearts, and stars that glow
+            let f = stand(k, aspect, seconds, walk, .Burst, 0.5)
+            f.dust.clear()
+            f.dust.push(render.Dust { kind: .Bubbles, world: at(-1.4, 0.1, 0.0), size: 0.6, time: seconds, tag: 1, print: 1, scale: 1.5 })
+            f.dust.push(render.Dust { kind: .Confetti, world: at(0.1, 0.45, 0.0), size: 0.5, time: seconds, tag: 2, print: 1, scale: 0.7, speed: 0.7 })
+            f.dust.push(render.Dust { kind: .Magic, world: at(1.5, 0.5, 0.0), size: 0.9, time: seconds, tag: 3, print: 2, scale: 1.1 })
+            f
+        }
+        "trails" => {                                        // fireworks, and embers that draw their way
+            let f = dark(k, aspect, seconds, walk, .Explosion, 0.4)
+            f.dust.clear()
+            f.lamps.clear()
+            let t = seconds - std.f64.floor(seconds / 3.0) * 3.0
+            f.dust.push(render.Dust { kind: .Burst, size: 1.0, amount: 2.2, speed: 3.6, life: 2.4, scale: 2.2, trail: 0.45, world: at(-2.6, 4.6, 0.0), time: t, begins: true, tag: 1, seed: 5 })
+            f.dust.push(render.Dust { kind: .Embers, size: 0.8, amount: 0.9, trail: 0.7, scale: 1.6, world: at(3.0, 0.1, 0.0), time: seconds, tag: 2 })
+            for d in f.dust { if d.lamp() is .Some(l) { f.lamps.push(l) } }
+            f
+        }
+        "wind" => {                                          // everything leans the same way
+            let f = dark(k, aspect, seconds, walk, .Fire, 0.7)
+            f.dust.clear()
+            let w = math.Vec3.new(1.6, 0.0, 0.0)
+            f.dust.push(render.Dust { kind: .Fire, size: 0.7, world: at(-1.4, 0.05, 0.0), time: seconds, tag: 1, wind: w })
+            f.dust.push(render.Dust { kind: .Sparks, size: 0.05, amount: 0.6, world: at(0.7, 0.9, 0.3), time: seconds, tag: 2, wind: w })
+            f.dust.push(render.Dust { kind: .Steam, size: 0.3, world: at(1.5, 0.05, 0.0), time: seconds, tag: 3, wind: w })
+            f.lamps.clear()
+            for d in f.dust { if d.lamp() is .Some(l) { f.lamps.push(l) } }
+            f
+        }
+        "forms" => {                                         // embers from every place there is
+            let f = dark(k, aspect, seconds, walk, .Embers, 0.35)
+            f.dust.clear()
+            let list: Vec<render.DustPlace> = [.Point, .Ball, .Box, .Disc, .Ring, .Line, .Cone]
+            for i in 0..7 { f.dust.push(render.Dust { kind: .Embers, from: list[i], size: 0.8, amount: 4.0, life: 0.35, swirl: 0.0, spread: if i == 6 { 1.6 } else { 0.0 }, speed: if i == 6 { 2.0 } else { 0.4 }, world: at(i.to_f32() * 1.05 - 3.15, 0.6, 0.0), time: seconds, tag: i.to_u32() + 1 }) }
+            f
+        }
+        "small" => dark(k, aspect, seconds, walk, .Explosion, 0.5)
+        "fires" => fires(k, aspect, seconds, walk)
+        "near" => { let f = build("fire", k, aspect, seconds, walk, count); let c = camera(math.Vec3.new(0.75, 0.95, 1.05), math.Vec3.new(0.0, 0.42, 0.0), 58.0, aspect); f.view_from = c.view_from; f.projection = c.projection; f.eye = c.eye; f }
+        "rain" => weather(k, aspect, seconds, walk, .Rain)
+        "snow" => weather(k, aspect, seconds, walk, .Snow)
+        "leaves" => { let f = weather(k, aspect, seconds, walk, .Leaves); f.dust[0].world = at(-0.6, 4.6, 1.0); f.dust[0].size = 5.0; f }
+        "splash" => stand(k, aspect, seconds, walk, .Splash, 0.4)
+        "confetti" => stand(k, aspect, seconds, walk, .Confetti, 0.5)
+        "bubbles" => stand(k, aspect, seconds, walk, .Bubbles, 0.6)
+        "burst" => stand(k, aspect, seconds, walk, .Burst, 0.5)
+        "magic" => dark(k, aspect, seconds, walk, .Magic, 0.9)
+        "electric" => dark(k, aspect, seconds, walk, .Electric, 0.8)
+        "explosion" => dark(k, aspect, seconds, walk, .Explosion, 1.0)
+        "smoke" => smoke(k, aspect, seconds, walk, .Smoke)
+        "steam" => smoke(k, aspect, seconds, walk, .Steam)
+        "dust" => dust(k, aspect, seconds, walk)
+        "many" => many(k, aspect, seconds, walk, count)
+        _ => sparks(k, aspect, seconds, walk)
+    }
+}
+
+/// Somebody grinds steel in a dark workshop.
+fn sparks(k: Kit, aspect: f32, seconds: f64, walk: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(-0.3 + walk * 0.1, 1.25, 3.4), math.Vec3.new(0.35, 0.72, 0.0), 42.0, aspect)
+    f.around = render.Surroundings { strength: 0.012 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 14.0, 1.0, 14.0), grey(0.16), 0.42, 0.0)
+    thing(mut f, k.cube, box_at(0.0, 1.6, -2.4, 14.0, 3.2, 0.2), grey(0.2), 0.85, 0.0)
+    thing(mut f, k.cube, box_at(-1.15, 0.86, 0.0, 1.5, 0.08, 0.8), [0.17, 0.09, 0.045], 0.6, 0.0)
+    for x in [-1.8f32, -0.5] { for z in [-0.32f32, 0.32] { thing(mut f, k.cube, box_at(x, 0.41, z, 0.07, 0.82, 0.07), [0.12, 0.065, 0.035], 0.7, 0.0) } }
+    thing(mut f, k.cube, box_at(-0.75, 0.94, 0.0, 0.9, 0.08, 0.08), grey(0.45), 0.32, 1.0)
+    thing(mut f, k.tube, turned(-0.36, 1.06, 0.0, math.Vec3.X, 90.0).mul(math.Mat4.from_scale(math.Vec3.new(0.22, 0.03, 0.22))), grey(0.3), 0.4, 1.0)
+    thing(mut f, k.cube, sized(turned(1.35, 0.2, -0.5, math.Vec3.Y, 24.0), 0.55, 0.4, 0.4), [0.25, 0.13, 0.05], 0.7, 0.0)
+    thing(mut f, k.ball, box_at(0.95, 0.13, 0.55, 0.26, 0.26, 0.26), grey(0.5), 0.18, 1.0)
+    f.lamps.push(render.Lamp { kind: .Spot, position: math.Vec3.new(-1.6, 2.9, 1.2), direction: math.Vec3.new(0.35, -1.0, -0.45).normalize_or_zero(), color: [3.2, 2.7, 2.0], range: 8.0, angle: 1.5, shadows: true, size: 0.06 })
+    f.lamps.push(render.Lamp { kind: .Point, position: math.Vec3.new(-0.15, 0.98, 0.1), color: [2.4, 1.15, 0.35], range: 4.0, shadows: true, size: 0.05 })
+    f.dust.push(render.Dust { kind: .Sparks, world: turned(-0.26, 0.985, 0.0, math.Vec3.Z, -82.0), time: seconds, tag: 1, amount: 1.6 })
+    f
+}
+
+/// Under a grey sky: a hut that is open to the camera, a wall, a post with a lamp and stones.
+fn weather(k: Kit, aspect: f32, seconds: f64, walk: f32, kind: render.DustKind) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.3, 1.65, 7.5), math.Vec3.new(0.2, 1.6, 0.0), 55.0, aspect)
+    let dim: f32 = if kind is .Leaves { 1.0 } else if kind is .Snow { 0.42 } else { 0.2 }
+    f.around = render.Surroundings { top: [0.34 * dim, 0.42 * dim, 0.54 * dim], horizon: [0.5 * dim, 0.55 * dim, 0.6 * dim], ground: [0.1 * dim, 0.1 * dim, 0.1 * dim], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 200.0, 1.0, 200.0), if kind is .Snow { [0.55f32, 0.58, 0.62] } else if kind is .Leaves { [0.1, 0.13, 0.05] } else { [0.05, 0.05, 0.05] }, if kind is .Rain { 0.25 } else { 0.95 }, 0.0)
+    let wood: [f32; 3] = [0.13, 0.08, 0.05]
+    // A dark wood behind: what falls is seen against it.
+    for n in 0..34u32 {
+        let x = (n % 17).to_f32() * 1.9 - 15.0 + ((n * 7) % 5).to_f32() * 0.28
+        thing(mut f, k.tube, box_at(x, 4.5, -7.5 - ((n * 13) % 11).to_f32() * 0.8, 0.3 + ((n * 5) % 4).to_f32() * 0.07, 9.0, 0.34), [0.045, 0.035, 0.028], 0.95, 0.0)
+    }
+    thing(mut f, k.cube, box_at(0.0, 3.0, -19.0, 70.0, 6.0, 1.0), [0.012, 0.018, 0.014], 1.0, 0.0)
+    thing(mut f, k.cube, box_at(-2.6, 2.5, -0.6, 3.2, 0.12, 3.0), wood, 0.8, 0.0)
+    for (x, z) in [(-4.0f32, 0.7f32), (-1.2, 0.7), (-4.0, -1.9), (-1.2, -1.9)] { thing(mut f, k.cube, box_at(x, 1.22, z, 0.14, 2.44, 0.14), wood, 0.8, 0.0) }
+    thing(mut f, k.cube, box_at(-2.6, 1.2, -2.0, 3.0, 2.4, 0.08), wood, 0.8, 0.0)
+    thing(mut f, k.cube, box_at(-2.6, 0.4, -0.8, 1.1, 0.8, 0.7), [0.2, 0.12, 0.06], 0.6, 0.0)
+    thing(mut f, k.tube, box_at(1.6, 1.5, 0.2, 0.1, 3.0, 0.1), grey(0.05), 0.4, 0.8)
+    thing(mut f, k.ball, box_at(1.6, 3.08, 0.2, 0.26, 0.26, 0.26), grey(0.9), 0.4, 0.0)
+    f.items[f.items.len() - 1].glow = if kind is .Leaves { 0.0 } else { 9.0 }
+    for (x, z, s) in [(2.7f32, 1.4f32, 0.8f32), (3.6, 0.3, 1.2), (0.4, 2.3, 0.4)] { thing(mut f, k.ball, box_at(x, s * 0.28, z, s * 1.3, s * 0.8, s), grey(0.2), if kind is .Rain { 0.2 } else { 0.8 }, 0.0) }
+    if kind is .Leaves { f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(0.55, -0.6, -0.5).normalize_or_zero(), color: [3.6, 2.8, 1.8], shadows: true }) }
+    else { f.lamps.push(render.Lamp { kind: .Point, position: math.Vec3.new(1.6, 2.95, 0.42), color: [8.0, 5.0, 2.4], range: 14.0, shadows: true }) }
+    f.dust.push(render.Dust { kind, size: 0.5, time: seconds, tag: 1, wind: math.Vec3.new(0.5, 0.0, 0.1) })
+    f
+}
+
+/// Outside in the sun, with a dark hedge behind.
+fn stand(k: Kit, aspect: f32, seconds: f64, walk: f32, kind: render.DustKind, size: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.1, 1.35, 3.4), math.Vec3.new(0.0, 1.15, 0.0), 50.0, aspect)
+    f.around = render.Surroundings { top: [0.16, 0.3, 0.62], horizon: [0.62, 0.66, 0.7], ground: [0.1, 0.1, 0.07], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 100.0, 1.0, 100.0), [0.3, 0.27, 0.22], 0.9, 0.0)
+    thing(mut f, k.cube, box_at(0.0, 0.85, -3.4, 12.0, 1.7, 1.0), [0.03, 0.06, 0.025], 0.95, 0.0)
+    thing(mut f, k.tube, box_at(0.0, 0.22, 0.0, 0.7, 0.44, 0.7), grey(0.45), 0.6, 0.0)
+    f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.6, -0.62, -0.5).normalize_or_zero(), color: [3.6, 3.1, 2.5], shadows: true })
+    let d = render.Dust { kind, world: at(0.0, if kind is .Burst { 1.3 } else { 0.46 }, 0.0), size, time: seconds, tag: 1, wind: math.Vec3.new(0.15, 0.0, 0.05) }
+    if d.lamp() is .Some(l) { f.lamps.push(l) }
+    f.dust.push(d)
+    f
+}
+
+/// Between pillars at night.
+fn dark(k: Kit, aspect: f32, seconds: f64, walk: f32, kind: render.DustKind, size: f32) -> render.Frame {
+    let far: f32 = if kind is .Explosion { 13.0 } else { 4.2 }
+    let f = camera(math.Vec3.new(walk * 0.1, 1.5, far), math.Vec3.new(0.0, if kind is .Explosion { 2.4 } else { 1.0 }, 0.0), 50.0, aspect)
+    f.around = render.Surroundings { top: [0.008, 0.012, 0.03], horizon: [0.03, 0.035, 0.05], ground: [0.01, 0.01, 0.012], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 100.0, 1.0, 100.0), [0.2, 0.19, 0.18], 0.55, 0.0)
+    for (x, z) in [(-2.2f32, -1.6f32), (2.2, -1.6), (-2.2, 1.0), (2.2, 1.0)] { thing(mut f, k.tube, box_at(x * far / 4.2, 1.6, z, 0.45, 3.2, 0.45), grey(0.4), 0.8, 0.0) }
+    let d = render.Dust { kind, world: at(0.0, if kind is .Electric { 1.05 } else if kind is .Explosion { 0.7 } else { 0.25 }, 0.0), size, time: seconds, tag: 1 }
+    if d.lamp() is .Some(l) { f.lamps.push(l) }
+    f.dust.push(d)
+    f
+}
+
+/// A torch on a wall, a bowl and a large one, at dusk.
+fn fires(k: Kit, aspect: f32, seconds: f64, walk: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.1, 1.6, 7.5), math.Vec3.new(0.0, 1.35, 0.0), 52.0, aspect)
+    f.around = render.Surroundings { top: [0.012, 0.02, 0.05], horizon: [0.05, 0.05, 0.07], ground: [0.01, 0.01, 0.012], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 60.0, 1.0, 60.0), [0.11, 0.09, 0.07], 0.9, 0.0)
+    thing(mut f, k.cube, box_at(-3.2, 1.6, -1.2, 3.2, 3.2, 0.4), [0.3, 0.26, 0.22], 0.9, 0.0)
+    thing(mut f, k.tube, at(-3.2, 1.55, -0.88).mul(math.Mat4.from_axis_angle(math.Vec3.X, 0.45)).mul(math.Mat4.from_scale(math.Vec3.new(0.07, 0.6, 0.07))), [0.08, 0.045, 0.025], 0.9, 0.0)
+    thing(mut f, k.tube, box_at(-0.6, 0.4, 0.6, 0.12, 0.8, 0.12), grey(0.08), 0.4, 0.9)
+    thing(mut f, k.ball, box_at(-0.6, 0.82, 0.6, 0.62, 0.22, 0.62), grey(0.1), 0.4, 0.9)
+    thing(mut f, k.ball, box_at(0.8, 0.3, 1.8, 0.6, 0.6, 0.6), [0.5, 0.5, 0.5], 0.25, 0.0)
+    for n in 0u32..9 {
+        let a = n.to_f32() * 40.0
+        thing(mut f, k.tube, at(3.0, 0.45, -1.6).mul(math.Mat4.from_axis_angle(math.Vec3.Y, a / 57.3)).mul(math.Mat4.from_axis_angle(math.Vec3.Z, 0.62)).mul(math.Mat4.from_scale(math.Vec3.new(0.16, 1.9, 0.16))), [0.035, 0.02, 0.012], 0.95, 0.0)
+    }
+    let tag: u32 = 1
+    for (x, y, z, size) in [(-3.2f32, 1.83f32, -0.75f32, 0.17f32), (-0.6, 0.86, 0.6, 0.5), (3.0, 0.4, -1.6, 1.9)] {
+        let d = render.Dust { kind: .Fire, world: at(x, y, z), size, time: seconds, tag, wind: math.Vec3.new(0.15, 0.0, 0.0) }
+        if d.lamp() is .Some(l) { f.lamps.push(l) }
+        f.dust.push(d)
+        tag += 1
+    }
+    f
+}
+
+/// An open field in low sun with a barrel, from which it comes.
+fn smoke(k: Kit, aspect: f32, seconds: f64, walk: f32, kind: render.DustKind) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.2, 1.7, 9.0), math.Vec3.new(0.6, 2.4, 0.0), 46.0, aspect)
+    f.around = render.Surroundings { top: [0.16, 0.3, 0.62], horizon: [0.62, 0.66, 0.7], ground: [0.1, 0.1, 0.07], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 200.0, 1.0, 200.0), [0.13, 0.15, 0.06], 0.95, 0.0)
+    thing(mut f, k.tube, box_at(0.0, 0.45, 0.0, 0.62, 0.9, 0.62), [0.2, 0.08, 0.05], 0.5, 0.6)
+    thing(mut f, k.cube, box_at(-3.2, 1.2, -2.5, 2.4, 2.4, 0.25), [0.45, 0.42, 0.38], 0.9, 0.0)
+    thing(mut f, k.cube, box_at(1.7, 1.6, 0.6, 0.16, 3.2, 0.16), [0.25, 0.15, 0.08], 0.8, 0.0)
+    thing(mut f, k.ball, box_at(1.9, 0.35, 1.8, 0.7, 0.7, 0.7), grey(0.5), 0.6, 0.0)
+    f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.75, -0.55, -0.35).normalize_or_zero(), color: [3.4, 2.9, 2.2], shadows: true })
+    f.dust.push(render.Dust { kind, world: at(0.0, 0.9, 0.0), size: 0.5, time: seconds, tag: 1, wind: math.Vec3.new(0.55, 0.0, 0.0) })
+    f
+}
+
+/// A fire pit at night; what burns in it comes with the next kinds.
+fn embers(k: Kit, aspect: f32, seconds: f64, walk: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.15, 1.5, 5.4), math.Vec3.new(0.0, 1.55, 0.0), 48.0, aspect)
+    f.around = render.Surroundings { top: [0.012, 0.02, 0.05], horizon: [0.02, 0.028, 0.05], ground: [0.01, 0.01, 0.01], strength: 1.0 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 60.0, 1.0, 60.0), [0.05, 0.055, 0.03], 0.95, 0.0)
+    for n in 0u32..11 {
+        let a = n.to_f32() / 11.0 * 6.2831853
+        let s = 0.2 + 0.05 * std.f32.sin(n.to_f32() * 5.3)
+        thing(mut f, k.ball, box_at(std.f32.cos(a) * 0.62, 0.06, std.f32.sin(a) * 0.62, s * 1.3, s, s * 1.1), grey(0.2), 0.9, 0.0)
+    }
+    for n in 0u32..5 {
+        let a = n.to_f32() * 72.0
+        thing(mut f, k.tube, at(0.0, 0.17, 0.0).mul(math.Mat4.from_axis_angle(math.Vec3.Y, a / 57.3)).mul(math.Mat4.from_axis_angle(math.Vec3.Z, 1.15)).mul(math.Mat4.from_scale(math.Vec3.new(0.11, 0.75, 0.11))), [0.035, 0.02, 0.012], 0.95, 0.0)
+    }
+    for (x, z) in [(-2.6f32, -2.0f32), (2.2, -3.4), (4.6, -1.2), (-5.2, -4.5)] { thing(mut f, k.tube, box_at(x, 3.0, z, 0.34, 6.0, 0.34), [0.07, 0.045, 0.028], 0.9, 0.0) }
+    let t = seconds.to_f32()
+    let beat = 1.0 + 0.16 * std.f32.sin(t * 11.0) * std.f32.sin(t * 7.3) + 0.1 * std.f32.sin(t * 17.0)
+    f.lamps.push(render.Lamp { kind: .Point, position: math.Vec3.new(0.0, 0.5, 0.0), color: [9.0 * beat, 3.6 * beat, 0.9 * beat], range: 12.0, shadows: true, size: 0.35 })
+    f.dust.push(render.Dust { kind: .Embers, world: at(0.0, 0.25, 0.0), size: 0.9, time: seconds, tag: 1, amount: 1.4, wind: math.Vec3.new(0.25, 0.0, 0.05) })
+    f
+}
+
+/// The sun falls through a window into a dusty room.
+fn dust(k: Kit, aspect: f32, seconds: f64, walk: f32) -> render.Frame {
+    let f = camera(math.Vec3.new(-1.9 + walk * 0.1, 1.45, 2.5), math.Vec3.new(0.9, 1.1, -0.7), 55.0, aspect)
+    f.around = render.Surroundings { strength: 0.35 }
+    let wall = grey(0.42)
+    thing(mut f, k.cube, box_at(0.0, -0.05, 0.0, 6.4, 0.1, 6.4), [0.2, 0.11, 0.055], 0.5, 0.0)
+    thing(mut f, k.cube, box_at(0.0, 2.85, 0.0, 6.4, 0.1, 6.4), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(0.0, 1.4, -2.6, 6.4, 2.9, 0.2), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(-2.9, 1.4, 0.0, 0.2, 2.9, 6.4), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(0.0, 1.4, 3.0, 6.4, 2.9, 0.2), wall, 0.9, 0.0)
+    // The wall with the window: below, above and beside it, and a cross.
+    thing(mut f, k.cube, box_at(2.9, 0.45, 0.0, 0.2, 0.9, 6.4), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(2.9, 2.55, 0.0, 0.2, 0.6, 6.4), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(2.9, 1.6, 1.85, 0.2, 1.4, 2.3), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(2.9, 1.6, -2.1, 0.2, 1.4, 1.8), wall, 0.9, 0.0)
+    thing(mut f, k.cube, box_at(2.9, 1.6, -0.25, 0.06, 1.4, 0.06), grey(0.6), 0.6, 0.0)
+    thing(mut f, k.cube, box_at(2.9, 1.65, -0.25, 0.06, 0.06, 1.9), grey(0.6), 0.6, 0.0)
+    thing(mut f, k.cube, box_at(1.1, 0.38, -1.3, 1.3, 0.06, 0.8), [0.24, 0.13, 0.06], 0.4, 0.0)
+    for x in [0.55f32, 1.65] { for z in [-1.6f32, -1.0] { thing(mut f, k.cube, box_at(x, 0.18, z, 0.06, 0.36, 0.06), [0.2, 0.1, 0.05], 0.5, 0.0) } }
+    f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.78, -0.55, -0.12).normalize_or_zero(), color: [7.0, 6.0, 4.6], shadows: true })
+    f.air.push(render.Air { thick: 45.0, time: seconds })
+    f.dust.push(render.Dust { kind: .Dust, world: at(0.6, 1.35, -0.4), size: 4.0, time: seconds, tag: 1, amount: 1.0 })
+    f
+}
+
+/// Twenty places at once.
+fn many(k: Kit, aspect: f32, seconds: f64, walk: f32, count: u32) -> render.Frame {
+    let f = camera(math.Vec3.new(walk * 0.3, 2.6, 11.0), math.Vec3.new(0.0, 1.0, 0.0), 55.0, aspect)
+    f.around = render.Surroundings { strength: 0.05 }
+    thing(mut f, k.plane, box_at(0.0, 0.0, 0.0, 60.0, 1.0, 60.0), grey(0.16), 0.5, 0.0)
+    for n in 0u32..14 { thing(mut f, k.cube, sized(turned((n % 7).to_f32() * 2.2 - 6.6, 0.35, (n / 7).to_f32() * -4.0 - 1.2, math.Vec3.Y, n.to_f32() * 31.0), 0.7, 0.7, 0.7), grey(0.3), 0.6, 0.0) }
+    f.lamps.push(render.Lamp { kind: .Sun, direction: math.Vec3.new(-0.4, -0.8, -0.3).normalize_or_zero(), color: [0.25, 0.3, 0.45], shadows: true })
+    // So many are alive at once for an amount of 1: births per second times how long they live on average, for all layers of the kind at that size.
+    let each = count.to_f32() / 20.0
+    for n in 0u32..20 {
+        let (x, z) = ((n % 5).to_f32() * 2.6 - 5.2, (n / 5).to_f32() * -2.4 + 1.5)
+        let (kind, own, size) = match n % 4 { 0 | 1 => (render.DustKind.Sparks, 611.0f32, 0.5f32), 2 => (render.DustKind.Embers, 277.0f32, 0.9f32), _ => (render.DustKind.Dust, 3072.0f32, 2.0f32) }
+        f.dust.push(render.Dust { kind, world: turned(x, 1.1, z, math.Vec3.Z, (n * 47 % 90).to_f32() - 45.0), size, time: seconds, tag: n + 1, amount: each / own })
+    }
+    f
+}

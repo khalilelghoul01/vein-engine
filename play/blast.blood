@@ -1,0 +1,150 @@
+/// Explosions, `core.Blast`: they throw, hurt, break what is near and set off others.
+namespace play
+
+/// Something that can go off, and the step in which it does. 0 is not yet.
+@derive(Copy)
+struct Bomb {
+    of: u64
+    due: u64 = 0
+    /// Somebody had it in the hands.
+    held: bool = false
+}
+
+/// Metres a blast gets on in one step: what is near breaks first.
+const WAVE: f32 = 1.2
+/// More than these in one step wait for the next, where nobody sees a difference.
+const MOST_BLASTS: u64 = 8
+
+/// When its time is up, as it begins now. What waits for a signal burns from that signal on, and what can be thrown from the moment it leaves the hand.
+fn Game.fuse_of(g: Game, s: stage.Scene, i: u64) -> u64 {
+    let p: view stage.Parts = s.things[i].parts
+    if p.blast is .Some(b) { if b.after > 0.0 && b.signal.len() == 0 && p.holdable is .None { return g.steps + steps_of(b.after) } }
+    0
+}
+
+/// Something hit it.
+fn Game.touch_off(mut g: Game, s: stage.Scene, i: u64) {
+    let .Some(n) = g.bombs.find_index({ b => b.of == i }) else { return }
+    let .Some(b) = s.things[i].parts.blast else { return }
+    if b.signal.len() == 0 && b.after <= 0.0 && g.bombs[n].due == 0 { g.bombs[n].due = g.steps }
+}
+
+fn Game.mind_bombs(mut g: Game, s: stage.Scene) {
+    g.feel_steps(s)
+    let left = MOST_BLASTS
+    for n in 0..g.bombs.len() {
+        let x = g.bombs[n]
+        let i = x.of
+        if g.gone[i] { continue }
+        let .Some(b) = s.things[i].parts.blast.clone() else { continue }
+        if x.due == 0 && b.signal.len() > 0 && g.hears(b.signal) { x.due = g.steps + steps_of(b.after) }
+        if x.due == 0 && b.signal.len() == 0 && b.after > 0.0 && s.things[i].parts.holdable is .Some {
+            let holds = if g.carries is .Some(c) { g.fallers[c.n].of == i } else { false }
+            if holds { x.held = true } else if x.held { x.due = g.steps + steps_of(b.after) }
+        }
+        let now = x.due > 0 && x.due <= g.steps && left > 0
+        // One that stays, as it is only a place, needs a new signal.
+        if now { x.due = 0; left -= 1 }
+        g.bombs[n] = x
+        if now { g.go_off(s, i, b) }
+    }
+    g.bombs.retain { b => !g.gone[b.of] }
+}
+
+/// What stands still goes off at a touch, as a mine does. What falls and rolls needs a hard hit, or no barrel could stand on a floor.
+priv fn Game.feel_steps(mut g: Game, s: stage.Scene) {
+    let hit: Vec<u64> = []
+    for i in g.met { if !(g.role[i] is .Falls { .. }) { hit.push(i) } }
+    for b in g.world.bumps() {
+        if b.when != .Begins || b.speed < 0.6 { continue }
+        for tag in [b.a, b.b] { if tag != PLAYER { if g.whom(tag) is .Some(i) { if !(g.role[i] is .Falls { .. }) { hit.push(i) } } } }
+    }
+    for i in hit { g.touch_off(s, i) }
+    if g.hunters.len() == 0 { return }
+    // Those who walk by themselves are not felt in the world of physics. Each mine looks for them every few steps.
+    for n in 0..g.bombs.len() {
+        let i = g.bombs[n].of
+        if g.bombs[n].due > 0 || (g.steps + n) % 4 != 0 || g.gone[i] || g.role[i] is .Falls { .. } | .Hunts { .. } { continue }
+        if s.things[i].parts.blast is .Some(b) { if b.signal.len() > 0 || b.after > 0.0 { continue } } else { continue }
+        let (box, from) = (g.box_of(s, i, pose_of(g.now[i])), pose_of(g.now[i]))
+        if box.is_empty() { continue }
+        for h in g.hunters {
+            if !g.hunts(h) { continue }
+            let p = from.from(h.walker.feet)
+            if p.distance(p.clamp(box.min, box.max)) < h.walker.radius + NEARLY { g.bombs[n].due = g.steps; break }
+        }
+    }
+}
+
+priv fn Game.go_off(mut g: Game, s: stage.Scene, i: u64, b: core.Blast) {
+    let box = g.box_of(s, i, Pose {})
+    let at = if box.is_empty() { stage.origin(g.now[i]) } else { box.center() }
+    let reach = std.num.clamp(b.reach, 0.1, 200.0)
+    g.tell(s, .Some(i), News { what: "exploded", place: at, strength: reach })
+    let near_by = 1.0 - g.head(g.look).distance(at) / (reach * 4.0)
+    if near_by > 0.0 { g.jolt = std.num.max(g.jolt, near_by * std.num.min(reach * 0.25, 2.0)) }
+    // What nobody can see or touch is only a place, and stays.
+    if !box.is_empty() || g.solid[i] != NONE || g.role[i] is .Falls { .. } { if !g.break_at(s, Blow { tag: i.to_u32() + 1, at, speed: b.force, reach: reach * 2.0 }) { g.take_out(s, i) } }
+    let near: Vec<physics.Lump> = []
+    g.world.lumps(at.sub(math.Vec3.splat(reach)), at.add(math.Vec3.splat(reach)), mut near)
+    let told: Vec<u32> = []
+    for l in near {
+        let far = at.distance(at.max(l.lo).min(l.hi))
+        if far >= reach || told.contains(l.tag) { continue }
+        let strength: Option<f32> = .None
+        if l.tag >= WRECKS { if l.tag - WRECKS < g.wrecks.len().to_u32() { strength = .Some(g.wrecks[(l.tag - WRECKS).to_u64()].strength) } }
+        else if g.whom(l.tag) is .Some(o) { if g.frag(o) is .Some { if s.things[o].parts.breakable is .Some(x) { strength = .Some(x.strength) } } }
+        let .Some(hard) = strength else { continue }
+        // As far as it is stronger than what it meets.
+        let deep = reach * (1.0 - hard / std.num.max(b.force, 0.01))
+        if deep <= far { continue }
+        told.push(l.tag)
+        g.blows.push(Blow { tag: l.tag, at, speed: b.force, reach: deep, due: g.steps + (far / WAVE).to_u64() })
+    }
+    // Others go off a moment later, one after the other.
+    for k in 0..g.bombs.len() {
+        let y = g.bombs[k]
+        if y.of == i || g.gone[y.of] { continue }
+        // A place where nothing is only goes off with its signal.
+        if g.solid[y.of] == NONE && !(g.role[y.of] is .Falls { .. }) && g.box_of(s, y.of, Pose {}).is_empty() { continue }
+        if (y.due == 0 || y.due > g.steps + 13) && stage.origin(g.now[y.of]).distance(at) < reach * 0.7 { g.bombs[k].due = g.steps + 4 + (g.chance.roll() * 9.0).to_u64() }
+    }
+    for x in g.world.blast(at, reach, b.force) {
+        let .Some(o) = g.whom(x.tag) else { continue }
+        if o == i || g.gone[o] { continue }
+        let walks = g.role[o] is .Played | .Hunts { .. }
+        if !walks && g.frail[o] == NONE { continue }
+        if g.sheltered(at, o, x.tag) { continue }
+        if walks { g.shove(o, x.speed) }
+        if g.frail[o] != NONE && b.harm > 0.0 { let _ = g.hurt(s, g.frail[o].to_u64(), b.harm * x.share, x.speed, 0.0, .Some(i)) }
+    }
+}
+
+/// Something that does not move is between a blast and somebody.
+priv fn Game.sheltered(g: Game, at: math.Vec3, o: u64, tag: u32) -> bool {
+    let to = if tag == PLAYER { g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6)) } else { stage.origin(g.now[o]).add(math.Vec3.Y.scale(0.4)) }
+    let way = to.sub(at)
+    let far = way.length()
+    if far < 0.3 { return false }
+    let .Some(hit) = g.world.cast(at, way.scale(1.0 / far), far, g.unseen_ghosts()) else { return false }
+    if hit.tag == tag || hit.tag >= WRECKS { return false }
+    let .Some(x) = g.whom(hit.tag) else { return true }
+    g.role[x] == .Rides && g.frag(x) is .None
+}
+
+/// How an explosion nearby shakes the eyes. Only the picture: no step of the game looks at it.
+fn Game.jolted(g: Game, move own: Lens, t: f32) -> Lens {
+    if g.jolt <= 0.0 { return move own }
+    let x = ((g.steps % 36000).to_f32() + t) / RATE.to_f32() * 9.0
+    let much = g.jolt * g.jolt * 1.6
+    own.turn = own.turn.mul(stage.spin(core.Vec3 { x: std.f32.sin(x * 2.9) * much, y: std.f32.sin(x * 2.3 + 1.0) * much, z: std.f32.sin(x * 3.7 + 2.0) * much * 0.6 }))
+    move own
+}
+
+/// The scene was built anew while somebody plays: what burns goes on burning.
+fn Game.bombs_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    for b in g.bombs {
+        let .Some(of) = now_at[b.of] else { continue }
+        if n.bombs.find_index({ x => x.of == of }) is .Some(a) { n.bombs[a] = Bomb { of, ..b } }
+    }
+}

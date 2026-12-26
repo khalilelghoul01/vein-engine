@@ -1,0 +1,316 @@
+/// Effect files, `effects/NAME.effect.json`: several Particles together, each at its own time and place, such as the flash, the fire, the smoke and the sparks of a
+/// blast. They are read again when they change, and with a mistake in it an effect stays as it was. docs/EFFECTS.md says how the files are written.
+namespace stage
+
+/// One Particles of an effect.
+struct EffectLayer {
+    of: core.Particles
+    /// Where it is, seen from the entity, in metres and degrees.
+    at: core.Vec3 = core.Vec3 {}
+    turn: core.Vec3 = core.Vec3 {}
+    /// Seconds after the effect began, and for how many. 0 goes on for ever.
+    after: f32 = 0.0
+    lasts: f32 = 0.0
+}
+
+/// Those that end begin again after so many seconds, as long as they do not wait for a signal.
+const AGAIN: f32 = 5.0
+
+struct EffectFile {
+    name: str
+    stamp: Option<(u64, i64)> = .None
+    layers: Vec<EffectLayer> = []
+    again: f32 = AGAIN
+    problems: Vec<core.Problem> = []
+}
+
+/// So many layers can be told apart, see `Dust.part`.
+const MOST_IN_FILE: u64 = 16
+
+const OF_FILES: Vec<str> = ["about", "again", "layers"]
+/// Fields of a layer that a Particles does not have.
+const OF_LAYERS: Vec<str> = ["name", "at", "turn", "after", "lasts"]
+
+pub fn is_effect(name: str) -> bool { name.starts_with("effects/") && name.ends_with(".effect.json") && !name.contains("..") }
+
+/// What the text of an effect file says.
+fn effect_of(name: str, text: str) -> EffectFile fails { core.Refused } {
+    let v = core.parse(text, name)?
+    let wrong: Vec<core.Problem> = []
+    let show = EffectFile { name: name.clone() }
+    for (k, _) in core.members(v) ?? [] { if !OF_FILES.contains(k) { wrong.push(core.Problem { at: "${name}: ${k}", reason: "is not a field of an effect", fix: core.suggest(k, OF_FILES) }) } }
+    if v.get_view("again") is .Some(a) {
+        let n = a.as_f64() ?? 0.0
+        if n < 0.1 { wrong.push(core.Problem { at: "${name}: again", reason: "should be seconds, 0.1 at least" }) } else { show.again = n.to_f32() }
+    }
+    let types = core.Types.engine()
+    match v.get_view("layers") {
+        .Some(all) => {
+            if !all.is_array() || all.len() == 0 || all.len() > MOST_IN_FILE { wrong.push(core.Problem { at: "${name}: layers", reason: "should be a list of 1 to ${MOST_IN_FILE} layers, such as [{\"kind\": \"fire\"}]" }) } else {
+                for i in 0..all.len() { if all.at_view(i) is .Some(one) { if layer_of(types, name, i, one, mut wrong) is .Some(l) { show.layers.push(l) } } }
+            }
+        }
+        .None => wrong.push(core.Problem { at: "${name}: layers", reason: "is missing", fix: "A list such as [{\"kind\": \"fire\"}, {\"kind\": \"smoke\", \"at\": [0, 1, 0]}]" })
+    }
+    if wrong.len() > 0 { fail core.Refused { problems: wrong } }
+    show
+}
+
+fn layer_of(types: core.Types, name: str, i: u64, one: std.json.Value, mut wrong: Vec<core.Problem>) -> Option<EffectLayer> {
+    let all = core.members(one) ?? []
+    // By its own name where it has one, or by its place in the list from 1.
+    let who = if one.get_view("name") is .Some(n) { n.as_str() ?? "${i + 1}" } else { "${i + 1}" }
+    let at = "${name}: layer ${who}"
+    let before = wrong.len()
+    if all.len() == 0 { wrong.push(core.Problem { at, reason: "is empty", fix: "At least a kind, such as {\"kind\": \"smoke\"}" }); return .None }
+    let fields: Vec<(str, std.json.Value)> = []
+    let l = EffectLayer { of: core.Particles {} }
+    for (k, v) in all {
+        match k {
+            "name" => { if v.as_str() is .None { wrong.push(core.Problem { at: "${at}.name", reason: "should be text" }) } }
+            "at" => { l.at = metres_in(v, "${at}.at", mut wrong) }
+            "turn" => { l.turn = metres_in(v, "${at}.turn", mut wrong) }
+            "after" => { l.after = seconds_in(v, "${at}.after", mut wrong) }
+            "lasts" => { l.lasts = seconds_in(v, "${at}.lasts", mut wrong) }
+            "signal" | "effect" => wrong.push(core.Problem { at: "${at}.${k}", reason: "belongs to the Particles that names this file, not to a layer" })
+            _ => fields.push((k.clone(), v.clone()))
+        }
+    }
+    let odd: Vec<core.Problem> = []
+    types.check_fields("Particles", fields, mut odd)
+    for q in odd {
+        // `Particles.sze` is `sze` here, and what a layer has beside those can be meant too.
+        let field = if q.at.starts_with("Particles.") { q.at[10..q.at.len()].clone() } else { q.at.clone() }
+        let fix = if q.reason == "no such field" { let names = if types.find("Particles") is .Some(t) { core.field_names(t.schema) } else { [] }; names.append_move(OF_LAYERS.clone()); core.suggest(field, names) } else { q.fix.clone() }
+        wrong.push(core.Problem { at: "${at}.${field}", reason: q.reason.clone(), fix })
+    }
+    if wrong.len() > before { return .None }
+    l.of = std.json.decode<core.Particles>(std.json.Value.encode(core.object(move fields))) catch { std.json.Bad { field, expected, .. } => {
+        wrong.push(core.Problem { at: "${at}.${field ?? ""}", reason: "should be ${expected}" })
+        return .None
+    } }
+    .Some(l)
+}
+
+fn metres_in(v: std.json.Value, at: str, mut wrong: Vec<core.Problem>) -> core.Vec3 {
+    let n: Vec<f32> = []
+    if v.is_array() { for i in 0..v.len() { if v.at_view(i) is .Some(one) { if one.as_f64() is .Some(x) { n.push(x.to_f32()) } } } }
+    if n.len() != 3 || v.len() != 3 { wrong.push(core.Problem { at: at.clone(), reason: "should be three numbers, such as [0, 1, 0]" }); return core.Vec3 {} }
+    core.Vec3 { x: n[0], y: n[1], z: n[2] }
+}
+
+fn seconds_in(v: std.json.Value, at: str, mut wrong: Vec<core.Problem>) -> f32 {
+    let n = v.as_f64() ?? -1.0
+    if n < 0.0 { wrong.push(core.Problem { at: at.clone(), reason: "should be seconds, 0 or more" }); return 0.0 }
+    n.to_f32()
+}
+
+fn read_effect(root: str, name: str) -> EffectFile needs { std.sys.Host } {
+    let s = EffectFile { name: name.clone(), stamp: stamp_of(root, name) }
+    try {
+        if !is_effect(name) { fail core.Refused.one(name, "is not an effect file", "They are in the folder effects and end with .effect.json, such as effects/blast.effect.json") }
+        let text = std.sys.Fs.read_text("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such file", core.suggest(name, files_in(root, "effects", ".effect.json"))) }
+        let r = effect_of(name, text)?
+        s.layers = r.layers.clone()
+        s.again = r.again
+    } catch { core.Refused { problems } => { s.problems = problems } }
+    s
+}
+
+/// The effect files that scenes use.
+struct EffectFiles {
+    root: str
+    all: Vec<EffectFile> = []
+    at: Map<str, u64>
+    /// The pictures that Particles show. The first one is number 1 of the renderer.
+    prints: Vec<Print> = []
+}
+
+fn EffectFiles.new(root: str) -> EffectFiles { EffectFiles { root: root.clone(), at: Map.new() } }
+
+fn EffectFiles.need(mut s: EffectFiles, name: str) needs { std.sys.Host } {
+    if name.len() == 0 || s.at.contains(name) { return }
+    s.at.insert(name.clone(), s.all.len())
+    s.all.push(read_effect(s.root, name))
+    s.need_prints()
+}
+
+/// Reads a picture for particles.
+fn EffectFiles.need_print(mut s: EffectFiles, name: str) needs { std.sys.Host } {
+    if name.len() == 0 || s.prints.any({ p => p.name == name }) { return }
+    if s.prints.len() >= render.DUST_PRINTS.to_u64() {
+        // One place is enough to say so.
+        s.prints[s.prints.len() - 1].problem = .Some(core.Problem { at: name.clone(), reason: "is one picture too many for particles", fix: "At most ${render.DUST_PRINTS - 1} in a project" })
+        return
+    }
+    let p = read_print(s.root, name)
+    if p.problem is .None { p.waiting = fitted(p.waiting, p.w, p.h) }
+    s.prints.push(move p)
+}
+fn EffectFiles.need_prints(mut s: EffectFiles) needs { std.sys.Host } {
+    let names: Vec<str> = []
+    for e in s.all { for l in e.layers { if l.of.picture.len() > 0 { names.push(l.of.picture.clone()) } } }
+    for n in names { s.need_print(n) }
+}
+
+/// Its number for the renderer, 0 when there is none or it cannot be read.
+fn EffectFiles.print_of(s: EffectFiles, name: str) -> u32 {
+    if name.len() == 0 { return 0 }
+    let .Some(i) = s.prints.find_index({ p => p.name == name }) else { return 0 }
+    if s.prints[i].id != 0 { i.to_u32() + 1 } else { 0 }
+}
+
+fn EffectFiles.send(mut s: EffectFiles, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    for i in 0..s.prints.len() {
+        if s.prints[i].waiting.len() == 0 { continue }
+        r.print(i.to_u32() + 1, s.prints[i].waiting)?
+        s.prints[i].waiting = []
+        s.prints[i].id = i.to_u32() + 1
+    }
+}
+
+/// The whole picture in a square of the renderer's size, with nothing around it where it is not square itself. What cannot be seen gets the colour of what
+/// is next to it, or a dark rim would show where the two are mixed.
+fn fitted(rgba: Vec<u8>, w: u32, h: u32) -> Vec<u8> {
+    let side = render.DUST_PRINT
+    // Four pixels around it stay empty, so that the edge of the picture is soft.
+    let most = std.num.max(w, h).to_f32() / (side - 8).to_f32()
+    let (left, top) = ((side.to_f32() - w.to_f32() / most) * 0.5, (side.to_f32() - h.to_f32() / most) * 0.5)
+    let all: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    let out: Vec<u8> = Vec.with_capacity((side * side * 4).to_u64())
+    let bare: Vec<u64> = []
+    for y in 0..side { for x in 0..side {
+        // All pixels of the picture that lie in this one.
+        let (x0, y0) = ((x.to_f32() - left) * most, (y.to_f32() - top) * most)
+        let (a, b) = (span(x0, most, w), span(y0, most, h))
+        let sum: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+        let n: f32 = 0.0
+        for v in b.0..b.1 { for u in a.0..a.1 {
+            let i = ((v * w + u) * 4).to_u64()
+            let k = rgba[i + 3].to_f32()
+            for c in 0..3u64 { sum[c] += rgba[i + c].to_f32() * k }
+            sum[3] += k
+            n += 1.0
+        } }
+        if sum[3] < 1.0 { bare.push(out.len()); out.append_copy([0u8, 0, 0, 0]); continue }
+        for c in 0..4u64 { all[c] += sum[c] }
+        out.append_copy([(sum[0] / sum[3] + 0.5).to_u8(), (sum[1] / sum[3] + 0.5).to_u8(), (sum[2] / sum[3] + 0.5).to_u8(), (sum[3] / n + 0.5).to_u8()])
+    } }
+    if all[3] > 0.0 { for i in bare { for c in 0..3u64 { out[i + c] = (all[c] / all[3] + 0.5).to_u8() } } }
+    out
+}
+/// The pixels from `from` on, `wide` of them, one at least, that there are.
+priv fn span(from: f32, wide: f32, all: u32) -> (u32, u32) {
+    if from + wide <= 0.0 || from >= all.to_f32() { return (0, 0) }
+    let a = from.max(0.0).to_u32()
+    (a, std.num.min(std.num.max((from + wide).to_u32(), a + 1), all))
+}
+
+/// All that the project has, so that code can begin them too, see `Game.burst`.
+fn EffectFiles.need_all(mut s: EffectFiles) needs { std.sys.Host } { for f in files_in(s.root, "effects", ".effect.json") { s.need(f) } }
+
+/// Those that can be shown.
+pub fn Models.effect_names(m: Models) -> Vec<str> {
+    let out: Vec<str> = []
+    for e in m.effects.all { if e.layers.len() > 0 { out.push(e.name.clone()) } }
+    out
+}
+
+/// Those that these things name, so that one that is missing is told.
+fn EffectFiles.want_all(mut s: EffectFiles, things: Vec<Thing>) needs { std.sys.Host } { for t in things { if t.parts.particles is .Some(k) { s.need(k.effect); s.need_print(k.picture) } } }
+
+/// Whether any of them changed since it was read.
+fn EffectFiles.refresh(mut s: EffectFiles) -> bool needs { std.sys.Host } {
+    let any = false
+    for i in 0..s.all.len() {
+        if s.all[i].stamp == stamp_of(s.root, s.all[i].name) { continue }
+        let n = read_effect(s.root, s.all[i].name)
+        // With a mistake it stays as it was, or it would go out while somebody types.
+        if n.problems.len() > 0 && n.stamp is .Some { s.all[i].stamp = n.stamp; s.all[i].problems = n.problems } else { s.all[i] = move n }
+        any = true
+    }
+    if any { s.need_prints() }
+    for i in 0..s.prints.len() {
+        if s.prints[i].stamp == stamp_of(s.root, s.prints[i].name) { continue }
+        let p = read_print(s.root, s.prints[i].name)
+        if p.problem is .None { p.waiting = fitted(p.waiting, p.w, p.h) }
+        p.id = s.prints[i].id
+        s.prints[i] = move p
+        any = true
+    }
+    any
+}
+
+/// What is wrong with the effect files of a project, whether anything uses them or not, and how many there are.
+fn effect_problems(root: str) -> (Vec<core.Problem>, u64) needs { std.sys.Host } {
+    let out: Vec<core.Problem> = []
+    let all = files_in(root, "effects", ".effect.json")
+    for f in all { for q in read_effect(root, f).problems { out.push(q.clone()) } }
+    (move out, all.len())
+}
+
+/// Whether it is over by itself.
+fn EffectLayer.ends(l: EffectLayer) -> bool { l.lasts > 0.0 || l.of.kind == .Explosion || l.of.kind == .Burst }
+
+/// One of its layers, that began `time` seconds ago in the game or, without `begins`, was always there.
+fn EffectLayer.dust(l: EffectLayer, m: Models, world: math.Mat4, tag: u32, part: u32, seed: u32, time: f64, begins: bool) -> render.Dust {
+    let wide = math.Vec3.new(world.x_axis.x, world.x_axis.y, world.x_axis.z).length()
+    let d = m.dust_from(l.of, world.mul(matrix(core.Transform { position: l.at, rotation: l.turn })), tag)
+    // Everything in it goes with the size of the entity, but nothing becomes flat or skewed.
+    d.world = straight(d.world)
+    d.size *= wide
+    d.speed *= std.f32.sqrt(wide)
+    d.part = part
+    d.seed = seed
+    d.time = time
+    d.begins = begins
+    d.ends = l.lasts
+    d
+}
+
+/// The same place without its size.
+fn straight(m: math.Mat4) -> math.Mat4 {
+    math.Mat4.from_cols(unit(m.x_axis), unit(m.y_axis), unit(m.z_axis), m.w_axis)
+}
+fn unit(v: math.Vec4) -> math.Vec4 { let n = math.Vec3.new(v.x, v.y, v.z).normalize_or_zero(); math.Vec4.new(n.x, n.y, n.z, 0.0) }
+
+/// An effect as it goes on by itself: what never ends was always there, and the rest begins again and again.
+fn EffectFile.lay(s: EffectFile, m: Models, world: math.Mat4, tag: u32, seconds: f64, mut f: render.Frame) {
+    // So that a single picture at 0 shows something of what flashes by.
+    let time = seconds + 0.3
+    let round = std.f64.floor(time / s.again.to_f64())
+    for i in 0..s.layers.len() {
+        let l = s.layers[i]
+        let part = i.to_u32()
+        if !l.ends() { put_dust(l.dust(m, world, tag, part, tag, seconds, false), mut f); continue }
+        // The smoke of the last time may still hang there.
+        for back in 0..2 {
+            let n = round - back.to_f64()
+            if n < 0.0 { break }
+            let since = time - n * s.again.to_f64() - l.after.to_f64()
+            if since < 0.0 { continue }
+            let turn = n.to_u32()
+            put_dust(l.dust(m, world, tag, part + (turn % 2) * MOST_IN_FILE.to_u32(), tag * 7919 + turn, since, true), mut f)
+        }
+    }
+}
+
+/// Which layers a signal is for: those that go on do so from the first one on, and the others begin with each.
+@derive(Copy, Eq, Show)
+pub enum Which { All, Lasting, Ending }
+
+/// The effect of `file` that began `seconds` ago in the game. `cut`: seconds after which that ends which would go on for ever, 0 lets it.
+pub fn Models.begun_effect(m: Models, file: str, world: math.Mat4, tag: u32, seconds: f64, which: Which, cut: f32, mut f: render.Frame) {
+    let .Some(s) = m.effects.of(file) else { return }
+    for i in 0..s.layers.len() {
+        let l = s.layers[i]
+        if which == .Lasting && l.ends() || which == .Ending && !l.ends() { continue }
+        let since = seconds - l.after.to_f64()
+        if since < 0.0 { continue }
+        let d = l.dust(m, world, tag, i.to_u32(), tag, since, true)
+        if !l.ends() { d.ends = cut }
+        put_dust(d, mut f)
+    }
+}
+
+fn EffectFiles.of(s: EffectFiles, name: str) -> Option<view EffectFile> { if (try s.at.get(name)).ok() is .Some(i) { .Some(s.all[i]) } else { .None } }

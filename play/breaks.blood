@@ -1,0 +1,641 @@
+/// Things that break, `core.Breakable`. What something falls into is worked out before anybody hits it, so that the blow itself costs next to
+/// nothing. Only a pane waits for the place where it is hit, as its splinters begin there.
+namespace play
+
+/// The bodies of a broken thing answer with this and the number of its wreck.
+const WRECKS: u32 = 0x4000_0000
+/// With more pieces than this in the game the oldest go early.
+const MOST_CHIPS: u64 = 4000
+/// New pieces in one step. A blast that breaks more goes on in the next one.
+const CHIPS_A_STEP: u64 = 300
+/// Kilograms of a cubic metre, as in the world of physics.
+const HEAVY: f32 = 120.0
+/// Steps in which pieces that have just burst do not feel each other.
+const LOOSE: u32 = 10
+/// Steps a piece takes to sink away.
+const SINKS: u64 = 50
+
+/// Something cut into pieces. Things that are alike share it.
+struct Cut {
+    key: str
+    like: core.BreaksLike = .Stone
+    all: Vec<physics.Shard> = []
+    /// The number of each in the world of physics.
+    hulls: Vec<u32> = []
+    /// Which cut each of them is when it breaks again, `NONE` when it does not.
+    finer: Vec<u32> = []
+    /// Where every part of the model begins, for what is not cut yet: a pane.
+    pane: Option<stage.Skin> = .None
+    many: u64 = 0
+    /// Cubic metres of all of it, and metres from the middle of a usual piece to its end.
+    volume: f32 = 0.0
+    size: f32 = 0.1
+    /// How many times its pieces may still break.
+    again: u32 = 0
+    /// Only for one wreck, and given back with it.
+    own: bool = false
+}
+
+/// A thing that may break, and which cut it is.
+@derive(Copy)
+struct Frag { of: u64, cut: u32 }
+
+@derive(Copy, Eq)
+enum Fate { Stands, Flies, Sinks, Gone }
+
+/// One piece of a wreck.
+@derive(Copy)
+struct Chip {
+    cut: u32
+    n: u32
+    body: physics.BodyId = physics.BodyId {}
+    fate: Fate = .Flies
+    /// Asleep, and in `Wreck.look` as it lies.
+    lies: bool = false
+    /// It holds the others up.
+    foot: bool = false
+    before: Pose
+    now: Pose
+    speed: math.Vec3 = math.Vec3.ZERO
+    /// The step in which it begins to sink, or is gone when it sinks already. 0 is never.
+    until: u64 = 0
+    /// Its first corner in `Wreck.look`.
+    first: u32 = 0
+}
+
+/// What is left of a broken thing. It is drawn in the place of the thing, as one.
+struct Wreck {
+    of: u64
+    like: core.BreaksLike
+    strength: f32
+    /// Steps its pieces lie there, 0 for ever.
+    lasts: u64
+    since: u64
+    chips: Vec<Chip>
+    /// How many of them are not gone, and how many still stand.
+    left: u64
+    standing: u64
+    look: render.Bent
+    /// Another number when something of `look` changed.
+    turn: u64 = 0
+    /// From which step on one of its pieces is heard again.
+    heard: u64 = 0
+}
+
+/// Something that hits a thing or a wreck, now or a little later.
+@derive(Copy)
+struct Blow {
+    /// As in the world of physics.
+    tag: u32
+    at: math.Vec3
+    /// Where it pushes to, length 1. Nothing for a blast, which pushes away from `at`.
+    way: math.Vec3 = math.Vec3.ZERO
+    /// Metres per second.
+    speed: f32
+    /// How far around `at` it breaks things, in metres. 0 works it out.
+    reach: f32 = 0.0
+    due: u64 = 0
+    /// Points that somebody gets for it.
+    worth: f32 = 0.0
+}
+
+/// Cuts everything that can break, and finds everything that can go off. `models` still knows the whole models.
+fn Game.arm(mut g: Game, s: stage.Scene, models: stage.Models) {
+    for i in 0..s.things.len() {
+        let p: view stage.Parts = s.things[i].parts
+        if p.blast is .Some { g.bombs.push(Bomb { of: i, due: g.fuse_of(s, i) }) }
+        let .Some(b) = p.breakable.clone() else { continue }
+        let c: Option<u32> = .None
+        if p.mesh is .Some(mesh) { if models.skin(mesh.model) is .Some(k) { c = g.cut_of(b, mesh.model, k, g.now[i]) } }
+        if c is .Some(n) { g.frags.push(Frag { of: i, cut: n }) }
+        else { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "This cannot break: it needs a model with triangles, and at most ${TOO_MANY} corners" }) }
+    }
+}
+
+/// Its cut, which others of the same size and kind may have made before.
+priv fn Game.cut_of(mut g: Game, b: core.Breakable, model: str, k: stage.Skin, place: math.Mat4) -> Option<u32> {
+    if k.corners.len() < 12 || k.vertices.len() > TOO_MANY * stage.SKIN { return .None }
+    // The size stays in the pieces, the place and the turn do not.
+    let own = pose_of(place).matrix().try_inverse()?.mul(place)
+    let (x, y, z) = axes(own)
+    let key = "$model ${b.like} ${b.pieces} ${b.again}"
+    for v in [x, y, z] { key = "$key ${std.f32.round(v.x * 1000.0)} ${std.f32.round(v.y * 1000.0)} ${std.f32.round(v.z * 1000.0)}" }
+    if g.cuts.find_index({ c => c.key == key }) is .Some(n) { return .Some(n.to_u32()) }
+    let vertices = in_the_world(k.vertices, own)
+    let corners = k.corners.clone()
+    if x.dot(y.cross(z)) < 0.0 { for t in 0..corners.len() / 3 { corners.swap(t * 3 + 1, t * 3 + 2) } }
+    let (box, volume) = filled(vertices, corners)
+    let l = box.max.sub(box.min)
+    let most = std.num.max(l.x, std.num.max(l.y, l.z)); let least = std.num.min(l.x, std.num.min(l.y, l.z))
+    let between = l.x + l.y + l.z - most - least
+    let many = std.num.clamp(b.pieces, 2.0, 400.0).to_u64()
+    // Every triangle is looked at for every piece.
+    many = std.num.clamp(4000000 / (corners.len() / 3 + 1), 2, many)
+    if b.like == .Metal { many = std.num.max(many / 2, 2) }
+    let cut = Cut { key, like: b.like, many, volume, size: std.f32.sqrt(between * most / many.to_f32()) * 0.6, again: std.num.clamp(b.again, 0.0, 2.0).to_u32() }
+    if b.like == .Glass && least < 0.12 * between { cut.pane = .Some(stage.Skin { vertices, corners, parts: k.parts.clone(), bumps: false }) }
+    else {
+        let crate = b.like == .Wood && most < 2.5 * least && volume > 0.85 * l.x * l.y * l.z
+        cut.all = physics.shards_of(vertices, stage.SKIN, corners, k.parts, if crate { .Planks } else if b.like == .Wood { .Along } else { .Lumps }, many, 1)
+        if cut.all.len() < 2 { return .None }
+    }
+    .Some(g.keep_cut(move cut))
+}
+
+/// The box around a closed skin, and how much is in it.
+priv fn filled(v: Vec<f32>, corners: Vec<u32>) -> (math.Aabb, f32) {
+    let box = math.Aabb.EMPTY
+    let volume: f32 = 0.0
+    for t in 0..corners.len() / 3 {
+        let p: [math.Vec3; 3] = [math.Vec3.ZERO; 3]
+        for k in 0..3u64 { let at = corners[t * 3 + k].to_u64() * stage.SKIN; p[k] = math.Vec3.new(v[at], v[at + 1], v[at + 2]); box = box.expand(p[k]) }
+        volume += p[0].dot(p[1].cross(p[2])) / 6.0
+    }
+    (box, volume.abs())
+}
+
+priv fn Game.keep_cut(mut g: Game, move c: Cut) -> u32 {
+    if c.all.len() > 0 {
+        c.volume = 0.0
+        c.finer = Vec.filled(c.all.len(), NONE)
+        for s in c.all { c.volume += s.hull.volume }
+        // A mould has no world of its own that would count.
+        if !g.casting { for s in c.all { c.hulls.push(g.world.learn(s.hull.clone())) } }
+    }
+    // One that will be cut finer has to come after all others, see `cut_finer`.
+    if g.free_cuts.len() > 0 && c.again == 0 {
+        let n = g.free_cuts[g.free_cuts.len() - 1]
+        g.free_cuts.truncate(g.free_cuts.len() - 1)
+        g.cuts[n.to_u64()] = move c
+        return n
+    }
+    g.cuts.push(move c)
+    g.cuts.len().to_u32() - 1
+}
+
+/// Takes over what a mould has cut, so that its copies only need to know the numbers.
+fn Game.adopt(mut g: Game, mut one: Game) {
+    let now: Vec<u32> = []
+    let cuts = std.mem.take(mut one.cuts)
+    cuts.reverse()
+    while (try cuts.pop()).ok() is .Some(c) {
+        let key = c.key.clone()
+        now.push(if g.cuts.find_index({ x => x.key == key }) is .Some(n) { n.to_u32() } else { g.keep_cut(move c) })
+    }
+    for f in mut one.frags { f.cut = now[f.cut.to_u64()] }
+}
+
+fn Game.arm_copy(mut g: Game, s: stage.Scene, one: Game, first: u64) {
+    for f in one.frags {
+        let of = f.of + first
+        if g.frag(of) is .Some(k) { g.frags[k].cut = f.cut; continue }
+        // In order, as `frag` looks for them.
+        g.frags.push(Frag { of, cut: f.cut })
+        let at = g.frags.len() - 1
+        while at > 0 && g.frags[at - 1].of > of { g.frags.swap(at - 1, at); at -= 1 }
+    }
+    for b in one.bombs { g.bombs.push(Bomb { of: b.of + first, due: g.fuse_of(s, b.of + first) }) }
+}
+
+/// Its place in `frags`.
+fn Game.frag(g: Game, i: u64) -> Option<u64> {
+    let (lo, hi) = (0u64, g.frags.len())
+    while lo < hi { let m = (lo + hi) / 2; if g.frags[m].of < i { lo = m + 1 } else { hi = m } }
+    if lo < g.frags.len() && g.frags[lo].of == i { .Some(lo) } else { .None }
+}
+
+/// After every step of the world: who was hit hard enough, what goes off, and where the pieces are.
+fn Game.mind_breaks(mut g: Game, mut s: stage.Scene) {
+    if g.frags.len() + g.bombs.len() + g.wrecks.len() == 0 { return }
+    g.new_chips = 0
+    g.feel_hits(s)
+    if g.heard.len() > 0 { g.heed_words(s) }
+    if g.bombs.len() > 0 { g.mind_bombs(s) }
+    if g.blows.len() > 0 {
+        let all = std.mem.take(mut g.blows)
+        for b in all { if b.due > g.steps || g.new_chips >= CHIPS_A_STEP { g.blows.push(b) } else { g.break_at(s, b) } }
+    }
+    for w in 0..g.wrecks.len() { if g.wrecks[w].left > 0 { g.move_wreck(s, w) } }
+    g.cut_finer()
+    // Its light goes out with it.
+    for i in std.mem.take(mut g.dark) { s.things[i].parts.light = .None; g.touched(i) }
+}
+
+/// Whether a tag of the world of physics is a wreck, and which.
+priv fn Game.wreck_of(g: Game, tag: u32) -> Option<u64> { if tag >= WRECKS && tag - WRECKS < g.wrecks.len().to_u32() { .Some((tag - WRECKS).to_u64()) } else { .None } }
+
+priv fn Game.feel_hits(mut g: Game, s: stage.Scene) {
+    for b in g.world.bumps() {
+        if b.when == .Ends || b.speed < 0.05 { continue }
+        for (me, other, way) in [(b.a, b.b, b.way), (b.b, b.a, b.way.neg())] {
+            let (cut, strength, mass) = (NONE, 0.0f32, 0.0f32)
+            let wreck = g.wreck_of(me)
+            if wreck is .Some(w) {
+                if g.wrecks[w].standing == 0 { continue }
+                cut = g.wrecks[w].chips[0].cut
+                strength = g.wrecks[w].strength
+                mass = g.cuts[cut.to_u64()].volume * HEAVY
+            } else {
+                let .Some(i) = g.whom(me) else { continue }
+                if g.gone[i] { continue }
+                if g.bombs.len() > 0 && b.speed > 2.5 && other != PLAYER { g.touch_off(s, i) }
+                let .Some(k) = g.frag(i) else { continue }
+                cut = g.frags[k].cut
+                let .Some(p) = s.things[i].parts.breakable else { continue }
+                strength = p.strength
+                mass = g.weight_of(s, i, cut)
+            }
+            // A blow on something big only meets what is around it. And whoever just walks is soft.
+            let c: view Cut = g.cuts[cut.to_u64()]
+            let near = mass * std.num.min(5.0 / c.many.to_f32(), 1.0)
+            let soft: f32 = if other == PLAYER || (if g.whom(other) is .Some(o) { g.role[o] is .Hunts { .. } } else { false }) { 0.5 } else { 1.0 }
+            let speed = b.speed * soft * std.f32.sqrt(std.num.clamp(b.push / (b.speed * near), 0.0, 1.0))
+            if speed < std.num.max(strength, 0.05) { continue }
+            let give: f32 = match c.like { .Glass | .Dust => 0.85, .Wood => 0.5, .Stone => 0.35, .Metal => 0.2 }
+            if !g.break_at(s, Blow { tag: me, at: b.at, way, speed }) { continue }
+            // It gave way, so what hit it goes on.
+            if g.whom(other) is .Some(o) { if !g.gone[o] { if g.role[o] is .Falls { n } { g.world.push(g.fallers[n].body, way.scale(b.push * give), b.at) } } }
+        }
+    }
+}
+
+/// Kilograms.
+priv fn Game.weight_of(g: Game, s: stage.Scene, i: u64, cut: u32) -> f32 {
+    let own: f32 = if s.things[i].parts.body is .Some(b) { b.mass } else { 0.0 }
+    if own > 0.0 { own } else { std.num.max(g.cuts[cut.to_u64()].volume * HEAVY, 0.05) }
+}
+
+/// Signals that break something.
+priv fn Game.heed_words(mut g: Game, s: stage.Scene) {
+    for n in 0..g.frags.len() {
+        let i = g.frags[n].of
+        if g.gone[i] { continue }
+        if s.things[i].parts.breakable is .Some(b) { if g.hears(b.signal) { let _ = g.fall_apart(s, i, 0.0) } }
+    }
+}
+
+/// It breaks without being hit: its Health is empty, or somebody sent the signal. `false` when it cannot.
+fn Game.fall_apart(mut g: Game, s: stage.Scene, i: u64, worth: f32) -> bool {
+    if g.bombs.len() > 0 { g.touch_off(s, i) }
+    if g.frag(i) is .None || g.gone[i] { return false }
+    let b = g.box_of(s, i, Pose {})
+    g.break_at(s, Blow { tag: i.to_u32() + 1, at: b.center(), speed: 1.0, reach: b.max.sub(b.min).length(), worth })
+}
+
+/// Breaks a thing, or more of a wreck. `false` when there is nothing left to break.
+fn Game.break_at(mut g: Game, s: stage.Scene, b: Blow) -> bool {
+    if g.wreck_of(b.tag) is .Some(w) { return g.crumble(s, w, b) }
+    let .Some(i) = g.whom(b.tag) else { return false }
+    let .Some(k) = g.frag(i) else { return false }
+    if g.gone[i] { return false }
+    let .Some(p) = s.things[i].parts.breakable.clone() else { return false }
+    let pose = pose_of(g.now[i])
+    let n = g.frags[k].cut
+    if g.cuts[n.to_u64()].pane is .Some { n = g.cut_pane(n, pose.from(b.at)); if n == NONE { return false } }
+    let (linear, turning) = if g.role[i] is .Falls { n } { g.world.velocity(g.fallers[n].body) } else { (math.Vec3.ZERO, math.Vec3.ZERO) }
+    let body = s.things[i].parts.body.clone() ?? core.Body {}
+    let stands = p.stands && g.role[i] == .Rides && !g.moves[i] && p.like != .Glass && p.like != .Dust
+    g.tell(s, .Some(i), News { what: "broke", word: word_of(p.like), points: b.worth, place: b.at, strength: b.speed })
+    g.call(s, p.sends, .Some(i))
+    g.take_out(s, i)
+    if s.things[i].parts.light is .Some { g.dark.push(i) }
+
+    let slot = g.wrecks.find_index({ w => w.left == 0 }) ?? g.wrecks.len()
+    let many = g.cuts[n.to_u64()].all.len()
+    let w = Wreck {
+        of: i, like: p.like, strength: p.strength, lasts: if p.like == .Dust { RATE } else { steps_of(p.lasts) }, since: g.steps, chips: Vec.with_capacity(many), left: many, standing: 0
+        look: render.Bent { key: (i << 32) ^ (g.steps << 8) ^ 0x5bd1_e995_0000_00ffu64, inside: if p.like == .Glass { .None } else { .Some([paint(p.inside.x), paint(p.inside.y), paint(p.inside.z)]) } }
+    }
+    let low: f32 = 1.0e30; let high: f32 = -1.0e30
+    let lows: Vec<f32> = Vec.with_capacity(many)
+    for k in 0..many {
+        let c: view physics.Shard = g.cuts[n.to_u64()].all[k]
+        let at = pose.then(Pose { place: c.hull.middle })
+        w.chips.push(Chip { cut: n, n: k.to_u32(), before: at, now: at, fate: if stands { .Stands } else { .Flies } })
+        if !stands { continue }
+        let least: f32 = 1.0e30
+        for v in 0..c.vertices.len() / stage.SKIN { let y = at.place.y + at.turn.mul_vec3(shard_corner(c.vertices, v)).y; least = std.num.min(least, y); high = std.num.max(high, y) }
+        lows.push(least)
+        low = std.num.min(low, least)
+    }
+    for k in 0..lows.len() { w.chips[k].foot = lows[k] < low + 0.04 * (high - low) + 0.005 }
+    if slot < g.wrecks.len() { g.wrecks[slot] = move w } else { g.wrecks.push(move w) }
+    g.chips += many
+    g.new_chips += many
+    let mass = if body.mass > 0.0 { body.mass / std.num.max(g.cuts[n.to_u64()].volume, 1.0e-9) } else { 0.0 }
+    if stands {
+        g.wrecks[slot].standing = many
+        for k in 0..many { g.put_chip(slot, k, .Still, mass, body, math.Vec3.ZERO, math.Vec3.ZERO) }
+        let _ = g.crumble(s, slot, b)
+    } else {
+        // What falls has its new speed already.
+        let soft = if b.way != math.Vec3.ZERO && g.role[i] is .Falls { .. } { Blow { speed: b.speed * 0.35, ..b } } else { b }
+        for k in 0..many {
+            let at = g.wrecks[slot].chips[k].now.place
+            let (v, t) = g.thrown_by(soft, at, g.reach_of_blow(slot, b) * 1.6, g.cuts[n.to_u64()].all[k].hull.big)
+            g.put_chip(slot, k, .Falling, mass, body, linear.add(turning.cross(at.sub(pose.place))).add(v), turning.add(t))
+        }
+    }
+    g.lay_out(slot)
+    if g.chips > MOST_CHIPS { g.clear_oldest() }
+    true
+}
+
+/// Metres around the hit in which a wreck comes apart.
+priv fn Game.reach_of_blow(g: Game, w: u64, b: Blow) -> f32 {
+    if b.reach > 0.0 { return b.reach }
+    let size = g.cuts[g.wrecks[w].chips[0].cut.to_u64()].size
+    size * (0.9 + 1.1 * std.num.clamp(b.speed / std.num.max(g.wrecks[w].strength, 0.5) - 1.0, 0.0, 3.0))
+}
+
+/// How a piece at `at` flies off, and how it turns. `big` is how large it is.
+priv fn Game.thrown_by(mut g: Game, b: Blow, at: math.Vec3, reach: f32, big: f32) -> (math.Vec3, math.Vec3) {
+    let any = math.Vec3.new(g.chance.roll() - 0.5, g.chance.roll() - 0.5, g.chance.roll() - 0.5)
+    let off = at.sub(b.at)
+    let share = std.num.max(1.0 - off.length() / std.num.max(reach, 0.01), 0.0)
+    if b.way == math.Vec3.ZERO {
+        // A blast: from a little below, so that things fly and do not only slide. What is small flies faster.
+        let v = off.add(math.Vec3.Y.scale(reach * 0.15)).normalize_or_zero().scale(b.speed * share * std.num.clamp(0.22 / std.num.max(big, 0.01), 0.5, 1.8))
+        return (v.add(any.scale(v.length() * 0.4)), any.scale(v.length() * 2.0))
+    }
+    let v = b.way.scale(b.speed * 0.6 * share).add(off.normalize_or_zero().scale(b.speed * 0.2 * share))
+    (v.add(any.scale(0.3 + v.length() * 0.35)), any.scale(1.0 + v.length() * 1.5))
+}
+
+/// Metres from its middle to its farthest corner.
+priv fn Game.big_of(g: Game, c: Chip) -> f32 { let one: view physics.Shard = g.cuts[c.cut.to_u64()].all[c.n.to_u64()]; one.hull.big }
+
+/// Gives a piece its body, in the place of the one it had. `mass` is kilograms for a cubic metre, 0 the usual.
+priv fn Game.put_chip(mut g: Game, w: u64, k: u64, kind: physics.Kind, mass: f32, b: core.Body, velocity: math.Vec3, turning: math.Vec3) {
+    let c = g.wrecks[w].chips[k]
+    if c.body.n != 0 { g.world.remove(c.body) }
+    let cut: view Cut = g.cuts[c.cut.to_u64()]
+    let hull: view physics.Hull = cut.all[c.n.to_u64()].hull
+    // Crumbs are in nobody's way.
+    let ignores: u64 = if hull.big < 0.12 && g.walker.group != 0 { physics.bit_of(g.walker.group) } else { 0 }
+    let id = g.world.add(physics.Body {
+        kind, shape: .Lump { n: cut.hulls[c.n.to_u64()] }, place: c.now.place, turn: c.now.turn, mass: mass * hull.volume
+        friction: std.num.max(b.friction, 0.5), bounce: b.bounce, tag: WRECKS + w.to_u32(), ignores, loose: LOOSE, velocity
+    })
+    if kind == .Falling { g.world.set_velocity(id, velocity, turning) }
+    c.body = id
+    c.speed = velocity
+    if kind == .Falling {
+        c.fate = .Flies
+        c.lies = false
+        // The small ones first, and never all at once.
+        if g.wrecks[w].lasts > 0 {
+            let part = 0.35 + 0.45 * std.num.clamp(hull.big / (cut.size * 1.6), 0.0, 1.0) + 0.2 * g.chance.roll()
+            c.until = g.steps + std.num.max((g.wrecks[w].lasts.to_f32() * part).to_u64(), 1)
+        }
+    }
+    g.wrecks[w].chips[k] = c
+}
+
+/// Takes pieces out of what still stands, and lets fall what nothing holds any more. `false` when nothing stands.
+priv fn Game.crumble(mut g: Game, s: stage.Scene, w: u64, b: Blow) -> bool {
+    if g.wrecks[w].standing == 0 { return false }
+    let reach = g.reach_of_blow(w, b)
+    let (nearest, least) = (NONE.to_u64(), 1.0e30f32)
+    let falls: Vec<bool> = Vec.filled(g.wrecks[w].chips.len(), false)
+    for k in 0..g.wrecks[w].chips.len() {
+        let c = g.wrecks[w].chips[k]
+        if c.fate != .Stands { continue }
+        let far = c.now.place.distance(b.at)
+        if far < reach { falls[k] = true }
+        if far < least { least = far; nearest = k }
+    }
+    if b.way != math.Vec3.ZERO || least < reach { falls[nearest] = true } else { return false }
+    // From those that stand on the ground to all that hang on them.
+    let held: Vec<bool> = Vec.filled(falls.len(), false)
+    let next: Vec<u64> = []
+    for k in 0..falls.len() { let c = g.wrecks[w].chips[k]; if c.foot && c.fate == .Stands && !falls[k] { held[k] = true; next.push(k) } }
+    while (try next.pop()).ok() is .Some(k) {
+        let c = g.wrecks[w].chips[k]
+        for (to, area) in g.cuts[c.cut.to_u64()].all[c.n.to_u64()].next {
+            let j = to.to_u64()
+            if area < 1.0e-5 || held[j] || falls[j] || g.wrecks[w].chips[j].fate != .Stands { continue }
+            held[j] = true
+            next.push(j)
+        }
+    }
+    let body = s.things[g.wrecks[w].of].parts.body.clone() ?? core.Body {}
+    for k in 0..falls.len() {
+        let c = g.wrecks[w].chips[k]
+        if c.fate != .Stands || held[k] { continue }
+        let big = g.big_of(c)
+        let (v, t) = if falls[k] { g.thrown_by(b, c.now.place, reach * 1.6, big) } else { (math.Vec3.ZERO, math.Vec3.ZERO) }
+        g.put_chip(w, k, .Falling, 0.0, body, v, t)
+        g.wrecks[w].standing -= 1
+        g.new_chips += 1
+    }
+    if g.wrecks[w].since < g.steps && g.fresh.len() < MOST_FRESH { g.fresh.push(News { at: g.seconds(), what: "broke", word: word_of(g.wrecks[w].like), of: g.wrecks[w].of.to_u32(), place: b.at, strength: b.speed }) }
+    true
+}
+
+/// Cuts a pane where it was hit: `at` is seen from the pane.
+priv fn Game.cut_pane(mut g: Game, n: u32, at: math.Vec3) -> u32 {
+    let c: view Cut = g.cuts[n.to_u64()]
+    let .Some(k) = c.pane else { return NONE }
+    let all = physics.shards_of(k.vertices, stage.SKIN, k.corners, k.parts, .Splinters { from: at }, c.many, g.steps)
+    if all.len() < 2 { return NONE }
+    let one = Cut { key: "", like: c.like, all, many: c.many, size: c.size, own: true }
+    g.keep_cut(move one)
+}
+
+/// What the pieces break into when they fall hard, one of them in each step: nobody waits for it.
+priv fn Game.cut_finer(mut g: Game) {
+    while g.chore < g.cuts.len() {
+        let (c, n) = (g.chore, g.chore_at)
+        if g.cuts[c].again == 0 || n >= g.cuts[c].all.len() { g.chore = c + 1; g.chore_at = 0; continue }
+        g.chore_at = n + 1
+        let one: view physics.Shard = g.cuts[c].all[n]
+        if one.hull.big < 0.14 { continue }
+        let like = g.cuts[c].like
+        let all = physics.shards_of(one.vertices, stage.SKIN, one.corners, one.parts, if like == .Wood { .Along } else { .Lumps }, if like == .Dust { 8 } else { 5 }, (c * 1000 + n))
+        if all.len() < 2 { return }
+        // The side where it was cut before and the one where it is cut now have the same colour.
+        for s in mut all {
+            let last = s.parts.len() - 1
+            s.parts[last - 1] = (s.parts[last - 1].0, s.parts[last - 1].1 + s.parts[last].1)
+            s.parts.truncate(last)
+        }
+        let size = one.hull.big * 0.6
+        let made = g.keep_cut(Cut { key: "", like, all, many: 5, size, again: g.cuts[c].again - 1 })
+        g.cuts[c].finer[n] = made
+        return
+    }
+}
+
+/// Brings the pieces of a wreck to where they are after the step.
+priv fn Game.move_wreck(mut g: Game, s: stage.Scene, w: u64) {
+    let now = g.steps
+    let torn = false
+    let (loud, loud_at) = (0.0f32, math.Vec3.ZERO)
+    for k in 0..g.wrecks[w].chips.len() {
+        let c = g.wrecks[w].chips[k]
+        if c.fate == .Gone || c.fate == .Stands { continue }
+        if c.fate == .Sinks {
+            let deep = g.big_of(c) * 2.2 / SINKS.to_f32()
+            g.wrecks[w].chips[k].before = c.now
+            g.wrecks[w].chips[k].now.place.y -= deep
+            if now >= c.until { g.wrecks[w].chips[k].fate = .Gone; g.wrecks[w].left -= 1; g.chips -= 1; torn = true }
+            continue
+        }
+        if c.until > 0 && now >= c.until {
+            g.world.remove(c.body)
+            g.wrecks[w].chips[k].fate = .Sinks
+            g.wrecks[w].chips[k].lies = false
+            g.wrecks[w].chips[k].before = c.now
+            g.wrecks[w].chips[k].until = now + SINKS
+            continue
+        }
+        if g.world.asleep(c.body) {
+            if c.lies { continue }
+            g.wrecks[w].chips[k] = Chip { lies: true, before: c.now, speed: math.Vec3.ZERO, ..c }
+            put_corners(mut g.wrecks[w].look.vertices.view_of_mut(), c.first, g.cuts[c.cut.to_u64()].all[c.n.to_u64()].vertices, c.now)
+            g.wrecks[w].turn += 1
+            continue
+        }
+        let (place, turn) = g.world.place(c.body)
+        let (speed, _) = g.world.velocity(c.body)
+        g.wrecks[w].chips[k] = Chip { lies: false, before: c.now, now: Pose { place, turn }, speed, ..c }
+        if place.y < g.lowest { g.world.remove(c.body); g.wrecks[w].chips[k].fate = .Gone; g.wrecks[w].left -= 1; g.chips -= 1; torn = true; continue }
+        // How hard it was stopped in this step.
+        let hard = speed.sub(c.speed).add(math.Vec3.Y.scale(GRAVITY * DT)).length()
+        if hard < 1.5 { continue }
+        if hard > loud { loud = hard; loud_at = place }
+        let finer = g.cuts[c.cut.to_u64()].finer[c.n.to_u64()]
+        if hard > g.wrecks[w].strength && finer != NONE && g.new_chips < CHIPS_A_STEP { g.split(s, w, k, finer); torn = true }
+    }
+    // The hardest is heard, and not every one of a hundred.
+    if loud > 0.0 && now >= g.wrecks[w].heard { g.whisper("knocked", g.wrecks[w].of, loud_at, loud); g.wrecks[w].heard = now + 5 }
+    if torn && g.wrecks[w].left > 0 { g.lay_out(w) }
+    if g.wrecks[w].left == 0 { g.clear_wreck(w) }
+}
+
+/// A piece breaks into its own pieces.
+priv fn Game.split(mut g: Game, s: stage.Scene, w: u64, k: u64, finer: u32) {
+    let c = g.wrecks[w].chips[k]
+    let (speed, turning) = g.world.velocity(c.body)
+    g.world.remove(c.body)
+    g.wrecks[w].chips[k].fate = .Gone
+    let body = s.things[g.wrecks[w].of].parts.body.clone() ?? core.Body {}
+    let many = g.cuts[finer.to_u64()].all.len()
+    for n in 0..many {
+        let at = c.now.then(Pose { place: g.cuts[finer.to_u64()].all[n].hull.middle })
+        g.wrecks[w].chips.push(Chip { cut: finer, n: n.to_u32(), before: at, now: at })
+        let off = at.place.sub(c.now.place)
+        let any = math.Vec3.new(g.chance.roll() - 0.5, g.chance.roll(), g.chance.roll() - 0.5)
+        g.put_chip(w, g.wrecks[w].chips.len() - 1, .Falling, 0.0, body, speed.add(turning.cross(off)).add(off.normalize_or_zero().scale(0.7)).add(any), turning.add(any.scale(3.0)))
+    }
+    g.wrecks[w].left += many - 1
+    g.chips += many - 1
+    g.new_chips += many
+}
+
+/// Too many: what broke first is cleared now, a little at a time.
+priv fn Game.clear_oldest(mut g: Game) {
+    let (first, since) = (NONE.to_u64(), g.steps)
+    for w in 0..g.wrecks.len() { if g.wrecks[w].left > 0 && g.wrecks[w].since < since { since = g.wrecks[w].since; first = w } }
+    if first == NONE.to_u64() { return }
+    for k in 0..g.wrecks[first].chips.len() { if g.wrecks[first].chips[k].fate == .Flies { g.wrecks[first].chips[k].until = g.steps + 1 + (k % 30) } }
+}
+
+/// Everything of it is gone.
+priv fn Game.clear_wreck(mut g: Game, w: u64) {
+    let c = g.wrecks[w].chips[0].cut.to_u64()
+    if g.cuts[c].own {
+        for h in g.cuts[c].hulls { g.world.unlearn(h) }
+        g.cuts[c] = Cut { key: "" }
+        g.free_cuts.push(c.to_u32())
+    }
+    g.wrecks[w].chips.clear()
+    g.wrecks[w].look = render.Bent { key: 0 }
+}
+
+/// Pieces of a thing from `first` up to `end` are still there.
+fn Game.in_pieces(g: Game, first: u64, end: u64) -> bool { g.wrecks.any({ w => w.left > 0 && w.of >= first && w.of < end }) }
+
+/// Puts the pieces that are left together to one mesh, part by part.
+priv fn Game.lay_out(mut g: Game, w: u64) {
+    let look = render.Bent { key: g.wrecks[w].look.key, inside: g.wrecks[w].look.inside }
+    let parts: u64 = 0
+    for c in mut g.wrecks[w].chips {
+        if c.fate == .Gone { continue }
+        let one: view physics.Shard = g.cuts[c.cut.to_u64()].all[c.n.to_u64()]
+        c.first = (look.vertices.len() / stage.SKIN).to_u32()
+        look.vertices.append_copy(one.vertices)
+        put_corners(mut look.vertices.view_of_mut(), c.first, one.vertices, c.now)
+        parts = one.parts.len()
+    }
+    for p in 0..parts {
+        // Glass is glass inside as well, so what was cut goes with its last part.
+        let with = look.inside is .None && p + 2 == parts
+        if look.inside is .None && p + 1 == parts { break }
+        let start = look.corners.len().to_u32()
+        for c in g.wrecks[w].chips {
+            if c.fate == .Gone { continue }
+            let one: view physics.Shard = g.cuts[c.cut.to_u64()].all[c.n.to_u64()]
+            let (first, many) = (one.parts[p].0, one.parts[p].1 + if with { one.parts[p + 1].1 } else { 0 })
+            for n in first.to_u64()..(first + many).to_u64() { look.corners.push(one.corners[n] + c.first) }
+        }
+        look.parts.push((start, look.corners.len().to_u32() - start))
+    }
+    g.wrecks[w].look = move look
+    g.wrecks[w].turn += 1
+}
+
+/// A colour as the picture counts it, from one as people write it.
+priv fn paint(c: f32) -> f32 { std.f32.pow(std.num.clamp(c, 0.0, 1.0), 2.2) }
+
+/// The word for it in `News`.
+priv fn word_of(k: core.BreaksLike) -> str { match k { .Stone => "stone", .Glass => "glass", .Wood => "wood", .Metal => "metal", .Dust => "dust" } }
+
+@inline
+priv fn shard_corner(v: Vec<f32>, n: u64) -> math.Vec3 { math.Vec3 { x: v[n * stage.SKIN], y: v[n * stage.SKIN + 1], z: v[n * stage.SKIN + 2] } }
+
+/// Writes the corners of a piece as they are in the world.
+priv fn put_corners(mut to: [f32], first: u32, from: Vec<f32>, p: Pose) {
+    let (x, y, z) = (p.turn.mul_vec3(math.Vec3.X), p.turn.mul_vec3(math.Vec3.Y), p.turn.mul_vec3(math.Vec3.Z))
+    let v = from.view_of()
+    let o = first.to_u64() * stage.SKIN
+    let k: u64 = 0
+    while k + 11 < v.len() {
+        // Its place, the way its side looks, and the way to the right in the picture.
+        for (at, base) in [(0u64, p.place), (3, math.Vec3.ZERO), (8, math.Vec3.ZERO)] {
+            let (a, b, c) = (v[k + at], v[k + at + 1], v[k + at + 2])
+            to[o + k + at] = base.x + x.x * a + y.x * b + z.x * c
+            to[o + k + at + 1] = base.y + x.y * a + y.y * b + z.y * c
+            to[o + k + at + 2] = base.z + x.z * a + y.z * b + z.z * c
+        }
+        k += stage.SKIN
+    }
+}
+
+/// Puts the wrecks in the place of what they were, `between` 0, the step before, and 1, the last one.
+fn Game.show_wrecks(g: Game, between: f32, mut f: render.Frame) {
+    let order: Vec<(u64, u64)> = []
+    for w in 0..g.wrecks.len() { if g.wrecks[w].left > 0 { order.push((g.wrecks[w].of + 1, w)) } }
+    if order.len() == 0 { return }
+    order.sort()
+    let n: u64 = 0
+    for k in 0..f.items.len() {
+        let tag = f.items[k].tag.to_u64()
+        while n < order.len() && order[n].0 < tag { n += 1 }
+        if n == order.len() { return }
+        if order[n].0 != tag { continue }
+        let w: view Wreck = g.wrecks[order[n].1]
+        let look = w.look.clone()
+        look.state = w.turn
+        for c in w.chips {
+            if c.lies || c.fate == .Stands || c.fate == .Gone { continue }
+            look.state = 0
+            let at = Pose { place: c.before.place.lerp(c.now.place, between), turn: c.before.turn.nlerp(c.now.turn, between) }
+            put_corners(mut look.vertices.view_of_mut(), c.first, g.cuts[c.cut.to_u64()].all[c.n.to_u64()].vertices, at)
+        }
+        f.bent.push(move look)
+        f.items[k].bent = f.bent.len().to_u32()
+        f.items[k].world = math.Mat4.IDENTITY
+    }
+}

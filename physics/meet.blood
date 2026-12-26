@@ -1,0 +1,356 @@
+/// Where two solids touch: one direction and up to four spots.
+namespace physics
+
+/// A place where two solids touch, in the middle between their skins. `far` is below 0 when they are into each other.
+@derive(Copy)
+priv struct Spot { at: math.Vec3, far: f32 }
+
+/// Solids that touch, or nearly. Its spots are in a list of the caller's.
+@derive(Copy)
+priv struct Patch {
+    /// Out of the second one, towards the first.
+    way: math.Vec3
+    first: u32
+    n: u32 = 0
+    /// `way` stands on a flat side of the second one, so all that is behind that side does not matter here.
+    faced: bool = false
+    /// Its first spot in `World.kept`, counted from 1, when it is as it was in the last step.
+    old: u32 = 0
+}
+
+/// A flat side, or a line with two ends, or a point.
+@derive(Copy)
+priv struct Side { n: u64 = 0, at: [math.Vec3; 20], way: math.Vec3 }
+
+@inline
+priv fn Side.add(mut s: Side, p: math.Vec3) { if s.n < 20 { s.at[s.n] = p; s.n += 1 } }
+
+/// Corners of a round end. More would not stand more firmly.
+priv const ROUND: u64 = 12
+
+/// The part of a solid that looks along `d`.
+priv fn side_of(s: Solid, d: math.Vec3) -> Side {
+    let out = Side { at: [math.Vec3.ZERO; 20], way: d }
+    match s.form {
+        .Triangle | .Surface => {
+            out.way = if dot(s.ax.z, d) >= 0.0 { s.ax.z } else { s.ax.z.neg() }
+            out.add(s.at); out.add(s.ax.x); out.add(s.ax.y)
+        }
+        .Box => {
+            let x = dot(d, s.ax.x); let y = dot(d, s.ax.y); let z = dot(d, s.ax.z)
+            let u = s.ax.y.scale(s.half.y); let v = s.ax.z.scale(s.half.z)
+            let w = s.ax.x; let h = s.half.x; let k = x
+            if y.abs() > x.abs() && y.abs() >= z.abs() { u = s.ax.z.scale(s.half.z); v = s.ax.x.scale(s.half.x); w = s.ax.y; h = s.half.y; k = y }
+            else if z.abs() > x.abs() { u = s.ax.x.scale(s.half.x); v = s.ax.y.scale(s.half.y); w = s.ax.z; h = s.half.z; k = z }
+            if k < 0.0 { w = w.neg() }
+            let m = along(s.at, w, h)
+            out.way = w
+            out.add(plus(plus(m, u), v)); out.add(plus(minus(m, u), v)); out.add(minus(minus(m, u), v)); out.add(minus(plus(m, u), v))
+        }
+        .Ball => out.add(along(s.at, d, s.round))
+        .Capsule => {
+            let m = along(s.at, d, s.round)
+            let h = s.ax.y.scale(s.half.y)
+            out.add(plus(m, h)); out.add(minus(m, h))
+        }
+        .Cylinder => {
+            let u = dot(d, s.ax.y)
+            if u.abs() > 0.7 {
+                let w = if u > 0.0 { s.ax.y } else { s.ax.y.neg() }
+                let m = along(s.at, w, s.half.y)
+                out.way = w
+                // Standing askew, one corner is where it is lowest. Standing straight, they stay where they are on it.
+                let lean = along(d, s.ax.y, -u)
+                let a = if size(lean) > 0.03 { unit(lean, s.ax.x) } else { s.ax.x }
+                let b = w.cross(a)
+                for i in 0..ROUND {
+                    let (sn, cs) = std.f32.sin_cos(i.to_f32() * (6.2831853 / 12.0))
+                    out.add(along(along(m, a, cs * s.half.x), b, sn * s.half.x))
+                }
+            } else {
+                let side = unit(along(d, s.ax.y, -u), s.ax.x)
+                let m = along(s.at, side, s.half.x)
+                let h = s.ax.y.scale(s.half.y)
+                out.way = side
+                out.add(plus(m, h)); out.add(minus(m, h))
+            }
+        }
+    }
+    out
+}
+
+/// Leaves of `s` what is on the inner side of a wall through `at`, `out` pointing outside.
+priv fn cut(mut s: Side, at: math.Vec3, out: math.Vec3) {
+    // Mostly nothing is outside.
+    let k: u64 = 0
+    while k < s.n && dot(out, minus(s.at[k], at)) <= 0.0 { k += 1 }
+    if k == s.n { return }
+    let old = s.at
+    let n = s.n
+    s.n = 0
+    let last = if n == 2 { 1 } else { n }
+    let dist = dot(out, minus(old[0], at))
+    let start = dist
+    for i in 0..last {
+        let p = old[i]
+        let more = i + 1 < n
+        let q = if more { old[i + 1] } else { old[0] }
+        let next = if more { dot(out, minus(q, at)) } else { start }
+        if dist <= 0.0 { s.add(p) }
+        if n > 1 && (dist <= 0.0) != (next <= 0.0) { s.add(along(p, minus(q, p), dist / (dist - next))) }
+        dist = next
+    }
+    if n == 2 && dist <= 0.0 { s.add(old[1]) }
+}
+
+/// Puts down where `other` lies on the flat side `flat`. `way` points out of the flat side.
+priv fn lay(flat: Side, other: Side, margin: f32, mut spots: Vec<Spot>) -> u32 {
+    let rest = other
+    let mid = math.Vec3.ZERO
+    for i in 0..flat.n { mid = plus(mid, flat.at[i]) }
+    mid = mid.scale(1.0 / flat.n.to_f32())
+    for i in 0..flat.n {
+        let p = flat.at[i]
+        let q = flat.at[if i + 1 < flat.n { i + 1 } else { 0 }]
+        let out = minus(q, p).cross(flat.way)
+        if dot(out, minus(mid, p)) > 0.0 { out = out.neg() }
+        cut(mut rest, p, out)
+    }
+    let many: u32 = 0
+    for i in 0..rest.n {
+        let p = rest.at[i]
+        let far = dot(flat.way, minus(p, flat.at[0]))
+        if far < margin { spots.push(Spot { at: along(p, flat.way, -far * 0.5), far }); many += 1 }
+    }
+    many
+}
+
+/// Keeps the four spots that hold best, from `first` on: the deepest one, the one farthest from it, and the ones farthest to both sides.
+priv fn thin(mut spots: Vec<Spot>, first: u64, way: math.Vec3) {
+    let n = spots.len() - first
+    if n <= 4 { return }
+    let a = first
+    for i in first..spots.len() { if spots[i].far < spots[a].far - 0.0003 { a = i } }
+    let pa = spots[a]
+    let b = first
+    let most: f32 = -1.0
+    for i in first..spots.len() {
+        let l = spots[i].at.distance_sq(pa.at)
+        if l > most + 1.0e-6 { most = l; b = i }
+    }
+    let pb = spots[b]
+    let e = minus(pb.at, pa.at)
+    let c = first; let d = first
+    let up: f32 = 1.0e-6; let down: f32 = -1.0e-6
+    let has_c = false; let has_d = false
+    for i in first..spots.len() {
+        let k = dot(e.cross(minus(spots[i].at, pa.at)), way)
+        if k > up * 1.0001 { up = k; c = i; has_c = true }
+        if k < down * 1.0001 { down = k; d = i; has_d = true }
+    }
+    let pc = spots[c]; let pd = spots[d]
+    spots.truncate(first)
+    spots.push(pa)
+    if most > 1.0e-6 { spots.push(pb) }
+    if has_c { spots.push(pc) }
+    if has_d { spots.push(pd) }
+}
+
+/// How far two solids are apart along one direction, and which way it goes.
+@derive(Copy)
+priv struct Apart { far: f32 = -1.0e30, way: math.Vec3 = math.Vec3.Y }
+
+/// `d` has length 1. `out` points from a triangle to the side where the first one's middle is: a sheet only ever pushes to that side.
+@inline
+priv fn apart(a: Solid, b: Solid, out: math.Vec3, d: math.Vec3) -> Apart {
+    let r = reach(a, d)
+    if b.form != .Triangle {
+        let t = dot(d, minus(a.at, b.at))
+        return Apart { far: t.abs() - r - reach(b, d), way: if t >= 0.0 { d } else { d.neg() } }
+    }
+    let m = dot(d, a.at)
+    let x = dot(d, b.at); let y = dot(d, b.ax.x); let z = dot(d, b.ax.y)
+    let up = m - r - high(high(x, y), z)
+    let down = low(low(x, y), z) - m - r
+    let k = dot(d, out)
+    if (if up >= down { pushes(k, up) } else { !pushes(-k, down) }) { Apart { far: up, way: d } } else { Apart { far: down, way: d.neg() } }
+}
+
+/// Whether a sheet may push along a direction that it looks away from. Never far, or it would pull things through. But what is beside
+/// it, or stands on the rounded edge of a board whose side leans back a little, has to be left where it is: the only way out to the
+/// front would be a jump.
+@inline
+priv fn pushes(k: f32, far: f32) -> bool { k > -0.001 || far > 0.0 || (k > -0.9 && far > -0.01) }
+
+/// Tries the direction across two edges.
+@inline
+priv fn cross_apart(a: Solid, b: Solid, out: math.Vec3, e: math.Vec3, f: math.Vec3, mut best: Apart) {
+    let d = e.cross(f)
+    let l = d.length_sq()
+    if l < 1.0e-6 * e.length_sq() * f.length_sq() { return }
+    let x = apart(a, b, out, d.scale(1.0 / std.f32.sqrt(l)))
+    if x.far > best.far { best = x }
+}
+
+/// The edge, or corner, of a solid that is farthest along `d`.
+priv fn edge_of(s: Solid, d: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let flat: f32 = 0.01
+    if s.form == .Triangle {
+        let x = dot(d, s.at); let y = dot(d, s.ax.x); let z = dot(d, s.ax.y)
+        let (p, q, l) = if x <= y && x <= z { (s.ax.x, s.ax.y, y - z) } else if y <= z { (s.at, s.ax.y, x - z) } else { (s.at, s.ax.x, x - y) }
+        if l > flat { return (p, p) }
+        if l < -flat { return (q, q) }
+        return (p, q)
+    }
+    if s.form == .Cylinder {
+        let u = dot(d, s.ax.y)
+        let m = along(s.at, unit(along(d, s.ax.y, -u), s.ax.x), s.half.x)
+        let h = s.ax.y.scale(s.half.y)
+        if 2.0 * u.abs() * s.half.y > flat { let p = if u > 0.0 { plus(m, h) } else { minus(m, h) }; return (p, p) }
+        return (minus(m, h), plus(m, h))
+    }
+    let x = dot(d, s.ax.x) * s.half.x; let y = dot(d, s.ax.y) * s.half.y; let z = dot(d, s.ax.z) * s.half.z
+    let u = s.ax.x.scale(if x >= 0.0 { s.half.x } else { -s.half.x })
+    let v = s.ax.y.scale(if y >= 0.0 { s.half.y } else { -s.half.y })
+    let w = s.ax.z.scale(if z >= 0.0 { s.half.z } else { -s.half.z })
+    let p = plus(plus(plus(s.at, u), v), w)
+    let least = low(low(x.abs(), y.abs()), z.abs())
+    if 2.0 * least > flat { return (p, p) }
+    let e = if x.abs() == least { u } else if y.abs() == least { v } else { w }
+    (p, along(p, e, -2.0))
+}
+
+/// Where `a` touches `b` or is at most `margin` away from it. The spots go to the end of `spots`, not yet thinned out. `b` may be a triangle.
+priv fn meet(a: Solid, b: Solid, margin: f32, mut spots: Vec<Spot>) -> Option<Patch> {
+    let first = spots.len().to_u32()
+    if a.form == .Ball || a.form == .Capsule { return meet_round(a, b, margin, mut spots) }
+    if b.form == .Ball || b.form == .Capsule {
+        if meet_round(b, a, margin, mut spots) is .Some(p) { return .Some(Patch { way: p.way.neg(), first, n: p.n, faced: false }) }
+        return .None
+    }
+    let thin_one = b.form == .Triangle
+    let out = if !thin_one { math.Vec3.ZERO } else if dot(b.ax.z, minus(a.at, b.at)) >= 0.0 { b.ax.z } else { b.ax.z.neg() }
+    // The flat sides of both.
+    let fa = Apart {}
+    let fb = Apart {}
+    if a.form == .Box {
+        let x = apart(a, b, out, a.ax.x)
+        if x.far > fa.far { fa = x }
+        let z = apart(a, b, out, a.ax.z)
+        if z.far > fa.far { fa = z }
+    }
+    let y = apart(a, b, out, a.ax.y)
+    if y.far > fa.far { fa = y }
+    if fa.far > margin { return .None }
+    if thin_one { fb = apart(a, b, out, out) }
+    else {
+        fb = apart(a, b, out, b.ax.y)
+        if b.form == .Box {
+            let x = apart(a, b, out, b.ax.x)
+            if x.far > fb.far { fb = x }
+            let z = apart(a, b, out, b.ax.z)
+            if z.far > fb.far { fb = z }
+        }
+    }
+    if fb.far > margin { return .None }
+    // Edges across edges.
+    let e = Apart {}
+    let ea: [math.Vec3; 3] = [a.ax.y, a.ax.x, a.ax.z]
+    let eb: [math.Vec3; 3] = if thin_one { [minus(b.ax.x, b.at), minus(b.ax.y, b.ax.x), minus(b.at, b.ax.y)] } else { [b.ax.y, b.ax.x, b.ax.z] }
+    let na: u64 = if a.form == .Box { 3 } else { 1 }
+    let nb: u64 = if b.form == .Cylinder { 1 } else { 3 }
+    for i in 0..na { for j in 0..nb { cross_apart(a, b, out, ea[i], eb[j], mut e) } }
+    if a.form == .Cylinder { round_apart(a, b, a, b, out, mut e) }
+    if b.form == .Cylinder { round_apart(b, a, a, b, out, mut e) }
+    if e.far > margin { return .None }
+    // Prefer flat sides, and always the same one of two equal ones, so that nothing flickers between them. An edge has to be clearly better.
+    let flat_b = if thin_one { fb.far + 0.001 >= fa.far } else { fb.far > fa.far + 0.001 }
+    let flat = if flat_b { fb } else { fa }
+    if e.far <= flat.far + 0.0015 + 0.02 * flat.far.abs() {
+        let n = if flat_b { lay(side_of(b, flat.way), side_of(a, flat.way.neg()), margin, mut spots) }
+        else { lay(side_of(a, flat.way.neg()), side_of(b, flat.way), margin, mut spots) }
+        if n > 0 {
+            let faced = flat_b || (if thin_one { dot(out, flat.way) } else { facing(b, flat.way) }) > 0.995
+            return .Some(Patch { way: flat.way, first, n, faced })
+        }
+        if e.far < -1.0e20 { e = flat }
+    }
+    let (p, q) = edge_of(a, e.way.neg())
+    let (r, s) = edge_of(b, e.way)
+    let (x, z) = near_lines(p, q, r, s)
+    spots.push(Spot { at: middle(x, z), far: e.far })
+    .Some(Patch { way: e.way, first, n: 1, faced: thin_one && dot(out, e.way) > 0.995 })
+}
+
+/// How squarely a block's flat side looks along `d`, 1 at most.
+@inline
+priv fn facing(s: Solid, d: math.Vec3) -> f32 {
+    let y = dot(d, s.ax.y).abs()
+    if s.form == .Box { high(high(dot(d, s.ax.x).abs(), dot(d, s.ax.z).abs()), y) } else { y }
+}
+
+/// The directions that matter for the round side and the rim of the cylinder `c`. `a` and `b` are the two in their right order, `o` the one that is not `c`.
+priv fn round_apart(c: Solid, o: Solid, a: Solid, b: Solid, out: math.Vec3, mut best: Apart) {
+    let h = c.ax.y.scale(c.half.y)
+    let g = gap(o, minus(c.at, h), plus(c.at, h))
+    if g.far <= 0.0 { return }
+    let v = minus(g.on, g.at)
+    let side = along(v, c.ax.y, -dot(v, c.ax.y))
+    let l = size(side)
+    if l < 1.0e-4 { return }
+    side = side.scale(1.0 / l)
+    let x = apart(a, b, out, side)
+    if x.far > best.far { best = x }
+    // The rim, taken as straight where it is nearest.
+    let rim = c.ax.y.cross(side)
+    if o.form == .Triangle {
+        cross_apart(a, b, out, rim, minus(o.ax.x, o.at), mut best)
+        cross_apart(a, b, out, rim, minus(o.ax.y, o.ax.x), mut best)
+        cross_apart(a, b, out, rim, minus(o.at, o.ax.y), mut best)
+    } else {
+        cross_apart(a, b, out, rim, o.ax.y, mut best)
+        if o.form == .Box {
+            cross_apart(a, b, out, rim, o.ax.x, mut best)
+            cross_apart(a, b, out, rim, o.ax.z, mut best)
+        }
+    }
+}
+
+/// A ball or capsule against anything.
+priv fn meet_round(a: Solid, b: Solid, margin: f32, mut spots: Vec<Spot>) -> Option<Patch> {
+    let first = spots.len().to_u32()
+    let h = a.ax.y.scale(a.half.y)
+    let p = minus(a.at, h); let q = plus(a.at, h)
+    let g = gap(b, p, q)
+    let far = g.far - a.round
+    if far > margin { return .None }
+    if b.form == .Triangle {
+        // A sheet pushes to the side where the middle is.
+        let k = dot(b.ax.z, minus(a.at, b.at))
+        if dot(g.way, b.ax.z) * k < -1.0e-6 { return .None }
+    }
+    let faced = if b.form == .Triangle { dot(b.ax.z, g.way).abs() > 0.9995 } else if b.form == .Box { facing(b, g.way) > 0.9995 } else { false }
+    // Lying along something it needs two spots, or it would rock.
+    if a.form == .Capsule && dot(a.ax.y, g.way).abs() < 0.2 && b.form != .Ball {
+        let flat = side_of(b, g.way)
+        if flat.n >= 3 && dot(flat.way, g.way) > 0.99 {
+            let line = Side { n: 2, at: [math.Vec3.ZERO; 20], way: g.way }
+            line.at[0] = along(p, flat.way, -a.round)
+            line.at[1] = along(q, flat.way, -a.round)
+            let n = lay(flat, line, margin, mut spots)
+            if n > 0 { return .Some(Patch { way: flat.way, first, n, faced }) }
+        } else if flat.n == 2 && dot(b.ax.y, a.ax.y).abs() > 0.995 {
+            let d = minus(q, p)
+            let k = 1.0 / d.length_sq()
+            let t0 = within(dot(minus(flat.at[0], p), d) * k, 0.0, 1.0)
+            let t1 = within(dot(minus(flat.at[1], p), d) * k, 0.0, 1.0)
+            if (t1 - t0).abs() > 0.05 {
+                spots.push(Spot { at: along(along(p, d, t0), g.way, -(a.round + far * 0.5)), far })
+                spots.push(Spot { at: along(along(p, d, t1), g.way, -(a.round + far * 0.5)), far })
+                return .Some(Patch { way: g.way, first, n: 2, faced: false })
+            }
+        }
+    }
+    spots.push(Spot { at: along(g.at, g.way, -(a.round + far * 0.5)), far })
+    .Some(Patch { way: g.way, first, n: 1, faced })
+}

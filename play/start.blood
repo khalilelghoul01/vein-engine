@@ -1,0 +1,659 @@
+/// A scene put into the world of physics: what falls, what is carried, what counts, and who plays.
+namespace play
+
+const NONE: u32 = 0xffff_ffff
+/// The player's number among those who touch.
+const PLAYER: u32 = 0xffff_fff0
+const GROUND: u32 = 0xffff_fff1
+const GRAVITY: f32 = 9.81
+/// Metres below the lowest thing at which somebody is lost.
+const DEEP: f32 = 30.0
+const TURN: f32 = 0.017453292
+
+/// How an entity gets its place while the scene plays. The number says which of the list.
+@derive(Copy, Eq)
+enum Role { Rides, Falls { n: u64 }, Driven { n: u64 }, Hunts { n: u64 }, Played, Rolls { n: u64 } }
+
+/// A body of the physics world that goes with an entity. `next` is the place of another one of the same entity, and `of` is `GONE` when the
+/// place is free, so that things come and go without a look at all the others.
+@derive(Copy)
+struct Solid { body: physics.BodyId, of: u64, at: Pose, carried: bool, next: u32 = NONE }
+
+const GONE: u64 = 0xffffffffffffffff
+
+@derive(Copy)
+struct Faller {
+    of: u64
+    body: physics.BodyId
+    /// Where the body and the entity were in the beginning, and where the body is now.
+    first: Pose
+    start: math.Mat4
+    pose: Pose
+    /// Below everything, and taken out.
+    lost: bool = false
+}
+
+/// Where the thing is when its body is where it is.
+fn Faller.now(f: Faller) -> math.Mat4 {
+    let turn = f.pose.turn.mul(f.first.turn.conjugate()).normalize_or_identity()
+    Pose { place: f.pose.place.sub(turn.mul_vec3(f.first.place)), turn }.matrix().mul(f.start)
+}
+
+/// How far something is on its way.
+@derive(Copy)
+struct Way {
+    /// From 0 at the beginning to 1 at the end.
+    along: f32 = 0.0
+    back: bool = false
+    /// Steps it still waits.
+    wait: u64 = 0
+    /// It was touched or called, for what starts with that.
+    begun: bool = false
+    /// It went back to its beginning at once, and nothing goes with it.
+    leapt: bool = false
+}
+
+/// What Mover, Swing, Spin, Path and LookAt move.
+@derive(Copy)
+struct Driver {
+    of: u64
+    /// How long a metre is in the parent's measure.
+    measure: math.Vec3
+    turned: math.Quat = math.Quat.IDENTITY
+    /// Its Mover, and its Swing.
+    go: Way
+    sway: Way
+    /// How it is turned by its Path or LookAt, and whom it looks at.
+    trail: Trail = Trail {}
+    aim: math.Quat = math.Quat.IDENTITY
+    eye: Whom = .Nobody
+    /// One of them moved it in the step before.
+    on: bool = false
+    /// Around it in the beginning.
+    box: math.Aabb
+    local: math.Mat4
+    changed: bool = false
+}
+
+struct Hunter {
+    of: u64
+    walker: physics.Walker
+    /// Goes through walls, and flies.
+    ghost: bool
+    start: math.Mat4
+    feet: math.Vec3
+    /// How far a creature reaches out in front of the round place it needs to stand on: a wolf is longer than wide.
+    nose: f32 = 0.0
+    turned: f32 = 0.0
+    pace: math.Vec3 = math.Vec3.ZERO
+    /// Upwards in the next step, in metres per second.
+    toss: f32 = 0.0
+    /// For a Follow: after whom, and how much higher it flies.
+    whom: Whom = .Nobody
+    over: f32 = 0.0
+    /// Code took that away from it, and it stands where it is.
+    ended: bool = false
+}
+
+fn Game.hunts(g: Game, h: Hunter) -> bool { !h.ended && !g.gone[h.of] }
+
+/// What is looked at and from where, for drawing between two steps.
+@derive(Copy, Eq)
+struct Sight {
+    feet: math.Vec3 = math.Vec3.ZERO
+    /// How far the eyes are still behind the feet after a step up or down.
+    lag: f32 = 0.0
+    /// Degrees, as in a Transform's rotation.
+    yaw: f32 = 0.0
+    pitch: f32 = 0.0
+    /// How far behind or above the camera is, in metres.
+    boom: f32 = 0.0
+    /// Degrees it has gone up over the head, because something is in its way.
+    rise: f32 = 0.0
+    /// How far it is still from where it belongs after getting in or out of something, and degrees it sees wider than usual.
+    aside: math.Vec3 = math.Vec3.ZERO
+    wide: f32 = 0.0
+}
+
+/// What of an entity decides how the world is built. Everything else is read again in every step.
+@derive(Eq)
+struct Made {
+    id: str
+    parent: u32
+    place: math.Mat4
+    model: str
+    seen: bool
+    body: Option<core.Body>
+    vehicle: Option<core.Vehicle>
+    soft: Option<core.Soft>
+    breakable: Option<core.Breakable>
+    blast: Option<core.Blast>
+    kinds: u32
+    height: f32
+}
+
+fn made_of(s: stage.Scene, i: u64) -> Made {
+    let t: view stage.Thing = s.things[i]
+    let p: view stage.Parts = t.parts
+    let kinds: u32 = 0
+    let has: [bool; 31] = [p.player is .Some, p.spin is .Some, p.mover is .Some, p.pickup is .Some, p.goal is .Some, p.hazard is .Some, p.chaser is .Some, p.camera is .Some, is_prize(p), p.health is .Some, p.swing is .Some
+        p.path is .Some, p.follow is .Some, p.look_at is .Some, p.launcher is .Some, p.portal is .Some, p.zone is .Some, p.ladder is .Some, p.sign is .Some, p.holdable is .Some, p.creature is .Some,
+        p.ray is .Some, p.prompt is .Some, p.spawner is .Some, p.shooter is .Some, p.joint is .Some, p.countdown is .Some, p.switch is .Some, p.harm is .Some, p.checkpoint is .Some, p.passage is .Some]
+    for k in 0..31 { if has[k] { kinds |= 1u32 << k.to_u32() } }
+    let (model, seen) = if p.mesh is .Some(m) { (m.model.clone(), m.visible) } else if p.sprite is .Some(k) { ("~${k.image} ${k.height} ${k.frames}", true) } else { ("", false) }
+    Made {
+        id: t.id.clone(), parent: if s.parent(i) is .Some(n) { n.to_u32() } else { NONE }, place: t.local, model, seen, body: p.body.clone(), vehicle: p.vehicle.clone(), soft: p.soft.clone(), breakable: p.breakable.clone(), blast: p.blast.clone(), kinds
+        height: if p.player is .Some(who) { who.height } else { 0.0 }
+    }
+}
+
+/// Every model's size, to notice when a file changed.
+fn sizes(s: stage.Scene, models: stage.Models) -> Map<str, (u64, math.Aabb)> {
+    let out: Map<str, (u64, math.Aabb)> = Map.new()
+    for t in s.things {
+        if t.parts.mesh is .Some(m) {
+            if !out.contains(m.model) {
+                let count: u64 = if models.form(m.model) is .Some((points, _)) { points.len() } else { 0 }
+                out.insert(m.model.clone(), (count, models.box(m.model)))
+            }
+        }
+    }
+    out
+}
+
+fn cards_in(s: stage.Scene, models: stage.Models) -> Map<str, f32> {
+    let out: Map<str, f32> = Map.new()
+    for t in s.things { if t.parts.sprite is .Some(k) { out.insert(k.image.clone(), models.wide_of(k.image)) } }
+    out
+}
+
+/// The box around a sprite, seen from `p`. Empty for what has none.
+fn card_around(models: stage.Models, parts: stage.Parts, m: math.Mat4, p: Pose) -> math.Aabb {
+    let .Some(k) = parts.sprite else { return math.Aabb.EMPTY }
+    let out = math.Aabb.EMPTY
+    for c in stage.corners(stage.card_of(parts, models.wide_of(k.image))) { out = out.expand(p.from(m.transform_point3(c))) }
+    out
+}
+
+/// Everything as it is before the first step.
+fn build(s: stage.Scene, models: stage.Models) -> Game {
+    let g = set_up(s, models, false, [])
+    g.know_rivers(s, models)
+    g.cast_moulds(s, models)
+    g.day = begin_day(s)
+    g
+}
+
+/// The same for a prefab of which copies will be made, as a `mould`: nobody plays in it, and it keeps what its bodies are made of.
+fn set_up(s: stage.Scene, models: stage.Models, mould: bool, groups_known: Vec<str>) -> Game {
+    let count = s.things.len()
+    let places = s.places([])
+    let g = Game {
+        world: physics.World.new(math.Vec3.new(0.0, -GRAVITY, 0.0)), walker: physics.Walker { feet: math.Vec3.ZERO, tag: PLAYER }
+        before: places.clone(), now: places.clone(), gone: Vec.filled(count, false), stirred: Vec.filled(count, false)
+        // The window hands over a scene in which people already stand for the editor. Posed twice, all of them would be in the middle of the world.
+        copy: stage.Scene { posed: [], ..s.clone() }, given: s.things.map { t => t.parts.clone() }
+        made: Vec.with_capacity(count), models: sizes(s, models), cards: cards_in(s, models), role: Vec.filled(count, .Rides), prize: Vec.filled(count, NONE), bumped: Vec.filled(count, 0)
+        base: count, casting: mould, groups: groups_known.clone(), chance: Dice {}, effects: Effects { files: models.effect_names() }
+        solid: Vec.filled(count, NONE), bulky: Vec.filled(count, false), frail: Vec.filled(count, NONE), life: Vec.filled(count, 0.0), calm: Vec.filled(count, 0)
+    }
+    g.played = if mould { .None } else { s.things.find_index { t => t.parts.player is .Some } }
+    // The nearest one that moves by itself, the nearest with a Body, and whether it is the player's or a chaser's own.
+    let head: Vec<u32> = Vec.filled(count, NONE)
+    let lump: Vec<u32> = Vec.filled(count, NONE)
+    let own: Vec<bool> = Vec.filled(count, false)
+    let moves: Vec<bool> = Vec.filled(count, false)
+    let wheel: Vec<u32> = Vec.filled(count, NONE)
+    let timed = moved_by_time(s)
+    for i in 0..count {
+        g.made.push(made_of(s, i))
+        let p: view stage.Parts = s.things[i].parts
+        let up = s.parent(i)
+        if up is .Some(u) { head[i] = head[u]; lump[i] = lump[u]; own[i] = own[u]; moves[i] = moves[u]; g.prize[i] = g.prize[u]; g.frail[i] = g.frail[u] }
+        let me = i.to_u32()
+        let falls = p.vehicle is .Some || (if p.body is .Some(b) { b.kind == .Falling } else { false })
+        // A wheel of a Vehicle, and all that is under it, is no body.
+        if wheel[i] != NONE { g.role[i] = .Rolls { n: wheel[i].to_u64() }; own[i] = true }
+        else if g.played == Option.Some(i) { g.role[i] = .Played; own[i] = true }
+        else if p.creature is .Some || p.chaser is .Some || p.follow is .Some { g.role[i] = .Hunts { n: g.hunters.len() }; own[i] = true; g.add_hunter(s, box_under(s, models, places, i), i) }
+        else if strides(p) && own[i] && head[i] != NONE { g.add_stride(i, head[i].to_u64()) }
+        else if p.mover is .Some || p.spin is .Some || p.swing is .Some || p.path is .Some || p.look_at is .Some { g.role[i] = .Driven { n: g.drivers.len() }; g.add_driver(s, box_under(s, models, places, i), i) }
+        else if falls {
+            g.role[i] = .Falls { n: g.fallers.len() }
+            own[i] = false
+            g.fallers.push(Faller { of: i, body: physics.BodyId {}, first: Pose {}, start: places[i], pose: Pose {} })
+            if p.vehicle is .Some(v) {
+                let first = g.rims.len()
+                g.add_wagon(s, i, g.fallers.len() - 1, v)
+                for n in first..g.rims.len() { if g.rims[n].of != GONE { wheel[g.rims[n].of] = n.to_u32() } }
+            }
+        }
+        if g.role[i] != .Rides { head[i] = me; lump[i] = NONE; moves[i] = true }
+        if timed[i] { moves[i] = true }
+        // It is where the bone is, and nobody bumps into it.
+        if p.worn is .Some { moves[i] = true; own[i] = true }
+        if p.body is .Some { lump[i] = me }
+        if is_prize(p) { g.prize[i] = me }
+        g.moves.push(moves[i])
+        if moves[i] { g.moving.push(i) }
+        if p.pickup is .Some(k) { g.most += k.points; g.to_find += 1 }
+        if p.save is .Some { g.saver = .Some(i) }
+        if p.goal is .Some { g.has_goal = true; g.goals.push(i) }
+        // Where a way leads on, the last coin is not the end.
+        if p.passage is .Some { g.has_goal = true; g.exits.push(Exit { of: i }) }
+        if p.health is .Some(h) { g.frail[i] = me; g.life[i] = h.points; g.most += h.worth }
+        if p.swarm is .Some(k) { g.most += k.points * stage.members_of(k).to_f32() }
+        if p.harm is .Some { g.minds = true }
+        if p.holdable is .Some { g.has_holdable = true }
+        if p.spawner is .Some { g.nests.push(Nest { of: i }) }
+        if p.prompt is .Some { g.add_question(s, i) }
+        if p.countdown is .Some { g.clocks.push(Clock { of: i }) }
+        if p.switch is .Some(k) {
+            let box = box_under(s, models, places, i)
+            if box.is_empty() { box = math.Aabb.EMPTY.expand(stage.origin(places[i])) }
+            g.knobs.push(Knob { of: i, box })
+            if k.when == .Weight { g.minds = true }
+        }
+    }
+    if g.played is .Some(p) { g.health = g.life[p]; g.most_health = g.life[p]; if s.things[p].parts.player is .Some(who) { g.lives = std.num.max(who.lives, 1.0) } }
+    let all = math.Aabb.EMPTY
+    let groups: Vec<(u64, Vec<u64>)> = []
+    let group_of: Vec<u32> = Vec.filled(count, NONE)
+    let marked: Vec<bool> = Vec.filled(count, false)
+    for i in 0..count {
+        let p: view stage.Parts = s.things[i].parts
+        if p.zone is .Some { g.add_air(models, i, p.mesh.clone(), moves[i]) }
+        if p.mesh is .None && p.sprite is .Some && !own[i] {
+            // A flat picture lets everything through, unless it has a Body, or is something to take or to touch.
+            let prize = g.prize[i]
+            let body: Option<core.Body> = if lump[i] == NONE { .None } else { s.things[lump[i].to_u64()].parts.body }
+            let ghost = (body ?? core.Body {}).kind == .Ghost
+            if body is .Some && (prize == NONE || lump[i] >= prize) && !(ghost && prize != NONE) {
+                if ghost { g.put_in(fitted(.Box, card_around(models, p, places[i], pose_of(places[i]))), i, i, body, true, moves[i]) } else {
+                    let to = (if head[i] != NONE && g.role[head[i].to_u64()] is .Falls { .. } { head[i] } else { lump[i] }).to_u64()
+                    if group_of[to] == NONE { group_of[to] = groups.len().to_u32(); groups.push((to, [])) }
+                    groups[group_of[to].to_u64()].1.push(i)
+                    all = join(all, card_around(models, p, places[i], Pose {}))
+                }
+            }
+            if prize == NONE { continue }
+            marked[prize.to_u64()] = true
+            let bad: view stage.Parts = s.things[prize.to_u64()].parts
+            if bad.hazard is .Some || bad.goal is .Some || bad.passage is .Some || (bad.harm is .Some && g.most_health > 0.0) { g.dangers.push(reach_of(s, places, i, card_around(models, p, places[i], Pose {}))) }
+            g.put_in(grown(fitted(.Box, card_around(models, p, places[i], pose_of(places[i])))), i, i, .None, true, moves[i])
+            continue
+        }
+        let .Some(mesh) = p.mesh else { continue }
+        if own[i] || !(mesh.visible || p.body is .Some || is_prize(p)) { continue }
+        for c in stage.corners(models.box(mesh.model)) { all = all.expand(places[i].transform_point3(c)) }
+        if p.zone is .Some || (p.soft is .Some && mesh.visible) { continue }
+        let body: Option<core.Body> = if lump[i] == NONE { .None } else { s.things[lump[i].to_u64()].parts.body }
+        let prize = g.prize[i]
+        // A Pickup inside something solid is not solid itself.
+        let mine = body is .Some && (prize == NONE || lump[i] >= prize)
+        let ghost = if mine { (body ?? core.Body {}).kind == .Ghost } else if prize == NONE { false } else { lets_in(s.things[prize.to_u64()].parts) }
+        let falling = head[i] != NONE && g.role[head[i].to_u64()] is .Falls { .. }
+        if !ghost && (falling || shaped(body)) {
+            let to = if falling { head[i] } else { lump[i] }.to_u64()
+            if group_of[to] == NONE { group_of[to] = groups.len().to_u32(); groups.push((to, [])) }
+            groups[group_of[to].to_u64()].1.push(i)
+        } else if !ghost || prize == NONE {
+            let part = if p.animated is .Some { standing(s.things[i], models, places[i]) } else { Option<Part>.None }
+            if part is .None { part = exact(models, mesh.model, places[i]) }
+            if part is .Some(part) { g.put_in(part, i, i, body, ghost, moves[i]) }
+        }
+        if prize == NONE { continue }
+        marked[prize.to_u64()] = true
+        let bad: view stage.Parts = s.things[prize.to_u64()].parts
+        if bad.hazard is .Some || bad.goal is .Some || bad.passage is .Some || (bad.harm is .Some && g.most_health > 0.0) { g.dangers.push(reach_of(s, places, i, around(models, mesh.model, places[i], Pose {}))) }
+        let box = around(models, mesh.model, places[i], pose_of(places[i]))
+        let l = box.max.sub(box.min)
+        let part: Option<Part> = if plain(mesh.model, places[i]) is .Some(shape) { .Some(Part { shape }) }
+            else if std.num.max(l.x, std.num.max(l.y, l.z)) <= LUMP || mesh.model == "plane" { .Some(fitted(.Box, box)) }
+            else if ghost { exact(models, mesh.model, places[i]) } else { .None }
+        if part is .Some(x) { g.put_in(grown(x), i, i, .None, true, moves[i]) }
+    }
+    for (to, members) in groups {
+        let body = s.things[if lump[to] == NONE { to } else { lump[to].to_u64() }].parts.body.clone() ?? core.Body {}
+        let wagon = g.wagon_of(to)
+        if wagon is .Some(w) { body = g.wagon_body(s, w, body) }
+        let one = members.len() == 1 && wagon is .None
+        let of = if one { members[0] } else { to }
+        let seen = pose_of(places[of])
+        let box = math.Aabb.EMPTY
+        for i in members {
+            if s.things[i].parts.mesh is .Some(m) { box = join(box, around(models, m.model, places[i], seen)) }
+            box = join(box, card_around(models, s.things[i].parts, places[i], seen))
+        }
+        let part = fitted(body.shape, if wagon is .Some(w) { g.wagon_box(w, box) } else { box })
+        if one && !shaped(.Some(body.clone())) {
+            if s.things[of].parts.mesh is .Some(m) {
+                if plain(m.model, places[of]) is .Some(shape) { part = Part { shape } }
+                else if round(models, m.model) && alike(box.max.x - box.min.x, box.max.y - box.min.y) && alike(box.max.x - box.min.x, box.max.z - box.min.z) { part = fitted(.Ball, box) }
+            }
+        }
+        if g.role[to] is .Falls { n } { g.let_fall(n, move part, seen, body) } else { g.put_in(move part, of, to, .Some(body), false, moves[of]) }
+    }
+    for n in 0..g.fallers.len() {
+        // Nothing to see, such as a falling light.
+        if g.fallers[n].body.n == 0 {
+            let of = g.fallers[n].of
+            let body = s.things[of].parts.body.clone() ?? core.Body {}
+            if g.wagon_of(of) is .Some(w) { g.let_fall(n, fitted(.Box, g.wagon_box(w, math.Aabb.EMPTY)), pose_of(places[of]), g.wagon_body(s, w, body)); continue }
+            g.let_fall(n, Part { shape: .Ball(0.1) }, pose_of(places[of]), body)
+        }
+    }
+    for i in 0..count {
+        if g.prize[i] == i.to_u32() && !marked[i] && !own[i] { g.put_in(Part { shape: .Ball(0.5) }, i, i, .None, true, moves[i]) }
+    }
+    if !mould { for i in 0..count { if !own[i] { g.put_posts(s, models, i) } } }
+    for i in 0..count { if s.things[i].parts.ray is .Some { g.add_beam(s, i) } }
+    for i in 0..count { if s.things[i].parts.shooter is .Some { g.add_gun(s, i) } }
+    for i in 0..count { if s.things[i].parts.joint is .Some { g.add_tie(s, i) } }
+    if !mould { for n in 0..g.ties.len() { g.tie_here(s, n) } }
+    if !mould {
+        g.seat_player(s, models, all)
+        // So that a Body can ignore the player, and what it carries does not push it.
+        if g.walker.group == 0 { g.walker.group = g.group_of("player") }
+        for w in 0..g.wagons.len() { g.put_on_wheels(s, w) }
+    }
+    g.find_spots(s, models)
+    for i in 0..count { if s.things[i].parts.animation is .Some { g.load_reel(s, i, true) } }
+    for i in 0..count { if s.things[i].parts.cutscene is .Some { g.add_plot(i) } }
+    for n in 0..g.drivers.len() { if s.things[g.drivers[n].of].parts.look_at is .Some(k) { g.drivers[n].eye = g.whom_by(s, k.target) } }
+    for n in 0..g.hunters.len() {
+        let .Some(k) = s.things[g.hunters[n].of].parts.follow else { continue }
+        g.hunters[n].whom = g.whom_by(s, k.target)
+        if g.spot_of(g.hunters[n].whom) is .Some((_, feet)) { g.hunters[n].over = g.hunters[n].feet.y - feet.y }
+    }
+    if !mould { g.begin_seated(s) }
+    g.lowest = (if all.is_empty() { g.walker.feet.y } else { std.num.min(all.min.y, g.walker.feet.y) }) - DEEP
+    g.hang(s, models)
+    g.arm(s, models)
+    g.cast_figures(s, models)
+    g
+}
+
+/// Whether the Body asks for a rounded-off form instead of the exact one.
+fn shaped(b: Option<core.Body>) -> bool { if b is .Some(x) { x.shape != .Auto && x.shape != .Exact } else { false } }
+
+/// Adds a body that stands or is carried. `tag` is the entity it answers for.
+fn Game.put_in(mut g: Game, move p: Part, of: u64, tag: u64, b: Option<core.Body>, ghost: bool, carried: bool) {
+    let how = b ?? core.Body {}
+    let at = p.at
+    let (group, ignores) = g.groups_of(how)
+    let pose = pose_of(g.now[of]).then(at)
+    if !slim(p.shape) { g.bulky[tag] = true }
+    let cast = physics.Body {
+        kind: if carried { .Carried } else { .Still }, shape: p.shape, place: pose.place, turn: pose.turn
+        friction: how.friction, bounce: how.bounce, ghost, tag: tag.to_u32() + 1, group, ignores
+    }
+    if g.casting { g.casts.push(cast.clone()) }
+    let body = g.world.add(cast)
+    g.keep(Solid { body, of, at, carried })
+}
+
+/// Notes a body with its entity, in a place that is free.
+fn Game.keep(mut g: Game, one: Solid) {
+    let of = one.of
+    g.redraw(one.body)
+    let x = Solid { next: g.solid[of], ..one }
+    if g.empty.len() > 0 {
+        let n = g.empty[g.empty.len() - 1]
+        g.empty.truncate(g.empty.len() - 1)
+        g.solids[n.to_u64()] = x
+        g.solid[of] = n
+    } else {
+        g.solid[of] = g.solids.len().to_u32()
+        g.solids.push(x)
+    }
+}
+
+fn Game.let_fall(mut g: Game, n: u64, move p: Part, seen: Pose, b: core.Body) {
+    let pose = seen.then(p.at)
+    let (group, ignores) = g.groups_of(b)
+    let cast = physics.Body {
+        kind: .Falling, shape: p.shape, place: pose.place, turn: pose.turn, mass: b.mass, friction: b.friction, bounce: b.bounce
+        upright: b.upright, flat: b.flat, tag: g.fallers[n].of.to_u32() + 1, group, ignores
+        gravity: b.gravity, drag: b.drag, velocity: math.Vec3.new(b.velocity.x, b.velocity.y, b.velocity.z)
+    }
+    if g.casting { g.drops.push((n, cast.clone())) }
+    g.fallers[n].body = g.world.add(cast)
+    g.fallers[n].first = pose
+    g.fallers[n].pose = pose
+}
+
+/// A trunk, a post or a rope: not wide enough to hide somebody from the camera.
+fn slim(s: physics.Shape) -> bool {
+    match s {
+        .Box(half) => {
+            // The middle one of its three sides.
+            let most = std.num.max(half.x, std.num.max(half.y, half.z))
+            let least = std.num.min(half.x, std.num.min(half.y, half.z))
+            half.x + half.y + half.z - most - least < SLIM
+        }
+        .Ball(radius) => radius < SLIM
+        .Capsule { radius, .. } => radius < SLIM
+        .Cylinder { radius, .. } => radius < SLIM
+        .Surface { .. } => false
+        .Lump { .. } => false
+    }
+}
+
+/// The numbers of the words in `Body.group` and `ignores`.
+fn Game.groups_of(mut g: Game, b: core.Body) -> (u32, u64) {
+    let ignores: u64 = 0
+    for word in std.text.split(b.ignores, " ") { ignores |= physics.bit_of(g.group_of(word)) }
+    (g.group_of(std.text.trim(b.group)), ignores)
+}
+
+fn Game.group_of(mut g: Game, word: str) -> u32 {
+    if word.len() == 0 { return 0 }
+    let n = g.groups.find_index { w => w == word } ?? g.groups.len()
+    // The world of physics tells 63 of them apart.
+    if n >= 63 { return 0 }
+    if n == g.groups.len() { g.groups.push(word.clone()) }
+    n.to_u32() + 1
+}
+
+/// Around every visible mesh of `i` and what is under it, in the world.
+fn box_under(s: stage.Scene, models: stage.Models, places: Vec<math.Mat4>, i: u64) -> math.Aabb {
+    let out = math.Aabb.EMPTY
+    for n in i..s.end(i) {
+        if s.things[n].parts.mesh is .Some(m) { if m.visible { out = join(out, around(models, m.model, places[n], Pose {})) } }
+        out = join(out, card_around(models, s.things[n].parts, places[n], Pose {}))
+    }
+    out
+}
+
+/// `around` is a box in the world around everything that is seen of it.
+fn Game.add_driver(mut g: Game, s: stage.Scene, around: math.Aabb, i: u64) {
+    let one = math.Vec3.ONE
+    if s.parent(i) is .Some(u) {
+        let (l, _) = sides(g.now[u])
+        one = math.Vec3.ONE.div(l.max(math.Vec3.splat(0.0001)))
+    }
+    let go = Way {}
+    let sway = Way {}
+    if s.things[i].parts.mover is .Some(m) { if m.starts == .Always { go.wait = steps_of(m.pause) } }
+    if s.things[i].parts.swing is .Some(m) { if m.starts == .Always { sway.wait = steps_of(m.pause) } }
+    let box = if around.is_empty() { math.Aabb.EMPTY.expand(stage.origin(g.now[i])) } else { around }
+    g.drivers.push(Driver { of: i, measure: one, go, sway, box, local: s.things[i].local, aim: pose_of(s.things[i].local).turn })
+}
+
+fn Game.add_hunter(mut g: Game, s: stage.Scene, around: math.Aabb, i: u64) {
+    let box = around
+    let at = stage.origin(g.now[i])
+    if box.is_empty() { box = math.Aabb.new(at.sub(math.Vec3.new(0.3, 0.0, 0.3)), at.add(math.Vec3.new(0.3, 1.7, 0.3))) }
+    let l = box.max.sub(box.min)
+    let radius = std.num.clamp(std.num.min(l.x, l.z) * 0.5, 0.1, 1.5)
+    let height = std.num.max(l.y, radius * 2.0)
+    let feet = math.Vec3.new(box.center().x, box.min.y, box.center().z)
+    let nose: f32 = 0.0
+    if s.things[i].parts.creature is .Some {
+        // As wide as it is, whichever way it stands, and with a nose when it is longer than wide.
+        let own = Pose { place: at, turn: math.Quat.from_rotation_y(yaw_of(g.now[i]) * TURN) }
+        let seen = math.Aabb.EMPTY
+        for n in i..s.end(i) { if shows(s.things[n].parts) { seen = join(seen, g.box_of(s, n, own)) } }
+        if !seen.is_empty() {
+            let l = seen.max.sub(seen.min)
+            radius = std.num.clamp(std.num.min(l.x, l.z) * 0.5, 0.1, 1.5)
+            height = std.num.max(l.y, radius * 2.0)
+            nose = std.num.clamp(l.z * 0.5 - radius, 0.0, 6.0)
+            let c = own.then(Pose { place: seen.center() }).place
+            feet = math.Vec3.new(c.x, box.min.y, c.z)
+        }
+    }
+    let ghost = if s.things[i].parts.creature is .Some { false } else if s.things[i].parts.chaser is .None { if s.things[i].parts.follow is .Some(k) { k.flies } else { false } } else if s.things[i].parts.body is .Some(b) { b.kind == .Ghost } else { false }
+    let (group, ignores) = g.groups_of(s.things[i].parts.body.clone() ?? core.Body {})
+    g.hunters.push(Hunter { of: i, walker: physics.Walker { feet, radius, height, tag: i.to_u32() + 1, group, ignores }, ghost, start: g.now[i], feet, nose })
+    if s.things[i].parts.creature is .Some { g.add_brain(i, g.hunters.len() - 1) }
+}
+
+fn steps_of(seconds: f32) -> u64 { std.f32.round(std.num.clamp(seconds, 0.0, 36000.0) * RATE.to_f32()).to_u64() }
+
+/// What somebody without a Player component walks like.
+const VISITOR: core.Player = core.Player { view: .First, speed: 3.2, run: 2.0, jump: 1.1, height: 1.7 }
+
+/// Who is played: the Player of the scene, or a visitor.
+fn Game.who(g: Game, s: stage.Scene) -> core.Player {
+    let k = if g.played is .Some(i) { s.things[i].parts.player ?? VISITOR } else { VISITOR }
+    // Nobody drives well from inside of a model: whoever walks in the first person sees what it drives from behind.
+    if g.seat is .Some && k.view == .First { core.Player { view: .Behind, ..k } } else { k }
+}
+
+/// Degrees around y that something in the world looks to.
+fn yaw_of(m: math.Mat4) -> f32 {
+    let f = m.transform_vector3(math.Vec3.NEG_Z)
+    if f.x * f.x + f.z * f.z < 0.000001 { return 0.0 }
+    std.f32.atan2(-f.x, -f.z) / TURN
+}
+
+fn Game.seat_player(mut g: Game, s: stage.Scene, models: stage.Models, all: math.Aabb) {
+    let who = g.who(s)
+    g.walker.height = std.num.clamp(who.height, 0.2, 20.0)
+    g.walker.radius = std.num.clamp(g.walker.height * 0.17, 0.05, 2.0)
+    // A drawn figure is as wide as its picture, or its nose would be in the wall.
+    if g.played is .Some(i) {
+        if s.things[i].parts.sprite is .Some(k) {
+            let half = stage.card_of(s.things[i].parts, models.wide_of(k.image)).max.x
+            g.walker.radius = std.num.clamp(half * 0.72, g.walker.radius, g.walker.height * 0.48)
+        }
+    }
+    g.walker.step = std.num.min(0.35, g.walker.height * 0.3)
+    if g.played is .Some(i) {
+        let (group, ignores) = g.groups_of(s.things[i].parts.body.clone() ?? core.Body {})
+        g.walker.group = group
+        g.walker.ignores = ignores
+        let m = g.now[i]
+        let feet = stage.origin(m)
+        if s.things[i].parts.mesh is .Some(mesh) {
+            let box = around(models, mesh.model, m, Pose {})
+            // With legs that hang on it, it stands on those.
+            let seen = box_under(s, models, g.now, i)
+            if !box.is_empty() { feet = math.Vec3.new(box.center().x, if seen.is_empty() { box.min.y } else { seen.min.y }, box.center().z) }
+        }
+        g.root = feet
+        g.start = m
+        g.look = Sight { yaw: yaw_of(m), pitch: if who.view == .Behind { -14.0 } else { 0.0 } }
+        // Standing in the floor by a hair is common, and not meant.
+        let up: f32 = 0.0
+        while up < 0.5 && !g.world.room(feet.add(math.Vec3.Y.scale(up + 0.01)), g.walker.radius, g.walker.height) { up += 0.05 }
+        g.walker.feet = if up < 0.5 { feet.add(math.Vec3.Y.scale(up)) } else { feet }
+    } else {
+        g.visitor = true
+        // So that nobody falls out of a scene that was not made for walking.
+        let floor = if all.is_empty() { 0.0 } else { all.min.y }
+        let middle = if all.is_empty() { math.Vec3.ZERO } else { all.center() }
+        let _ = g.world.add(physics.Body { shape: .Box(math.Vec3.new(1000.0, 1.0, 1000.0)), place: math.Vec3.new(middle.x, floor - 1.01, middle.z), friction: 0.8, tag: GROUND })
+        let (feet, yaw, pitch) = g.good_place(s, all, floor - 0.01)
+        g.walker.feet = feet
+        g.look = Sight { yaw, pitch }
+    }
+    g.look.feet = g.walker.feet
+    g.facing = g.look.yaw
+    g.back = Back { at: g.walker.feet, yaw: g.look.yaw }
+    g.look.boom = boom_of(who.view)
+    for _n in 0..60 { g.watch(who) }
+    g.earlier = g.look
+    g.hide(s, who.view)
+}
+
+/// Where a visitor starts: under the scene's camera, else a little in front of it, else near the things. Never inside one.
+fn Game.good_place(g: Game, s: stage.Scene, all: math.Aabb, floor: f32) -> (math.Vec3, f32, f32) {
+    let camera = s.things.find_index { t => if t.parts.camera is .Some(c) { c.active } else { false } }
+    let size = if all.is_empty() { math.Vec3.ONE } else { all.max.sub(all.min) }
+    let middle = if all.is_empty() { math.Vec3.ZERO } else { all.center() }
+    if camera is .Some(i) {
+        let m = g.now[i]
+        let eye = stage.origin(m)
+        let yaw = yaw_of(m)
+        let ahead = math.Vec3.new(-std.f32.sin(yaw * TURN), 0.0, -std.f32.cos(yaw * TURN))
+        let tilt = tilt_of(m)
+        // On the floor within a few steps, else on whatever is there, else on the ground below everything.
+        for (most, high) in [(8u64, 0.6f32), (60u64, 1000000.0f32)] {
+            for k in 0..most {
+                if g.stand_under(eye.add(ahead.scale(k.to_f32() * 0.5)), 30.0) is .Some((feet, tag)) { if tag != GROUND && feet.y < floor + high { return (feet, yaw, tilt) } }
+            }
+        }
+        if g.stand_under(eye, 200.0) is .Some((feet, _)) { return (feet, yaw, tilt) }
+    }
+    // In front of everything, or as near to that as there is room.
+    let far = std.num.clamp(std.num.max(size.x, size.y) * 0.9 + 1.5, 2.5, 25.0)
+    let best: Option<(f32, math.Vec3)> = .None
+    let want = math.Vec3.new(middle.x, floor, all_front(all, middle) + far)
+    for ring in 0..3 {
+        for a in 0..16 {
+            let turn = a.to_f32() * 22.5 * TURN
+            let r = far * (1.0 - ring.to_f32() * 0.35)
+            let from = math.Vec3.new(middle.x + std.f32.sin(turn) * (size.x * 0.5 + r), floor + 2.5, middle.z + std.f32.cos(turn) * (size.z * 0.5 + r))
+            let .Some((feet, _)) = g.stand_under(from, 6.0) else { continue }
+            let cost = feet.distance(want)
+            if best is .Some((least, _)) { if cost >= least { continue } }
+            best = .Some((cost, feet))
+        }
+    }
+    let feet = if best is .Some((_, p)) { p } else { math.Vec3.new(want.x, (if all.is_empty() { 0.0 } else { all.max.y }) + 0.1, middle.z) }
+    let to = middle.sub(feet)
+    (feet, if to.x * to.x + to.z * to.z < 0.01 { 0.0 } else { std.f32.atan2(-to.x, -to.z) / TURN }, 0.0)
+}
+
+fn all_front(all: math.Aabb, middle: math.Vec3) -> f32 { if all.is_empty() { middle.z } else { all.max.z } }
+
+/// As far up or down as the camera looks, but not so much that only floor or ceiling is seen.
+fn tilt_of(m: math.Mat4) -> f32 {
+    let f = m.transform_vector3(math.Vec3.NEG_Z).normalize_or_zero()
+    std.num.clamp(std.f32.asin(std.num.clamp(f.y, -1.0, 1.0)) / TURN, -20.0, 20.0)
+}
+
+/// Level enough ground below a point where somebody has room to stand, and whose it is.
+fn Game.stand_under(g: Game, from: math.Vec3, deep: f32) -> Option<(math.Vec3, u32)> {
+    let .Some(hit) = g.world.cast(from, math.Vec3.NEG_Y, deep, []) else { return .None }
+    if hit.normal.y < 0.7 { return .None }
+    let feet = hit.point.add(math.Vec3.Y.scale(0.02))
+    if g.world.room(feet, g.walker.radius + 0.05, g.walker.height) { .Some((feet, hit.tag)) } else { .None }
+}
+
+/// Everywhere a dangerous mesh gets to by turning: a blade hurts all around, not only where it is now.
+priv fn reach_of(s: stage.Scene, places: Vec<math.Mat4>, i: u64, box: math.Aabb) -> (u64, math.Aabb) {
+    let at: Option<u64> = .Some(i)
+    while at is .Some(k) {
+        if s.things[k].parts.spin is .Some(spin) {
+            let middle = stage.origin(places[k])
+            let r = math.Vec3.ZERO
+            for c in stage.corners(box) {
+                let d = c.sub(middle)
+                if spin.turn.x == 0.0 && spin.turn.z == 0.0 {
+                    let flat = std.f32.sqrt(d.x * d.x + d.z * d.z)
+                    r = r.max(math.Vec3.new(flat, 0.0, flat))
+                } else { r = r.max(math.Vec3.splat(d.length())) }
+            }
+            if spin.turn.x == 0.0 && spin.turn.z == 0.0 {
+                return (k, math.Aabb.new(math.Vec3.new(middle.x - r.x, box.min.y, middle.z - r.z), math.Vec3.new(middle.x + r.x, box.max.y, middle.z + r.z)))
+            }
+            return (k, math.Aabb.new(middle.sub(r), middle.add(r)))
+        }
+        at = s.parent(k)
+    }
+    (i, box)
+}

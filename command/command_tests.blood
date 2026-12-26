@@ -1,0 +1,279 @@
+namespace command
+
+fn who(name: str) -> Who { Who { name: name.clone(), kind: "agent" } }
+
+fn do_all(mut p: Project, name: str, text: str) -> u64 fails { core.Refused } {
+    let base = p.revision()
+    do_from(mut p, name, text, base)?
+}
+
+fn do_from(mut p: Project, name: str, text: str, base: u64) -> u64 fails { core.Refused } {
+    let list = core.parse(text, "")?
+    let commands: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(v) { commands.push(v.to_owned()) } }
+    let c = p.plan(commands, who(name), "", base)?
+    p.settle(move c)
+    p.revision()
+}
+
+fn undo(mut p: Project, name: str, revision: u64) fails { core.Refused } {
+    let c = p.plan_undo(revision, who(name))?
+    p.settle(move c)
+}
+
+/// The text of a refusal, or nothing when it worked.
+fn refusal(r: Result<u64, core.Refused>) -> str { match r { .Ok(_) => "", .Err(e) => e.text() } }
+
+/// All live values, for comparing whole projects.
+fn picture(p: Project) -> str {
+    let s = ""
+    p.tree.slots.for_each { key, slot => if slot.value is .Some(v) { s.push("${key} = ${v}\n") } }
+    s
+}
+
+test "every command has an example that parses, and a wrong one is explained" {
+    let list = all()
+    assert list.len() == 16
+    for h in list {
+        let c = read(std.json.Value.parse(h.example)?)?
+        assert std.text.starts_with(std.json.encode(c), "{\"do\":\"${h.name}\"")
+    }
+    let p = Project.new(1)
+    let bad = refusal(try do_all(mut p, "a", r#"[{"do":"scene.creat","scene":"x"}]"#))
+    assert std.text.contains(bad, "Did you mean `scene.create`?")
+    let field = refusal(try do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x","colour":1}]"#))
+    assert std.text.contains(field, "colour")
+    assert p.revision() == 0
+}
+
+test "a request works as a whole or not at all" {
+    let p = Project.new(1)
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x"}]"#)?
+    let before = picture(p)
+    let bad = refusal(try do_all(mut p, "a", r#"[{"do":"entity.create","as":"$l","name":"L"},{"do":"component.add","entity":"$l","type":"Light","set":{"intensity":"high"}}]"#))
+    assert std.text.contains(bad, "command 1: Light.intensity: should be a number")
+    assert picture(p) == before
+}
+
+test "two authors: different fields pass, the same field is refused with its value, undo spares the other" {
+    let p = Project.new(1)
+    let start = do_all(mut p, "ann", r#"[{"do":"scene.create","scene":"x"},{"do":"entity.create","name":"L","components":{"Light":{}}}]"#)?
+    let a = do_from(mut p, "ann", r#"[{"do":"component.set","entity":"L","type":"Light","set":{"intensity":2}}]"#, start)?
+    let b = do_from(mut p, "bob", r#"[{"do":"component.set","entity":"L","type":"Light","set":{"range":5}}]"#, start)?
+    let clash = refusal(try do_from(mut p, "bob", r#"[{"do":"component.set","entity":"L","type":"Light","set":{"intensity":9}}]"#, start))
+    assert std.text.contains(clash, "ann changed this at revision ${a}") && std.text.contains(clash, "It is now 2")
+    undo(mut p, "ann", a)?
+    assert std.text.contains(picture(p), "Light/range = 5") && !std.text.contains(picture(p), "intensity")
+    // The light itself cannot be undone while bob's range is on it.
+    let held = match try undo(mut p, "ann", start) { .Ok(_) => "", .Err(e) => e.text() }
+    assert std.text.contains(held, "bob, revision ${b}")
+    // Bob goes first, then it works, and all of it can come back.
+    undo(mut p, "bob", b)?
+    undo(mut p, "ann", start)?
+    assert picture(p) == ""
+    let again = p.plan_redo(start, who("ann"))?
+    p.settle(move again)
+    assert std.text.contains(picture(p), "@name = \"L\"")
+}
+
+test "a field that is an object takes over only what is named" {
+    let p = Project.new(1)
+    let start = do_all(mut p, "ann", r#"[{"do":"scene.create","scene":"x"},{"do":"entity.create","name":"L","components":{"Mesh":{"settings":{"speed":1,"hot":[1,0,0]}}}}]"#)?
+    let was = picture(p)
+    let a = do_from(mut p, "ann", r#"[{"do":"component.set","entity":"L","type":"Mesh","set":{"settings":{"speed":2,"hot":null}}}]"#, start)?
+    assert std.text.contains(picture(p), "Mesh/settings = {\"speed\":2}")
+    undo(mut p, "ann", a)?
+    assert picture(p) == was
+    // Two at once: other members pass, the same one is refused.
+    let seen = p.revision()
+    let _ = do_from(mut p, "ann", r#"[{"do":"component.set","entity":"L","type":"Mesh","set":{"settings":{"speed":3}}}]"#, seen)?
+    let _ = do_from(mut p, "bob", r#"[{"do":"component.set","entity":"L","type":"Mesh","set":{"settings":{"crust":4}}}]"#, seen)?
+    assert std.text.contains(picture(p), "Mesh/settings = {\"speed\":3,\"hot\":[1,0,0],\"crust\":4}")
+    let clash = refusal(try do_from(mut p, "bob", r#"[{"do":"component.set","entity":"L","type":"Mesh","set":{"settings":{"speed":9}}}]"#, seen))
+    assert std.text.contains(clash, "ann changed this") && std.text.contains(clash, "It is now 3")
+    let _ = do_all(mut p, "bob", r#"[{"do":"component.set","entity":"L","type":"Mesh","set":{"settings":{}}}]"#)?
+    assert std.text.contains(picture(p), "Mesh/settings = {}")
+}
+
+test "a prefab copy follows its prefab, keeps its differences, and can give them back" {
+    let p = Project.new(1)
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x"},
+        {"do":"entity.create","as":"$g","name":"Guard","components":{"Transform":{"position":[1,0,0]},"Mesh":{}}},
+        {"do":"entity.create","name":"Lamp","parent":"$g","components":{"Light":{"intensity":2}}},
+        {"do":"prefab.create","entity":"$g","prefab":"guard"},
+        {"do":"entity.create","as":"$h","name":"Second","prefab":"guard"}]"#)?
+    assert p.look_up("Guard")?.doc == "scenes/x"
+    let lamp = "${p.look_up("Second")?.id}.${p.look_up("prefabs/guard#Lamp")?.id}"
+    assert std.text.contains(std.json.Value.encode(p.tree.full(p.types, "scenes/x", lamp, "Light")), "\"intensity\":2,")
+    let _ = do_all(mut p, "a", r#"[{"do":"component.set","entity":"prefabs/guard#Lamp","type":"Light","set":{"intensity":3,"range":4}}]"#)?
+    assert std.text.contains(std.json.Value.encode(p.tree.full(p.types, "scenes/x", lamp, "Light")), "\"intensity\":3,\"range\":4")
+    let _ = do_all(mut p, "a", "[{\"do\":\"component.set\",\"entity\":\"${lamp}\",\"type\":\"Light\",\"set\":{\"intensity\":8}}]")?
+    let _ = do_all(mut p, "a", r#"[{"do":"prefab.apply","entity":"Second"}]"#)?
+    let first = "${p.look_up("scenes/x#Guard")?.id}.${p.look_up("prefabs/guard#Lamp")?.id}"
+    assert std.text.contains(std.json.Value.encode(p.tree.full(p.types, "scenes/x", first, "Light")), "\"intensity\":8")
+    // What a copy changed inside goes with it, and with the part of the prefab it was about. Undo brings both back.
+    let _ = do_all(mut p, "a", "[{\"do\":\"component.set\",\"entity\":\"${lamp}\",\"type\":\"Light\",\"set\":{\"range\":1}}]")?
+    let whole = picture(p)
+    let cut = do_all(mut p, "a", r#"[{"do":"entity.delete","entity":"prefabs/guard#Lamp"}]"#)?
+    assert !std.text.contains(picture(p), lamp) && p.problems().len() == 0
+    undo(mut p, "a", cut)?
+    assert picture(p) == whole
+    let cut = do_all(mut p, "a", r#"[{"do":"entity.delete","entity":"Second"}]"#)?
+    assert !std.text.contains(picture(p), lamp)
+    undo(mut p, "a", cut)?
+    assert picture(p) == whole
+    let _ = do_all(mut p, "a", r#"[{"do":"prefab.detach","entity":"scenes/x#Guard"},{"do":"prefab.detach","entity":"Second"},{"do":"prefab.delete","prefab":"guard"}]"#)?
+    assert p.tree.ids("scenes/x").len() == 4
+    assert p.problems().len() == 0
+    assert p.tree.world(p.types, "scenes/x", p.look_up("Guard")?.id).transform_point3(math.Vec3.ZERO).x == 1.0
+}
+
+/// One random command as an agent might send it, some of them wrong.
+fn anything(mut r: std.rand.Rng, p: Project) -> str {
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    let refs: Vec<str> = if r.below(20) == 0 { ["nobody"] } else { [] }
+    for d in docs { for id in p.tree.ids(d) { refs.push("${d}#${id}") } }
+    if docs.len() < 2 { return "{\"do\":\"scene.create\",\"scene\":\"s${r.below(9)}\"}" }
+    if refs.len() < 3 { return "{\"do\":\"entity.create\",\"name\":\"first\",\"scene\":\"${docs[0]}\"}" }
+    let one = refs[r.below(refs.len())].clone()
+    let two = refs[r.below(refs.len())].clone()
+    let n = r.below(9)
+    let kinds: Vec<str> = ["Light", "Mesh", "Camera"]
+    let any = kinds[r.below(3)].clone()
+    let parts = std.text.splitn(one, "#", 2)
+    let has = if parts.len() == 2 { p.tree.components(parts[0], parts[1]) } else { [] }
+    has = has.filter { c => c != "Transform" }
+    let kind = if r.below(4) > 0 && has.len() > 0 { has[r.below(has.len())].clone() } else { any }
+    let used: Vec<str> = p.tree.docs_in("prefabs/")
+    let prefab = if used.len() > 0 { used[r.below(used.len())].clone() } else { "prefabs/none" }
+    let set = match kind { "Light" => "{\"intensity\":${n},\"range\":${n}}", "Camera" => "{\"fov\":${n}}", _ => "{\"model\":\"m${n}\"}" }
+    match r.below(20) {
+        0 => "{\"do\":\"scene.create\",\"scene\":\"s${n}\"}"
+        1 => if n == 0 { "{\"do\":\"scene.delete\",\"scene\":\"s${r.below(9)}\"}" } else { "{\"do\":\"project.set\",\"set\":{\"name\":\"n${n}\"}}" }
+        2 | 3 | 4 | 5 => "{\"do\":\"entity.create\",\"name\":\"e${n}\",\"scene\":\"${if docs.len() > 0 { docs[r.below(docs.len())] } else { "s0" }}\",\"components\":{\"${kind}\":${set}}}"
+        6 | 7 => "{\"do\":\"entity.create\",\"name\":\"c${n}\",\"parent\":\"${one}\"}"
+        8 => "{\"do\":\"entity.delete\",\"entity\":\"${one}\"}"
+        9 => "{\"do\":\"entity.duplicate\",\"entity\":\"${one}\"}"
+        10 => "{\"do\":\"entity.reparent\",\"entity\":\"${one}\",\"parent\":\"${two}\"}"
+        11 => "{\"do\":\"prefab.create\",\"entity\":\"${one}\",\"prefab\":\"p${n}\"}"
+        12 => "{\"do\":\"entity.create\",\"prefab\":\"${prefab}\",\"parent\":\"${one}\"}"
+        13 => "{\"do\":\"prefab.apply\",\"entity\":\"${one}\"}"
+        14 => "{\"do\":\"prefab.detach\",\"entity\":\"${one}\"}"
+        15 => "{\"do\":\"component.remove\",\"entity\":\"${one}\",\"type\":\"${kind}\"}"
+        16 => "{\"do\":\"component.reset\",\"entity\":\"${one}\",\"type\":\"${kind}\"}"
+        17 => "{\"do\":\"component.add\",\"entity\":\"${one}\",\"type\":\"${kind}\",\"set\":${set}}"
+        18 => "{\"do\":\"entity.rename\",\"entity\":\"${one}\",\"name\":\"r${n}\"}"
+        _ => "{\"do\":\"component.set\",\"entity\":\"${one}\",\"type\":\"${kind}\",\"set\":${set}}"
+    }
+}
+
+fn files(p: Project) -> Vec<(str, str)> {
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    docs.map { d => (d.clone(), p.tree.write_doc(d)) }
+}
+
+/// Runs one random history and checks every promise about it. Answers how many requests were
+/// accepted, refused, undone, and refused to be undone.
+fn history(seed: u64, steps: u64, undoing: bool) -> (u64, u64, u64, u64) fails { core.Refused } {
+    let r = std.rand.seeded(seed)
+    let p = Project.new(seed)
+    let people: Vec<str> = ["ann", "bob", "cyd"]
+    let count = (0u64, 0u64, 0u64, 0u64)
+    for _step in 0..steps {
+        let name = people[r.below(3)].clone()
+        let before = picture(p)
+        let revision = p.revision()
+        if undoing && r.below(4) == 0 && revision > 0 {
+            // Any earlier change, whoever made it, in any order.
+            let target = 1 + r.below(revision)
+            let others = p.tree.under("").filter { kv => p.tree.owner(kv.0) != target }
+            let is_edit = p.changes[target - 1].what is .Edit
+            match try undo(mut p, name, target) {
+                .Ok(_) => {
+                    count.2 += 1
+                    // What someone set later is never touched.
+                    if is_edit { for kv in others { assert (p.tree.get(kv.0) ?? "") == kv.1 } }
+                }
+                .Err(_) => { count.3 += 1; assert picture(p) == before && p.revision() == revision }
+            }
+        } else {
+            match try do_all(mut p, name, if r.below(4) == 0 { "[${anything(mut r, p)},${anything(mut r, p)}]" } else { "[${anything(mut r, p)}]" }) {
+                .Ok(_) => count.0 += 1
+                .Err(_) => { count.1 += 1; assert picture(p) == before && p.revision() == revision }
+            }
+        }
+        let wrong = p.problems()
+        if wrong.len() > 0 { dbg(core.Refused { problems: wrong }.text()) }
+        assert p.problems().len() == 0
+    }
+    // The journal alone rebuilds the same project, values and marks.
+    let copy = Project.new(0)
+    for c in p.changes { copy.settle(std.json.decode<Change>(std.json.encode(c)) ?? c.clone()) }
+    assert picture(copy) == picture(p)
+    // So do the files.
+    for (d, text) in files(p) {
+        let t = doc.Tree.new()
+        for kv in doc.read(d, text, p.types)? { t.write(kv.0, .Some(kv.1.clone())) }
+        assert t.write_doc(d) == text
+        assert t.under("${d}#").len() == p.tree.under("${d}#").len()
+    }
+    // Going back to any revision gives what replaying up to it gives.
+    let middle = p.revision() / 2
+    let half = Project.new(0)
+    for i in 0..middle { half.settle(p.changes[i].clone()) }
+    let back = copy.plan_restore(middle, who("ann"))?
+    copy.settle(move back)
+    assert picture(copy) == picture(half)
+    // Undoing all that is left, latest first, leaves nothing. After undos out of order a change can be
+    // stuck, because what it was made on is gone. Then only what stuck changes hold is left, and going
+    // back to the start still works.
+    let stuck: Vec<u64> = []
+    let i = p.revision()
+    while i > 0 {
+        if p.changes[i - 1].what is .Edit && !p.is_undone(i) {
+            if undoing { match try undo(mut p, "ann", i) { .Ok(_) => (), .Err(_) => stuck.push(i) } } else { undo(mut p, "ann", i)? }
+        }
+        i -= 1
+    }
+    for kv in p.tree.under("") { assert stuck.contains(p.tree.owner(kv.0)) }
+    let empty = p.plan_restore(0, who("ann"))?
+    p.settle(move empty)
+    assert picture(p) == ""
+    count
+}
+
+test "deleting takes exactly what is under it, also after things moved in and out in the same request" {
+    let p = Project.new(1)
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x"},{"do":"entity.create","as":"$c","name":"Car"},{"do":"entity.create","name":"Wheel","parent":"$c"},{"do":"prefab.create","entity":"$c","prefab":"car"},
+        {"do":"entity.create","as":"$g","name":"Group"},{"do":"entity.create","as":"$h","name":"Inner","parent":"$g"},{"do":"entity.create","name":"Stays"},{"do":"entity.create","name":"Leaves","parent":"$h"}]"#)?
+    // The first delete reads who is under what. Everything after it has to follow the changes of the same request.
+    let _ = do_all(mut p, "a", r#"[{"do":"entity.create","as":"$t","name":"Gone"},{"do":"entity.delete","entity":"$t"},{"do":"entity.reparent","entity":"Leaves","parent":""},{"do":"entity.reparent","entity":"Car","parent":"Inner"},
+        {"do":"entity.create","as":"$n","name":"New","parent":"Car"},{"do":"entity.duplicate","entity":"Group","name":"Second"},{"do":"entity.delete","entity":"Group"}]"#)?
+    let left = p.tree.ids("scenes/x").map { id => p.tree.name("scenes/x", id) }
+    left.sort()
+    assert std.text.join(left, ", ") == "Car, Inner, Leaves, New, Second, Stays, Wheel"
+}
+
+test "random histories: refusals change nothing, the journal and files rebuild the project, undoing all leaves nothing" {
+    let sum = (0u64, 0u64, 0u64, 0u64)
+    for seed in 1u64..=12 {
+        let c = history(seed, 60, seed % 3 != 0)?
+        sum = (sum.0 + c.0, sum.1 + c.1, sum.2 + c.2, sum.3 + c.3)
+    }
+    dbg(sum)
+    // The mix has to reach all four outcomes for this to mean anything.
+    assert sum.0 > 200 && sum.1 > 50 && sum.2 > 50 && sum.3 > 20
+}
+
+test "a copy gets the next number, also when many are made at once" {
+    let p = Project.new(1)
+    let _ = do_all(mut p, "a", r#"[{"do":"scene.create","scene":"x"},{"do":"entity.create","name":"Coin 1"},{"do":"entity.create","name":"Coin 6"},
+        {"do":"entity.create","name":"Lamp"},{"do":"entity.create","name":"wall2"},{"do":"entity.create","name":"2048"}]"#)?
+    let _ = do_all(mut p, "a", r#"[{"do":"entity.duplicate","entity":"Coin 1"},{"do":"entity.duplicate","entity":"Coin 6"},{"do":"entity.duplicate","entity":"Lamp"},
+        {"do":"entity.duplicate","entity":"wall2"},{"do":"entity.duplicate","entity":"2048"},{"do":"entity.duplicate","entity":"Lamp","name":"Moon"}]"#)?
+    for name in ["Coin 7", "Coin 8", "Lamp 2", "wall3", "2048 2", "Moon"] { assert p.tree.named("scenes/x", name).len() == 1 }
+    let _ = do_all(mut p, "a", r#"[{"do":"entity.duplicate","entity":"Coin 1"}]"#)?
+    assert p.tree.named("scenes/x", "Coin 9").len() == 1
+}

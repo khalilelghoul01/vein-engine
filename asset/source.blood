@@ -1,0 +1,189 @@
+/// The bytes of a model file and of the files it points to, before anything in them is trusted.
+namespace asset
+
+priv const MAX_BYTES: u64 = 1_073_741_824
+/// The JSON becomes many small values in memory, so it gets a limit of its own.
+priv const MAX_TEXT: u64 = 67_108_864
+/// Larger whole numbers are refused, so that sums and products of two sizes always fit.
+priv const MAX_WHOLE: u64 = 1_099_511_627_776
+
+/// A buffer or picture in a file of its own, by the name the model has for it.
+priv struct Neighbour { uri: str, bytes: Vec<u8> }
+
+priv struct Source {
+    /// What messages call it.
+    at: str
+    bytes: Vec<u8>
+    /// Where the JSON and the binary part are in `bytes`.
+    text: (u64, u64)
+    binary: Option<(u64, u64)> = .None
+    near: Vec<Neighbour> = []
+    /// The JSON, read. `Null` until somebody needs it.
+    root: std.json.Value = .Null
+}
+
+priv fn wrong(at: str, reason: str) -> core.Refused { core.Refused.one(at, reason, "") }
+
+priv fn open_source(path: str, at: str) -> Source needs { std.sys.Host } fails { core.Refused } {
+    let real = std.sys.Fs.resolve(path) catch { std.sys.IoError { kind, .. } => fail wrong(at, "cannot be read: ${kind.message()}") }
+    let s = split_source(read_bytes(real, at, MAX_BYTES)?, at)?
+    // Without this word nothing points outside, and the JSON can wait until it is known to be needed.
+    let text = s.bytes.view_of()[s.text.0..s.text.1]
+    if std.bytes.find(text, 0, text.len(), "\"uri\"") < text.len() {
+        s.root = read_root(s)?
+        s.near = neighbours(s, std.path.parent(real) ?? "/")?
+    }
+    s
+}
+
+priv fn read_bytes(path: str, at: str, most: u64) -> Vec<u8> needs { std.sys.Host } fails { core.Refused } {
+    try { std.sys.Fs.read_regular_bounded(path, most)?.into_vec() } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Invalid { fail wrong(at, "is not a plain file, or is larger than ${MAX_BYTES / 1_048_576} MB") }
+            fail wrong(at, "cannot be read: ${kind.message()}")
+        }
+    }
+}
+
+/// Finds the JSON and the binary part in a `.glb`, or takes the whole file as the JSON of a `.gltf`.
+priv fn split_source(move bytes: Vec<u8>, at: str) -> Source fails { core.Refused } {
+    let size = bytes.len()
+    if size >= 4 && bytes.view_of()[0..4].eq(b"glTF") {
+        if size < 20 { fail wrong(at, "is cut off after ${size} bytes") }
+        let version = std.bytes.load_u32_le(bytes, 4)
+        if version != 2 { fail core.Refused.one(at, "is glTF version ${version}, and only version 2 can be read", "Export it again as glTF 2.0") }
+        let end = std.bytes.load_u32_le(bytes, 8).to_u64()
+        if end > size { fail wrong(at, "is cut off: it should have ${end} bytes and has ${size}") }
+        let parts: Vec<(u32, u64, u64)> = []
+        let from: u64 = 12
+        while from + 8 <= end && parts.len() < 2 {
+            let len = std.bytes.load_u32_le(bytes, from).to_u64()
+            let kind = std.bytes.load_u32_le(bytes, from + 4)
+            if len > end - from - 8 { fail wrong(at, "is damaged: a part inside it ends after the end of the file") }
+            parts.push((kind, from + 8, from + 8 + len))
+            from += 8 + (len + 3) / 4 * 4
+        }
+        if parts.len() == 0 || parts[0].0 != 0x4E4F534A { fail wrong(at, "is damaged: it does not begin with its description") }
+        if parts[0].2 - parts[0].1 > MAX_TEXT { fail wrong(at, "has a description of more than ${MAX_TEXT / 1_048_576} MB") }
+        let binary: Option<(u64, u64)> = if parts.len() > 1 && parts[1].0 == 0x004E4942 { .Some((parts[1].1, parts[1].2)) } else { .None }
+        return Source { at: at.clone(), text: (parts[0].1, parts[0].2), binary, bytes }
+    }
+    let start: u64 = if size >= 3 && bytes.view_of()[0..3].eq(b"\xEF\xBB\xBF") { 3 } else { 0 }
+    let first = start
+    while first < size && first < start + 1024 && bytes[first] <= ' ' { first += 1 }
+    if first >= size || bytes[first] != '{' { fail core.Refused.one(at, "is not a glTF model", "Models come as .glb or .gltf. Most 3D programs can export that, from FBX, OBJ, USD and Blender files too") }
+    if size > MAX_TEXT { fail core.Refused.one(at, "is more than ${MAX_TEXT / 1_048_576} MB of text", "Export it as .glb, which is smaller") }
+    Source { at: at.clone(), text: (start, size), bytes }
+}
+
+priv fn read_root(s: Source) -> std.json.Value fails { core.Refused } {
+    let root = try { std.json.Value.parse_bytes(s.bytes.view_of()[s.text.0..s.text.1])? } catch {
+        std.json.Bad { at: offset, expected, .. } => fail wrong(s.at, "is damaged: its description is not valid JSON at byte ${offset}, where ${expected} should be")
+    }
+    if !root.is_object() { fail wrong(s.at, "is damaged: its description is not a JSON object") }
+    root
+}
+
+/// Reads every file that a buffer or picture names. They have to be in the model's own folder or below it.
+priv fn neighbours(s: Source, folder: str) -> Vec<Neighbour> needs { std.sys.Host } fails { core.Refused } {
+    let out: Vec<Neighbour> = []
+    let left = MAX_BYTES
+    for kind in ["buffers", "images"] {
+        let .Some(list) = s.root.get_view(kind) else { continue }
+        for i in 0..list.len() {
+            let .Some(one) = list.at_view(i) else { continue }
+            let uri = text_of(one, "uri")
+            if uri.len() == 0 || uri.starts_with("data:") || (out.find_index { n => n.uri == uri }) is .Some { continue }
+            let path = plain_path(uri)
+            let there = if path.contains(":") || path.starts_with("/") || std.text.split(path, "/").contains("..") { "" } else { std.sys.Fs.resolve("${folder}/${path}") ?? "?" }
+            if there == "?" { fail core.Refused.one(s.at, "needs the file ${path}, which is not next to it", "Keep the files of a model together, or export it as a single .glb") }
+            if !there.starts_with(if folder == "/" { "/" } else { "${folder}/" }) { fail core.Refused.one(s.at, "points to ${uri}, which is outside its own folder", "Put its files next to it, or export it as a single .glb") }
+            let bytes = read_bytes(there, path, left)?
+            left -= bytes.len()
+            out.push(Neighbour { uri, bytes })
+        }
+    }
+    out
+}
+
+/// `my%20picture.png` is `my picture.png`. Some programs on Windows write backslashes.
+priv fn plain_path(uri: str) -> str {
+    let out: Vec<u8> = []
+    let i: u64 = 0
+    while i < uri.len() {
+        let b = uri.byte(i)
+        if b == '%' && i + 2 < uri.len() {
+            let high = hex(uri.byte(i + 1)) ?? 16
+            let low = hex(uri.byte(i + 2)) ?? 16
+            if high < 16 && low < 16 { out.push(high * 16 + low); i += 3; continue }
+        }
+        out.push(if b == '\\' { '/' } else { b })
+        i += 1
+    }
+    std.text.from_utf8(out) ?? uri.clone()
+}
+
+priv fn hex(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+/// The bytes behind a `uri`.
+priv fn linked(s: Source, uri: str) -> Vec<u8> fails { core.Refused } {
+    if uri.starts_with("data:") {
+        let comma = std.text.find(uri, ",") ?? 0
+        if comma == 0 || !uri[0..comma].ends_with(";base64") { fail wrong(s.at, "is damaged: data inside it is not base64") }
+        let all: [u8] = uri
+        return std.enc.base64_decode_vec_with(all[comma + 1..uri.len()], .Standard, .Lenient) catch { std.Malformed { .. } => fail wrong(s.at, "is damaged: data inside it is not base64") }
+    }
+    let .Some(i) = s.near.find_index({ n => n.uri == uri }) else { fail wrong(s.at, "needs the file ${uri}, which was not found") }
+    s.near[i].bytes.clone()
+}
+
+/// A name for exactly this content, read by this version of the reader.
+priv fn source_key(s: Source) -> str {
+    let h = std.hash.Blake3.new()
+    h.update(std.bytes.of_str("engine model ${VERSION} ${s.bytes.len()}\n"))
+    h.update(s.bytes)
+    for n in s.near {
+        h.update(std.bytes.of_str("\n${n.uri.len()} ${n.uri} ${n.bytes.len()}\n"))
+        h.update(n.bytes)
+    }
+    let sum = h.finish()
+    let out = std.bytes.Bytes.new()
+    for i in 0..16 { out.push_hex(sum[i].to_u64(), 2, .Lower) }
+    out.to_str() ?? ""
+}
+
+priv fn text_of(v: std.json.Value, key: str) -> str {
+    let .Some(x) = v.get_view(key) else { return "" }
+    x.as_str() ?? ""
+}
+
+/// A size, count or place. Refused when it is negative, broken or larger than any file.
+priv fn whole(v: std.json.Value, key: str, missing: u64, at: str) -> u64 fails { core.Refused } {
+    let .Some(x) = v.get_view(key) else { return missing }
+    if x.as_u64() is .Some(n) { if n <= MAX_WHOLE { return n } }
+    // Some programs write 12.0.
+    if x.as_f64() is .Some(f) { if f >= 0.0 && f <= 1.0e12 && f == f.floor() { return f.to_u64() } }
+    fail wrong(at, "is damaged: `${key}` cannot be ${short(x)}")
+}
+
+priv fn short(v: std.json.Value) -> str {
+    let s = std.json.Value.encode(v)
+    if s.len() > 40 { "that" } else { s }
+}
+
+/// Entry number `i` of a list at the top of the file.
+priv fn entry(s: Source, list: str, i: u64) -> view std.json.Value from { s } fails { core.Refused } {
+    let .Some(all) = s.root.get_view(list) else { fail wrong(s.at, "is damaged: it points to `${list}` ${i}, and has no `${list}`") }
+    let .Some(one) = all.at_view(i) else { fail wrong(s.at, "is damaged: it points to `${list}` ${i}, and has ${all.len()}") }
+    one
+}
+
+priv fn how_many(s: Source, list: str) -> u64 {
+    let .Some(all) = s.root.get_view(list) else { return 0 }
+    if all.is_array() { all.len() } else { 0 }
+}

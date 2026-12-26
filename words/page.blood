@@ -1,0 +1,117 @@
+/// Text for people: short, aligned, and in colour only where that is wanted.
+namespace words
+
+pub struct Page {
+    pub text: str = ""
+    pub color: bool = false
+}
+
+pub fn Page.line(mut p: Page, s: str) { p.text.push(s); p.text.push("\n") }
+pub fn Page.gap(mut p: Page) { if p.text.len() > 0 { p.text.push("\n") } }
+
+pub fn Page.paint(p: Page, code: str, s: str) -> str { if p.color && s.len() > 0 { "\x1b[${code}m${s}\x1b[0m" } else { s.clone() } }
+pub fn Page.bold(p: Page, s: str) -> str { p.paint("1", s) }
+pub fn Page.dim(p: Page, s: str) -> str { p.paint("2", s) }
+pub fn Page.head(mut p: Page, s: str) { p.gap(); p.line(p.bold(s)) }
+
+/// Rows with aligned columns. The columns in `dim` are painted pale.
+pub fn Page.table(mut p: Page, rows: Vec<Vec<str>>, dim: Vec<u64>) {
+    let widths: Vec<u64> = []
+    for row in rows {
+        for i in 0..row.len() {
+            if i == widths.len() { widths.push(0) }
+            widths[i] = std.num.max(widths[i], width(row[i]))
+        }
+    }
+    for row in rows {
+        let line = " "
+        for i in 0..row.len() {
+            line.push(" ")
+            line.push(if dim.contains(i) { p.dim(row[i]) } else { row[i].clone() })
+            let rest = false
+            for j in i + 1..row.len() { if row[j].len() > 0 { rest = true } }
+            if !rest { break }
+            for _n in width(row[i])..widths[i] + 1 { line.push(" ") }
+        }
+        p.line(line)
+    }
+}
+
+pub fn width(s: str) -> u64 {
+    let n: u64 = 0
+    for _c in s.chars() { n += 1 }
+    n
+}
+
+pub fn Page.problems(mut p: Page, problems: Vec<core.Problem>, commands: Vec<str>) {
+    for q in problems {
+        let line = "  "
+        if q.command is .Some(i) {
+            // People count from one.
+            if commands.len() > 1 && i < commands.len() { line.push("command ${i + 1} of ${commands.len()}, ${commands[i]}: ") }
+        }
+        if q.at.len() > 0 { line.push("${q.at}: ") }
+        line.push(q.reason)
+        p.line(line)
+        if q.fix.len() > 0 { for part in std.text.lines(q.fix) { p.line("    ${p.dim(part)}") } }
+    }
+}
+
+// Reading answers. A member that is missing reads as nothing.
+
+pub fn text_in(v: std.json.Value, key: str) -> str {
+    let .Some(m) = v.get_view(key) else { return "" }
+    m.as_str() ?? ""
+}
+
+pub fn count_in(v: std.json.Value, key: str) -> u64 {
+    let .Some(m) = v.get_view(key) else { return 0 }
+    m.as_u64() ?? 0
+}
+
+pub fn items_in(v: std.json.Value, key: str) -> Vec<std.json.Value> {
+    let .Some(m) = v.get_view(key) else { return [] }
+    items_of(m)
+}
+
+pub fn items_of(list: std.json.Value) -> Vec<std.json.Value> {
+    let out: Vec<std.json.Value> = []
+    for i in 0..list.len() { if list.at_view(i) is .Some(one) { out.push(one.to_owned()) } }
+    out
+}
+
+pub fn members_in(v: std.json.Value, key: str) -> Vec<(str, std.json.Value)> {
+    let .Some(m) = v.get_view(key) else { return [] }
+    core.members(m) ?? []
+}
+
+pub fn problems_in(v: std.json.Value, key: str) -> Vec<core.Problem> {
+    items_in(v, key).map { q => core.Problem { at: text_in(q, "at"), reason: text_in(q, "reason"), fix: text_in(q, "fix") } }
+}
+
+/// `1 entity`, `2 entities`.
+pub fn counted(n: u64, one: str, many: str) -> str { "${n} ${if n == 1 { one } else { many }}" }
+
+/// A value as a person would write it.
+pub fn plain(v: std.json.Value) -> str {
+    let s = match v {
+        .Str(value) => if value.len() == 0 { "\"\"" } else { value.clone() }
+        .List { .. } => if v.len() == 0 { "none" } else { std.text.join(items_of(v).map { i => plain(i) }, ", ") }
+        _ => (std.json.Value.encode(v).strip_suffix(".0")) ?? std.json.Value.encode(v)
+    }
+    cut(s, 70)
+}
+
+pub fn cut(s: str, most: u64) -> str { if s.len() <= most { s.clone() } else { "${s[0..s.floor_char_boundary(most - 3)]}..." } }
+
+pub fn when(moment: str) -> str needs { std.sys.Host } {
+    try {
+        let t = std.time.local(std.time.parse_rfc3339(moment)?)?
+        let now = std.time.local(std.sys.Clock.wall())?
+        if t.date == now.date { return std.time.format_civil(t, "%H:%M") }
+        std.time.format_civil(t, if t.date.year == now.date.year { "%e %b %H:%M" } else { "%e %b %Y" })
+    } catch {
+        std.Malformed { .. } => moment.clone()
+        std.sys.IoError { .. } => moment.clone()
+    }
+}

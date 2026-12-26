@@ -1,0 +1,281 @@
+/// The whole way with the real compiler: it runs where there is one and VEIN_RUN names a folder for tests, and takes some seconds.
+/// On a Mac that has much else to do, give it more time: BLOOD_TEST_TIMEOUT_MS=180000.
+namespace code
+
+priv const COUNTER: str = r#"namespace code
+
+/// Counts its steps.
+@derive(game.Component)
+struct Counter {
+    /// So far.
+    n: i64 = 0
+    priv friend: game.Entity = game.NOBODY
+}
+fn Counter.start(mut c: Counter, me: game.Entity, mut s: game.Scene) { c.friend = s.find("Two") }
+fn Counter.step(mut c: Counter, me: game.Entity, mut s: game.Scene) {
+    c.n += 1
+}
+"#
+
+priv fn values_of(r: Runner, g: play.Game, name: str) -> str {
+    for i in 0..g.scene().things.len() { if g.scene().things[i].name == name { for (_, v) in r.values(g, i.to_u32()) { return v.clone() } } }
+    ""
+}
+
+priv fn write_code(file: str, text: str) needs { std.sys.Host } { assert (try std.sys.write_text(file, text)) is .Ok(_) }
+
+priv fn why(r: Runner) -> str { std.text.join(r.problems.map { p => "${p.at} ${p.reason}" }, "; ") }
+
+test "code goes on with its values when it is changed, wrong, or falls over" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/whole-test"
+        let file = "${root}/src/counter.blood"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text(file, COUNTER)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"One","components":{"Counter":{"n":5}}},"b":{"name":"Two","components":{}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        let r = start(m, root)?
+        let s = stage.Scene.of(m, "scenes/one")
+        let g = play.Game.start(s, stage.Models.new(root))
+        for _ in 0..3 { g.step(play.Input {}); r.step(mut g) }
+        assert values_of(r, g, "One") == r#"{"n":8,"friend":1}"#
+
+        // A field more, with its own beginning.
+        write_code(file, std.text.replace(COUNTER, "    priv friend", "    /// New.\n    word: str = \"hello\"\n    priv friend"))
+        r.renew()
+        assert why(r) == ""
+        g.step(play.Input {}); r.step(mut g)
+        assert r.problems.len() == 0
+        assert values_of(r, g, "One") == r#"{"n":9,"word":"hello","friend":1}"#
+
+        // Wrong: the old one goes on.
+        write_code(file, std.text.replace(COUNTER, "c.n += 1", "s.log(1); c.m += 1"))
+        r.renew()
+        assert r.problems.len() == 1 && r.problems[0].at == "src/counter.blood:12:15"
+        g.step(play.Input {}); r.step(mut g)
+        assert !r.holds() && std.text.contains(values_of(r, g, "One"), "\"n\":10,")
+
+        // It falls over: the game waits, with the values from before.
+        write_code(file, std.text.replace(COUNTER, "c.n += 1", "c.n += 1; let l: Vec<i64> = [1]; c.n = l[s.name(me).len()]"))
+        r.renew()
+        assert why(r) == ""
+        g.step(play.Input {}); r.step(mut g)
+        assert r.holds()
+        assert "${r.problems[0].at} ${r.problems[0].reason}" == "src/counter.blood:12 the code fell over: index 3 out of bounds for len 1"
+        assert std.text.contains(values_of(r, g, "One"), "\"n\":10,")
+
+        // It never ends.
+        write_code(file, std.text.replace(COUNTER, "c.n += 1", "while true { c.n += 1 }"))
+        r.renew()
+        assert why(r) == ""
+        assert !r.holds()
+        g.step(play.Input {}); r.step(mut g)
+        assert r.holds() && std.text.contains(r.problems[0].reason, "did not come to an end")
+
+        write_code(file, COUNTER)
+        r.renew()
+        assert why(r) == ""
+        g.step(play.Input {}); r.step(mut g)
+        assert !r.holds() && r.problems.len() == 0
+        assert values_of(r, g, "One") == r#"{"n":11,"friend":1}"#
+        r.stop()
+    }
+}
+
+test "code asks a question at a thing, and hears once that it was answered" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/ask-test"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/door.blood", r#"namespace code
+
+@derive(game.Component)
+struct Door { opened: i64 = 0 }
+
+fn Door.step(mut d: Door, me: game.Entity, mut s: game.Scene) {
+    s.ask(me, "Open", "e")
+    if s.answered(me) { d.opened += 1 }
+}
+"#)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"Door","components":{"Door":{},"Transform":{"position":[0,1,0]}}},"b":{"name":"Player","components":{"Player":{},"Transform":{"position":[0,0,1.2]}}},
+            "c":{"name":"Floor","components":{"Body":{"kind":"still"},"Mesh":{"model":"cube"},"Transform":{"position":[0,-0.5,0],"scale":[20,1,20]}}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        let r = start(m, root)?
+        let g = play.Game.start(stage.Scene.of(m, "scenes/one"), stage.Models.new(root))
+        for _ in 0..30 { g.step(play.Input {}); r.step(mut g) }
+        assert why(r) == "" && values_of(r, g, "Door") == "{}"
+        for _ in 0..12 { g.step(play.Input { use: true, keys: 1 << 4 }); r.step(mut g) }
+        for _ in 0..12 { g.step(play.Input {}); r.step(mut g) }
+        assert values_of(r, g, "Door") == r#"{"opened":1}"#
+        r.stop()
+    }
+}
+
+test "code goes into another scene, and the code of that scene runs there" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/enter-test"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/way.blood", r#"namespace code
+
+@derive(game.Component)
+struct Way { steps: i64 = 0 }
+
+fn Way.step(mut w: Way, _me: game.Entity, mut s: game.Scene) {
+    w.steps += 1
+    if w.steps == 5 { s.enter("scenes/two") }
+}
+
+@derive(game.Component)
+struct Below { steps: i64 = 0 }
+
+fn Below.step(mut b: Below, _me: game.Entity, mut _s: game.Scene) { b.steps += 1 }
+"#)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        for (name, scene) in [("scenes/one", r#"{"format":1,"entities":{"a":{"name":"Way","components":{"Way":{}}}}}"#), ("scenes/two", r#"{"format":1,"entities":{"z":{"name":"Empty","components":{}},"b":{"name":"Below","components":{"Below":{}}}}}"#)] {
+            for (k, v) in doc.read(name, scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        }
+        let r = start(m, root)?
+        let models = stage.Models.new(root)
+        let g = play.Game.start(stage.Scene.of(m, "scenes/one"), models)
+        let steps: u64 = 0
+        while g.next is .None && steps < 60 { g.step(play.Input {}); r.step(mut g); steps += 1 }
+        assert why(r) == "" && steps >= 5 && steps < 9
+        let gone = try g.enter(m, r.wants(), mut models)
+        assert gone is .Ok(_)
+        r.again()
+        assert g.scene().doc == "scenes/two"
+        for _ in 0..10 { g.step(play.Input {}); r.step(mut g) }
+        let there = values_of(r, g, "Below")
+        assert why(r) == "" && (there == r#"{"steps":10}"# || there == r#"{"steps":9}"#)
+        r.stop()
+    }
+}
+
+test "code hears what a flock does, and startles it" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/flock-test"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/watch.blood", r#"namespace code
+
+@derive(game.Component)
+struct Watch { count: i64 = 0, startled: i64 = 0, high: f32 = 0.0, nearest: f32 = 0.0 }
+
+fn Watch.step(mut w: Watch, me: game.Entity, mut s: game.Scene) {
+    let birds = s.find("Birds")
+    if s.flock(me) is .Some(_) { s.log("no Swarm, but a flock") }
+    let .Some(f) = s.flock(birds) else { return }
+    w.count = f.count.to_i64()
+    w.startled = f.startled.to_i64()
+    w.high = f.at.y
+    w.nearest = f.nearest
+    s.scare(f.at, 20.0)
+}
+"#)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"Watcher","components":{"Watch":{}}},"b":{"name":"Birds","components":{"Swarm":{"model":"starling","moves":"flock","count":300},"Transform":{"position":[0,9,0]}}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        let r = start(m, root)?
+        let s = stage.Scene.of(m, "scenes/one")
+        let g = play.Game.start(s, stage.Models.new(root))
+        for _ in 0..3 { g.step(play.Input {}); r.step(mut g) }
+        assert why(r) == "" && values_of(r, g, "Watcher") == "{}" && g.noises().len() == 0
+        g.flocked([render.FlockNow { tag: (s.find("b") ?? 77).to_u32() + 1, count: 300, place: math.Vec3.new(1.0, 9.5, 2.0), near: 0, nearest: 2.5, startled: 7 }])
+        g.step(play.Input {}); r.step(mut g)
+        assert values_of(r, g, "Watcher") == r#"{"count":300,"startled":7,"high":9.5,"nearest":2.5}"#
+        g.step(play.Input {}); r.step(mut g)
+        assert g.noises().len() > 0 && g.noises()[0].far == 20.0 && g.noises()[0].place == math.Vec3.new(1.0, 9.5, 2.0)
+        r.stop()
+    }
+}
+
+test "in a window the old code ends its step before the new one takes over" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/window-test"
+        let file = "${root}/src/counter.blood"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text(file, COUNTER)?
+        agree(root)?
+        let m = mirror.Mirror.new()
+        let scene = r#"{"format":1,"entities":{"a":{"name":"One","components":{"Counter":{"n":0}}},"b":{"name":"Two","components":{}}}}"#
+        for (k, v) in doc.read("scenes/one", scene, m.types)? { m.tree.write(k, .Some(v.clone())) }
+        let r = start(m, root)?
+        let g = play.Game.start(stage.Scene.of(m, "scenes/one"), stage.Models.new(root))
+        write_code(file, std.text.replace(COUNTER, "c.n += 1", "c.n += 100000"))
+        let steps: u64 = 0
+        let until = std.sys.Clock.now() + 60_000_000_000
+        while r.news.len() == 0 && std.sys.Clock.now() < until {
+            g.step(play.Input {})
+            steps += 1
+            let t = g.told()
+            r.tell(mut g, t)
+            let _ = r.look()
+            std.sys.Clock.sleep(std.time.Duration { ns: 2_000_000 })
+            while !r.answer(mut g, 1_000_000) {}
+        }
+        assert std.text.starts_with(r.news[0].text, "The new code runs")
+        g.step(play.Input {}); r.step(mut g)
+        // Every step counted once, the last one by the new program.
+        assert values_of(r, g, "One") == "{\"n\":${steps + 100000},\"friend\":1}"
+        r.stop()
+    }
+}
+
+test "code from somebody else does not run before somebody agreed" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 { return }
+        let root = "${own_folder()}/foreign-test"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        std.sys.write_text("${root}/src/counter.blood", COUNTER)?
+        let m = mirror.Mirror.new()
+        match try start(m, root) {
+            .Ok(r) => { r.stop(); assert false }
+            .Err(e) => { assert std.text.contains(e.problems[0].fix, "engine code agree") }
+        }
+        assert (try run_tests(root)) is .Err(_)
+        let r = open(m, root)
+        assert r.asks && !r.busy() && !r.plays() && !r.holds()
+        r.stop()
+    }
+}
+
+test "the examples of the guide are in order, all three" {
+    provide { std.sys.Host } {
+        if (std.sys.Env.var("VEIN_RUN") ?? "").len() == 0 || (try compiler()) is .Err(_) { return }
+        let root = "${own_folder()}/guide-test"
+        std.sys.Fs.make_dir_all("${root}/src")?
+        let n: u64 = 0
+        let rest = guide()
+        while where_is(rest, "```blood\n") is .Some(k) {
+            rest = rest[k + 9..rest.len()].clone()
+            let end = where_is(rest, "```") ?? rest.len()
+            n += 1
+            std.sys.write_text("${root}/src/example${n}.blood", rest[0..end].clone())?
+            rest = rest[end + 3..rest.len()].clone()
+        }
+        assert n == 3
+        let c = check(root)
+        assert std.text.join(c.problems.map { p => "${p.at} ${p.reason}" }, "; ") == ""
+        assert c.components == ["Guard", "CodeDoor", "Star"]
+    }
+}
+
+test "a remembered entity gets its new number, also in a list" {
+    let bytes: Vec<u8> = []
+    let old: Vec<game.Entity> = [game.NOBODY]
+    game.Value.write(old, mut bytes)
+    let new = bytes.clone()
+    game.renumber(mut new, |n: u32| -> u32 { n - 1 })
+    assert bytes.len() == new.len() && bytes != new
+    game.renumber(mut new, |n: u32| -> u32 { n + 1 })
+    assert bytes == new
+}

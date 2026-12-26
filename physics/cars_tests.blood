@@ -1,0 +1,76 @@
+namespace physics
+
+/// A car that looks to -Z, or turned from there. Its wheels touch the ground when its middle is 0.75 above it.
+priv fn motor(mut w: World, at: math.Vec3, turn: math.Quat) -> (BodyId, CarId) {
+    let id = w.add(Body { kind: .Falling, shape: .Box { half: math.Vec3.new(0.88, 0.45, 2.1) }, place: at, turn, mass: 1300.0, tag: 900 })
+    let wheels: Vec<Wheel> = []
+    for z in [-1.3f32, 1.3] { for x in [-0.78f32, 0.78] { wheels.push(Wheel { at: at.add(turn.mul_vec3(math.Vec3.new(x, -0.4, z))), steers: z < 0.0, drives: z > 0.0 }) } }
+    (id, w.add_car(Car { body: id, wheels, ahead: turn.mul_vec3(math.Vec3.NEG_Z), fast: 60.0 }))
+}
+priv fn upright(w: World, id: BodyId) -> f32 { w.place(id).1.mul_vec3(math.Vec3.Y).y }
+
+test "a car stands still across a steep slope, sleeps, and falls when the slope goes" {
+    let w = earth()
+    let tilt = math.Quat.from_rotation_x(0.44)
+    let up = tilt.mul_vec3(math.Vec3.Y)
+    let slope = w.add(Body { shape: .Box { half: math.Vec3.new(20.0, 0.5, 20.0) }, place: up.scale(-0.5), turn: tilt, tag: 7 })
+    let (id, c) = motor(mut w, up.scale(0.75), tilt.mul(math.Quat.from_rotation_y(0.7)))
+    run(mut w, 60)
+    let from = w.place(id).0
+    run(mut w, 240)
+    assert w.asleep(id) && w.place(id).0.sub(from).length() < 0.002
+    let sum: f32 = 0.0
+    for r in w.wheels(c) { assert r.on_ground && r.on == 7 && r.load > 1000.0; sum += r.load }
+    // The rest of its weight is what the grip holds.
+    assert close(sum, 1300.0 * 9.81 * std.f32.cos(0.44), 300.0)
+    w.remove(slope)
+    run(mut w, 30)
+    assert w.place(id).0.y < from.y - 1.0
+}
+
+test "a car gets to 100 in its time, brakes, and goes over a kerb at 200 without leaving its lane" {
+    let w = earth()
+    let _ = w.add(Body { shape: .Box { half: math.Vec3.new(20.0, 0.5, 2000.0) }, place: math.Vec3.new(0.0, -0.5, -1900.0) })
+    // Only its right wheels climb it.
+    let _ = w.add(block(10.0, 0.06, -900.0, 10.0, 0.06, 6.0))
+    let (id, c) = motor(mut w, math.Vec3.new(0.0, 0.75, 0.0), math.Quat.IDENTITY)
+    w.steer(c, Drive { gas: 1.0 })
+    let steps: u32 = 0
+    while w.car_speed(c) < 27.78 && steps < 900 { w.step(1.0 / 60.0); steps += 1 }
+    assert steps > 6 * 60 && steps < 8 * 60
+    while w.place(id).0.z > -850.0 && steps < 6000 { w.step(1.0 / 60.0); steps += 1 }
+    w.set_velocity(id, math.Vec3.new(0.0, 0.0, -56.0), math.Vec3.ZERO)
+    for _ in 0..120 {
+        w.step(1.0 / 60.0)
+        let p = w.place(id).0
+        assert p.y > 0.6 && p.y < 1.0 && upright(w, id) > 0.99 && p.x.abs() < 0.5
+    }
+    assert w.place(id).0.z < -920.0 && w.car_speed(c) > 54.0
+    w.set_velocity(id, math.Vec3.new(0.0, 0.0, -27.78), math.Vec3.ZERO)
+    let from = w.place(id).0.z
+    w.steer(c, Drive { brake: 1.0 })
+    run(mut w, 300)
+    let far = from - w.place(id).0.z
+    assert w.asleep(id) && far > 30.0 && far < 55.0
+}
+
+test "a ferry takes a car along, and removed cars leave nothing behind" {
+    let w = earth()
+    let ferry = w.add(Body { kind: .Carried, shape: .Box { half: math.Vec3.new(4.0, 0.2, 6.0) }, place: math.Vec3.new(0.0, 5.0, 0.0) })
+    let (id, c) = motor(mut w, math.Vec3.new(0.0, 5.95, 0.0), math.Quat.from_rotation_y(0.4))
+    run(mut w, 120)
+    assert w.asleep(id)
+    let x: f32 = 0.0
+    for s in 0..400u32 { x += 0.05 * std.f32.min(1.0, s.to_f32() * 0.02); w.carry(ferry, math.Vec3.new(x, 5.0, 0.0), math.Quat.IDENTITY); w.step(1.0 / 60.0) }
+    let p = w.place(id).0
+    assert close(p.x, x, 0.1) && close(p.y, 5.95, 0.02) && close(w.car_speed(c), 0.0, 0.05)
+    w.remove(id)
+    let other = w.add(box_at(0.0, 9.0, 0.0, 0.5))
+    assert w.wheels(c).len() == 0
+    w.steer(c, Drive { gas: 1.0 })
+    let (_, d) = motor(mut w, math.Vec3.new(x, 5.95, 0.0), math.Quat.IDENTITY)
+    assert d != c && w.wheels(c).len() == 0 && w.wheels(d).len() == 4
+    w.remove_car(d)
+    run(mut w, 60)
+    assert w.wheels(d).len() == 0 && y(w, other) < 5.0
+}

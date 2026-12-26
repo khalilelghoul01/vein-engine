@@ -1,0 +1,86 @@
+/// What a game keeps for the next time, and its saved games.
+///
+/// The components of a game's own are saved with it, without anybody asking. `s.keep` is for what belongs to no entity: the best time, which
+/// doors are open, how the player likes the sound.
+namespace game
+
+/// So many bytes a game can keep in all.
+const MOST_KEPT: u64 = 65536
+
+/// A game that can be loaded.
+pub struct SavedGame {
+    /// `auto`, or the name that `s.save_as` got.
+    pub slot: str
+    /// The scene, and how far one is: `sky garden, 3 of 6 points, 12 min`.
+    pub title: str
+    /// When it was saved, in seconds since 1970, and how long had been played, in seconds.
+    pub at: i64
+    pub played: f32
+}
+
+/// Keeps a value under a name of its own: `s.keep("best", s.time)`. Text, numbers, `bool`, `game.Vec3`, and lists of them; not an entity, because
+/// the next time it may be another one. It is written to the disk when the game is saved.
+pub fn Scene.keep<T: Value>(mut s: Scene, name: str, value: T) {
+    let bytes: Vec<u8> = []
+    T.write(value, mut bytes)
+    let entity = false
+    let copy = bytes.clone()
+    renumber(mut copy) { n => entity = true; n }
+    if entity { s.once("s.keep(\"${name}\", ..) cannot keep an entity. Keep its name, and look for it with s.find."); return }
+    if name.len() == 0 { s.once("s.keep needs a name for the value."); return }
+    let all = name.len() + bytes.len()
+    for m in s.memory { if m.0 != name { all += m.0.len() + m.1.len() } }
+    if all > MOST_KEPT { s.once("s.keep(\"${name}\", ..) did nothing: a game keeps at most 64 KB in all. Take something away with s.forget."); return }
+    s.memorize(name, .Some(bytes))
+}
+
+/// What was kept under this name: `let best = s.kept<f32>("best") ?? 0.0`. `.None` when there is nothing, or something of another kind.
+pub fn Scene.kept<T: Value>(s: Scene, name: str) -> Option<T> {
+    for m in s.memory {
+        if m.0 != name { continue }
+        let like: Vec<u8> = []
+        T.write(T.fresh(), mut like)
+        if m.1.len() == 0 || !alike(m.1[0], like[0]) { return .None }
+        let at: u64 = 0
+        return .Some(T.read(m.1[0..m.1.len()], mut at))
+    }
+    .None
+}
+
+/// Takes away what was kept under this name.
+pub fn Scene.forget(mut s: Scene, name: str) { s.memorize(name, .None) }
+
+fn Scene.memorize(mut s: Scene, name: str, value: Option<Vec<u8>>) {
+    let old: Option<Vec<u8>> = .None
+    for m in s.memory { if m.0 == name { old = .Some(m.1.clone()) } }
+    if old == value { return }
+    s.out.push(MEMO)
+    words(mut s.out, name)
+    match value { .Some(v) => { s.out.push(1); s.out.push_bytes(v[0..v.len()]) }, .None => s.out.push(0) }
+    s.set_memory(name, value)
+    s.turn.undo.push(.Memory { name: name.clone(), old })
+}
+fn Scene.set_memory(mut s: Scene, name: str, value: Option<Vec<u8>>) {
+    s.memory.retain { m => m.0 != name }
+    if value is .Some(v) { s.memory.push((name.clone(), v.clone())) }
+}
+
+/// Saves the game as it does by itself at a Checkpoint. It takes some pictures, and then `s.news` has `saved`.
+pub fn Scene.save(mut s: Scene) { s.save_as("auto") }
+/// Saves the game beside the others: `s.save_as("1")`. Small letters, digits and `-`.
+pub fn Scene.save_as(mut s: Scene, slot: str) { s.out.push(SAVE); words(mut s.out, slot) }
+/// Goes back to a saved game: `s.load("1")`. An empty text is the newest one. What the code does after it in this step is lost.
+pub fn Scene.load(mut s: Scene, slot: str) { s.out.push(LOAD); words(mut s.out, slot) }
+/// The saved games there are, the newest first.
+pub fn Scene.saved_games(s: Scene) -> [SavedGame] { s.shelf[0..s.shelf.len()] }
+
+fn Scene.hear_memory(mut s: Scene, mut r: Reader) {
+    s.memory = []
+    let n = r.word()
+    for _ in 0..n { let name = r.text(); s.memory.push((name, r.some())) }
+}
+fn Scene.hear_shelf(mut s: Scene, mut r: Reader) {
+    s.shelf = []
+    let n = r.word()
+    for _ in 0..n { s.shelf.push(SavedGame { slot: r.text(), title: r.text(), at: r.long(), played: r.number() }) }
+}

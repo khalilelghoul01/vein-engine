@@ -1,0 +1,42 @@
+/// Sheets: pictures that somebody else draws on the same graphics card, for things in the scene to wear.
+namespace render
+
+/// Where to draw now.
+@derive(Copy)
+pub struct Sheet {
+    /// An `id<MTLTexture>`, blue green red alpha as an sRGB picture, that may be copied into. 0 when all are still in use: ask again with the next picture.
+    pub texture: u64 = 0
+}
+
+/// A sheet that is ready to be worn.
+@derive(Copy)
+pub struct Page {
+    /// For `Item.picture`. It stays the same for a word until `drop_sheet`.
+    pub picture: u32 = 0
+    /// What light it sheds as a whole, for `Item.sheds`.
+    pub sheds: [f32; 3] = [0.0, 0.0, 0.0]
+}
+
+/// Memory for the sheet called `word`, `w` by `h` pixels, `w` being a multiple of 64. Say `sheet_done` when everything is drawn and the graphics card is done with it.
+pub fn Renderer.sheet(mut r: Renderer, word: str, w: u32, h: u32) -> Sheet needs { Native } fails { Error } {
+    let old = r.pages.get_cloned(word) ?? 0
+    let out: Vec<u64> = [0, 0]
+    if Native.sheet(r.gpu, old, w, h, mut out) == 0 { fail problem() }
+    if old == 0 { r.pages.insert(word.clone(), out[0].to_u32()) }
+    Sheet { texture: out[1] }
+}
+
+/// From the next picture on, whatever wears it shows what was drawn.
+pub fn Renderer.sheet_done(mut r: Renderer, word: str) -> Page needs { Native } fails { Error } {
+    let out: Vec<u64> = [0, 0, 0, 0]
+    if Native.sheet_done(r.gpu, r.pages.get_cloned(word) ?? 0, mut out) == 0 { fail problem() }
+    Page { picture: out[0].to_u32(), sheds: [std.f32.from_bits(out[1].to_u32()), std.f32.from_bits(out[2].to_u32()), std.f32.from_bits(out[3].to_u32())] }
+}
+
+/// Gives a sheet back. Nothing may wear it any more.
+pub fn Renderer.drop_sheet(mut r: Renderer, word: str) needs { Native } {
+    let id = r.pages.remove(word) ?? 0
+    if id == 0 { return }
+    let picture = Native.sheet_free(r.gpu, id)
+    if picture != 0 { r.undress { d, _ => d.picture == picture } }
+}

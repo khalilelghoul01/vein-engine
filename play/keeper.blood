@@ -1,0 +1,172 @@
+/// Saving and loading, for whoever runs a game: the window, an agent's play, a finished game.
+///
+/// Once per picture it is told how the game stands, with `pass`. A game that wants to be saved is noted down in one picture, written as text in
+/// the next and encrypted in the third, and a thread of its own brings it to the disk, so that nobody sees it happen.
+namespace play
+
+/// What the game asks for when nobody did. A missing password is then said only once, not every few seconds.
+const ITSELF: str = "*"
+
+enum Work { Nothing, Noted { slot: str, what: Saved, title: str }, Text { card: keep.Card, text: str } }
+
+pub struct Keeper {
+    shelf: keep.Shelf
+    key: Option<keep.Key> = .None
+    work: Work = .Nothing
+    /// What there is to load, the newest first.
+    pub cards: Vec<keep.Card> = []
+    /// Slots that are known to be whole, because this very program wrote or read them.
+    whole: Vec<str> = []
+    /// On their way to the disk.
+    sent: Vec<str> = []
+    /// For the console and for agents.
+    pub said: Vec<(Level, str)> = []
+    /// What the game's own code kept, after loading. Whoever runs the code takes it.
+    pub code: Option<str> = .None
+    asked_password: bool = false
+}
+
+/// `game` tells one game from another, for ever: with another word none of its saved games is found.
+pub fn Keeper.open(game: str) -> Keeper needs { std.sys.Host } { Keeper { shelf: keep.Shelf.of(game) } }
+
+pub fn Keeper.within(home: str, game: str) -> Keeper { Keeper { shelf: keep.Shelf.within(home, game) } }
+
+/// Whether the player has to give a password before anything can be saved or loaded.
+pub fn Keeper.locked(k: Keeper, g: Game) -> bool { k.key is .None && g.save_rules().password }
+
+/// Nothing was ever saved, so whoever gives a password now chooses it.
+pub fn Keeper.is_new(k: Keeper) -> bool needs { std.sys.Host } { !((std.sys.Fs.list(k.shelf.folder) ?? []).any { e => e.name.ends_with(".save") }) }
+
+/// Takes the password. It is not kept anywhere, so nobody can bring back a forgotten one.
+pub fn Keeper.unlock(mut k: Keeper, word: str) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    let slot = "auto"
+    for e in std.sys.Fs.list(k.shelf.folder) ?? [] { if e.name.ends_with(".save") { slot = e.name[0..e.name.len() - 5].clone() } }
+    let key = k.shelf.key_of(word, slot)?
+    let cards = k.shelf.list(key)
+    // None opens, so it is not the one they were saved with.
+    if cards.len() > 0 && !(cards.any { c => c.at > 0 }) { fail core.Refused.one("password", "is not the one these games were saved with", "Try again. Nobody can open them without it") }
+    k.key = .Some(key)
+    k.cards = cards
+}
+
+fn Keeper.ready(mut k: Keeper, g: Game) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    if k.key is .Some { return }
+    if g.save_rules().password { fail core.Refused.one("save", "this game is kept with a password, and nobody has given it yet", "Give the password first") }
+    let key = k.shelf.key()?
+    k.cards = k.shelf.list(key)
+    k.key = .Some(key)
+}
+
+/// Reads what there is.
+pub fn Keeper.look(mut k: Keeper, g: Game) needs { std.sys.Host, keep.Native } fails { core.Refused } { k.ready(g)? }
+pub fn Keeper.look_alone(mut k: Keeper) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    if k.key is .Some { return }
+    let key = k.shelf.key()?
+    k.cards = k.shelf.list(key)
+}
+
+/// The rules in the scene, or the usual ones when it has no Save.
+pub fn Game.save_rules(g: Game) -> core.Save { if g.saver is .Some(i) { g.copy.things[i].parts.save.clone() ?? core.Save {} } else { core.Save {} } }
+
+/// Whether there is a Save in the scene, so that it is saved without anybody asking.
+pub fn Game.saves_itself(g: Game) -> bool { g.saver is .Some }
+
+/// Somebody asks for it. An empty slot is the one the game saves itself in.
+pub fn Game.want_save(mut g: Game, slot: str) { if !g.saves.contains(slot) { g.saves.push(slot.clone()) } }
+
+/// After every step: a checkpoint, a signal, or enough time.
+fn Game.mind_saving(mut g: Game, s: stage.Scene) {
+    let .Some(i) = g.saver else { return }
+    let .Some(k) = s.things[i].parts.save else { return }
+    if g.state != .Playing { return }
+    let due = false
+    for n in g.fresh { if (n.what == "checkpoint" && k.checkpoints) || (n.what == "signal" && k.signal.len() > 0 && n.word == k.signal) { due = true } }
+    // Not in the middle of a jump or a fall that may end badly.
+    if k.every > 0.0 && g.steps - g.saved_at >= steps_of(std.num.max(k.every, 5.0)) && g.walker.on_ground && g.harm == 0.0 { due = true }
+    if due { g.saved_at = g.steps; g.want_save(ITSELF) }
+}
+
+fn title_of(g: Game) -> str {
+    let parts = std.text.split(g.copy.doc, "/")
+    let name = std.text.replace(parts[parts.len() - 1], "-", " ")
+    let time = "${(g.age().to_f64() / RATE.to_f64() / 60.0).floor().to_i64()} min"
+    if g.most > 0.0 { "${name}, ${number(g.points)} of ${number(g.most)} points, ${time}" } else { "${name}, ${time}" }
+}
+
+/// Whether the next `pass` notes the game down, so that the code's own state is needed.
+pub fn Keeper.wants(k: Keeper, g: Game) -> bool { g.saves.len() > 0 && k.work is .Nothing }
+
+/// Once per picture. `code` is what the game's code wants to have kept, asked for when `wants` says so.
+pub fn Keeper.pass(mut k: Keeper, mut g: Game, code: str) needs { std.sys.Host, keep.Native } {
+    if k.sent.len() > 0 && !keep.busy() {
+        let bad = keep.wrong()
+        if bad.len() > 0 { k.said.push((.Error, bad)); k.sent.clear() }
+        for s in std.mem.take(mut k.sent) { k.whole.push(s.clone()); k.said.push((.Note, "Saved ${name_of_slot(s)}")); g.fresh.push(News { at: g.seconds(), what: "saved", word: s.clone() }) }
+    }
+    match std.mem.replace(mut k.work, .Nothing) {
+        .Nothing => {
+            if g.saves.len() == 0 { return }
+            let itself = g.saves[0] == ITSELF
+            let slot = if itself || g.saves[0].len() == 0 { "auto" } else { g.saves[0].clone() }
+            g.saves = g.saves.slice(1, g.saves.len()).clone()
+            // After the end there is nothing left to go on with.
+            if g.state != .Playing { return }
+            match try k.ready(g) {
+                .Err(e) => { if !itself || !k.asked_password { k.said.push((.Warning, e.text())) }; k.asked_password = true; g.saves.clear(); return }
+                .Ok(_) => ()
+            }
+            let what = g.kept()
+            what.code = code.clone()
+            k.work = .Noted { slot, what, title: title_of(g) }
+        }
+        .Noted { slot, what, title } => {
+            let card = keep.Card { slot, title, at: (std.sys.Clock.wall().ns / 1_000_000_000), played: (what.brought.steps + what.steps).to_f64() / RATE.to_f64() }
+            k.work = .Text { card, text: std.json.encode(what) }
+        }
+        .Text { card, text } => {
+            let .Some(key) = k.key else { return }
+            match try k.shelf.put_later(key, card, text, k.whole.contains(card.slot)) {
+                .Err(e) => k.said.push((.Error, e.text()))
+                .Ok(_) => { k.sent.push(card.slot.clone()); k.cards.retain { c => c.slot != card.slot }; let all: Vec<keep.Card> = [card]; all.append_move(std.mem.take(mut k.cards)); k.cards = all }
+            }
+        }
+    }
+}
+
+/// Saves at once and waits for the disk, as when the game is left.
+pub fn Keeper.at_once(mut k: Keeper, mut g: Game, slot: str, code: str) needs { std.sys.Host, keep.Native } {
+    while !(k.work is .Nothing) { k.pass(mut g, code) }
+    g.saves = [slot.clone()]
+    k.pass(mut g, code)
+    while !(k.work is .Nothing) { k.pass(mut g, code) }
+    keep.finish()
+    k.pass(mut g, code)
+}
+
+/// Brings a saved game back into `g`, which then plays the scene that it was saved in, as `m` has it. An empty slot is the newest. `want` are the
+/// prefabs that code makes. When it cannot be, `g` goes on as before.
+pub fn Keeper.load(mut k: Keeper, mut g: Game, slot: str, m: mirror.Mirror, want: Vec<str>, mut models: stage.Models) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    k.ready(g)?
+    while !(k.work is .Nothing) { k.pass(mut g, "") }
+    keep.finish()
+    let which = if slot.len() > 0 { slot.clone() } else { if k.cards.len() == 0 { fail core.Refused.one("load", "there is no saved game yet", "") }; k.cards[0].slot.clone() }
+    let .Some(key) = k.key else { return }
+    let t = k.shelf.take(key, which)?
+    let s = std.json.decode<Saved>(t.data) catch { _ => fail core.Refused.one(which, "was saved by another version of the game", "") }
+    let n = if s.scene == g.copy.doc { g.clone() } else { open_scene(m, s.scene, want, mut models)? }
+    let notes = n.take_back(s, models)?
+    g = n
+    k.code = .Some(s.code.clone())
+    if t.instead.len() > 0 { k.said.push((.Warning, t.instead.clone())) } else if !k.whole.contains(which) { k.whole.push(which.clone()) }
+    for n in notes { k.said.push((.Warning, n.clone())) }
+    k.said.push((.Note, "Goes on from ${if which == "auto" { "the last save" } else { "slot ${which}" }}: ${t.card.title}"))
+}
+
+pub fn Keeper.forget(mut k: Keeper, slot: str) needs { std.sys.Host, keep.Native } fails { core.Refused } {
+    keep.finish()
+    k.shelf.remove(slot)?
+    k.cards.retain { c => c.slot != slot }
+    k.whole.retain { c => c != slot }
+}
+
+fn name_of_slot(slot: str) -> str { if slot == "auto" { "by itself" } else { "in slot ${slot}" } }

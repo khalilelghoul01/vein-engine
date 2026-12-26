@@ -1,0 +1,122 @@
+/// Crowds: figures with bones, as many as a town has people. Each kind has its poses made before. In a picture a person is only a few numbers: where it stands
+/// and between which poses it is. The graphics card does the rest, see crowd.c.
+namespace render
+
+/// One form of a figure. All forms have the same parts in the same order as the model that was `put`; in a coarse one a part may be empty.
+pub struct FolkForm {
+    /// Before any bone moves them, `asset.STRIDE` numbers per corner.
+    pub vertices: Vec<f32>
+    pub corners: Vec<u32>
+    /// Where each part begins in `corners`, and how many of them it has.
+    pub parts: Vec<(u32, u32)>
+    /// What each corner hangs on and how much, as `bone.Figure.on` and `by`.
+    pub on: Vec<u32>
+    pub by: Vec<u32>
+    /// How far it is from the finest form at most, in metres. 0: it is guessed from the length of its edges.
+    pub error: f32 = 0.0
+}
+
+/// The people of one kind in this picture, up to 4096.
+pub struct Folk { pub model: ModelId, pub members: Vec<Person> }
+
+@derive(Copy)
+pub struct Person {
+    /// Its number among those of its model, from 0 to 4095, the same in every picture. Whoever comes new takes a free one that was free in the picture before
+    /// too, or else it seems to fly there from where the other one was.
+    pub key: u32
+    /// Where the model's own 0, 0, 0 is.
+    pub place: math.Vec3
+    /// Around y, in radians. At 0 it looks where its model looks.
+    pub turn: f32 = 0.0
+    pub size: f32 = 1.0
+    /// The pose, counted from 0. 12.4 is 0.4 of the way from pose 12 to pose 13.
+    pub a: f32 = 0.0
+    /// Another pose, and how much of that one there is: 0 is all `a`, 1 all `b`.
+    pub b: f32 = 0.0
+    pub mix: f32 = 0.0
+    /// For parts 0 to 3 of the model, 0xRRGGBB as in a picture file. The material is multiplied with it. Other parts are as they are.
+    pub colors: [u32; 4] = [0xffffff, 0xffffff, 0xffffff, 0xffffff]
+    /// What the id picture holds where it shows. Nothing when it is as small as a dot.
+    pub tag: u32 = 0
+}
+
+/// So many `Folk` one picture can have.
+pub const MOST_FOLKS: u64 = 32
+
+/// A kind of draw record with MANY: a part of a figure. It leaves the bit of TWO_SIDED free, and CUT_OUT stands where CUT is taken.
+const FOLK: u32 = 9
+const CUT_OUT: u32 = 4
+
+/// Makes a model fit for `Frame.folks`. `id` comes from `put` and has the materials. `forms`: the finest first, up to 4. The last one is what most of a crowd
+/// looks like, so it should have about 200 triangles. `poses`: up to 511, one after another, each with twelve numbers for each of `holds` as `bone.Figure.rows` gives them,
+/// in the model and not in the world. Between two of them the figure goes straight, so a walk needs about 32, with the first one again at the end.
+/// Takes some milliseconds, so call it before the first picture.
+pub fn Renderer.folk(mut r: Renderer, id: ModelId, forms: Vec<FolkForm>, holds: u32, poses: Vec<f32>) needs { Native } fails { Error } {
+    let n = id.n.to_u64()
+    if n == 0 || n > r.models.len() || forms.len() == 0 || forms.len() > 4 { fail Error { reason: "a crowd needs a model that can be drawn, and one to four forms of it" } }
+    let per = forms[0].parts.len()
+    let (vertices, corners, on, by, parts): (Vec<f32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [], [])
+    let errors: Vec<f32> = []
+    for f in forms {
+        if f.parts.len() != per { fail Error { reason: "every form of a figure needs the same parts" } }
+        let (first, begin) = ((vertices.len() / asset.STRIDE).to_u32(), corners.len().to_u32())
+        for (at, count) in f.parts { parts.append_copy([begin + at, count]) }
+        for c in f.corners { corners.push(first + c) }
+        vertices.append_copy(f.vertices)
+        on.append_copy(f.on)
+        by.append_copy(f.by)
+        errors.push(f.error)
+    }
+    let runs = Vec.filled<u32>(parts.len(), 0)
+    let about = Vec.filled<f32>(8, 0.0)
+    let made = Native.folk_make(r.gpu, vertices, corners, on, by, parts, forms.len().to_u32(), holds, poses, mut runs, mut errors, mut about)
+    if made == 0 { fail problem() }
+    let .Some(h) = r.models.replace(n - 1, .None) ?? .None else { Native.many_free(r.gpu, made); fail Error { reason: "a crowd needs a model that can be drawn" } }
+    let c = Crowd { id: made, errors: move errors, pieces: [], ball: math.Vec4.new(about[0], about[1], about[2], about[3]), down: -about[4],
+        area: [about[5], about[6], about[7]], plain: [0.3, 0.26, 0.24], round: false, grass: false }
+    for q in h.pieces {
+        if q.part.to_u64() >= per { continue }
+        let of: Vec<u32> = []
+        for f in 0..forms.len() { let at = (f * per + q.part.to_u64()) * 2; of.append_copy([runs[at], runs[at + 1]]) }
+        // What one can see through has holes here, as in all swarms: nobody sorts a crowd by distance.
+        c.pieces.push(CrowdPiece { material: q.material, kind: FOLK | (q.kind & TWO_SIDED) | (if q.kind & CUT != 0 || q.through { CUT_OUT } else { 0 }), runs: move of })
+    }
+    r.take_crowd(n, move h, .Some(move c), Error { reason: "" })?
+}
+
+/// Gives the people of a frame to the graphics card, and makes a swarm of each list. After `stand`, which begins the swarms of the picture.
+fn Renderer.gather(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    r.plan.folks = r.plan.crowds.len()
+    if f.folks.len() == 0 && !r.crowded { return }
+    Native.folk_begin(r.gpu)
+    r.crowded = f.folks.len() > 0
+    if f.folks.len() > MOST_FOLKS { fail Error { reason: "a picture can have ${MOST_FOLKS} lists of people at most" } }
+    let words: Vec<u32> = []
+    for i in 0..f.folks.len() {
+        let x: view Folk = f.folks[i]
+        let n = x.model.n.to_u64()
+        if x.members.len() == 0 || n == 0 || n > r.models.len() { continue }
+        let .Some(h) = r.models[n - 1] else { continue }
+        let .Some(c) = h.crowd else { continue }
+        words.clear()
+        words.reserve(x.members.len() * 14)
+        let largest: f32 = 0.001
+        for p in x.members {
+            words.append_copy([p.key, p.place.x.to_bits(), p.place.y.to_bits(), p.place.z.to_bits(), p.turn.to_bits(), p.size.to_bits(), p.a.to_bits(), p.b.to_bits(), p.mix.to_bits(),
+                p.colors[0], p.colors[1], p.colors[2], p.colors[3], p.tag])
+            largest = largest.max(p.size)
+        }
+        let out: Vec<u32> = [0, 0, 0, 0, 0, 0, 0, 0]
+        let id = Native.folk_put(r.gpu, c.id, words, mut out)
+        if id == 0 { fail problem() }
+        let low = math.Vec3.new(std.f32.from_bits(out[2]), std.f32.from_bits(out[3]), std.f32.from_bits(out[4]))
+        let high = math.Vec3.new(std.f32.from_bits(out[5]), std.f32.from_bits(out[6]), std.f32.from_bits(out[7]))
+        let middle = low.add(high).scale(0.5)
+        while r.planted.len() < id.to_u64() { r.planted.push(.None) }
+        while r.members.len() < id.to_u64() { r.members.push([]) }
+        // `turn` is where its people begin among all of this picture, as crowd.metal wants it.
+        r.planted[id.to_u64() - 1] = .Some(PlantedList { count: x.members.len().to_u32(), most: out[1], ball: middle.extend(middle.distance(high)), turn: out[0] })
+        r.plan.crowds.push(Many { model: x.model, planted: PlantedId { n: id }, place: math.Vec3.ZERO, scale: largest, differs: 0.0, color: [1.0, 1.0, 1.0], other: [1.0, 1.0, 1.0],
+            wind: 0.0, time: f.time, tag: 0 })
+    }
+}

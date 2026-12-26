@@ -1,0 +1,135 @@
+/// Things that go somewhere or look somewhere by themselves: along a Path, after somebody, towards somebody.
+namespace play
+
+/// How far something is on its Path. The beginning is number 0, and its points come after that.
+@derive(Copy, Eq)
+struct Trail {
+    from: u64 = 0
+    to: u64 = 1
+    /// Metres from the one towards the other.
+    far: f32 = 0.0
+    back: bool = false
+    wait: u64 = 0
+    begun: bool = false
+    done: bool = false
+}
+
+/// Whom something follows or looks at.
+@derive(Copy, Eq)
+enum Whom { Player, Thing { n: u64 }, Nobody }
+
+priv fn node(p: core.Path, n: u64) -> math.Vec3 { if n == 0 || n > p.points.len() { math.Vec3.ZERO } else { let v = p.points[n - 1]; math.Vec3.new(v.x, v.y, v.z) } }
+
+/// Where it is, from where it stands in the scene, and which way it goes, in metres along the directions of its parent.
+fn Trail.place(t: Trail, p: core.Path) -> (math.Vec3, math.Vec3) {
+    let a = node(p, t.from)
+    if t.done || p.points.len() == 0 { return (a, math.Vec3.ZERO) }
+    let d = node(p, t.to).sub(a)
+    let long = d.length()
+    if long < 0.0001 { return (a, math.Vec3.ZERO) }
+    (a.add(d.scale(t.far / long)), d.scale(1.0 / long))
+}
+
+/// One step along the Path. `called` says that its signal was sent.
+fn Trail.advance(mut t: Trail, p: core.Path, called: bool) {
+    if p.signal.len() == 0 || called { t.begun = true }
+    let last = p.points.len()
+    if !t.begun || t.done || last == 0 { return }
+    if t.wait > 0 { t.wait -= 1; return }
+    let left = std.num.clamp(p.speed, 0.0, 1000.0) * DT
+    // Points in the same place are gone over at once, but not for ever.
+    for _n in 0..2 * last + 2 {
+        let long = node(p, t.to).sub(node(p, t.from)).length()
+        if t.far + left < long { t.far += left; return }
+        left -= long - t.far
+        t.far = 0.0
+        t.from = t.to
+        match p.repeat {
+            .Once => { if t.to == last { t.done = true; return }; t.to += 1 }
+            .Again => { if last == 1 { t.done = true; return }; t.to = if t.to == last { 1 } else { t.to + 1 } }
+            .Back => {
+                if t.to == last { t.back = true } else if t.to == 0 { t.back = false }
+                t.to = if t.back { t.to - 1 } else { t.to + 1 }
+            }
+        }
+        if long > 0.0001 { if p.pause > 0.0 { t.wait = steps_of(p.pause); return } }
+    }
+}
+
+/// Turned so that its front looks along `way`.
+fn looking(way: math.Vec3) -> math.Quat {
+    let level = std.f32.sqrt(way.x * way.x + way.z * way.z)
+    stage.spin(core.Vec3 { x: std.f32.atan2(way.y, level) / TURN, y: if level < 0.0001 { 0.0 } else { std.f32.atan2(-way.x, -way.z) / TURN } })
+}
+
+/// `a`, turned by at most `most` degrees towards `b`.
+fn turned_to(a: math.Quat, b: math.Quat, most: f32) -> math.Quat {
+    let between = std.f32.acos(std.num.min(a.dot(b).abs(), 1.0)) * 2.0 / TURN
+    if between <= most || between < 0.001 { b } else { a.slerp(b, most / between).normalize_or_identity() }
+}
+
+fn Game.whom_by(g: Game, s: stage.Scene, name: str) -> Whom {
+    if name.len() == 0 { return .Player }
+    if s.things.find_index({ t => t.name == name }) is .Some(n) { return if g.played == Option.Some(n) { .Player } else { .Thing { n } } }
+    .Nobody
+}
+
+/// The middle of whom something looks at or goes after, and its feet. Nothing when there is nobody.
+fn Game.spot_of(g: Game, w: Whom) -> Option<(math.Vec3, math.Vec3)> {
+    match w {
+        .Player => .Some((g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6)), g.walker.feet))
+        .Thing { n } => {
+            if g.gone[n] { return .None }
+            if g.role[n] is .Hunts { n: h } { let k = g.hunters[h].walker; return .Some((k.feet.add(math.Vec3.Y.scale(k.height * 0.6)), k.feet)) }
+            let at = stage.origin(g.now[n])
+            .Some((at, at))
+        }
+        .Nobody => .None
+    }
+}
+
+/// Which way a Path or a LookAt has turned it by now, beside its parent.
+fn Game.aim(g: Game, s: stage.Scene, mut d: Driver) {
+    let p: view stage.Parts = s.things[d.of].parts
+    if p.path is .Some(k) {
+        d.trail.advance(k, g.hears(k.signal))
+        let (_, way) = d.trail.place(k)
+        if k.turns && way != math.Vec3.ZERO && d.trail.begun { d.aim = d.aim.slerp(looking(way), 0.15).normalize_or_identity() }
+    }
+    if p.look_at is .Some(k) {
+        let .Some((to, _)) = g.spot_of(d.eye) else { return }
+        let above = if s.parent(d.of) is .Some(u) { pose_of(g.now[u]).turn } else { math.Quat.IDENTITY }
+        let way = to.sub(stage.origin(g.now[d.of]))
+        if k.level { way.y = 0.0 }
+        if way.length() < 0.01 { return }
+        d.aim = above.conjugate().mul(turned_to(above.mul(d.aim), looking(way), std.num.clamp(k.speed, 0.0, 100000.0) * DT)).normalize_or_identity()
+    }
+}
+
+/// Goes after somebody and stays a little away.
+fn Game.tag_along(mut g: Game, s: stage.Scene, n: u64, k: core.Follow) {
+    let h = g.hunters[n].clone()
+    if g.gone[h.of] { return }
+    let speed = std.num.clamp(k.speed, 0.0, 100.0)
+    let want = math.Vec3.ZERO
+    let look = math.Vec3.ZERO
+    if g.spot_of(h.whom) is .Some((_, feet)) {
+        let to = feet.sub(h.walker.feet)
+        look = flat(to)
+        let far = look.length()
+        // Slower as it comes near, so that it does not tremble at the edge.
+        if far > k.distance { want = look.scale(std.num.min(speed, (far - k.distance) * 4.0) / far) }
+        if h.ghost { want.y = std.num.clamp((to.y + h.over) * 3.0, -speed, speed) }
+    }
+    h.pace = toward(h.pace, want, std.num.max(speed, 1.0) * 6.0 * DT)
+    if h.ghost { h.walker.feet = h.walker.feet.add(h.pace.scale(DT)) } else { g.world.walk(mut h.walker, h.pace, h.toss, DT); h.toss = 0.0 }
+    if h.walker.feet.y < g.lowest { g.take_out(s, h.of) }
+    if look.length() > 0.05 { h.turned = h.turned + rest_of(std.f32.atan2(-look.x, -look.z) / TURN - yaw_of(h.start) - h.turned) * 0.15 }
+    g.hunters[n] = h
+}
+
+/// Code gave it another one to look at or go after.
+fn Game.turn_to(mut g: Game, s: stage.Scene, i: u64, component: str) {
+    if component == "LookAt" { if g.role[i] is .Driven { n } { if s.things[i].parts.look_at is .Some(k) { g.drivers[n].eye = g.whom_by(s, k.target) } } }
+    if component == "Follow" { if g.role[i] is .Hunts { n } { if s.things[i].parts.follow is .Some(k) { g.hunters[n].whom = g.whom_by(s, k.target) } } }
+}

@@ -1,0 +1,127 @@
+/// What a key does at a thing can go wrong without anybody seeing it: it counts twice, or not, or for something else than what is shown.
+namespace play
+
+priv fn a_game(things: Vec<(str, str)>) -> Game needs { std.sys.Host } { let s = scene(things); Game.start(s, models_of(s)) }
+priv fn thing(x: f32, y: f32, z: f32, more: str) -> str { "{\"Transform\":{\"position\":[${x},${y},${z}]},\"Mesh\":{\"model\":\"cube\"}${more}}" }
+/// What is written at things now: key, words, and what is missing.
+priv fn shown(g: Game) -> str {
+    let out: Vec<str> = []
+    for a in g.asks() { for x in a.answers { out.push("${g.copy.things[a.of.to_u64()].id} ${x.key} ${x.words}${if x.lock.len() > 0 { " (${x.lock})" } else { "" }}") } }
+    std.text.join(out, ", ")
+}
+/// Somebody clicks on what lies there.
+priv fn click(x: f32) -> Input { let from = math.Vec3.new(0.0, 6.0, 4.0); Input { click: .Some(Pointed { from, way: math.Vec3.new(x, 0.5, -4.0).sub(from).normalize_or_zero() }) } }
+const E: Input = Input { use: true }
+
+test "a short press, a key that has to be held, and once is once" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME)
+        ("chest", thing(0.0, 0.5, -2.0, ",\"Prompt\":{\"sends\":\"chest\"}")), ("engine", thing(0.0, 0.5, 6.0, ",\"Prompt\":{\"words\":\"Start\",\"sends\":\"power\",\"hold\":1}"))]) }
+    go(mut g, 0.2, Input {})
+    assert shown(g) == "chest E Open"
+    go(mut g, 0.5, E)
+    // Held down it is still one press, and then it does not ask any more.
+    assert count(g, "answered") == 1 && count(g, "signal") == 1 && shown(g) == ""
+    go(mut g, 0.8, Input { forward: -1.0 })
+    go(mut g, 0.02, Input { turn: 180.0 })
+    go(mut g, 0.1, Input {})
+    assert shown(g) == "engine E Start"
+    go(mut g, 0.6, E)
+    go(mut g, 1.0, Input {})
+    assert count(g, "signal") == 1
+    go(mut g, 0.9, E)
+    assert count(g, "signal") == 1
+    go(mut g, 0.2, E)
+    assert count(g, "signal") == 2 && shown(g) == ""
+    // It stays answered in a saved game.
+    provide { std.sys.Host } {
+        let models = models_of(g.copy)
+        let n = Game.start(g.copy, models)
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        go(mut n, 0.2, Input {})
+        assert shown(n) == ""
+    }
+}
+
+test "a Prompt gives a Switch its words and its ring, and both do not hear the same press" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME)
+        ("door", thing(0.0, 0.5, -2.0, ",\"Switch\":{\"when\":\"press\",\"sends\":\"door\",\"once\":false,\"needs\":\"red\"},\"Prompt\":{\"words\":\"Unlock\",\"hold\":0.5}"))]) }
+    go(mut g, 0.2, Input {})
+    assert shown(g) == "door E Unlock (Needs the red key)"
+    go(mut g, 1.0, E)
+    assert count(g, "locked") == 1 && count(g, "signal") == 0
+    g.keys.push("red")
+    go(mut g, 0.2, Input {})
+    go(mut g, 0.3, E)
+    assert count(g, "signal") == 0
+    go(mut g, 1.0, E)
+    assert count(g, "signal") == 1 && count(g, "switched") == 1 && count(g, "answered") == 0
+    let h = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME)
+        ("bell", thing(0.0, 0.5, -2.0, ",\"Switch\":{\"when\":\"press\",\"sends\":\"ring\",\"once\":false},\"Prompt\":{\"words\":\"Ring\",\"sends\":\"note\",\"once\":false}"))]) }
+    go(mut h, 0.2, Input {})
+    go(mut h, 0.2, E)
+    // With a word of its own it takes the key for itself.
+    assert count(h, "answered") == 1 && count(h, "switched") == 0
+}
+
+test "it asks what is looked at, not through walls, and other letters are other answers" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", r#"{"Player":{"view":"first"}}"#)
+        ("wall", r#"{"Transform":{"position":[0,1.5,-1.2],"scale":[1.6,3,0.1]},"Mesh":{},"Body":{"kind":"still"}}"#), ("hidden", thing(0.0, 0.5, -2.0, ",\"Prompt\":{\"near\":4}"))
+        ("man", thing(2.2, 0.5, 0.0, ",\"Prompt\":{\"words\":\"Talk\",\"sends\":\"talk\",\"once\":false}")), ("man/gift", r#"{"Prompt":{"words":"Give","key":"f","sends":"gift"}}"#)
+        ("picture", thing(-2.2, 1.5, 0.0, ",\"Prompt\":{\"words\":\"Look\",\"when\":\"look\",\"sends\":\"look\"}"))]) }
+    go(mut g, 0.3, Input {})
+    assert shown(g) == ""
+    go(mut g, 0.02, Input { turn: 60.0 })
+    go(mut g, 0.3, Input {})
+    assert shown(g) == "man E Talk, man F Give"
+    go(mut g, 0.1, Input { keys: 1u32 << 5 })
+    go(mut g, 0.1, Input {})
+    assert count(g, "signal") == 1 && shown(g) == "man E Talk"
+    go(mut g, 0.02, Input { turn: 180.0 })
+    go(mut g, 0.3, Input {})
+    // Near, but beside it.
+    let beside = shown(g)
+    go(mut g, 0.02, Input { turn: 30.0 })
+    go(mut g, 0.3, Input {})
+    assert beside == "" && shown(g) == "picture E Look"
+}
+
+test "what waits for a click asks after it, until something else is clicked" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME)
+        ("safe", thing(0.0, 0.5, -4.0, ",\"Body\":{\"kind\":\"still\"},\"Prompt\":{\"when\":\"click\",\"sends\":\"safe\",\"once\":false}")), ("box", thing(3.0, 0.5, -4.0, ",\"Body\":{\"kind\":\"still\"}"))]) }
+    go(mut g, 0.2, E)
+    assert shown(g) == "" && count(g, "answered") == 0
+    g.step(click(0.0))
+    go(mut g, 0.1, Input {})
+    assert shown(g) == "safe E Open"
+    go(mut g, 0.1, E)
+    assert count(g, "signal") == 1 && shown(g) == ""
+    g.step(click(0.0))
+    g.step(click(3.0))
+    go(mut g, 0.1, Input {})
+    assert shown(g) == ""
+}
+
+test "an answer without a word opens the lid below it, and closes it again" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME)
+        ("chest", thing(0.0, 0.5, -2.0, ",\"Prompt\":{\"once\":false}")), ("chest/lid", r#"{"Transform":{"position":[0,1,0]},"Swing":{"by":[-90,0,0],"seconds":0.5,"starts":"signal"}}"#)
+        ("other", r#"{"Transform":{"position":[4,1,0]},"Swing":{"by":[-90,0,0],"seconds":0.5,"starts":"signal"}}"#)]) }
+    let lid = g.copy.find("lid") ?? 0
+    let other = g.copy.find("other") ?? 0
+    go(mut g, 0.2, Input {})
+    go(mut g, 0.8, E)
+    assert g.now[lid].y_axis.y.abs() < 0.01 && g.now[other].y_axis.y > 0.99
+    go(mut g, 0.1, Input {})
+    go(mut g, 0.8, E)
+    assert g.now[lid].y_axis.y > 0.99
+}
+
+test "a click finds a cloth before the wall behind it, and goes on when the cloth is beside" {
+    let g = provide { std.sys.Host } { a_game([("floor", FLOOR), ("me", ME), ("wall", r#"{"Transform":{"position":[0,2,-6],"scale":[12,4,0.2]},"Mesh":{},"Body":{"kind":"still"}}"#)
+        ("curtain", r#"{"Transform":{"position":[0,2,-3],"rotation":[90,0,0],"scale":[2,1,2]},"Mesh":{"model":"plane"},"Soft":{"wind":0}}"#)]) }
+    let eye = math.Vec3.new(0.0, 2.0, 3.0)
+    let first = g.pointed_at(g.copy, eye, math.Vec3.new(0.0, 0.0, -1.0))
+    let beside = g.pointed_at(g.copy, eye, math.Vec3.new(3.0, 0.0, -6.0))
+    assert struck_name(g, first) == "curtain" && struck_name(g, beside) == "wall"
+}
+
+priv fn struck_name(g: Game, h: Option<Struck>) -> str { if h is .Some(k) { g.copy.things[k.of.to_u64()].id.clone() } else { "" } }

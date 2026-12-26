@@ -1,0 +1,82 @@
+/// Measures what the processor does in every picture of a game: a step, the list of what to draw, bending of figures, and handing it to the graphics card.
+/// Two pictures to a step, as at 120 a second. Where there are figures, also what each part of posing one of them costs.
+namespace play_speed
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    try {
+        let args = std.os.args()
+        if args.len() < 2 { std.sys.Stdio.eprintln("usage: play_speed PROJECT scenes/NAME [PICTURES]"); return 2 }
+        let n = if args.len() > 2 { std.num.parse_u32(args[2])?.to_u64() } else { 240 }
+        provide { render.Native } { measure(args[0], args[1], n)? }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn load(root: str, scene: str) -> mirror.Mirror needs { std.sys.Host } fails { std.sys.IoError, std.Malformed, core.Refused } {
+    let m = mirror.Mirror.new()
+    for (key, value) in doc.read(scene, std.sys.Fs.read_text("${root}/${scene}.scene.json")?, m.types)? { m.tree.write(key, .Some(value.clone())) }
+    m
+}
+
+fn middle(mut v: Vec<u64>) -> u64 { v.sort(); if v.len() == 0 { 0 } else { v[v.len() / 2] / 1000 } }
+
+fn measure(root: str, scene: str, pictures: u64) needs { render.Native, std.sys.Host } fails { render.Error, std.sys.IoError, std.Malformed, core.Refused } {
+    let s = stage.Scene.of(load(root, scene)?, scene)
+    let models = stage.Models.new(root)
+    let r = render.Renderer.open()?
+    models.read(s)
+    models.prepare(s, mut r)?
+    let g = play.Game.start(s, models)
+    let (step, list, bend, send): (Vec<u64>, Vec<u64>, Vec<u64>, Vec<u64>) = ([], [], [], [])
+    // All pixels in every picture, whatever that takes.
+    r.pace(50000)
+    let card: Vec<u64> = []
+    let share: u32 = 1000
+    for n in 0..pictures {
+        let a = std.perf.now_ns()
+        if n % 2 == 0 { g.step(play.Input {}) }
+        let b = std.perf.now_ns()
+        let between = if n % 2 == 0 { 0.5 } else { 1.0 }
+        let shown = stage.build_at(g.scene(), models, g.view(between, 1600.0, 1000.0), g.places(between), g.gone(), stage.Marks {})
+        let c = std.perf.now_ns()
+        g.drape(models, between, mut shown.frame)
+        let d = std.perf.now_ns()
+        let l = r.live(shown.frame, 1600, 1000)?
+        let e = std.perf.now_ns()
+        if n % 2 == 0 { step.push(b - a) }
+        list.push(c - b); bend.push(d - c); send.push(e - d)
+        if n > 60 { card.push(l.took.to_u64() * 1000); share = std.num.min(share, l.share) }
+        if a + 8333333 > e { std.time.sleep(std.time.nanos(a + 8333333 - e)) }
+    }
+    std.sys.Stdio.write_out("${scene}, microseconds: step ${middle(mut step)}, list ${middle(mut list)}, bend ${middle(mut bend)}, send ${middle(mut send)}. Graphics card ${middle(mut card)} with ${share} of 1000 pixels each way\n")?
+    for t in s.things {
+        if t.parts.animated is .None { continue }
+        if models.skin(stage.skin_name(t)) is .Some(k) { if k.figure is .Some(f) { if f.body() is .Some(b) { parts(f, b)? } } }
+        break
+    }
+    r.close()
+}
+
+/// Nanoseconds for one figure.
+fn parts(f: bone.Figure, b: bone.Body) needs { std.sys.Host } fails { std.sys.IoError } {
+    let t: Vec<u64> = [0, 0, 0, 0]
+    let many: u64 = 4000
+    let sum: f32 = 0.0
+    for n in 0..many {
+        let a = std.perf.now_ns()
+        let s = b.going(bone.Doing { speed: 1.4, step: (n % 60).to_f32() / 60.0, time: 1.0 })
+        let c = std.perf.now_ns()
+        let p = b.pose(f, s, (0.0, 0.0))
+        let d = std.perf.now_ns()
+        let w = f.worlds(p)
+        let e = std.perf.now_ns()
+        let q = f.rows(w)
+        let g = std.perf.now_ns()
+        sum += q[7]
+        t[0] += c - a; t[1] += d - c; t[2] += e - d; t[3] += g - e
+    }
+    std.sys.Stdio.write_out("one figure of ${f.joints.len()} joints, nanoseconds: going ${t[0] / many}, pose ${t[1] / many}, worlds ${t[2] / many}, rows ${t[3] / many} (${sum})\n")?
+}

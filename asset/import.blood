@@ -1,0 +1,182 @@
+/// Bringing model files into a project.
+namespace asset
+
+/// What was imported.
+@derive(std.Json, Eq, Show)
+pub struct Imported {
+    /// What to write in `Mesh.model`.
+    pub model: str
+    /// Width, height and depth in metres.
+    pub size: Vec<f64>
+    /// The corners of the box around it, seen from its own origin. A model that stands on the floor has a low y of 0.
+    pub low: Vec<f64>
+    pub high: Vec<f64>
+    pub triangles: u64
+    pub vertices: u64
+    pub parts: u64
+    pub materials: Vec<str>
+    pub pictures: u64
+    pub bytes: u64
+    pub warnings: Vec<str>
+}
+
+/// A model file of a project.
+@derive(std.Json, Eq, Show)
+pub struct Listed {
+    pub model: str
+    pub bytes: u64
+    /// Milliseconds since 1970.
+    pub changed: i64
+}
+
+/// Reads `file`, and when all of it is good, puts it into the project as `assets/NAME.glb`, a single file with
+/// everything it needs. An empty `name` takes the file's own. Nothing changes when it is refused.
+pub fn import(root: str, file: str, name: str, replace: bool) -> Imported needs { std.sys.Host, Cook } fails { core.Refused } {
+    let model = "assets/${model_name(name, file)?}.glb"
+    let target = "${root}/${model}"
+    check_folders(root, model)?
+    if !replace && (std.sys.Fs.exists(target) ?? true) { fail taken(model) }
+    let source = open_source(file, file)?
+    let single = split_source(as_single(source)?, file)?
+    let key = source_key(single)
+    let bytes = single.bytes.clone()
+    let got = read(move single)?
+    got.model.detail = detail_of(got.model)
+    if got.model.detail.is_empty() && got.model.triangles() >= HEAVY { warn(mut got.warnings, "No coarser forms could be made of it, so it is always drawn with all its triangles.") }
+    put_whole(root, model, bytes, replace)?
+    write_cached(root, cache_file(root, key), got.model)
+    describe(model, got, bytes.len())
+}
+
+/// The model files in `assets/`, by name. Linked folders are left out.
+pub fn list(root: str) -> Vec<Listed> needs { std.sys.Host } fails { core.Refused } {
+    let out: Vec<Listed> = []
+    let dirs: Vec<str> = ["assets"]
+    while dirs.try_pop() is .Some(dir) {
+        let entries = try { std.sys.Fs.list("${root}/${dir}")? } catch {
+            std.sys.IoError { kind, .. } => { if kind is .NotFound { continue }; fail wrong(dir, "cannot be read: ${kind.message()}") }
+        }
+        for e in entries {
+            let path = "${dir}/${e.name}"
+            if e.name.starts_with(".") { continue }
+            if e.kind is .Dir { dirs.push(path); continue }
+            if !is_model(path) { continue }
+            let .Ok(st) = try std.sys.Fs.stat("${root}/${path}") else { continue }
+            if st.kind is .File { out.push(Listed { model: path, bytes: st.len, changed: st.modified.ns / 1_000_000 }) }
+        }
+    }
+    out.sort_by { a, b => a.model.cmp(b.model) }
+    out
+}
+
+priv fn is_model(path: str) -> bool { let p = std.text.lower(path); p.ends_with(".glb") || p.ends_with(".gltf") }
+
+/// The file behind a `Mesh.model`. It has to be in the project, also after following links.
+priv fn find_model(root: str, model: str) -> str needs { std.sys.Host } fails { core.Refused } {
+    if !model.starts_with("assets/") || !is_model(model) || std.text.split(model, "/").contains("..") {
+        fail core.Refused.one(model, "is not a model of this project", "Use cube, sphere, plane, cylinder, person, or a .glb or .gltf file in assets/")
+    }
+    let base = std.sys.Fs.resolve(root) catch { std.sys.IoError { kind, .. } => fail wrong(root, "cannot be read: ${kind.message()}") }
+    let real = std.sys.Fs.resolve("${root}/${model}") catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .NotFound { fail core.Refused.one(model, "is not there", "Bring the file in with: engine import FILE") }
+            fail wrong(model, "cannot be read: ${kind.message()}")
+        }
+    }
+    if !real.starts_with("${base}/") { fail core.Refused.one(model, "is a link to something outside the project", "Import the file itself") }
+    real
+}
+
+/// Folders and a name as the project spells them. `given` is refused when it does not fit, a file's own name is made to.
+priv fn model_name(given: str, file: str) -> str fails { core.Refused } {
+    if given.len() > 0 {
+        let name = if given.starts_with("assets/") { given[7..given.len()].clone() } else { given.clone() }
+        if name.ends_with(".glb") { name = name[0..name.len() - 4].clone() }
+        for part in std.text.split(name, "/") {
+            if !doc.is_name(part) { fail core.Refused.one(given, "is not a name for a model", "Use letters, digits, _ and -, and / for folders, as in as=furniture/sofa") }
+        }
+        return name
+    }
+    let last = std.text.split(file, "/")
+    let stem = last[last.len() - 1].clone()
+    if is_model(stem) { stem = stem[0..(std.text.rfind(stem, ".") ?? stem.len())].clone() }
+    let out = ""
+    for i in 0..stem.len() {
+        let b = stem.byte(i)
+        let good = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_'
+        if good && out.len() < 64 { out.push(stem[i..i + 1]) } else if out.len() > 0 && out.len() < 63 && !out.ends_with("-") { out.push("-") }
+    }
+    while out.ends_with("-") { out = out[0..out.len() - 1].clone() }
+    if !doc.is_name(out) { fail core.Refused.one(file, "has no letters or digits in its name that a model could be called after", "Give it a name, as in as=sofa") }
+    out
+}
+
+priv fn taken(model: str) -> core.Refused { core.Refused.one(model, "is already there", "Choose another name, as in as=sofa-2, or replace it with replace=true") }
+
+/// Nothing is written through a linked folder, which could lead out of the project.
+priv fn check_folders(root: str, model: str) needs { std.sys.Host } fails { core.Refused } {
+    let parts = std.text.split(model, "/")
+    let path = root.clone()
+    for i in 0..parts.len() - 1 {
+        path = "${path}/${parts[i]}"
+        match try std.sys.Fs.lstat(path) {
+            .Ok(st) => if !(st.kind is .Dir) { fail core.Refused.one(path, "is a link or a file, and should be a folder", "Models are only written into real folders of the project") }
+            .Err(_) => return
+        }
+    }
+}
+
+/// Writes the file next to nothing else first, then gives it its name in one step.
+priv fn put_whole(root: str, model: str, bytes: Vec<u8>, replace: bool) needs { std.sys.Host } fails { core.Refused } {
+    let target = "${root}/${model}"
+    let part = "${root}/.engine/cache/import-${std.sys.Process.pid()}.part"
+    try {
+        std.sys.Fs.make_dir_all("${root}/.engine/cache")?
+        std.sys.Fs.make_dir_all(std.path.parent(target) ?? root)?
+        defer { let _ = try std.sys.Fs.remove(part) }
+        let fd = std.sys.Fs.open(part, .ReadWriteCreateTrunc)?
+        let done = try fill_file(fd, bytes)
+        std.sys.close_quiet(move fd)
+        done?
+        if replace { std.sys.Fs.rename(part, target)? }
+        // A link fails when somebody else took the name in the meantime. A rename would not.
+        else { std.sys.Fs.link_os(std.path.OsPath.from_str(part), std.path.OsPath.from_str(target))? }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            if kind is .Exists { fail taken(model) }
+            fail wrong(model, "cannot be written: ${kind.message()}")
+        }
+    }
+}
+
+priv fn fill_file(fd: std.os.Fd, bytes: Vec<u8>) needs { std.sys.Host } fails { std.sys.IoError } {
+    std.sys.Fs.write_all(fd, bytes)?
+    std.sys.Fs.sync(fd, .Ordered)?
+}
+
+priv fn describe(model: str, r: Reading, bytes: u64) -> Imported {
+    let m = r.model
+    let size = m.high.sub(m.low)
+    let warnings = r.warnings.clone()
+    let most = std.num.max(std.num.max(size.x, size.y), size.z)
+    if most > 200.0 { warnings.push("It is ${round(most)} metres large. If that is a mistake in its units, export it again or give the entity a smaller scale.") }
+    if most < 0.02 { warnings.push("It is only ${round(most)} metres large. If that is a mistake in its units, export it again or give the entity a larger scale.") }
+    Imported {
+        model: model.clone()
+        size: three(size)
+        low: three(m.low)
+        high: three(m.high)
+        triangles: m.triangles()
+        vertices: m.vertices.len() / STRIDE
+        parts: m.parts.len()
+        materials: m.materials.map { k => k.name.clone() }
+        pictures: m.pictures.len()
+        bytes
+        warnings
+    }
+}
+
+priv fn three(v: math.Vec3) -> Vec<f64> { [round(v.x), round(v.y), round(v.z)] }
+
+/// To the millimetre.
+priv fn round(x: f32) -> f64 { (x.to_f64() * 1000.0).round() / 1000.0 }

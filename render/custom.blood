@@ -1,0 +1,114 @@
+/// Surfaces that people write themselves: compiled in the background, and worn by items. All of the drawing is in custom.c. docs/SHADERS.md is about the files.
+namespace render
+
+/// A surface that the renderer compiles. 0 is none.
+@derive(Copy, Eq, Show)
+pub struct ShaderId { pub n: u32 = 0 }
+
+/// A shader with values for its settings, for `Item.look`. 0 is the usual surface.
+@derive(Copy, Eq, Show)
+pub struct LookId { pub n: u32 = 0 }
+
+/// What shade/shader.blood makes of a file.
+pub struct Written {
+    /// `struct Settings`, `own_settings` and the person's functions, in the namespace `own`.
+    pub code: str
+    /// It has a `shape` that moves corners.
+    pub bends: bool = false
+    /// It uses the time.
+    pub moves: bool = false
+    pub through: bool = false
+    /// `opacity` cuts holes.
+    pub holes: bool = false
+    /// It looks at what is behind it, as glass does.
+    pub behind: bool = false
+    /// Light goes into it and comes out elsewhere, as in wax.
+    pub inside: bool = false
+}
+
+pub enum Compiled { Waiting, Ready, Wrong { said: str } }
+
+/// The numbers of `Written` for custom.c.
+const BENDS: u32 = 1
+const MOVES_ON: u32 = 2
+const SEEN_THROUGH: u32 = 4
+const HOLES: u32 = 8
+const BEHIND: u32 = 16
+const INSIDE: u32 = 32
+
+fn Written.does(w: Written) -> u32 { if w.bends { BENDS } else { 0 } | if w.moves { MOVES_ON } else { 0 } | if w.through { SEEN_THROUGH } else { 0 } | if w.holes { HOLES } else { 0 } | if w.behind { BEHIND } else { 0 } | if w.inside { INSIDE } else { 0 } }
+
+/// What the compiler has against it, in its own words and without a renderer. Empty when it is fine.
+pub fn against(w: Written) -> str needs { Native } {
+    let said = Vec.filled<u8>(20000, 0)
+    let n = Native.custom_check(std.bytes.of_str(w.code), w.does(), mut said)
+    said.truncate(n.to_u64())
+    std.text.from_utf8_lossy(said)
+}
+
+/// Begins to compile it and returns at once. Until it is ready, and when it has a mistake, what wears it has its usual surface. `draw`, whose pictures must repeat, waits.
+pub fn Renderer.shader(mut r: Renderer, w: Written) -> ShaderId needs { Native } fails { Error } {
+    let does = w.does()
+    let n = Native.custom_shader(r.gpu, std.bytes.of_str(w.code), does)
+    if n == 0 { fail problem() }
+    r.shaders.insert(n, does)
+    ShaderId { n }
+}
+
+/// How far that is. `wait` until it is known.
+pub fn Renderer.compiled(r: Renderer, id: ShaderId, wait: bool) -> Compiled needs { Native } {
+    let size: Vec<u32> = [0]
+    let none: Vec<u8> = []
+    let state = Native.custom_state(r.gpu, id.n, if wait { 1 } else { 0 }, mut size, mut none)
+    if state == 0 { return .Waiting }
+    if state == 1 { return .Ready }
+    let said = Vec.filled<u8>(size[0].to_u64(), 0)
+    let _ = Native.custom_state(r.gpu, id.n, 0, mut size, mut said)
+    .Wrong { said: std.text.from_utf8_lossy(said) }
+}
+
+/// Another number whenever something was compiled: then a picture that stands still has to be drawn again.
+pub fn Renderer.compiled_so_far(r: Renderer) -> u32 needs { Native } { Native.custom_made(r.gpu) }
+
+/// `numbers`: four for each setting, at most 31 of them. With `old` that look changes and is returned.
+pub fn Renderer.look(mut r: Renderer, old: LookId, shader: ShaderId, numbers: [f32]) -> LookId needs { Native } fails { Error } {
+    let n = Native.custom_look(r.gpu, old.n, shader.n, numbers)
+    if n == 0 { fail problem() }
+    let does = r.shaders.get(shader.n) ?? 0
+    let before = r.looks.get(n) ?? 0
+    // What wears it is drawn in another order when it can be seen through now.
+    if old.n != 0 && before != does { r.undress { d, _ => d.look == n } }
+    r.looks.insert(n, does)
+    LookId { n }
+}
+
+/// Gives it back. What wore it has its usual surface again.
+pub fn Renderer.drop_look(mut r: Renderer, id: LookId) needs { Native } {
+    r.undress { d, _ => d.look == id.n }
+    let _ = r.looks.remove(id.n)
+    Native.custom_free(r.gpu, 1, id.n)
+}
+
+pub fn Renderer.drop_shader(mut r: Renderer, id: ShaderId) needs { Native } {
+    let _ = r.shaders.remove(id.n)
+    Native.custom_free(r.gpu, 0, id.n)
+}
+
+/// Puts a look on a model that dress.blood has copied. Its own colours and pictures stay below, as the function gets the usual surface to begin with.
+fn Renderer.wear(r: Renderer, mut h: Held, look: u32) needs { Native } fails { Error } {
+    let does = r.looks.get(look) ?? 0
+    let made: Vec<(u32, u32)> = []
+    for k in 0..h.pieces.len() {
+        let from = h.pieces[k].material
+        let at = made.find_index { m => m.0 == from }
+        let id = if at is .Some(i) { made[i].1 } else { Native.custom_material(r.gpu, from, look) }
+        if id == 0 { fail problem() }
+        if at is .None { made.push((from, id)); h.materials.push(id) }
+        h.pieces[k].material = id
+        if does & SEEN_THROUGH != 0 { h.pieces[k].through = true }
+    }
+    if does & (SEEN_THROUGH | HOLES | BENDS) != 0 { h.whole = false }
+    if does & SEEN_THROUGH != 0 { h.fine = .None }
+    // How far it bends is not known. A thing that leaves the picture later than it could costs little.
+    if does & BENDS != 0 { h.half = h.half.add(math.Vec3.splat(std.f32.max(h.half.x, std.f32.max(h.half.y, h.half.z)) * 0.5)) }
+}

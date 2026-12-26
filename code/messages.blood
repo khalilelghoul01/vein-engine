@@ -1,0 +1,144 @@
+/// What the compiler, a test or a program that fell over says, as problems at a place in the project's own files.
+namespace code
+
+/// The compiler's answer to `--json build`. `good` when it ended well.
+fn read_answer(text: str, good: bool, sources: Vec<Source>, calls: Vec<Call>) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    if good { return out }
+    let v = first_object(text)
+    if v.get_view("diagnostics") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(one) { read_message(one.as_str() ?? "", mut out) } } }
+    if out.len() == 0 { out.push(core.Problem { at: "src", reason: "the compiler gave up: ${short(text)}", fix: "" }) }
+    settle(out, sources, calls)
+}
+
+fn where_is(text: str, what: str) -> Option<u64> { match try std.text.find(text, what) { .Ok(k) => .Some(k), .Err(_) => .None } }
+fn last_of(text: str, what: str) -> Option<u64> { match try std.text.rfind(text, what) { .Ok(k) => .Some(k), .Err(_) => .None } }
+
+/// The compiler writes one object, and sometimes something in front of it.
+fn first_object(text: str) -> std.json.Value {
+    for l in std.text.lines(text) { if l.starts_with("{") { return std.json.Value.parse(l) catch { std.json.Bad { .. } => std.json.Value.Null } } }
+    std.json.Value.Null
+}
+
+/// One message may hold several: each begins with its stage, as in `[check] rejected dot_call: no method ..`.
+fn read_message(text: str, mut out: Vec<core.Problem>) {
+    let now = ""
+    for l in std.text.lines(text) {
+        if l.starts_with("[") && now.len() > 0 { one_message(now, mut out); now = "" }
+        now.push("${l}\n")
+    }
+    if now.len() > 0 { one_message(now, mut out) }
+}
+
+fn one_message(text: str, mut out: Vec<core.Problem>) {
+    let lines = std.text.split(text, "\n")
+    let head = lines[0].clone()
+    let at = ""
+    let hints: Vec<str> = []
+    for l in lines {
+        let t = std.text.trim(l)
+        if t.starts_with("-->") && at.len() == 0 { at = std.text.trim(t[3..t.len()]).clone() }
+        for word in ["hint:", "help:", "note:"] { if t.starts_with(word) { hints.push(std.text.trim(t[word.len()..t.len()]).clone()) } }
+    }
+    // Without `[check] rejected dot_call: ` in front and ` (code.Door.step) at code/door.blood:22:12 (expr 30)` behind.
+    if where_is(head, " rejected ") is .Some(k) { let rest = head[k + 10..head.len()]; if where_is(rest, ": ") is .Some(n) { head = rest[n + 2..rest.len()].clone() } else { head = rest.clone() } }
+    else if head.starts_with("[") { if where_is(head, "] ") is .Some(k) { head = head[k + 2..head.len()].clone() } }
+    if last_of(head, " at code/") is .Some(k) {
+        if at.len() == 0 { let end = k + 4; while end < head.len() && head.byte(end) != ' ' { end += 1 }; at = head[k + 4..end].clone() }
+        head = head[0..k].clone()
+        if head.ends_with(")") { if last_of(head, " (") is .Some(b) { head = head[0..b].clone() } }
+    }
+    if head.len() == 0 { return }
+    // `if near { s.go(..) }` at the end: the compiler wants the answer of `go` for the other case too.
+    if head == "expected `bool`, found `()`" && hints.len() == 0 { hints.push("If the last call in here answers with true or false and you do not need that, write `let _ = ` in front of it") }
+    if head.starts_with("the literal has no type from its slot") { head = "it is not clear what kind of number this is"; hints = ["Say it at the name, `let n: i32 = 0`, or behind the number, `0i32` and `0.5f32`"] }
+    out.push(core.Problem { at, reason: plain_names(head), fix: plain_names(std.text.join(hints, ". ")) })
+}
+
+/// Names and places as the person knows them. What is wrong only because of something else is left out.
+fn settle(all: Vec<core.Problem>, sources: Vec<Source>, calls: Vec<Call>) -> Vec<core.Problem> {
+    let own: Vec<core.Problem> = []
+    let rest: Vec<core.Problem> = []
+    for p in all {
+        let q = core.Problem { at: without_marks(project_place(p.at), calls), reason: p.reason.clone(), fix: p.fix.clone() }
+        if own.any({ o => o.at == q.at && o.reason == q.reason }) { continue }
+        if sources.any({ s => q.at.starts_with(s.path) }) { own.push(q) } else { rest.push(q) }
+    }
+    if own.len() > 0 { own } else { rest }
+}
+
+/// `code/door.blood:22:12` in the workshop is `src/door.blood:22:12` in the project.
+fn project_place(at: str) -> str { if at.starts_with("code/") { "src/${at[5..at.len()]}" } else { at.clone() } }
+
+/// `code.Door` is `Door` for whoever wrote it.
+fn plain_names(text: str) -> str {
+    let out = text.clone()
+    for (a, b) in [("code.", ""), ("code/", "src/"), (".log_at", ".log"), (".warn_at", ".warn"), (".error_at", ".error"), (" \u{2014} ", ": ")] { out = std.text.replace(out, a, b) }
+    out
+}
+
+fn short(text: str) -> str { let t = std.text.trim(text); if t.len() > 400 { "${t[0..t.floor_char_boundary(400)]} .." } else { t.clone() } }
+
+/// Why a program ended, from its last words: `blood trap: bounds_check in code:code.Door.step at code/door.blood:36: index 3 out of bounds for len 1`.
+fn last_words(text: str, how: std.sys.Exit) -> core.Problem {
+    for l in std.text.lines(text) {
+        if !l.starts_with("blood trap: ") { continue }
+        let rest = l[12..l.len()].clone()
+        let at = "src"
+        if where_is(rest, " at code/") is .Some(k) {
+            let from = k + 4
+            let end = from
+            while end < rest.len() && rest.byte(end) != ' ' { end += 1 }
+            at = project_place(rest[from..end].clone())
+            if at.ends_with(":") { at = at[0..at.len() - 1].clone() }
+            rest = if end + 1 < rest.len() { rest[end + 1..rest.len()].clone() } else { rest[0..k].clone() }
+        }
+        return core.Problem { at, reason: "the code fell over: ${plain_names(rest)}", fix: "The game holds still. It goes on when the code is changed" }
+    }
+    let why = match how { .Signal { number } => if number == 11 || number == 10 { "it called itself without end, or used up its memory" } else { "it was ended by signal ${number}" }, .Code { code } => "it ended with ${code}", .Unknown => "nobody knows why" }
+    core.Problem { at: "src", reason: "the code fell over: ${why}${if std.text.trim(text).len() > 0 { ". ${short(text)}" } else { "" }}", fix: "The game holds still. It goes on when the code is changed" }
+}
+
+/// One test of the project.
+@derive(std.Json)
+pub struct Tested { pub name: str, pub good: bool, @std.Json(omit_empty: true) pub at: str = "", @std.Json(omit_empty: true) pub why: str = "" }
+
+/// The compiler's answer to `--json test`: the tests, or why they do not even build.
+fn read_tests(text: str, sources: Vec<Source>, calls: Vec<Call>) -> (Vec<Tested>, Vec<core.Problem>) {
+    let out: Vec<Tested> = []
+    let wrong: Vec<core.Problem> = []
+    let v = first_object(text)
+    if v.get_view("refusals") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(one) { if one.get_view("why") is .Some(w) { read_message(w.as_str() ?? "", mut wrong) } } }
+    }
+    if v.get_view("choices") is .Some(list) {
+        for i in 0..list.len() { if list.at_view(i) is .Some(one) { read_test(one, mut out) } }
+    }
+    if out.len() == 0 && wrong.len() == 0 { wrong.push(core.Problem { at: "src", reason: "the compiler gave up: ${short(text)}", fix: "" }) }
+    (out, settle(wrong, sources, calls))
+}
+
+fn read_test(one: std.json.Value, mut out: Vec<Tested>) {
+    let name = if one.get_view("name") is .Some(n) { n.as_str() ?? "" } else { "" }
+    let stop = ""
+    let detail = ""
+    if one.get_view("observation") is .Some(o) {
+        stop = if o.get_view("stop") is .Some(x) { x.as_str() ?? "" } else { "" }
+        detail = if o.get_view("detail") is .Some(x) { x.as_str() ?? "" } else { "" }
+    }
+    if stop.len() == 0 { return }
+    let t = Tested { name: plain_names(name), good: stop == "Complete" }
+    if !t.good { let (at, why) = why_failed(detail); t.at = at; t.why = why }
+    out.push(t)
+}
+
+/// `blood failure: assert failed in code:code.a test#64.. (code/door.blood:36)`, or a trap as in `last_words`.
+fn why_failed(text: str) -> (str, str) {
+    let first = ""
+    for l in std.text.lines(text) { if l.starts_with("blood ") { first = l.clone(); break } }
+    if first.starts_with("blood trap: ") { let p = last_words(first, .Unknown); return (p.at, std.text.replace(p.reason, "the code fell over: ", "")) }
+    let at = if last_of(first, " (code/") is .Some(k) { project_place(first[k + 2..first.len()].clone()) } else { "" }
+    if at.ends_with(")") { at = at[0..at.len() - 1].clone() }
+    if std.text.contains(first, "assert failed") { return (at, "what it asserts is not so") }
+    (at, if first.len() > 0 { plain_names(first) } else { short(text) })
+}

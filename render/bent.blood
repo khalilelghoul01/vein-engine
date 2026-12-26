@@ -1,0 +1,148 @@
+/// Things that bend: cloth, ropes, jelly. Whoever moves them gives their corners anew with every frame, and nothing has to be given back.
+namespace render
+
+/// Such a thing, as it is in this picture. An `Item` names it with `bent`.
+pub struct Bent {
+    /// Tells it from the others, for as long as it is there: its place in the picture before is known by that.
+    pub key: u64
+    /// As in a model, `asset.STRIDE` numbers per corner, but in the world. As many as before, except when it tore.
+    pub vertices: Vec<f32> = []
+    pub corners: Vec<u32> = []
+    /// Where each part of the item's model begins in `corners`, and how many of them it has. They are drawn with its materials.
+    pub parts: Vec<(u32, u32)> = []
+    /// A sheet, which is seen from both sides.
+    pub both: bool = false
+    /// It hangs somewhere and stays near there. Light that bounces and mirrors then meet it as it was in the beginning. The others they do not
+    /// meet at all.
+    pub stays: bool = false
+    /// A figure with bones instead: what `Renderer.skin` answered, its bones as `bone.Figure.rows` has them, but into the world, and the box around it.
+    /// It needs no `vertices` and `corners`.
+    pub skin: u32 = 0
+    pub rows: Vec<f32> = []
+    pub low: math.Vec3 = math.Vec3.ZERO
+    pub high: math.Vec3 = math.Vec3.ZERO
+    /// The colour of one more part than the model has, at the end of `parts`: where it was cut or broke. As light is counted, not as people write it.
+    pub inside: Option<[f32; 3]> = .None
+    /// With the same number as in the picture before, nothing of it is somewhere else, and nobody has to look at every corner. 0 says nothing.
+    pub state: u64 = 0
+}
+
+/// Takes over a model that bones move: its corners before any of them does, and what they hang on, as `bone.Figure.on` and `by`.
+pub fn Renderer.skin(mut r: Renderer, vertices: Vec<f32>, corners: Vec<u32>, on: Vec<u32>, by: Vec<u32>) -> u32 needs { Native } fails { Error } {
+    let id = Native.skin(r.gpu, vertices, corners, on, by)
+    if id == 0 { fail problem() }
+    id
+}
+
+pub fn Renderer.drop_skin(mut r: Renderer, id: u32) needs { Native } {
+    for b in r.bends { if b.skin == id { r.unbend(b.model) } }
+    r.bends.retain { b => b.skin != id }
+    Native.skin_free(r.gpu, id)
+}
+
+/// The mesh of one, and when a frame had it last.
+@derive(Copy)
+priv struct Bend { key: u64, model: u32, last: u64, skin: u32, state: u64 = 0 }
+
+/// What the inside of broken things is made of, one for each colour.
+@derive(Copy)
+priv struct Inside { color: [u32; 3], material: u32 }
+
+/// How much of the light that meets an item comes out on its other side: some, when it is a cloth.
+priv const SHEER: f32 = 0.35
+fn Frame.sheer(f: Frame, i: Item) -> f32 { if i.bent != 0 && i.bent.to_u64() <= f.bent.len() && f.bent[i.bent.to_u64() - 1].both { SHEER } else { 0.0 } }
+
+/// Which model stands for the item's own one.
+fn Plan.bent_as(p: Plan, i: Item) -> u32 { p.bent.get_cloned(i.bent.to_u64() - 1) ?? 0 }
+
+/// Makes and moves the meshes of everything that bends. After `dress`, whose materials it uses.
+fn Renderer.bend(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
+    if f.bent.len() == 0 && r.bends.len() == 0 { return }
+    r.plan.bent = Vec.filled<u32>(f.bent.len(), 0)
+    for i in f.items {
+        if i.bent == 0 || i.bent.to_u64() > f.bent.len() { continue }
+        let of = if !i.dressed() { i.model.n } else { r.plan.dressed_as(i) }
+        let n = r.bend_one(f.bent[i.bent.to_u64() - 1], i.bent.to_u64() - 1, of, i.color)?
+        r.plan.bent[i.bent.to_u64() - 1] = n
+    }
+    let now = r.turn
+    if now % 64 != 0 { return }
+    for b in r.bends { if b.last + KEPT < now { r.unbend(b.model) } }
+    r.bends.retain { b => b.last + KEPT >= now }
+}
+
+/// Which model it is, 0 for none.
+/// `near` is where it most likely stands in the list: in the same place as in the picture before.
+priv fn Renderer.bend_one(mut r: Renderer, b: Bent, near: u64, of: u32, tint: [f32; 3]) -> u32 needs { Native } fails { Error } {
+    let pieces: Vec<Piece> = []
+    let whole = true
+    let glows = false
+    if of == 0 || of.to_u64() > r.models.len() { return 0 }
+    if r.models[of.to_u64() - 1] is .Some(h) {
+        // The materials belong to the model and may be others tomorrow, so they are looked up every time.
+        for q in h.pieces {
+            let .Some((first, count)) = b.parts.get_cloned(q.part.to_u64()) else { continue }
+            if count == 0 { continue }
+            pieces.push(Piece { first, count, kind: if b.both { q.kind | TWO_SIDED } else { q.kind }, lamp: if q.lamp > 0 { count } else { 0 }, ..q })
+        }
+        whole = h.whole
+        glows = h.glows
+    } else { return 0 }
+    if b.inside is .Some(c) { if b.parts.len() > 0 {
+        let (first, count) = b.parts[b.parts.len() - 1]
+        if count > 0 { pieces.push(Piece { first, count, material: r.inside(c, tint)?, kind: 0, through: false, lamp: 0, part: b.parts.len().to_u32() - 1 }) }
+    } }
+    let same = near < r.bends.len() && r.bends[near].key == b.key && (r.bends[near].skin == 0) == (b.skin == 0)
+    let at = if same { Option.Some(near) } else { r.bends.find_index { x => x.key == b.key && (x.skin == 0) == (b.skin == 0) } }
+    let old: u32 = 0
+    if at is .Some(k) {
+        let n = r.bends[k].model
+        if r.models[n.to_u64() - 1] is .Some(h) { old = h.mesh }
+        if old != 0 && b.state != 0 && b.state == r.bends[k].state {
+            r.bends[k].last = r.turn
+            // Only its materials may be others.
+            let had = r.models.replace(n.to_u64() - 1, .None) ?? .None
+            if had is .Some(h) { r.models[n.to_u64() - 1] = .Some(Held { pieces, whole, glows, ..h }) }
+            return n
+        }
+    }
+    let box = Vec.filled<f32>(6, 0.0)
+    let mesh = if b.skin != 0 { Native.pose(r.gpu, old, b.skin, b.rows) } else { Native.bend(r.gpu, old, b.vertices, b.corners, mut box) }
+    if mesh == 0 { fail problem() }
+    if old == 0 && b.stays && b.skin == 0 {
+        let parts: Vec<u32> = []
+        for q in pieces { parts.append_copy([q.first, q.count, q.material, if q.through { 1 } else { 0 }, q.lamp]) }
+        if Native.solid(r.gpu, mesh, b.vertices, b.corners, parts) == 0 { fail problem() }
+    }
+    let (low, high) = if b.skin != 0 { (b.low, b.high) } else { (math.Vec3.new(box[0], box[1], box[2]), math.Vec3.new(box[3], box[4], box[5])) }
+    let h_count: u32 = 0
+    for q in pieces { h_count = std.num.max(h_count, q.first + q.count) }
+    let made = Held { mesh, count: if b.skin != 0 { h_count } else { b.corners.len().to_u32() }, pieces, whole, glows, fine: .None, forms: [], materials: [], pictures: [], middle: low.add(high).scale(0.5), half: high.sub(low).scale(0.5) }
+    if at is .Some(k) {
+        r.bends[k].last = r.turn
+        r.bends[k].skin = b.skin
+        r.bends[k].state = b.state
+        r.models[r.bends[k].model.to_u64() - 1] = .Some(move made)
+        return r.bends[k].model
+    }
+    let n = if (try r.spare.pop()).ok() is .Some(at) { r.models[at.to_u64() - 1] = .Some(move made); at } else { r.models.push(.Some(move made)); r.models.len().to_u32() }
+    r.bends.push(Bend { key: b.key, model: n, last: r.turn, skin: b.skin, state: b.state })
+    n
+}
+
+/// A rough material of that colour, on a thing that is painted with `tint`.
+priv fn Renderer.inside(mut r: Renderer, c: [f32; 3], tint: [f32; 3]) -> u32 needs { Native } fails { Error } {
+    let color: [f32; 3] = [0.0; 3]
+    let key: [u32; 3] = [0; 3]
+    for k in 0..3u64 { key[k] = (std.num.clamp(c[k] / std.num.max(tint[k], 0.02), 0.0, 60.0) * 255.0 + 0.5).to_u32(); color[k] = key[k].to_f32() / 255.0 }
+    if r.insides.find({ x => x.color == key }) is .Some(x) { return x.material }
+    let material = r.material(asset.Material { color: [color[0], color[1], color[2], 1.0] }, [0, 0, 0, 0])?
+    r.insides.push(Inside { color: key, material })
+    material
+}
+
+priv fn Renderer.unbend(mut r: Renderer, n: u32) needs { Native } {
+    let h = r.models.replace(n.to_u64() - 1, .None) ?? .None
+    if h is .Some(x) { r.release(x) }
+    r.spare.push(n)
+}

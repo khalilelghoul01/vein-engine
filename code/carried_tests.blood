@@ -1,0 +1,72 @@
+/// `game/parts.blood` is written from `core/`, and `carried.blood` from all of `game/`. These tests see to it that neither falls behind.
+/// After a change in `core/` or `game/`: `VEIN_WRITE=1 blood test code`.
+namespace code
+
+/// Stands around each file. A map in `core/` is drawn with these too, so it is a long one.
+priv const FENCE: str = "########"
+
+priv fn wants_writing() -> bool needs { std.sys.Host } { std.sys.Env.var("VEIN_WRITE") is .Some }
+
+priv fn same_or_write(path: str, text: str) needs { std.sys.Host } fails { std.sys.IoError, std.Malformed } {
+    let old = if std.sys.Fs.exists(path)? { std.sys.Fs.read_text(path)? } else { "" }
+    if old == text { return }
+    if wants_writing() { std.sys.write_text(path, text)?; return }
+    std.sys.Stdio.eprintln("${path} is not up to date. Write it again with: VEIN_WRITE=1 blood test code")
+    assert false
+}
+
+test "the components of the engine are the ones that games know, and the engine carries the package as it is" {
+    provide { std.sys.Host } {
+        let core_files: Vec<str> = []
+        // `built_in` gives a component its name. The files without one hold none.
+        for e in std.sys.Fs.list("core")? { if e.name.ends_with(".blood") { let t = std.sys.Fs.read_text("core/${e.name}")?; if std.text.contains(t, "built_in(\"") { core_files.push(t) } } }
+        same_or_write("game/parts.blood", parts_text(core_files))?
+        let names: Vec<str> = []
+        for e in std.sys.Fs.list("game")? { if e.name.ends_with(".blood") && !e.name.ends_with("_tests.blood") { names.push(e.name.clone()) } }
+        names.sort()
+        let out = "/// The package `game` as the engine carries it: written into the workshop, where the code of a game is built with it. Written by the test in\n/// `carried_tests.blood`. Change `game/` instead.\nnamespace code\n\nfn carried_files() -> Vec<(str, str)> {\n    [\n"
+        for n in names {
+            let text = std.sys.Fs.read_text("game/${n}")?
+            assert !std.text.contains(text, "\"${FENCE}")
+            out.push("        (\"${n}\", r${FENCE}\"${text}\"${FENCE}),\n")
+        }
+        out.push("    ]\n}\n\n/// `docs/CODE.md`, for people in the terminal and for agents.\npub fn guide() -> str {\n    ")
+        let guide = std.sys.Fs.read_text("docs/CODE.md")?
+        // The last part is for whoever builds the engine.
+        if where_is(guide, "\n## For whoever builds") is .Some(k) { guide = guide[0..k].clone() }
+        assert !std.text.contains(guide, "\"${FENCE}")
+        out.push("r${FENCE}\"${guide}\"${FENCE}\n}\n")
+        same_or_write("code/carried.blood", out)?
+    }
+}
+
+/// Every struct and enum of `core/` that has a shape, for the code of a game.
+priv fn parts_text(files: Vec<str>) -> str {
+    let known: Vec<str> = []
+    for t in files {
+        let rest = t.clone()
+        while where_is(rest, "built_in(\"") is .Some(k) { known.push(word_at(rest, k + 10)); rest = rest[k + 10..rest.len()].clone() }
+    }
+    let out = "/// The components of the engine, for the code of a game. Written from `core/` by the test in `code/`: change them there.\nnamespace game\n"
+    for t in files {
+        let held: Vec<str> = []
+        let copy = false
+        let shaped = false
+        let taking = false
+        for l in std.text.lines(t) {
+            if taking { if !std.text.trim(l).starts_with("@std.Json") { out.push("${l}\n") }; if l == "}" { taking = false }; continue }
+            if l.starts_with("///") { held.push(l.clone()); continue }
+            if l.starts_with("@derive(") { shaped = std.text.contains(l, "Shape"); copy = std.text.contains(l, "Copy"); continue }
+            if shaped && (l.starts_with("pub struct ") || l.starts_with("pub enum ")) {
+                let from: u64 = if l.starts_with("pub struct ") { 11 } else { 9 }
+                let name = word_at(l, from)
+                out.push("\n")
+                for h in held { out.push("${h}\n") }
+                out.push("@derive(${if copy { "Copy, " } else { "" }}game.${if known.contains(name) { "Component" } else { "Value" }})\n${l}\n")
+                taking = !l.ends_with("}")
+            }
+            if !l.starts_with("@") { held = []; shaped = false; copy = false }
+        }
+    }
+    out
+}

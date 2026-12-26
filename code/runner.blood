@@ -1,0 +1,389 @@
+/// The program of a game's code, while the game plays.
+///
+/// Whoever plays a game from beginning to end does this:
+///
+///     let run = code.start(m, root)?
+///     loop { game.step(input); run.step(mut game) }
+///     run.stop()
+///
+/// A window has one runner for as long as the project is open. It never waits for it:
+///
+///     let run = code.open(m, root)             nothing in it when the project has no code
+///     run.look()                               in every round of the loop, playing or not: builds what changed, keeps schema.json up to date
+///     run.read(m)                              after a change of the project
+///     run.asks                                 somebody else wrote the code: ask the person once, then code.agree(root)
+///     scene.want(m, run.wants())               before play.Game.start
+///     run.again()                              when a game begins
+///     if !run.holds() && run.answer(mut game, 2_000_000) {      one step of the game. Without an answer, try again with the next picture
+///         game.step(input)
+///         run.tell(mut game, game.told())      so the code works while the picture is drawn
+///     }
+///     run.news, run.problems, run.rays         for the console, for the list of problems, and to see while debugging
+///
+/// The game is the same either way.
+namespace code
+
+/// How long the code of a game may take for one step. Longer than that is a loop without an end.
+pub const PATIENCE_NS: u64 = 2_000_000_000
+/// How often to look whether a file of the code changed.
+priv const LOOK_NS: u64 = 250_000_000
+/// So many lines and rays are kept.
+priv const MOST_LINES: u64 = 1000
+priv const MOST_RAYS: u64 = 2000
+
+/// A program that runs, and what is known about it.
+struct Seat {
+    child: std.sys.IoChild
+    known: Built
+    got: std.bytes.Bytes
+    /// When the last message went out. 0: nothing is awaited.
+    since: u64 = 0
+    /// When to look next at how long it really ran, and how long that was the first time.
+    look: u64 = 0
+    ran: Option<f64> = .None
+    /// Its own components, with the names of their fields and the values they start with.
+    columns: Vec<(str, Vec<str>, Vec<u8>)> = []
+    about: str = ""
+    /// It has not been told of this game yet.
+    fresh: bool = true
+    /// The copies the code asked for: the number of each in the code.
+    tickets: Vec<u32> = []
+    /// What it says next belongs to a game that is no more.
+    deaf: bool = false
+    /// When its build began, until its first step.
+    began: u64 = 0
+}
+
+/// The values of one component of the game's own, for all entities that have it. They outlive the program.
+struct Own { name: str, fields: Vec<str>, rows: std.Map<u32, Vec<u8>>, dropped: Vec<u32> = [] }
+
+pub struct Runner {
+    pub root: str
+    /// What is wrong with the code now, for the list of problems. Empty when all is well.
+    pub problems: Vec<core.Problem> = []
+    /// The same as lines for the console, with file and line. They are here and not among the news of the game, because a game whose code is broken
+    /// may stand still. Whoever shows them takes them away.
+    pub news: Vec<play.News> = []
+    /// Somebody else wrote the code, and nobody on this Mac has agreed to run it. The game can be played without it.
+    pub asks: bool = false
+    /// The files of the code, with the components in each. Empty: this project has no code.
+    pub files: Vec<File> = []
+    /// The rays that the code asked for in the latest step: `Free` up to what was met, `Met` for what lies behind it.
+    pub rays: Vec<play.Line> = []
+    /// Seconds from the last change of the code to the step in which it ran.
+    pub renewed: f32 = 0.0
+    /// Microseconds that the code worked on the last step, by its own clock.
+    pub took_us: u32 = 0
+    /// At most one: the program that plays.
+    seat: Vec<Seat> = []
+    /// At most one: a new program that gets ready to take over. macOS looks through every new program for a moment before it runs.
+    guest: Vec<Seat> = []
+    /// At most one: a build that goes on.
+    work: Vec<Build> = []
+    began: u64 = 0
+    own: Vec<Own> = []
+    /// The id of each number, to find things again when the numbers change.
+    ids: Vec<str> = []
+    /// Where each was when it came.
+    homes: Vec<math.Vec3> = []
+    /// What the documents say about components of the game's own: document, entity, component and values.
+    written: std.Map<str, Vec<(str, str)>>
+    all_prefabs: Vec<str> = []
+    /// Of each prefab the id and the name of its first thing.
+    firsts: Vec<(str, str)> = []
+    /// Which prefab a copy was made of, by the id of its first thing.
+    made: std.Map<str, str>
+    stamp: u64 = 0
+    look_at: u64 = 0
+    /// A step of this scene has run through some program.
+    begun: bool = false
+    seconds: f32 = 0.0
+    /// The rays are those of the step before.
+    wipe: bool = false
+    /// The program fell over, so the game waits.
+    fallen: bool = false
+    /// The scene that plays, and the number of its Player.
+    doc: str = ""
+    player: u32 = NONE
+    /// Where the row of chance numbers is, so that a new program goes on with it.
+    chance: u32 = 1
+    /// A saved game that begins with the next step.
+    back: Option<State> = .None
+    cards: Vec<keep.Card> = []
+    cards_new: bool = false
+}
+
+/// Builds the code of a project and starts it. Without code there is a runner that does nothing. Refused with what is wrong in the code.
+pub fn start(m: mirror.Mirror, root: str) -> Runner needs { std.sys.Host } fails { core.Refused } {
+    let r = open(m, root)
+    while r.busy() { if r.look() { break }; std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+    if r.problems.len() > 0 { let wrong = r.problems.clone(); r.stop(); fail core.Refused { problems: wrong } }
+    r
+}
+
+/// The same without waiting: the code is built while the window goes on. `look` tells when it is there.
+pub fn open(m: mirror.Mirror, root: str) -> Runner needs { std.sys.Host } {
+    let r = Runner { root: root.clone(), written: std.Map.new(), made: std.Map.new() }
+    r.read(m)
+    r.stamp = stamp(root)
+    r.begin()
+    r
+}
+
+/// Another game begins. A program that fell over in the last one gets another try, and so does one that still works on its last step.
+pub fn Runner.again(mut r: Runner) needs { std.sys.Host } {
+    if !r.fallen && !r.awaited() { return }
+    r.leave()
+    r.fallen = false
+    if !r.busy() { r.begin() }
+}
+
+/// The program was told of a step and has not answered yet.
+fn Runner.awaited(r: Runner) -> bool { r.seat.len() > 0 && r.seat[0].since > 0 }
+
+/// Builds the code, if there is any and it may run.
+fn Runner.begin(mut r: Runner) needs { std.sys.Host } {
+    // The question was no mistake that is mended now.
+    if r.asks { r.asks = false; r.problems = [] }
+    r.files = files(r.root)
+    if r.files.len() == 0 { r.leave(); r.fallen = false; r.problems = []; return }
+    match try must_be_agreed(r.root) {
+        .Ok(_) => { r.set_to_work() }
+        .Err(e) => { r.asks = true; r.leave(); r.fallen = false; r.problems = e.problems.clone() }
+    }
+}
+
+/// A build goes on, or a new program gets ready.
+pub fn Runner.busy(r: Runner) -> bool { r.work.len() > 0 || r.guest.len() > 0 }
+/// Whether there is code, and it runs.
+pub fn Runner.plays(r: Runner) -> bool { r.seat.len() > 0 }
+/// The game must not go on now: its code fell over, or did not build in the beginning.
+pub fn Runner.holds(r: Runner) -> bool { !r.asks && (r.fallen || (r.seat.len() == 0 && (r.busy() || r.problems.len() > 0))) }
+/// Prefabs that `Scene.want` should have ready before the game starts. Known as soon as the build has begun.
+pub fn Runner.wants(r: Runner) -> Vec<str> {
+    let some: Vec<str> = []
+    let any = false
+    for w in r.work { some = w.known.prefabs.clone(); any = w.known.any }
+    if r.work.len() == 0 { for s in r.guest { some = s.known.prefabs.clone(); any = s.known.any } }
+    if !r.busy() { for s in r.seat { some = s.known.prefabs.clone(); any = s.known.any } }
+    if any { r.all_prefabs.clone() } else { some }
+}
+
+/// Reads what the project says about the game's own components. Again after every change of the project.
+pub fn Runner.read(mut r: Runner, m: mirror.Mirror) {
+    r.written = std.Map.new()
+    r.all_prefabs = m.prefabs()
+    r.firsts = []
+    let engine = core.Types.engine().names()
+    let docs = m.scenes()
+    for p in r.all_prefabs { docs.push(p.clone()); if m.tree.root(p) is .Some(id) { r.firsts.push((p.clone(), id)) } }
+    for d in docs {
+        for id in m.tree.ids(d) {
+            let all: Vec<(str, str)> = []
+            for c in m.tree.components(d, id) {
+                if engine.contains(c) { continue }
+                let fields: Vec<str> = []
+                for (f, v) in m.tree.fields(d, id, c) { fields.push("${core.quoted(f)}:${v}") }
+                all.push((c.clone(), "{${std.text.join(fields, ",")}}"))
+            }
+            if all.len() > 0 { r.written.insert(doc.entity_key(d, id), all) }
+        }
+    }
+}
+
+/// Looks for changes of the code, builds them in the background and starts the new program in place of the old one. Never waits for long, so call
+/// it often. True when another program sits there now.
+pub fn Runner.look(mut r: Runner) -> bool needs { std.sys.Host } {
+    let now = std.sys.Clock.now()
+    // The old program ends its step first: `answer` lets the new one in.
+    if r.guest.len() > 0 { return if r.awaited() { false } else { r.seat_guest() } }
+    if r.work.len() > 0 {
+        if !r.work[0].done() { return false }
+        let .Ok(b) = try r.work.pop() else { return false }
+        let built = b.end()
+        // Somebody went on writing in the meantime: only the latest counts.
+        let latest = stamp(r.root)
+        if latest != r.stamp { r.stamp = latest; r.set_to_work(); return false }
+        if built.problems.len() > 0 { r.wrong(built.problems); return false }
+        r.invite(built)
+        return false
+    }
+    if now < r.look_at { return false }
+    r.look_at = now + LOOK_NS
+    let s = stamp(r.root)
+    if s != r.stamp || (r.asks && agreed(r.root)) { r.stamp = s; r.begin() }
+    false
+}
+
+/// Builds what changed and goes on with it, all at once.
+pub fn Runner.renew(mut r: Runner) needs { std.sys.Host } {
+    r.stamp = stamp(r.root)
+    if r.work.len() == 0 { r.set_to_work() }
+    while r.busy() { if r.look() { break }; std.sys.Clock.sleep(std.time.Duration { ns: 1_000_000 }) }
+}
+
+fn Runner.set_to_work(mut r: Runner) needs { std.sys.Host } {
+    r.began = std.sys.Clock.now()
+    match try build(r.root) {
+        .Ok(b) => r.work.push(move b)
+        .Err(e) => { r.wrong(e.problems) }
+    }
+}
+
+/// Starts a finished program. The old one goes on until this one answers.
+fn Runner.invite(mut r: Runner, known: Built) needs { std.sys.Host } {
+    match try launch(known.program) {
+        .Ok(c) => {
+            let s = Seat { child: move c, known: known.clone(), got: std.bytes.Bytes.with_capacity(65536), began: r.began }
+            if (try s.send(empty_hello())) is .Err(_) { r.wrong([s.fell()]) } else { r.guest.push(move s) }
+        }
+        .Err(e) => r.wrong(e.problems)
+    }
+}
+
+/// The new program takes the place of the old one as soon as it has said which components it has.
+fn Runner.seat_guest(mut r: Runner) -> bool needs { std.sys.Host } {
+    let late = std.sys.Clock.now() > r.guest[0].since + START_NS
+    let heard = r.guest[0].hear(0) catch { std.sys.IoError { .. } => .None }
+    let gone = match try r.guest[0].child.try_wait() { .Ok(x) => x is .Some(_), .Err(_) => true }
+    if heard is .None && !gone && !late { return false }
+    let .Ok(s) = try r.guest.pop() else { return false }
+    let good = if heard is .Some(m) { (try s.presented(m)) is .Ok(_) } else { false }
+    if !good { r.wrong([s.fell()]); return false }
+    if (try write_schema(r.root, s.about)) is .Err(e) { r.wrong(e.problems); s.end(); return false }
+    let other = r.seat.len() > 0 || r.fallen
+    let mended = r.problems.len() > 0
+    r.leave()
+    r.fallen = false
+    r.problems = []
+    if other || mended {
+        let took = ((std.sys.Clock.now() - s.began) / 10_000_000).to_f32() / 100.0
+        r.news.push(play.News { at: r.seconds, what: "said", level: .Note, text: "${if mended { "The code is in order again" } else { "The new code runs" }}, ${took} s after the change" })
+    }
+    r.seat.push(move s)
+    true
+}
+
+fn Runner.leave(mut r: Runner) needs { std.sys.Host } { while r.seat.len() > 0 { let .Ok(s) = try r.seat.pop() else { return }; s.end() } }
+
+/// Stops the program and everything that goes on.
+pub fn Runner.stop(move r: Runner) needs { std.sys.Host } {
+    let Runner { seat, guest, work, .. } = move r
+    for s in move guest { s.end() }
+    for s in move seat { s.end() }
+    for b in move work { b.stop() }
+}
+
+/// One step of the code, after one step of the game. What it wants happens at the beginning of the next one.
+pub fn Runner.step(mut r: Runner, mut g: play.Game) needs { std.sys.Host } {
+    let t = g.told()
+    r.tell(mut g, t)
+    while !r.answer(mut g, PATIENCE_NS) {}
+}
+
+/// Tells the code what `game.told()` says is new, and comes back at once.
+pub fn Runner.tell(mut r: Runner, mut g: play.Game, t: play.Told) needs { std.sys.Host } {
+    r.seconds = g.seconds()
+    r.wipe = true
+    if t.anew { r.number_again(g, t.step) }
+    let came = r.welcome(t, g)
+    for w in t.went {
+        for o in 0..r.own.len() { let _ = r.own[o].rows.remove(w) }
+        if r.made.len() > 0 && w.to_u64() < r.ids.len() { let _ = r.made.remove(r.ids[w.to_u64()]) }
+    }
+    if r.seat.len() == 0 { return }
+    let line: Vec<u8> = []
+    let whole = t.anew || r.seat[0].fresh
+    if whole {
+        r.hello(g, t, mut line)
+        r.seat[0].fresh = false
+        if t.anew { r.seat[0].tickets.clear() }
+        if (try r.seat[0].greet(line)) is .Err(_) { r.fall(); return }
+        r.note_columns()
+    }
+    r.step_line(t, came, whole, g, mut line)
+    if (try r.seat[0].send(line)) is .Err(_) { r.fall() }
+}
+
+/// Hands the wishes of the code to the game. `false`: it is not done after `wait_ns`, so ask again. After two seconds in all it is stopped.
+pub fn Runner.answer(mut r: Runner, mut g: play.Game, wait_ns: u64) -> bool needs { std.sys.Host } {
+    if r.seat.len() == 0 || r.seat[0].since == 0 { return true }
+    let until = std.sys.Clock.now() + wait_ns
+    loop {
+        let now = std.sys.Clock.now()
+        if r.seat[0].spent() is .Some(why) { r.late(g, why); return true }
+        let look = r.seat[0].look
+        let stay = std.num.min(look, until)
+        match try r.seat[0].hear(if stay > now { stay - now } else { 0 }) {
+            .Err(_) => { r.fall(); return true }
+            .Ok(.None) => { if std.sys.Clock.now() >= until { return false } }
+            .Ok(.Some(m)) => {
+                if r.wipe { r.wipe = false; r.rays.clear() }
+                let mine = game.Reader.of(m)
+                mine.at = 4
+                let kind = mine.byte()
+                if kind == game.ASK {
+                    let line: Vec<u8> = []
+                    r.answer_questions(mut g, mut mine, mut line)
+                    // The way through the code goes on, and with it the time it may take in all.
+                    if (try r.seat[0].child.write_all(line[0..line.len()])) is .Err(_) { r.fall(); return true }
+                    continue
+                }
+                r.seat[0].since = 0
+                if r.seat[0].deaf { r.seat[0].deaf = false; return true }
+                r.begun = true
+                if r.seat[0].began > 0 { r.renewed = (std.sys.Clock.now() - r.seat[0].began).to_f32() / 1.0e9; r.seat[0].began = 0 }
+                r.wishes(mut mine, mut g)
+                if r.guest.len() > 0 { let _ = r.seat_guest() }
+                return true
+            }
+        }
+    }
+}
+
+/// The program is gone. What it said last is why.
+fn Runner.fall(mut r: Runner) needs { std.sys.Host } {
+    let .Ok(s) = try r.seat.pop() else { return }
+    r.fallen = true
+    r.wrong([s.fell()])
+}
+
+/// It did not come to an end.
+fn Runner.late(mut r: Runner, g: play.Game, why: str) needs { std.sys.Host } {
+    let .Ok(s) = try r.seat.pop() else { return }
+    s.end()
+    r.fallen = true
+    r.wrong([core.Problem { at: "src", reason: "${why}, in step ${g.steps}", fix: "Look for a loop without an end. The game holds still, and goes on when the code is changed" }])
+}
+
+/// Something is wrong with the code: for the list of problems, and for the console.
+fn Runner.wrong(mut r: Runner, all: Vec<core.Problem>) {
+    r.problems = all.clone()
+    for p in all {
+        if r.news.len() >= MOST_LINES { r.news.clear() }
+        r.news.push(as_news(p, r.seconds))
+    }
+}
+
+/// The same as a line for the console: `src/guard.blood:12:7` becomes a file and a line.
+pub fn as_news(p: core.Problem, at: f32) -> play.News {
+    let n = play.News { at, what: "said", level: .Error, text: if p.fix.len() > 0 { "${p.reason}. ${p.fix}" } else { p.reason.clone() } }
+    let parts = std.text.split(p.at, ":")
+    if parts.len() > 1 { n.file = parts[0].clone(); n.line = std.num.parse_u32(parts[1]) ?? 0 }
+    n
+}
+
+/// The game's own components of an entity with their values now, as JSON, for the inspector and for agents.
+pub fn Runner.values(r: Runner, g: play.Game, of: u32) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    for (name, json) in r.written_for(g, of) { if r.row(name, of) is .None && !r.is_dropped(name, of) { out.push((name.clone(), json.clone())) } }
+    for o in r.own {
+        if o.rows.lookup(of) is .Some(bytes) {
+            let all: Vec<u8> = []
+            game.named(o.fields, bytes, mut all)
+            let at: u64 = 0
+            out.push((o.name.clone(), game.to_json(all[0..all.len()], mut at)))
+        }
+    }
+    out
+}

@@ -1,0 +1,146 @@
+/// Particles as a game shows them, without a window.
+/// `dust_demo live SCENE FOLDER [WIDTH HEIGHT [COUNT [PICTURES]]]` says what a picture costs, `dust_demo row SCENE FOLDER WIDTH HEIGHT COUNT FROM
+/// STEP HOW_MANY` plays it and keeps a picture every STEP hundredths of a second, `dust_demo same SCENE WIDTH HEIGHT COUNT` plays it at three
+/// speeds and says whether the end is the same.
+namespace dust_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        let n: Vec<u32> = []
+        for k in 0..args.len() { n.push(if k < (if args.len() > 0 && args[0] == "same" { 2u64 } else { 3 }) { 0 } else { std.num.parse_u32(args[k])? }) }
+        provide { render.Native, asset.Cook } {
+            if args.len() >= 3 && args[0] == "live" {
+                live(args[1], args[2], if n.len() > 4 { n[3] } else { 1600 }, if n.len() > 4 { n[4] } else { 1000 }, if n.len() > 5 { n[5] } else { 100_000 }, if n.len() > 6 { n[6] } else { 480 })?
+            } else if args.len() == 9 && args[0] == "row" {
+                row(args[1], args[2], n[3], n[4], n[5], n[6], n[7], n[8])?
+            } else if args.len() == 6 && args[0] == "kept" {
+                kept(args[1], args[2], n[3], n[4], n[5])?
+            } else if args.len() == 5 && args[0] == "same" {
+                same(args[1], n[2], n[3], n[4])?
+            } else {
+                std.sys.Stdio.eprintln("usage: dust_demo live ${std.text.join(names(), "|")} FOLDER [WIDTH HEIGHT [COUNT [PICTURES]]] | row SCENE FOLDER WIDTH HEIGHT COUNT FROM STEP HOW_MANY | kept SCENE FOLDER WIDTH HEIGHT COUNT | same SCENE WIDTH HEIGHT COUNT")
+                return 2
+            }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+fn row(scene: str, folder: str, w: u32, h: u32, count: u32, from: u32, step: u32, many: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    r.pace(1_000_000)
+    let last = from + step * (many - 1)
+    let next = from
+    let k: u32 = 0
+    // The first pictures wait for the shaders.
+    for _ in 0u32..200 { let _ = r.live(build(scene, kit, w.to_f32() / h.to_f32(), 0.0, 0.0, count), w, h)?; std.time.sleep(std.time.nanos(8333333)) }
+    for n in 0..last * 120 / 100 + 1 {
+        let t = n.to_f64() / 120.0
+        let f = build(scene, kit, w.to_f32() / h.to_f32(), t, t.to_f32(), count)
+        let a = std.perf.now_ns()
+        let _ = r.live(f, w, h)?
+        let now = std.perf.now_ns()
+        if now < a + 8333333 { std.time.sleep(std.time.nanos(a + 8333333 - now)) }
+        if n * 100 >= next * 120 {
+            let pixels: Vec<u8> = []
+            let (pw, ph) = r.live_picture(mut pixels)?
+            std.sys.Fs.write("${folder}/${scene}.${k}.png", png(pixels, pw, ph)?)?
+            k += 1
+            next += step
+        }
+    }
+    std.sys.Stdio.write_out("${scene}: ${k} pictures\n")?
+    r.close()
+}
+
+/// The same second played with 120, 60 and 30 pictures, and once more with 120, then drawn from the same place.
+fn same(scene: str, w: u32, h: u32, count: u32) needs { render.Native, asset.Cook, std.sys.Stdio } fails { render.Error, std.sys.IoError } {
+    let shown: Vec<Vec<u8>> = []
+    for per in [120u32, 60, 30, 120] {
+        let r = render.Renderer.open()?
+        let kit = Kit.load(mut r)?
+        for n in 0..per * 4 + 1 {
+            let t = n.to_f64() / per.to_f64()
+            r.step(build(scene, kit, w.to_f32() / h.to_f32(), t, 0.0, count))?
+        }
+        let out: Vec<u8> = []
+        r.draw(build(scene, kit, w.to_f32() / h.to_f32(), 4.0, 0.0, count), w, h, mut out)?
+        shown.push(move out)
+        r.close()
+    }
+    for k in 1u64..4 {
+        let other: u64 = 0
+        for i in 0..shown[0].len() / 4 { if shown[0][i * 4] != shown[k][i * 4] || shown[0][i * 4 + 1] != shown[k][i * 4 + 1] || shown[0][i * 4 + 2] != shown[k][i * 4 + 2] { other += 1 } }
+        std.sys.Stdio.write_out("${scene}, ${["", "60 pictures a second", "30 pictures a second", "120 again"][k]}: ${other} of ${w * h} pixels differ from 120\n")?
+    }
+}
+
+/// The same second in the window with 120, 60 and 30 pictures, held still at the end until the picture is finished: what the window carried along has to be where
+/// it is when all is worked out from the beginning.
+fn kept(scene: str, folder: str, w: u32, h: u32, count: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let shown: Vec<Vec<u8>> = []
+    // The last one only shifts by which part of a pixel each picture is moved: so much differs without any particle being elsewhere.
+    for (per, more) in [(120u32, 0u32), (60, 0), (30, 0), (0, 0), (120, 37)] {
+        let r = render.Renderer.open()?
+        let kit = Kit.load(mut r)?
+        r.pace(1_000_000)
+        for _ in 0..more { let _ = r.live(build(scene, kit, w.to_f32() / h.to_f32(), 0.0, 0.0, count), w, h)? }
+        if per > 0 { for n in 0..per * 3 / 2 + 1 { let _ = r.live(build(scene, kit, w.to_f32() / h.to_f32(), n.to_f64() / per.to_f64(), 0.0, count), w, h)? } }
+        let f = build(scene, kit, w.to_f32() / h.to_f32(), 1.5, 0.0, count)
+        for _ in 0u32..2000 { let got = r.live(f, w, h)?; if got.settled { break }; std.time.sleep(std.time.nanos(4000000)) }
+        let out: Vec<u8> = []
+        let (pw, ph) = r.live_picture(mut out)?
+        if more == 0 && (per == 120 || per == 0) { std.sys.Fs.write("${folder}/${scene}.kept.${per}.png", png(out, pw, ph)?)? }
+        shown.push(move out)
+        r.close()
+    }
+    for k in 1u64..5 {
+        let other: u64 = 0
+        let most: i32 = 0
+        for i in 0..shown[0].len() {
+            let d = (shown[0][i].to_i32() - shown[k][i].to_i32()).abs()
+            if d > 2 { other += 1 }
+            if d > most { most = d }
+        }
+        std.sys.Stdio.write_out("${scene}, ${["", "60 pictures a second", "30 pictures a second", "all at once", "120 again, shifted"][k]}: ${other} of ${shown[0].len()} numbers differ by more than 2 of 255 from 120, at most ${most}\n")?
+    }
+}
+
+fn middle(v: Vec<u64>, share: u64) -> u64 { let s = v.clone(); s.sort(); s[(s.len() - 1) * share / 100] }
+
+/// As a window would: a picture every 120th of a second, the camera walking.
+fn live(scene: str, folder: str, w: u32, h: u32, count: u32, pictures: u32) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let took: Vec<u64> = []
+    let own: Vec<u64> = []
+    let share: u32 = 0
+    for n in 0..pictures {
+        let t = n.to_f64() / 120.0
+        let f = build(scene, kit, w.to_f32() / h.to_f32(), 4.0 + t, t.to_f32(), count)
+        let a = std.perf.now_ns()
+        let got = r.live(f, w, h)?
+        let call = (std.perf.now_ns() - a) / 1000
+        if n >= pictures / 4 { own.push(call); took.push(got.took.to_u64()) }
+        share = got.share
+        let due = a + 8333333
+        let now = std.perf.now_ns()
+        if now < due { std.time.sleep(std.time.nanos(due - now)) }
+    }
+    let pixels: Vec<u8> = []
+    let (pw, ph) = r.live_picture(mut pixels)?
+    std.sys.Fs.write("${folder}/${scene}.live.png", png(pixels, pw, ph)?)?
+    std.sys.Stdio.write_out("${scene} ${count} ${w}x${h}: microseconds of the graphics card: best tenth ${middle(took, 10)}, middle ${middle(took, 50)}, slow ${middle(took, 95)}; of a call: best tenth ${middle(own, 10)}, middle ${middle(own, 50)}, slow ${middle(own, 95)}; pixels ${share} of 1000 each way\n")?
+    r.close()
+}

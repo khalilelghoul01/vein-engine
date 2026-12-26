@@ -1,0 +1,1029 @@
+/// A whole game in one call: what to do, what to expect, and what came of it. For agents and for tests.
+namespace play
+
+/// An entity, or a point in the scene.
+@derive(Eq)
+pub struct Target { pub name: str = "", pub point: Option<core.Vec3> = .None }
+
+impl std.Json for Target {
+    fn to_json(v: Target, mut out: [u8], mut at: u64) { if v.point is .Some(p) { std.Json.to_json(p, mut out, mut at) } else { std.Json.to_json(v.name, mut out, mut at) } }
+    fn from_json(bytes: [u8], mut at: u64) -> Target fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Target fails { std.json.Bad } {
+        let i = at
+        while i < bytes.len() && (bytes[i] == ' ' || bytes[i] == '\n' || bytes[i] == '\t' || bytes[i] == '\r') { i += 1 }
+        if i < bytes.len() && bytes[i] == '[' { let p: core.Vec3 = std.Json.from_json_at(bytes, mut at, depth)?; return Target { point: .Some(p) } }
+        let name: str = std.Json.from_json_at(bytes, mut at, depth) catch { std.json.Bad { at: a, found, .. } => fail std.json.Bad { at: a, expected: "the name or id of an entity, or a point [x, y, z]", found } }
+        Target { name }
+    }
+    fn absent() -> Target fails { std.json.Bad } { Target {} }
+}
+
+impl core.Shape for Target {
+    fn shape() -> std.json.Value {
+        std.json.Value.parse(r#"{"anyOf":[{"type":"string"},{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3}]}"#) ?? .Null
+    }
+}
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+pub struct PlayArgs {
+    /// Such as scenes/level-1. The main scene if left out.
+    pub scene: str = ""
+    /// What the player does, one after the other. Without steps, two seconds pass and one picture is taken.
+    pub steps: Vec<Step> = []
+    /// Names or ids of entities whose place at the end you want to know.
+    pub watch: Vec<str> = []
+    /// Width and height of the pictures in pixels.
+    pub size: str = "640x360"
+}
+
+/// One step. What is in it happens in this order: load, save, press, look_at, turn, go_to, wait_for, click, moving and keys for `seconds`, picture, expect.
+@derive(Eq, std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+pub struct Step {
+    /// Turn the view to an entity, by name or id, or to a point [x, y, z].
+    pub look_at: Option<Target> = .None
+    /// Turn the view by degrees, right is positive, before moving.
+    pub turn: f32 = 0.0
+    /// Look up, or down when negative, by degrees.
+    pub tilt: f32 = 0.0
+    /// Walk to an entity, by name or id, or to a point [x, y, z], going around and jumping over what is in the way. It never walks into a Hazard, or through a Goal, unless that is where to go: without a safe way it stops and names what is there. Of several
+    /// entities with this name, the nearest that is still there.
+    pub go_to: Option<Target> = .None
+    /// Stand and wait until something happens, such as a door that opens or a lift that comes.
+    pub wait_for: Option<Until> = .None
+    /// Seconds `go_to` and `wait_for` may take, each.
+    pub within: f32 = 10.0
+    /// How long to go on with the keys below, or to wait without any. 1 when keys are given.
+    pub seconds: Option<f32> = .None
+    /// 1 walks the way the view looks, -1 backwards.
+    pub forward: f32 = 0.0
+    /// 1 walks to the right, -1 to the left.
+    pub right: f32 = 0.0
+    /// Jumps once at the beginning.
+    pub jump: bool = false
+    /// Runs instead of walking.
+    pub run: bool = false
+    /// Press the button on the screen with these words, before anything else.
+    pub press: str = ""
+    /// Presses the use key once at the beginning: a Switch with `press`.
+    pub use: bool = false
+    /// Clicks on an entity in the scene, by name or id, or on a point [x, y, z], as with the mouse: for a Prompt that waits for a click.
+    pub click: Option<Target> = .None
+    /// Holds this letter down for `seconds`, 1 when they are left out: the key of a Prompt, as `asks` in the answer has it. A short press is enough for one that has no `hold`.
+    pub key: str = ""
+    /// Keeps the shoot key down, also while it walks or waits: fires a Shooter on the Player.
+    pub shoot: bool = false
+    /// Save the game in this slot, such as `1` or `auto`, or go back to the one saved there, before anything else in this step. These saved games
+    /// are only for `play`: they stay for the next call, and a person's own are never touched.
+    pub save: str = ""
+    pub load: str = ""
+    /// Take a picture of what the player sees now.
+    pub picture: bool = false
+    /// What should be true now.
+    pub expect: Option<Expect> = .None
+}
+
+/// What to wait for. Everything that is given has to come true, not at the same moment.
+@derive(Eq, std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+pub struct Until {
+    /// This signal is sent.
+    pub signal: str = ""
+    /// This scene has begun, after a Passage or a Goal with `next`.
+    pub scene: str = ""
+    /// This one touches the player.
+    pub touched: str = ""
+    /// This one is gone: collected, broken or fallen out of the scene.
+    pub gone: str = ""
+    /// This one moves.
+    pub moved: str = ""
+    /// This one stands still for half a second.
+    pub still: str = ""
+    /// This one comes within a metre of `near`.
+    pub name: str = ""
+    /// The place, or another entity, that `name` comes to. The player when it is left out.
+    pub near: Option<Target> = .None
+}
+
+/// Everything that is given has to be true.
+@derive(Eq, std.Json, core.Shape)
+@std.Json(deny_unknown_fields: true)
+pub struct Expect {
+    /// `playing`, `won` or `lost`.
+    pub state: str = ""
+    /// The game is in this scene now.
+    pub scene: str = ""
+    /// Exactly so many points.
+    pub points: Option<f32> = .None
+    /// So much of the player's Health is left, and so many lives.
+    pub health: Option<f32> = .None
+    pub lives: Option<f32> = .None
+    /// These signals were sent up to now.
+    pub signals: Vec<str> = []
+    /// The player is within a metre of this entity or point.
+    pub near: Option<Target> = .None
+    /// These were collected or fell out of the scene.
+    pub gone: Vec<str> = []
+    /// These are still there.
+    pub there: Vec<str> = []
+    /// These are somewhere else than at the start.
+    pub moved: Vec<str> = []
+    /// These are where they were at the start, give or take 5 cm.
+    pub still: Vec<str> = []
+}
+
+@derive(std.Json)
+pub struct Seen { pub name: str, pub id: str, pub distance: f32 }
+
+@derive(std.Json)
+pub struct Standing {
+    /// Its feet.
+    pub at: Vec<f32>
+    /// Where it looks, length 1.
+    pub looks: Vec<f32>
+    pub on_ground: bool
+    /// What is straight ahead of its eyes.
+    @std.Json(omit_empty: true) pub ahead: Option<Seen> = .None
+}
+
+@derive(std.Json)
+pub struct Happened {
+    pub at: f32
+    pub what: str
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub id: str = ""
+    @std.Json(omit_empty: true) pub points: Option<f32> = .None
+    /// A signal, or the word on a key.
+    @std.Json(omit_empty: true) pub word: str = ""
+    /// What code or a component says, and whether it is a `warning` or an `error`.
+    @std.Json(omit_empty: true) pub text: str = ""
+    @std.Json(omit_empty: true) pub level: str = ""
+    /// Where in the game code, when it comes from there.
+    @std.Json(omit_empty: true) pub file: str = ""
+    @std.Json(omit_empty: true) pub line: Option<u32> = .None
+}
+
+/// How a step went that wanted to get somewhere.
+@derive(std.Json)
+pub struct Went {
+    /// Counted from 1.
+    pub step: u64
+    pub what: str
+    pub ok: bool
+    /// Seconds after the start.
+    pub at: f32
+    @std.Json(omit_empty: true) pub why: str = ""
+}
+
+@derive(std.Json)
+pub struct Checked { pub step: u64, pub expected: str, pub ok: bool, @std.Json(omit_empty: true) pub but: str = "" }
+
+/// Where an entity ended.
+@derive(std.Json)
+pub struct Ended {
+    pub name: str
+    pub id: str
+    pub from: Vec<f32>
+    pub to: Vec<f32>
+    @std.Json(omit_empty: true) pub gone: Option<bool> = .None
+    /// It was still on its way at the end.
+    @std.Json(omit_empty: true) pub moving: Option<bool> = .None
+}
+
+/// A key that something in the scene asks for, and what it does.
+@derive(std.Json)
+pub struct Wanted {
+    pub key: str
+    pub words: str
+    pub name: str
+    pub id: str
+    /// It has to be held down.
+    @std.Json(omit_empty: true) pub hold: Option<bool> = .None
+    /// What the player still needs for it.
+    @std.Json(omit_empty: true) pub lock: str = ""
+}
+
+@derive(std.Json)
+pub struct Shot { pub step: u64, pub at: f32 }
+
+@derive(std.Json)
+pub struct Played {
+    /// The one it is in at the end. Everything below is about this one, only the news is about all of them.
+    pub scene: str
+    /// `playing`, `won` or `lost`.
+    pub state: str
+    @std.Json(omit_empty: true) pub reason: str = ""
+    pub points: f32
+    pub of_points: f32
+    /// Left out where the player has no Health, or only one life.
+    @std.Json(omit_empty: true) pub health: Option<f32> = .None
+    @std.Json(omit_empty: true) pub lives: Option<f32> = .None
+    @std.Json(omit_empty: true) pub keys: Vec<str> = []
+    /// The words on the screen at the end. Buttons are in square brackets: `press` takes what is between them.
+    @std.Json(omit_empty: true) pub screen: Vec<str> = []
+    /// What the scene asks the player for at the end: a step with `key` answers it.
+    @std.Json(omit_empty: true) pub asks: Vec<Wanted> = []
+    pub seconds: f32
+    /// `true` when every expectation was met. Left out without any.
+    @std.Json(omit_empty: true) pub passed: Option<bool> = .None
+    @std.Json(omit_empty: true) pub note: str = ""
+    pub player: Standing
+    @std.Json(omit_empty: true) pub expectations: Vec<Checked> = []
+    @std.Json(omit_empty: true) pub ways: Vec<Went> = []
+    pub news: Vec<Happened> = []
+    @std.Json(omit_empty: true) pub more_news: Option<u64> = .None
+    /// What somebody at the player's place hears, in order.
+    @std.Json(omit_empty: true) pub heard: Vec<Sounded> = []
+    @std.Json(omit_empty: true) pub more_heard: Option<u64> = .None
+    /// What the creatures nearest to the player think at the end: which rule counts and why.
+    @std.Json(omit_empty: true) pub creatures: Vec<Minded> = []
+    @std.Json(omit_empty: true) pub watched: Vec<Ended> = []
+    /// What else is somewhere else than at the start.
+    @std.Json(omit_empty: true) pub moved: Vec<Ended> = []
+    @std.Json(omit_empty: true) pub more_moved: Option<u64> = .None
+    /// The pictures of the answer, in order.
+    @std.Json(omit_empty: true) pub pictures: Vec<Shot> = []
+    @std.Json(omit_empty: true) pub no_picture: str = ""
+    @std.Json(omit_empty: true) pub problems: Vec<core.Problem> = []
+}
+
+/// A sound, or the same one again and again, such as steps.
+@derive(std.Json)
+pub struct Sounded {
+    pub at: f32
+    pub sound: str
+    /// The entity it comes from. Empty is the game itself.
+    @std.Json(omit_empty: true) pub name: str = ""
+    @std.Json(omit_empty: true) pub side: str = ""
+    pub loud: f32
+    /// How often, and until when. Also for a long sound that something ended.
+    @std.Json(omit_empty: true) pub times: Option<u64> = .None
+    @std.Json(omit_empty: true) pub until: Option<f32> = .None
+}
+
+pub const MOST_PICTURES: u64 = 6
+/// Seconds of play in one call.
+const LONGEST: f32 = 300.0
+const MOST_LISTED: u64 = 20
+const MOST_NEWS: u64 = 60
+/// Seconds after which the same sound is a new one.
+const PAUSE: f32 = 2.0
+
+/// A play that is under way: what is asked for, one step of the game after the other.
+pub struct Run {
+    pub game: Game
+    pub models: stage.Models
+    w: u32
+    h: u32
+    watch: Vec<str>
+    out: Played
+    pictures: Vec<Vec<u8>> = []
+    drawer: Option<render.Renderer> = .None
+    /// There are no graphics to ask what the player touches of a Swarm.
+    numb: bool = false
+    /// What stands on the screen, and who draws it.
+    face: face.Face
+    painter: Option<face.Painter> = .None
+    root: str
+    /// The prefabs that code makes.
+    want: Vec<str>
+    /// The game waited behind a menu instead of making its step, so there is nothing new in it.
+    pub held: bool = false
+    /// Whoever plays a game with code of its own calls `mind_saves` after each `next`, because the code has something to add to a saved game.
+    pub coded: bool = false
+    /// Then this is what the script wants to save and to load.
+    due: Option<(str, str)> = .None
+    /// The last step whose button was pressed.
+    pressed: Option<u64> = .None
+    /// Saved games, from the first time that one is wanted, and the last step that saved or loaded.
+    keeper: Option<Keeper> = .None
+    stored: Option<u64> = .None
+    /// Hears everything and plays nothing. One, or none after the end.
+    ears: Vec<sound.Player> = []
+    todo: Vec<Step>
+    /// Which of them it is at, and which part of it, as in `next`.
+    at: u64 = 0
+    phase: u8 = 0
+    /// Steps of the game that this part took and may still take. Both 0 when it begins.
+    took: u64 = 0
+    left: u64 = 0
+    began: bool = false
+    went: Went = Went { step: 0, what: "", ok: false, at: 0.0 }
+    thing: Option<u64> = .None
+    trip: Trip = Trip { thing: .None, point: math.Vec3.ZERO }
+    /// What `wait_for` has seen come true, where its entities were, and for how long the one that should stand still has.
+    seen: [bool; 7] = [false; 7]
+    was: math.Vec3 = math.Vec3.ZERO
+    rests: u64 = 0
+    /// The step in which the game ended, and whether there is a picture from after that.
+    over: Option<u64> = .None
+    shown: bool = false
+}
+
+/// Plays a scene from its start. The answer has what happened and the pictures as PNG. Has to run on the main thread when
+/// pictures are wanted. Without game code: `code` goes through the same with `begin`, `next` and `done`.
+pub fn run(m: mirror.Mirror, root: str, a: PlayArgs) -> (Played, Vec<Vec<u8>>) needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } fails { core.Refused } {
+    let r = begin(m, root, a, [])?
+    while r.next(m) {}
+    r.done()
+}
+
+/// A scene that is not there may be one whose file has a mistake. `overview` is the host's answer to that question, which has those mistakes: then
+/// they are the reason, and not that there is no scene.
+pub fn real_reason(r: core.Refused, scene: str, overview: str) -> core.Refused {
+    if !(r.problems.any { p => p.reason.starts_with("there is no") && std.text.contains(p.reason, "scene") }) { return r.clone() }
+    let all: Vec<core.Problem> = []
+    for (name, list) in core.members(std.json.Value.parse(overview) ?? .Null) ?? [] {
+        if name != "file_problems" { continue }
+        for p in std.json.decode<Vec<core.Problem>>(std.json.Value.encode(list)) ?? [] {
+            if p.at.starts_with(if scene.len() > 0 { "${scene}." } else { "scenes/" }) || p.at == scene { all.push(p.clone()) }
+        }
+    }
+    if all.len() == 0 { r.clone() } else { core.Refused { problems: all } }
+}
+
+/// Reads the scene and looks through what is asked for. Then `while run.next(m) { .. }`, and `done`. `want` are the prefabs that code may make.
+pub fn begin(m: mirror.Mirror, root: str, a: PlayArgs, want: Vec<str>) -> Run needs { std.sys.Host, sound.Native } fails { core.Refused } {
+    let name = if a.scene.len() > 0 { a.scene.clone() } else {
+        m.main_scene() ?? fail core.Refused.one("", "there is no scene in this project yet", "Create one with `scene.create`")
+    }
+    is_there(m, name)?
+    let (w, h) = size_of(a.size)?
+    let s = stage.Scene.of(m, name)
+    if want.len() > 0 { s.want(m, want) }
+    let steps = a.steps.clone()
+    if steps.len() == 0 { steps.push(Step { seconds: .Some(2.0), picture: true }) }
+    check(s, m, steps, a.watch)?
+    let models = stage.Models.new(root)
+    models.read(s)
+    let g = Game.start(s, models)
+    let wrong = models.problems()
+    for p in problems(s, m, false) { wrong.push(p.clone()) }
+    let ears = sound.Player.open(root, .Nowhere)
+    ears.start(s)
+    for p in ears.problems(s) { wrong.push(p.clone()) }
+    let out = Played { scene: name, state: "", points: 0.0, of_points: g.most, seconds: 0.0, player: Standing { at: [], looks: [], on_ground: false }, problems: wrong }
+    if g.visitor { out.note = "There is no Player in this scene, so a visitor walks through it. Give an entity a Player component to play it" }
+    let f = face.Face.new(g.scene())
+    Run { game: move g, models, w, h, watch: a.watch.clone(), out, ears: [move ears], todo: steps, face: move f, root: root.clone(), want: want.clone() }
+}
+
+/// Goes on by one step of 1/60 second. `false` when everything that was asked for is done.
+pub fn Run.next(mut r: Run, m: mirror.Mirror) -> bool needs { std.sys.Host, render.Native, face.Native, keep.Native, sound.Native } {
+    while r.at < r.todo.len() {
+        let k = r.todo[r.at].clone()
+        if (k.save.len() > 0 || k.load.len() > 0) && r.stored != Option.Some(r.at) {
+            r.stored = .Some(r.at)
+            if r.coded { r.due = .Some((k.save.clone(), k.load.clone())); r.held = true; return true }
+            r.store(m, k.save, k.load, "")
+        }
+        // A click on a Button of a screen that stands in the scene presses it.
+        let words = if k.press.len() > 0 { k.press.clone() } else { r.button_of(k) }
+        if words.len() > 0 && r.pressed != Option.Some(r.at) { r.pressed = .Some(r.at); r.press(words) }
+        // It leaves this scene: no step is made, and nothing of what was asked for goes on, until the other one is there.
+        if r.game.next is .Some {
+            r.held = true
+            let _ = r.face.pass(r.game.scene(), DT, face.Hands {})
+            if r.game.leaves(mut r.face) { r.go_over(m) }
+            return true
+        }
+        if r.game.state != .Playing && r.over is .None { r.over = .Some(r.at) }
+        // After the end nothing new happens: later steps only look at what they expect.
+        let late = if r.over is .Some(n) { n < r.at } else { false }
+        if late && r.phase < 6 { r.phase = 6 }
+        // Nobody walks while a cut scene runs: what needs the keys waits until it is over, as a person does.
+        let watches = r.phase < 4 && r.game.films() && r.game.state == .Playing
+        let input: Option<Input> = if watches { .Some(Input {}) } else { match r.phase {
+            0 => r.looking(k)
+            1 => r.turning(k)
+            2 => r.going(k)
+            3 => r.landing(k)
+            4 => r.waiting(k)
+            5 => r.holding(k)
+            _ => {
+                if k.picture && !(late && r.shown) { r.picture(r.at + 1); r.shown = r.game.state != .Playing }
+                if k.expect is .Some(e) { r.expect(e, r.at + 1) }
+                r.at += 1
+                r.phase = 0
+                r.fresh()
+                continue
+            }
+        } }
+        if input is .Some(i) {
+            if !watches {
+                r.began = true
+                r.took += 1
+                if r.left > 0 { r.left -= 1 }
+            }
+            // While a menu is in front the game waits, and only the menu goes on.
+            r.held = r.face.holds(r.game.scene())
+            // The use key belongs to a screen in the scene while the player looks at one from nearby.
+            let j = if k.shoot && !watches && r.phase > 1 { Input { shoot: true, ..i } } else { i }
+            let take = false
+            if r.face.has_boards() {
+                r.face.lay_boards(r.game.scene(), r.game.view(1.0, r.w.to_f32(), r.h.to_f32()), r.game.places(1.0), r.game.gone(), r.models)
+                if r.face.at_board() { take = j.use; j = Input { use: false, keys: j.keys & ~USE, ..j } }
+            }
+            if !r.held {
+                r.game.step(j)
+                if r.game.touchy() { r.feel_swarms() }
+                if !r.coded { r.mind_saves(m, "") }
+                r.game.tell_face(mut r.face)
+                if r.ears.len() > 0 { let t = r.game.told(); r.game.hear(t, mut r.ears[0]) }
+            }
+            let _ = r.game.heed(r.face.pass(r.game.scene(), DT, face.Hands { take }))
+            return true
+        }
+        r.phase += 1
+        r.fresh()
+    }
+    false
+}
+
+/// What a person would see now.
+fn Run.screen(mut r: Run) -> face.List needs { face.Native } {
+    r.face.lay_boards(r.game.scene(), r.game.view(1.0, r.w.to_f32(), r.h.to_f32()), r.game.places(1.0), r.game.gone(), r.models)
+    r.face.shown(r.game.scene(), r.game.view(1.0, r.w.to_f32(), r.h.to_f32()), r.game.places(1.0), r.game.gone())
+}
+
+fn Run.button_of(r: Run, k: Step) -> str {
+    let .Some(t) = k.click else { return "" }
+    if t.point is .Some { return "" }
+    if r.pick(t.name) is .Some(i) { if r.game.copy.things[i].parts.button is .Some(b) { return b.text.clone() } }
+    ""
+}
+
+fn Run.press(mut r: Run, words: str) needs { face.Native, sound.Native } {
+    // Which buttons there are is known once they were laid out.
+    let _ = r.screen()
+    let at = tidy(r.game.seconds())
+    match try r.face.press(r.game.scene(), words) {
+        .Err(core.Refused { problems }) => r.out.ways.push(Went { step: r.at + 1, what: "press ${words}", ok: false, at, why: "${problems[0].reason}. ${problems[0].fix}" })
+        .Ok(deeds) => {
+            r.out.ways.push(Went { step: r.at + 1, what: "press ${words}", ok: true, at })
+            for d in r.game.heed(move deeds) {
+                if d is .Quit { r.out.note = "The button ended the game"; r.at = r.todo.len() - 1; r.phase = 6 }
+            }
+        }
+    }
+}
+
+/// The other scene, or the same one again.
+fn Run.go_over(mut r: Run, m: mirror.Mirror) needs { std.sys.Host, sound.Native } {
+    let .Some(to) = r.game.next.clone() else { return }
+    // Whoever wanted to go to the door is there now, and whoever went somewhere else will not come there any more.
+    let hit = if r.thing is .Some(i) { r.game.copy.things[i..r.game.copy.end(i)].any({ t => t.id == to.by }) } else { false }
+    match try r.game.enter(m, r.want, mut r.models) {
+        .Err(x) => r.game.say(.None, .Error, x.text())
+        .Ok(_) => {
+            let name = r.game.copy.doc.clone()
+            r.now_in(m, hit && !to.again, if to.again { "the game began again on the way" } else if hit { "and it went on to ${name}" } else { "on the way it came to ${name}" })
+            if to.again && r.ears.len() > 0 { r.ears[0].stop(); r.ears[0].start(r.game.scene()) }
+        }
+    }
+    r.face.start(r.game.scene())
+}
+
+/// The game is in another scene, where every number stands for something else. `ok` and `why` are about somebody who was on the way.
+fn Run.now_in(mut r: Run, m: mirror.Mirror, ok: bool, why: str) needs { std.sys.Host } {
+    r.over = .None
+    r.shown = false
+    let name = r.game.copy.doc.clone()
+    if name != r.out.scene { for p in problems(r.game.copy, m, r.coded) { if !r.out.problems.contains(p) { r.out.problems.push(p.clone()) } } }
+    r.out.scene = name
+    if r.phase == 2 && r.began {
+        r.went.ok = ok
+        r.went.why = why.clone()
+        r.went.at = tidy(r.game.seconds())
+        r.out.ways.push(r.went.clone())
+    }
+    if r.phase < 4 { if r.began { r.phase = if r.phase == 0 { 1 } else { 4 } }; r.fresh() }
+    r.rests = 0
+    r.was = math.Vec3.ZERO
+    r.thing = .None
+}
+
+/// Goes on from a saved game, which may be in another scene.
+fn Run.go_back(mut r: Run, mut k: Keeper, slot: str, m: mirror.Mirror) needs { std.sys.Host, keep.Native, sound.Native } fails { core.Refused } {
+    let from = r.game.copy.doc.clone()
+    k.load(mut r.game, slot, m, r.want, mut r.models)?
+    r.over = .None
+    r.shown = false
+    if r.game.copy.doc != from {
+        r.now_in(m, false, "on the way a saved game went on")
+        if r.ears.len() > 0 { r.ears[0].stop(); r.ears[0].start(r.game.scene()) }
+    }
+    r.face.start(r.game.scene())
+}
+
+fn Run.keep_it(mut r: Run) -> Keeper needs { std.sys.Host } { move r.keeper.take() ?? Keeper.open("agents ${r.root}") }
+
+/// What was said while saving, in the news.
+fn Run.told(mut r: Run, move k: Keeper) {
+    for (level, text) in std.mem.take(mut k.said) { r.game.say(.None, level, text) }
+    r.keeper = .Some(k)
+}
+
+fn Run.store(mut r: Run, m: mirror.Mirror, save: str, load: str, code: str) needs { std.sys.Host, keep.Native, sound.Native } {
+    let k = r.keep_it()
+    let at = tidy(r.game.seconds())
+    if load.len() > 0 {
+        let went = Went { step: r.at + 1, what: "load ${load}", ok: true, at }
+        match try r.go_back(mut k, load, m) { .Err(x) => { went.ok = false; went.why = x.text() }, .Ok(_) => () }
+        r.out.ways.push(went)
+    }
+    if save.len() > 0 {
+        k.at_once(mut r.game, save, code)
+        let ok = k.cards.any { c => c.slot == save }
+        r.out.ways.push(Went { step: r.at + 1, what: "save ${save}", ok, at, why: if ok { "" } else if r.game.state != .Playing { "the game is over" } else { "see the news" } })
+    }
+    r.told(move k)
+}
+
+/// Whether the next `mind_saves` needs to know what the game's own code knows.
+pub fn Run.wants_state(r: Run) -> bool {
+    if r.due is .Some(d) { if d.0.len() > 0 { return true } }
+    r.game.saves.len() > 0 && (if r.keeper is .Some(k) { k.wants(r.game) } else { true })
+}
+/// What the code knew in the saved game that goes on now, once after it was loaded.
+pub fn Run.went_back(mut r: Run) -> Option<str> {
+    let .Some(k) = move r.keeper.take() else { return .None }
+    let known = std.mem.replace(mut k.code, .None)
+    r.keeper = .Some(k)
+    known
+}
+/// The saved games that are known by now.
+pub fn Run.cards(r: Run) -> Vec<keep.Card> { if r.keeper is .Some(k) { k.cards.clone() } else { [] } }
+
+/// After every step, for what the script, the scene's Save, its buttons and its code want. `code` is what the game's own code knows, or empty.
+pub fn Run.mind_saves(mut r: Run, m: mirror.Mirror, code: str) needs { std.sys.Host, keep.Native, sound.Native } {
+    if std.mem.replace(mut r.due, .None) is .Some(d) { r.store(m, d.0, d.1, code); return }
+    if std.mem.replace(mut r.game.loads, .None) is .Some(slot) {
+        if slot.len() > 0 { r.store(m, "", slot, ""); return }
+        let k = r.keep_it()
+        match try r.go_back(mut k, "", m) { .Err(x) => k.said.push((.Error, x.text())), .Ok(_) => () }
+        r.told(move k)
+    }
+    if r.game.saves.len() > 0 || r.keeper is .Some { let k = r.keep_it(); k.pass(mut r.game, code); r.face.kept = k.cards.len() > 0; r.told(move k) }
+}
+
+fn Run.fresh(mut r: Run) { r.began = false; r.took = 0; r.left = 0 }
+
+/// What came of it, and the pictures as PNG.
+pub fn Run.done(mut r: Run) -> (Played, Vec<Vec<u8>>) needs { render.Native, face.Native, sound.Native } {
+    if move r.drawer.take() is .Some(d) { d.close() }
+    if move r.painter.take() is .Some(p) { p.close() }
+    r.out.screen = r.screen().words.clone()
+    r.out.screen.append_move(r.face.board_words(r.game.copy))
+    for a in r.game.asks() { for x in a.answers {
+        let t: view stage.Thing = r.game.copy.things[a.of.to_u64()]
+        r.out.asks.push(Wanted { key: x.key.clone(), words: x.words.clone(), name: t.name.clone(), id: t.id.clone(), hold: if x.held is .Some { .Some(true) } else { .None }, lock: x.lock.clone() })
+    } }
+    if r.over is .Some(n) {
+        if n + 1 < r.todo.len() { r.out.note = "The game was ${state_name(r.game.state)} in step ${n + 1}, so nothing was done in the steps after it. Only what they expect was looked at" }
+    }
+    r.finish()
+    for e in move std.mem.take(mut r.ears) { r.note_heard(e); e.close() }
+    (r.out.clone(), std.mem.take(mut r.pictures))
+}
+
+/// The same sound of the same thing, again within two seconds, is one line.
+fn Run.note_heard(mut r: Run, p: sound.Player) {
+    let all: Vec<Sounded> = []
+    let last: Vec<f32> = []
+    for h in p.heard {
+        let old: Option<u64> = .None
+        for n in 0..all.len() { if all[n].sound == h.sound && all[n].name == h.name && h.at - last[n] < PAUSE { old = .Some(n) } }
+        if old is .Some(n) {
+            all[n].times = .Some((all[n].times ?? 1) + 1)
+            all[n].until = .Some(h.until ?? h.at)
+            all[n].loud = std.num.max(all[n].loud, h.loud)
+            // From all sides in turn is from no side.
+            if all[n].side != h.side { all[n].side = "" }
+            last[n] = h.at
+            continue
+        }
+        all.push(Sounded { at: h.at, sound: h.sound.clone(), name: h.name.clone(), side: h.side.clone(), loud: h.loud, until: h.until })
+        last.push(h.at)
+    }
+    if all.len() > MOST_LISTED { r.out.more_heard = .Some(all.len() - MOST_LISTED); all.truncate(MOST_LISTED) }
+    r.out.heard = all
+}
+
+fn size_of(text: str) -> (u32, u32) fails { core.Refused } {
+    let parts = std.text.split(text, "x")
+    if parts.len() == 2 {
+        let w = std.num.parse_u32(parts[0]) ?? 0
+        let h = std.num.parse_u32(parts[1]) ?? 0
+        if w >= 16 && h >= 16 && w <= 1920 && h <= 1920 { return (w, h) }
+    }
+    fail core.Refused.one("size", "`${text}` is not a size", "Write width and height in pixels, between 16 and 1920, as in 640x360")
+}
+
+/// Every entity with this id or name.
+fn named(s: stage.Scene, text: str) -> Vec<u64> {
+    if s.find(text) is .Some(i) { return [i] }
+    let out: Vec<u64> = []
+    for i in 0..s.things.len() { if s.things[i].name == text { out.push(i) } }
+    out
+}
+
+fn ask(s: stage.Scene, m: mirror.Mirror, at: str, text: str, mut out: Vec<core.Problem>) {
+    if named(s, text).len() > 0 { return }
+    // It may be made while the game goes on, or stand in a scene that comes later.
+    for k in s.kits { for t in k.things { if t.name == text { return } } }
+    for d in m.scenes() { if d != s.doc && (m.tree.exists(d, text) || m.tree.named(d, text).len() > 0) { return } }
+    let names: Vec<str> = []
+    for t in s.things { if !names.contains(t.name) { names.push(t.name.clone()) } }
+    out.push(core.Problem { at: at.clone(), reason: "there is nothing called `${text}` in ${s.doc}", fix: core.suggest(text, names) })
+}
+
+/// Says what is wrong before anything runs.
+fn check(s: stage.Scene, m: mirror.Mirror, steps: Vec<Step>, watch: Vec<str>) fails { core.Refused } {
+    let wrong: Vec<core.Problem> = []
+    let total: f32 = 0.0
+    for i in 0..steps.len() {
+        let a = "steps[${i}]"
+        let k: view Step = steps[i]
+        if k.look_at is .Some(t) { if t.point is .None { ask(s, m, "${a}.look_at", t.name, mut wrong) } }
+        if k.click is .Some(t) { if t.point is .None { ask(s, m, "${a}.click", t.name, mut wrong) } }
+        if k.key.len() > 0 && bit_of_key(k.key) == 0 { wrong.push(core.Problem { at: "${a}.key", reason: "`${k.key}` is not a letter", fix: "Give one letter from a to z, such as `e`. Jump, run and walk have fields of their own" }) }
+        if k.go_to is .Some(t) { if t.point is .None { ask(s, m, "${a}.go_to", t.name, mut wrong) }; total += k.within }
+        if k.wait_for is .Some(u) {
+            total += k.within
+            for (field, name) in [("touched", u.touched.clone()), ("gone", u.gone.clone()), ("moved", u.moved.clone()), ("still", u.still.clone()), ("name", u.name.clone())] { if name.len() > 0 { ask(s, m, "${a}.wait_for.${field}", name, mut wrong) } }
+            if u.near is .Some(t) { if t.point is .None { ask(s, m, "${a}.wait_for.near", t.name, mut wrong) }; if u.name.len() == 0 { wrong.push(core.Problem { at: "${a}.wait_for", reason: "`near` needs the `name` of what comes there", fix: "As in {\"name\":\"Ferry\",\"near\":[0,1,-5]}" }) } }
+            if u == (Until {}) { wrong.push(core.Problem { at: "${a}.wait_for", reason: "says nothing to wait for", fix: "Give `signal`, `touched`, `gone`, `moved`, `still`, or a `name` with `near`. Use `seconds` just to wait" }) }
+        }
+        total += k.seconds ?? 1.0
+        if (k.seconds ?? 0.0) < 0.0 || k.within < 0.0 { wrong.push(core.Problem { at: a.clone(), reason: "time only goes forwards", fix: "Give seconds as 0 or more" }) }
+        if k.expect is .Some(e) {
+            if e.state.len() > 0 && e.state != "playing" && e.state != "won" && e.state != "lost" { wrong.push(core.Problem { at: "${a}.expect.state", reason: "`${e.state}` is not a state", fix: "It is playing, won or lost" }) }
+            if e.near is .Some(t) { if t.point is .None { ask(s, m, "${a}.expect.near", t.name, mut wrong) } }
+            for n in e.gone { ask(s, m, "${a}.expect.gone", n, mut wrong) }
+            for n in e.there { ask(s, m, "${a}.expect.there", n, mut wrong) }
+            for n in e.moved { ask(s, m, "${a}.expect.moved", n, mut wrong) }
+            for n in e.still { ask(s, m, "${a}.expect.still", n, mut wrong) }
+        }
+    }
+    for n in watch { ask(s, m, "watch", n, mut wrong) }
+    if total > LONGEST { wrong.push(core.Problem { at: "steps", reason: "this could take ${number(total)} seconds of play, and one call plays at most ${number(LONGEST)}", fix: "Use fewer steps, or a smaller `within`" }) }
+    if wrong.len() > 0 { fail core.Refused { problems: wrong } }
+}
+
+/// A number for people: two digits after the point at most, and none that say nothing.
+pub fn number(v: f32) -> str {
+    let r = tidy(v)
+    if r == r.floor() && r.abs() < 1.0e9 { "${r.to_i64()}" } else { "${r}" }
+}
+fn tidy(v: f32) -> f32 { let r = std.f64.round(v.to_f64() * 100.0) / 100.0; if r == 0.0 { 0.0 } else { r.to_f32() } }
+fn three(p: math.Vec3) -> Vec<f32> { [tidy(p.x), tidy(p.y), tidy(p.z)] }
+fn state_name(s: State) -> str { match s { .Playing => "playing", .Won => "won", .Lost => "lost" } }
+fn point_of(v: core.Vec3) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+
+fn Step.keys(k: Step) -> bool { k.forward != 0.0 || k.right != 0.0 || k.jump || k.use || k.click is .Some || k.key.len() > 0 || (k.shoot && k.go_to is .None && k.wait_for is .None) }
+
+/// As quick as a hand, not at once, so that the body comes along.
+fn Run.turning(mut r: Run, k: Step) -> Option<Input> {
+    if k.turn == 0.0 && k.tilt == 0.0 { return .None }
+    let count = std.num.max(std.f32.ceil(std.num.max(k.turn.abs(), k.tilt.abs()) / 12.0), 1.0)
+    if !r.began { r.left = count.to_u64() }
+    if r.left == 0 { .None } else { .Some(Input { turn: k.turn / count, tilt: k.tilt / count }) }
+}
+
+/// Holds the keys. Nobody walks on after the end, but just waiting still shows what else happens.
+fn Run.holding(mut r: Run, k: Step) -> Option<Input> {
+    let keys = k.keys()
+    if !r.began { r.left = steps_of(k.seconds ?? (if keys { 1.0 } else { 0.0 })) }
+    if r.left == 0 || (keys && r.game.state != .Playing) { return .None }
+    let click: Option<Pointed> = if r.took == 0 { r.click_of(k) } else { .None }
+    // It is let go at the end, so that the next step can press it again.
+    let letters = if r.took == 0 || r.left > 1 { bit_of_key(k.key) } else { 0 }
+    .Some(Input { forward: k.forward, right: k.right, run: k.run, jump: k.jump && r.took < 3, use: k.use && (r.took < 3 || r.left > 3), keys: letters, click })
+}
+
+/// From the eyes to what is clicked on, and whether something else is in front of it.
+fn Run.click_of(mut r: Run, k: Step) -> Option<Pointed> {
+    let .Some(t) = k.click else { return .None }
+    let went = Went { step: r.at + 1, what: "click ${label_of(t)}", ok: true, at: tidy(r.game.seconds()) }
+    let thing: Option<u64> = if t.point is .Some { .None } else { r.pick(t.name) }
+    let g: view Game = r.game
+    if thing is .Some(i) { if g.copy.things[i].parts.button is .Some { return .None } }
+    if t.point is .None && thing is .None { went.ok = false; went.why = "it is not there any more"; r.out.ways.push(went); return .None }
+    let from = g.head(g.look)
+    let p = Pointed { from, way: (if t.point is .Some(p) { point_of(p) } else { g.middle(g.copy, r.models, thing ?? 0).center() }).sub(from).normalize_or_zero() }
+    let hit = if g.pointed_at(g.copy, from, p.way) is .Some(h) { h.of } else { NOBODY }
+    if thing is .Some(i) {
+        if hit == NOBODY { went.ok = false; went.why = "nothing there can be clicked" }
+        else if hit.to_u64() < i || hit.to_u64() >= g.copy.end(i) { went.ok = false; went.why = "${g.label(g.copy, hit + 1)} is in front of it" }
+    }
+    r.out.ways.push(went)
+    .Some(p)
+}
+
+/// Stands until what is waited for has come true.
+fn Run.waiting(mut r: Run, k: Step) -> Option<Input> {
+    let .Some(u) = k.wait_for else { return .None }
+    let g: view Game = r.game
+    let mover: Option<u64> = if u.moved.len() > 0 { r.pick(u.moved) } else if u.still.len() > 0 { r.pick(u.still) } else { .None }
+    let now = if mover is .Some(i) { stage.origin(g.now[i]) } else { math.Vec3.ZERO }
+    if !r.began {
+        r.seen = [u.signal.len() == 0, u.touched.len() == 0, u.gone.len() == 0, u.moved.len() == 0, u.still.len() == 0, u.name.len() == 0, u.scene.len() == 0]
+        r.was = now
+        r.rests = 0
+        r.left = steps_of(k.within) + 1
+    }
+    if g.sent.contains(u.signal) || g.heard.contains(u.signal) { r.seen[0] = true }
+    if u.scene == g.copy.doc { r.seen[6] = true }
+    if u.touched.len() > 0 { for i in named(g.copy, u.touched) { if g.met.any({ n => n >= i && n < g.copy.end(i) }) { r.seen[1] = true } } }
+    if u.gone.len() > 0 { if !(named(g.copy, u.gone).any({ i => !g.gone[i] })) { r.seen[2] = true } }
+    if u.moved.len() > 0 && now.distance(r.was) > 0.05 { r.seen[3] = true }
+    if u.still.len() > 0 {
+        if now.distance(r.was) < 0.002 { r.rests += 1 } else { r.rests = 0; r.was = now }
+        if r.rests >= RATE / 2 { r.seen[4] = true }
+    }
+    if u.name.len() > 0 && r.together(u) { r.seen[5] = true }
+    let done = true
+    for x in r.seen { if !x { done = false } }
+    if !done && r.left > 1 && g.state == .Playing { return .Some(Input {}) }
+    let missing: Vec<str> = []
+    let what = ["the signal `${u.signal}`", "${u.touched} to touch the player", "${u.gone} to be gone", "${u.moved} to move", "${u.still} to stand still", "${u.name} to be near ${if u.near is .Some(t) { label_of(t) } else { "the player" }}", "${u.scene} to begin"]
+    let all: Vec<str> = []
+    let asked = [u.signal.len() > 0, u.touched.len() > 0, u.gone.len() > 0, u.moved.len() > 0, u.still.len() > 0, u.name.len() > 0, u.scene.len() > 0]
+    for i in 0..7 { if asked[i] { all.push(what[i].clone()); if !r.seen[i] { missing.push(what[i].clone()) } } }
+    let why = if done { "" } else if g.state != .Playing { "the game was ${state_name(g.state)} before that: ${g.reason}" } else { "after ${number(k.within)} s it still waits for ${std.text.join(missing, " and ")}" }
+    r.out.ways.push(Went { step: r.at + 1, what: "wait_for ${std.text.join(all, " and ")}", ok: done, at: tidy(g.seconds()), why })
+    .None
+}
+
+/// Whether what `wait_for` names is within a metre of where it should come.
+fn Run.together(r: Run, u: Until) -> bool {
+    let g: view Game = r.game
+    for i in named(g.copy, u.name) {
+        if g.gone[i] { continue }
+        let b = g.middle(g.copy, r.models, i)
+        let there: Vec<math.Aabb> = []
+        if u.near is .Some(t) {
+            if t.point is .Some(p) { let q = point_of(p); there.push(math.Aabb.new(q, q)) } else { for n in named(g.copy, t.name) { if !g.gone[n] { there.push(g.middle(g.copy, r.models, n)) } } }
+        } else { there.push(math.Aabb.new(g.walker.feet, g.walker.feet.add(math.Vec3.Y.scale(g.walker.height)))) }
+        for c in there {
+            let gap = c.min.sub(b.max).max(b.min.sub(c.max)).max(math.Vec3.ZERO)
+            if gap.length() <= 1.0 { return true }
+        }
+    }
+    false
+}
+
+fn label_of(t: Target) -> str { if t.point is .Some(p) { "[${number(p.x)}, ${number(p.y)}, ${number(p.z)}]" } else { t.name.clone() } }
+
+/// The nearest entity of this name that is still there.
+fn Run.pick(r: Run, name: str) -> Option<u64> {
+    let best: Option<(f32, u64)> = .None
+    for i in named(r.game.copy, name) {
+        if r.game.gone[i] { continue }
+        let far = r.game.middle(r.game.copy, r.models, i).center().distance(r.game.walker.feet)
+        if best is .Some((least, _)) { if far >= least { continue } }
+        best = .Some((far, i))
+    }
+    if best is .Some((_, i)) { .Some(i) } else { .None }
+}
+
+fn Run.looking(mut r: Run, k: Step) -> Option<Input> {
+    let .Some(t) = k.look_at else { return .None }
+    let g: view Game = r.game
+    if !r.began {
+        r.left = 40
+        r.thing = if t.point is .Some { .None } else { r.pick(t.name) }
+        r.went = Went { step: r.at + 1, what: "look_at ${label_of(t)}", ok: true, at: 0.0 }
+        if t.point is .None && r.thing is .None { r.went.ok = false; r.went.why = "it is not there any more" }
+    }
+    if r.went.ok && r.left > 0 {
+        let at = if t.point is .Some(p) { point_of(p) } else { g.middle(g.copy, r.models, r.thing ?? 0).center() }
+        let d = at.sub(g.head(g.look))
+        let level = flat(d).length()
+        let turn = if level < 0.01 { 0.0 } else { rest_of(yaw_to(d) - g.look.yaw) }
+        let tilt = std.f32.atan2(d.y, level) / TURN - g.look.pitch
+        if turn.abs() >= 0.05 || tilt.abs() >= 0.05 { return .Some(Input { turn: -std.num.clamp(turn, -15.0, 15.0), tilt: std.num.clamp(tilt, -15.0, 15.0) }) }
+    }
+    r.went.at = tidy(g.seconds())
+    if r.thing is .Some(i) {
+        if g.ahead(g.copy) is .Some((tag, far)) {
+            let at = tag.to_u64()
+            let box = g.middle(g.copy, r.models, i)
+            if !(at > i && at <= g.copy.end(i)) && far < box.center().distance(g.head(g.look)) - box.extents().length() - 0.1 { r.went.why = "${g.label(g.copy, tag)} is in front of it" }
+        }
+    }
+    r.out.ways.push(r.went.clone())
+    .None
+}
+
+/// What is straight ahead of the player's eyes, and how far away.
+fn Game.ahead(g: Game, _s: stage.Scene) -> Option<(u32, f32)> {
+    let from = g.head(g.look)
+    if g.world.cast(from, g.gaze(), 200.0, [PLAYER, g.body_tag()]) is .Some(hit) { .Some((hit.tag, hit.far)) } else { .None }
+}
+
+fn Run.going(mut r: Run, k: Step) -> Option<Input> {
+    let .Some(t) = k.go_to else { return .None }
+    let g: view Game = r.game
+    let s: view stage.Scene = g.copy
+    if !r.began {
+        r.left = steps_of(k.within)
+        r.went = Went { step: r.at + 1, what: "go_to ${label_of(t)}", ok: false, at: 0.0 }
+        r.thing = if t.point is .Some { .None } else { r.pick(t.name) }
+        if t.point is .None && r.thing is .None { r.went.why = "it is not there any more"; r.went.at = tidy(g.seconds()); r.out.ways.push(r.went.clone()); return .None }
+        // A gate is reached by going through the part of it that counts.
+        if r.thing is .Some(i) {
+            if s.things[i].parts.goal is .None && s.things[i].parts.passage is .None && s.things[i].parts.pickup is .None {
+                for n in i + 1..s.end(i) { if s.things[n].parts.goal is .Some || s.things[n].parts.passage is .Some { r.thing = .Some(n); break } }
+            }
+        }
+        r.trip = Trip { thing: r.thing, point: if t.point is .Some(p) { point_of(p) } else { math.Vec3.ZERO }, run: k.run }
+    }
+    let box = math.Aabb.EMPTY
+    if r.thing is .Some(i) { box = g.middle(s, r.models, i); r.trip.point = box.center() }
+    // Whoever arrived in a door goes out of it first, and in again.
+    if r.thing is .Some(i) { if r.left > 0 && g.state == .Playing && g.has_to_leave(i) { return .Some(g.press(g.who(s), way_of(yaw_of(g.now[i]), 0.0), 1.0, Input {})) } }
+    if g.arrived(s, r.trip, box) { r.went.ok = true }
+    if r.thing is .Some(i) { if g.state != .Playing || r.left == 0 { if r.touched(i) { r.went.ok = true } } }
+    if !r.went.ok && r.left > 0 && g.state == .Playing {
+        if g.seat is .Some { return .Some(g.drive_to(s, mut r.trip)) }
+        // By the way through the level, and where there is none as near as it gets.
+        let keys = g.along(s, mut r.trip, box) ?? g.steer(s, mut r.trip)
+        return .Some(g.beware(s, mut r.trip, keys))
+    }
+    if !r.went.ok {
+        // Said plainly, because it is what somebody who tests a level wants to know.
+        if g.state == .Playing && r.trip.lift is .None && r.trip.spots.len() == 0 {
+            if g.asleep_to(s, box) is .Some((i, word)) { r.trip.why = "there is no way, but ${g.label(s, i.to_u32() + 1)} moves with the signal `${word}`, which nothing has sent yet" }
+            else if g.danger_ahead(s, r.trip) is .Some(i) { r.trip.why = "${g.label(s, i.to_u32() + 1)} is in the way, and there is no safe way around or over it" }
+        }
+        let d = r.trip.point.sub(g.walker.feet)
+        let left = "${number(flat(d).length())} m away${if d.y > 1.5 { ", ${number(d.y)} m higher" } else if d.y < -1.5 { ", ${number(-d.y)} m lower" } else { "" }}"
+        r.went.why = if g.state != .Playing { "the game was ${state_name(g.state)} on the way: ${g.reason}" }
+            else if r.trip.why.len() > 0 { "after ${number(k.within)} s it is still ${left}: ${r.trip.why}" }
+            else { "after ${number(k.within)} s it is still ${left}. Give it more time with `within`, or let it run" }
+    }
+    r.went.at = tidy(g.seconds())
+    r.out.ways.push(r.went.clone())
+    .None
+}
+
+/// What was reached in the middle of a jump is reached with both feet: the next step starts from the ground.
+fn Run.landing(mut r: Run, k: Step) -> Option<Input> {
+    if k.go_to is .None || !r.went.ok { return .None }
+    if !r.began { r.left = 90 }
+    if r.left == 0 || r.game.on_ground() || r.game.seat is .Some || r.game.state != .Playing { return .None }
+    .Some(r.game.steer(r.game.copy, mut r.trip))
+}
+
+/// Whether the game ended by touching this one, or it was touched in the latest step.
+fn Run.touched(r: Run, i: u64) -> bool {
+    for m in r.game.met { if m >= i && m < r.game.copy.end(i) { return r.game.prize[i] != NONE || r.game.state != .Playing } }
+    false
+}
+
+/// How far an entity is from where it was in the beginning.
+fn Game.strayed(g: Game, i: u64) -> f32 { stage.origin(g.now[i]).distance(stage.origin(g.made_place(i))) }
+
+fn say(mut out: Vec<Checked>, n: u64, expected: str, ok: bool, but: str) { out.push(Checked { step: n, expected: expected.clone(), ok, but: if ok { "" } else { but.clone() } }) }
+
+/// How far a point is from the player, who is a line from the feet to the top of the head.
+fn Game.reach(g: Game, p: math.Vec3) -> f32 {
+    let me = g.walker.feet
+    p.distance(math.Vec3.new(me.x, std.num.clamp(p.y, me.y, me.y + g.walker.height), me.z))
+}
+
+fn Run.expect(mut r: Run, e: Expect, n: u64) {
+    let list: Vec<Checked> = []
+    let g: view Game = r.game
+    if e.state.len() > 0 {
+        let is = state_name(g.state)
+        say(mut list, n, "state ${e.state}", is == e.state, "it is ${is}${if g.reason.len() > 0 { ": ${g.reason}" } else { "" }}")
+    }
+    if e.scene.len() > 0 { say(mut list, n, "scene ${e.scene}", e.scene == g.copy.doc, "it is in ${g.copy.doc}") }
+    if e.points is .Some(p) { say(mut list, n, "points ${number(p)}", (g.points - p).abs() < 0.001, "it has ${number(g.points)}") }
+    if e.health is .Some(p) { say(mut list, n, "health ${number(p)}", (g.health - p).abs() < 0.001, if g.most_health > 0.0 { "it has ${number(g.health)}" } else { "the player has no Health" }) }
+    if e.lives is .Some(p) { say(mut list, n, "lives ${number(p)}", (g.lives - p).abs() < 0.001, "it has ${number(g.lives)}") }
+    for word in e.signals { say(mut list, n, "signal ${word}", g.news.any({ x => x.what == "signal" && x.word == word }), "nothing sent it") }
+    if e.near is .Some(t) {
+        let best: f32 = 1.0e9
+        let me = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))
+        if t.point is .Some(p) { best = g.reach(point_of(p)) } else {
+            for i in named(r.game.copy, t.name) { let b = g.middle(r.game.copy, r.models, i); best = std.num.min(best, g.reach(me.clamp(b.min, b.max))) }
+        }
+        say(mut list, n, "near ${label_of(t)}", best <= 1.0 + g.walker.radius, "it is ${number(std.num.max(best - g.walker.radius, 0.0))} m away")
+    }
+    for name in e.gone { say(mut list, n, "${name} gone", !(named(r.game.copy, name).any({ i => !g.gone[i] })), "it is still there") }
+    for name in e.there { say(mut list, n, "${name} there", !(named(r.game.copy, name).any({ i => g.gone[i] })), "it is gone") }
+    for name in e.moved { say(mut list, n, "${name} moved", !(named(r.game.copy, name).any({ i => g.strayed(i) <= 0.05 && !g.gone[i] })), "it is where it was") }
+    for name in e.still {
+        let far: f32 = 0.0
+        for i in named(r.game.copy, name) { far = std.num.max(far, g.strayed(i)) }
+        say(mut list, n, "${name} still", far <= 0.05, "it is ${number(far)} m from where it was")
+    }
+    for c in list { r.out.expectations.push(c.clone()) }
+}
+
+fn Run.picture(mut r: Run, n: u64) needs { std.sys.Host, render.Native, face.Native } {
+    if r.pictures.len() >= MOST_PICTURES { r.out.no_picture = "Only the first ${MOST_PICTURES} pictures of a call are taken"; return }
+    if r.out.no_picture.len() > 0 { return }
+    match try r.draw() {
+        .Ok(png) => { r.pictures.push(move png); r.out.pictures.push(Shot { step: n, at: tidy(r.game.seconds()) }) }
+        .Err(render.Error { reason }) => { r.out.no_picture = "There are no pictures, because this computer's graphics cannot be used from here: ${reason}. Everything else is right without them" }
+    }
+}
+
+fn Run.draw(mut r: Run) -> Vec<u8> needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    let d = if move r.drawer.take() is .Some(old) { old } else { render.Renderer.open()? }
+    let done = try r.draw_with(mut d)
+    r.drawer = .Some(d)
+    done?
+}
+
+fn Run.open_painter(mut r: Run) needs { face.Native } fails { render.Error } {
+    if r.painter is .None { r.painter = .Some(face.Painter.open(r.root) catch { face.Error { reason } => fail render.Error { reason } }) }
+}
+
+fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    r.models.settle(r.game.copy, mut d)?
+    for p in r.models.problems() { if !r.out.problems.contains(p) { r.out.problems.push(p.clone()) } }
+    let v = r.game.view(1.0, r.w.to_f32(), r.h.to_f32())
+    let _ = r.game.paint(mut r.models, v, 1.0, .None, mut d, r.face.screens(r.game.copy))?
+    if r.face.has_boards() {
+        r.face.lay_boards(r.game.copy, v, r.game.places(1.0), r.game.gone(), r.models)
+        r.open_painter()?
+        if move r.painter.take() is .Some(p) {
+            let done = try r.face.paint_boards(r.game.copy, mut r.models, mut p, mut d, true)
+            r.painter = .Some(p)
+            let _ = done?
+        }
+        // Mirrors and other cameras see them too.
+        let _ = r.game.paint(mut r.models, v, 1.0, .None, mut d, r.face.screens(r.game.copy))?
+    }
+    let shown = stage.build_at(r.game.copy, r.models, v, r.game.places(1.0), r.game.gone(), stage.Marks { hover: r.game.meant(), called: .Some(r.game.swarms_called()), noises: r.game.noises() })
+    shown.frame.stirs = r.game.stirs()
+    r.game.drape(r.models, 1.0, mut shown.frame)
+    for b in r.game.beams() { shown.beam(b.way, b.thick, b.color) }
+    shown.frame.wakes = r.game.wakes()
+    r.game.dust(r.models, 1.0, mut shown.frame)
+    let bytes: Vec<u8> = []
+    d.draw(shown.frame, r.w, r.h, mut bytes)?
+    let l = r.screen()
+    if l.pieces.len() > 0 {
+        r.open_painter()?
+        if move r.painter.take() is .Some(p) {
+            let done = try p.onto(l, r.models, r.w, r.h, mut bytes)
+            r.painter = .Some(p)
+            if done is .Err(face.Error { reason }) { fail render.Error { reason: reason.clone() } }
+        }
+    }
+    for i in 0..bytes.len() / 4 {
+        let blue = bytes[i * 4]
+        bytes[i * 4] = bytes[i * 4 + 2]
+        bytes[i * 4 + 2] = blue
+        bytes[i * 4 + 3] = 255
+    }
+    image.png_encode(image.Image { w: r.w, h: r.h, pixels: move bytes }) catch { _ => fail render.Error { reason: "the picture could not be written as PNG" } }
+}
+
+fn Run.ended(r: Run, i: u64) -> Ended {
+    let (g, t): (view Game, view stage.Thing) = (r.game, r.game.copy.things[i])
+    let speed = stage.origin(g.now[i]).distance(stage.origin(g.before[i])) / DT
+    Ended {
+        name: t.name.clone(), id: t.id.clone(), from: three(stage.origin(g.made_place(i))), to: three(stage.origin(g.now[i]))
+        gone: if g.gone[i] { .Some(true) } else { .None }, moving: if g.stirred[i] && speed > 0.05 && !g.gone[i] { .Some(true) } else { .None }
+    }
+}
+
+fn Run.finish(mut r: Run) {
+    let g: view Game = r.game
+    let (at, looks) = g.player()
+    let ahead: Option<Seen> = if g.ahead(r.game.copy) is .Some((tag, far)) {
+        if tag == 0 || tag.to_u64() > r.game.copy.things.len() { .None } else { .Some(Seen { name: r.game.copy.things[tag.to_u64() - 1].name.clone(), id: r.game.copy.things[tag.to_u64() - 1].id.clone(), distance: tidy(far) }) }
+    } else { .None }
+    r.out.player = Standing { at: three(at), looks: three(looks), on_ground: g.on_ground(), ahead }
+    r.out.state = state_name(g.state)
+    r.out.reason = g.reason.clone()
+    r.out.points = tidy(g.points)
+    r.out.of_points = tidy(g.most)
+    r.out.seconds = tidy(g.seconds())
+    if g.most_health > 0.0 { r.out.health = .Some(tidy(g.health)) }
+    if g.lives > 1.0 || g.news.any({ n => n.what == "died" }) { r.out.lives = .Some(tidy(g.lives)) }
+    r.out.keys = g.keys.clone()
+    r.out.creatures = g.minds_now(12)
+    for n in g.news {
+        // The end is what counts most, so it always has its place.
+        if r.out.news.len() >= MOST_NEWS && n.what != "won" && n.what != "lost" { r.out.more_news = .Some((r.out.more_news ?? 0) + 1); continue }
+        r.out.news.push(Happened { at: tidy(n.at), what: n.what.clone(), name: n.name.clone(), id: n.id.clone(), points: if n.points != 0.0 { .Some(tidy(n.points)) } else { .None }, word: n.word.clone(), text: if n.what == "said" { n.text.clone() } else { "" }, level: match n.level { .Note => "", .Warning => "warning", .Error => "error" }, file: n.file.clone(), line: if n.line > 0 { .Some(n.line) } else { .None } })
+    }
+    let listed: Vec<u64> = []
+    for name in r.watch { for i in named(r.game.copy, name) { if !listed.contains(i) { listed.push(i); r.out.watched.push(r.ended(i)) } } }
+    for i in g.moving {
+        if g.role[i] == .Rides || g.role[i] == .Played || listed.contains(i) || g.strayed(i) <= 0.05 { continue }
+        if r.out.moved.len() >= MOST_LISTED { r.out.more_moved = .Some((r.out.more_moved ?? 0) + 1); continue }
+        r.out.moved.push(r.ended(i))
+    }
+    if r.out.expectations.len() > 0 { r.out.passed = .Some(!(r.out.expectations.any({ c => !c.ok }))) }
+}

@@ -1,0 +1,321 @@
+/// One step: what begins, what ends, and how everything is heard from here.
+namespace sound
+
+const NONE: u32 = 0xffff_ffff
+/// `near` without a reach means as near as a Switch wants it.
+const NEAR: f32 = 3.0
+
+/// After every step of the game. `places` is where everything of the scene is, in the world.
+pub fn Player.step(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, m: Moment) needs { Native } {
+    p.steps += 1
+    // A Mac without anything to hear with: the list goes on all the same.
+    if p.out == .Speaker && Native.alive(p.mixer) == 2 { p.out = .Nowhere }
+    if m.anew { p.read(s) }
+    for first in m.came { if first.to_u64() < s.things.len() { for i in first.to_u64()..s.end(first.to_u64()) { p.read_one(s, i) } } }
+    p.begin_all(s)
+    for e in m.news { p.notice(s, places, m.ears, e) }
+    for i in m.went { p.forget(i) }
+    p.walk_by(s, places, m.ears)
+    p.turn_over(places, m.motors)
+    p.weigh(s, places, m.ears)
+    p.tell_mixer()
+    if p.out == .Kept {
+        let piece: Vec<f32> = Vec.filled(1600, 0.0)
+        Native.render(p.mixer, mut piece)
+        p.kept.append_copy(piece)
+    }
+}
+
+/// Ends everything softly and begins from nothing.
+pub fn Player.stop(mut p: Player) needs { Native } {
+    for a in p.acts { if a.voice is .Some(v) { Native.stop(p.mixer, v, 0.15) } }
+    p.acts.clear()
+    p.sources.clear()
+    p.heard.clear()
+    p.steps = 0
+}
+
+/// Finds the Sounds of a scene, and keeps what was playing and is still there.
+fn Player.read(mut p: Player, s: stage.Scene) needs { Native } {
+    let old = std.mem.take(mut p.sources)
+    let moved: Map<str, u32> = Map.new()
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.sound else { continue }
+        let _ = p.ask(k.sound)
+        let new = Source { of: i.to_u32(), id: s.things[i].id.clone(), sound: k.sound.clone(), when: k.when }
+        moved.insert(new.id.clone(), p.sources.len().to_u32())
+        p.sources.push(move new)
+    }
+    let same: Vec<str> = []
+    for o in old {
+        let .Some(n) = moved.get_cloned(o.id) else { continue }
+        let i = n.to_u64()
+        if p.sources[i].sound != o.sound || p.sources[i].when != o.when { continue }
+        p.sources[i].near = o.near
+        p.sources[i].begun = o.begun
+        same.push(o.id.clone())
+    }
+    for i in 0..p.acts.len() {
+        if p.acts[i].of is .None { continue }
+        if same.contains(p.acts[i].id) { p.acts[i].of = .Some(p.sources[(moved.get_cloned(p.acts[i].id) ?? 0).to_u64()].of) } else { p.let_go(i, 0.1) }
+    }
+    p.sweep()
+}
+
+fn Player.read_one(mut p: Player, s: stage.Scene, i: u64) needs { Native } {
+    let .Some(k) = s.things[i].parts.sound else { return }
+    let of = i.to_u32()
+    if (p.sources.any { x => x.of == of }) { return }
+    let _ = p.ask(k.sound)
+    p.sources.push(Source { of, id: s.things[i].id.clone(), sound: k.sound.clone(), when: k.when })
+}
+
+/// What sounds from the beginning on.
+fn Player.begin_all(mut p: Player, s: stage.Scene) needs { Native } {
+    for n in 0..p.sources.len() {
+        if p.sources[n].begun { continue }
+        p.sources[n].begun = true
+        if p.sources[n].when == .Start { p.fire(s, n) }
+    }
+}
+
+/// Something happened: Sounds that wait for it begin, or else what goes with it by itself.
+fn Player.notice(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: Ears, e: Event) needs { Native } {
+    let has_own = false
+    if e.what == "signal" {
+        for n in 0..p.sources.len() {
+            if p.sources[n].when != .Signal { continue }
+            let word = if s.things[p.sources[n].of.to_u64()].parts.sound is .Some(k) { k.signal.clone() } else { "" }
+            if word.len() == 0 || word != e.word { continue }
+            // As a door that opens and closes with the same word: what goes on ends with the next signal.
+            if p.repeats(s, n) && p.sounding(p.sources[n].of) { p.hush(p.sources[n].of, 0.25) } else { p.fire(s, n) }
+        }
+        return
+    }
+    let gone = e.what == "collected" || e.what == "broke"
+    if e.of is .Some(of) {
+        for n in 0..p.sources.len() {
+            if p.sources[n].of != of { continue }
+            let fits = (gone && p.sources[n].when == .Gone) || (e.what == "touched" && p.sources[n].when == .Touch)
+            if fits { p.fire(s, n); if gone { p.leave_there(places, n) } }
+            // A coin with a sound of its own does not have the usual one as well.
+            has_own = has_own || ((gone || e.what == "switched") && (p.sources[n].when == .Gone || p.sources[n].when == .Touch))
+        }
+    }
+    if has_own || p.own <= 0.0 { return }
+    let .Some(o) = own_of(e) else { return }
+    // The player's own pain is as close as its steps.
+    let pitch = o.pitch * (1.0 + (p.luck.unit_f32() - 0.5) * 0.05)
+    if o.sound == "coin" {
+        p.coins = if p.steps - p.coin < 45 && p.coin > 0 { p.coins + 1 } else { 0 }
+        p.coin = p.steps
+        pitch = std.f32.pow(2.0, CLIMB[std.num.min(p.coins.to_u64(), CLIMB.len() - 1)] / 12.0)
+    }
+    let inside = o.inside || e.place.distance(ears.at) < 0.9
+    p.begin(Act { sound: o.sound, place: e.place, inside, volume: o.volume * p.own * (0.85 + p.luck.unit_f32() * 0.3), pitch, reach: OWN_REACH })
+}
+
+/// A thing that is gone still sounds from where it was.
+fn Player.leave_there(mut p: Player, places: Vec<math.Mat4>, n: u64) {
+    let of = p.sources[n].of
+    for i in 0..p.acts.len() { if p.acts[i].of == Option.Some(of) && !p.acts[i].repeat { p.acts[i].of = .None; p.acts[i].place = stage.origin(places[of.to_u64()]) } }
+}
+
+/// Motors run as long as somebody names them. They take a moment to follow the pedal, which makes a change of gears sound like one.
+fn Player.turn_over(mut p: Player, places: Vec<math.Mat4>, motors: Vec<Motor>) needs { Native } {
+    for i in 0..p.acts.len() {
+        let .Some(of) = p.acts[i].motor else { continue }
+        if p.own > 0.0 { if motors.find({ m => m.of == of }) is .Some(m) {
+            let pitch = (0.55 + 2.15 * std.num.clamp(m.turns, 0.0, 1.2)) / std.f32.sqrt(std.f32.sqrt(std.num.max(m.large, 0.05)))
+            let volume = (0.16 + 0.12 * m.turns + 0.17 * m.work) * p.own
+            p.acts[i].pitch += (pitch - p.acts[i].pitch) * (if pitch > p.acts[i].pitch { 0.09 } else { 0.16 })
+            p.acts[i].volume += (volume - p.acts[i].volume) * 0.12
+            p.acts[i].place = stage.origin(places[of.to_u64()])
+            continue
+        } }
+        p.let_go(i, 0.35)
+    }
+    p.sweep()
+    if p.own <= 0.0 { return }
+    for m in motors {
+        if (p.acts.any { a => a.motor == Option.Some(m.of) }) { continue }
+        p.begin(Act { sound: "motor", place: stage.origin(places[m.of.to_u64()]), volume: 0.05, pitch: 0.35, reach: OWN_REACH * 1.5, motor: .Some(m.of) })
+    }
+}
+
+/// It is not there any more, and what went on is over.
+fn Player.forget(mut p: Player, of: u32) needs { Native } {
+    p.hush(of, 0.08)
+    p.sources.retain { x => x.of != of }
+}
+
+/// Sounds that wait for somebody to come near.
+fn Player.walk_by(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: Ears) needs { Native } {
+    for n in 0..p.sources.len() {
+        if p.sources[n].when != .Near { continue }
+        let i = p.sources[n].of.to_u64()
+        let .Some(k) = s.things[i].parts.sound else { continue }
+        let reach = if k.reach > 0.0 { k.reach } else { NEAR }
+        let far = stage.origin(places[i]).distance(ears.at)
+        // A little further to leave than to come, so that it does not stutter at the edge.
+        let near = far < (if p.sources[n].near { reach * 1.05 } else { reach })
+        if near == p.sources[n].near { continue }
+        p.sources[n].near = near
+        if near { p.fire(s, n) } else if p.repeats(s, n) || k.reach <= 0.0 { p.hush(p.sources[n].of, 0.6) }
+    }
+}
+
+fn Player.repeats(p: Player, s: stage.Scene, n: u64) -> bool { if s.things[p.sources[n].of.to_u64()].parts.sound is .Some(k) { k.repeat || p.endless(k.sound) } else { false } }
+fn Player.endless(p: Player, sound: str) -> bool { if p.known.get_cloned(sound) is .Some(k) { k.state == 1 && k.seconds == 0.0 } else { false } }
+fn Player.sounding(p: Player, of: u32) -> bool { p.acts.any { a => a.of == Option.Some(of) } }
+
+/// The Sound of an entity begins.
+fn Player.fire(mut p: Player, s: stage.Scene, n: u64) needs { Native } {
+    let of = p.sources[n].of
+    let .Some(k) = s.things[of.to_u64()].parts.sound else { return }
+    // One that goes on does not begin a second time.
+    if p.repeats(s, n) && p.sounding(of) { return }
+    p.begin(Act { sound: k.sound.clone(), of: .Some(of), id: p.sources[n].id.clone(), volume: k.volume, pitch: k.pitch, reach: k.reach, inside: k.reach <= 0.0, repeat: k.repeat })
+}
+
+fn Player.begin(mut p: Player, move a: Act) needs { Native } {
+    let k = p.ask(a.sound)
+    if k.state == 2 || p.acts.len() >= 1000 { return }
+    // More than three of the same in one moment are only louder, not better.
+    let same: u64 = 0
+    for b in p.acts { if b.age == 0.0 && b.sound == a.sound { same += 1 } }
+    if same >= 3 && !a.repeat { return }
+    if k.seconds == 0.0 && k.state == 1 { a.form = p.luck.below(1_000_000).to_u32(); a.repeat = true }
+    else if k.forms > 1 {
+        // Never the same one twice in a row.
+        k.last = (k.last + 1 + p.luck.below(k.forms.to_u64() - 1).to_u32()) % k.forms
+        a.form = k.last
+        p.known.insert(a.sound.clone(), k)
+    }
+    p.acts.push(move a)
+}
+
+/// What an entity plays is over.
+fn Player.hush(mut p: Player, of: u32, seconds: f32) needs { Native } {
+    for i in 0..p.acts.len() { if p.acts[i].of == Option.Some(of) { p.let_go(i, seconds) } }
+    p.sweep()
+}
+
+/// Marks it as over. `sweep` takes it out.
+fn Player.let_go(mut p: Player, i: u64, seconds: f32) needs { Native } {
+    if p.acts[i].voice is .Some(v) { p.silence(v, seconds) }
+    p.acts[i].voice = .None
+    if p.acts[i].repeat { if p.acts[i].entry is .Some(n) { p.heard[n].until = .Some(tidy(p.seconds())) } }
+    p.acts[i].age = -1.0
+}
+fn Player.sweep(mut p: Player) { p.acts.retain { a => a.age >= 0.0 } }
+fn Player.silence(p: Player, voice: u32, seconds: f32) needs { Native } { if p.out != .Nowhere { Native.stop(p.mixer, voice, seconds) } }
+
+/// Works out how loud everything is here, gives the loudest a voice, and tells the mixer.
+fn Player.weigh(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: Ears) needs { Native } {
+    let dt = 1.0 / RATE.to_f32()
+    let audible: u64 = 0
+    for i in 0..p.acts.len() {
+        if p.acts[i].of is .Some(of) {
+            p.acts[i].place = stage.origin(places[of.to_u64()])
+            if s.things[of.to_u64()].parts.sound is .Some(k) { p.acts[i].volume = k.volume; p.acts[i].pitch = k.pitch; p.acts[i].reach = k.reach; p.acts[i].inside = k.reach <= 0.0 }
+        }
+        p.acts[i].loud = std.num.clamp(p.acts[i].volume, 0.0, 8.0) * (if p.acts[i].inside { 1.0 } else { reached(p.acts[i].place.distance(ears.at), p.acts[i].reach) })
+        if p.acts[i].loud > FAINT { audible += 1 }
+    }
+    let least: f32 = FAINT
+    if audible > MOST {
+        let all: Vec<f32> = []
+        for a in p.acts { if a.loud > FAINT { all.push(a.worth()) } }
+        all.sort_by { (a: f32, b: f32) -> Ordering => if a > b { .Less } else if a < b { .Greater } else { .Equal } }
+        least = all[MOST - 1]
+    }
+    // Those that lose their voice first, so that others can have it.
+    let given: u64 = 0
+    let chosen: Vec<bool> = []
+    for a in p.acts { let yes = a.loud > FAINT && a.worth() >= least && given < MOST; if yes { given += 1 }; chosen.push(yes) }
+    for i in 0..p.acts.len() {
+        if chosen[i] { continue }
+        if p.acts[i].voice is .Some(v) { p.silence(v, 0.03); p.acts[i].voice = .None; p.acts[i].away = true }
+    }
+    let taken: Vec<bool> = Vec.filled(VOICES.to_u64(), false)
+    for a in p.acts { if a.voice is .Some(v) { taken[v.to_u64()] = true } }
+    let begun = false
+    for i in 0..p.acts.len() {
+        let k = p.ask(p.acts[i].sound)
+        let length = if p.acts[i].repeat { 0.0 } else { k.seconds }
+        if k.state != 1 {
+            // It is still being read. Better not at all than much too late, except for what goes on, and in the beginning.
+            p.acts[i].waits += 1
+            if k.state == 2 || (p.acts[i].waits > 15 && !p.acts[i].repeat && p.steps > 120) { p.acts[i].age = -1.0 }
+            continue
+        }
+        if chosen[i] {
+            // One that never ends takes a moment to begin, so there is one in a step. They come softly, nobody hears that.
+            if p.acts[i].voice is .None && !(begun && k.seconds == 0.0) { p.voice_for(i, k, mut taken); begun = begun || k.seconds == 0.0 }
+            if p.acts[i].voice is .Some(v) {
+                let (left, right, cut, wide, side) = p.acts[i].heard_from(ears)
+                if p.out != .Nowhere { Native.set(p.mixer, v, left, right, cut, wide, p.acts[i].pitch) }
+                p.note(s, i, side)
+            }
+        } else if length > 0.0 && length < LONG { p.acts[i].age = -1.0; continue }
+        p.acts[i].age += dt * std.num.clamp(p.acts[i].pitch, 0.02, 8.0)
+        if length > 0.0 && p.acts[i].age >= length { p.acts[i].age = -1.0 }
+    }
+    p.sweep()
+}
+
+/// What counts when there are too many: how loud it is, and who has a voice keeps it unless somebody else is clearly louder.
+fn Act.worth(a: Act) -> f32 { a.loud * (if a.voice is .Some { 1.3 } else { 1.0 }) * (if a.inside { 3.0 } else { 1.0 }) }
+
+fn Player.voice_for(mut p: Player, i: u64, k: Known, mut taken: Vec<bool>) needs { Native } {
+    for v in 0..VOICES {
+        if taken[v.to_u64()] || (p.out != .Nowhere && Native.busy(p.mixer, v) != 0) { continue }
+        taken[v.to_u64()] = true
+        p.acts[i].voice = .Some(v)
+        if p.out == .Nowhere { return }
+        let a: view Act = p.acts[i]
+        // What never ends comes softly. What is there already when somebody comes near does too.
+        let rise: f32 = if a.away { 0.12 } else if k.seconds == 0.0 { 0.25 } else { 0.0 }
+        Native.play(p.mixer, v, k.id, a.form, if a.repeat { 1 } else { 0 }, if k.seconds > 0.0 { a.age % k.seconds } else { 0.0 }, rise)
+        return
+    }
+}
+
+/// Writes it down, once, when it is heard for the first time.
+fn Player.note(mut p: Player, s: stage.Scene, i: u64, side: str) {
+    if p.acts[i].entry is .Some(n) { p.heard[n].loud = std.num.max(p.heard[n].loud, tidy(p.acts[i].loud)); return }
+    if p.heard.len() >= MOST_HEARD { return }
+    let name = if p.acts[i].of is .Some(of) { s.things[of.to_u64()].name.clone() } else { "" }
+    p.acts[i].entry = .Some(p.heard.len())
+    p.heard.push(Heard { at: tidy(p.seconds()), sound: p.acts[i].sound.clone(), name, id: p.acts[i].id.clone(), side: side.clone(), loud: tidy(p.acts[i].loud) })
+}
+
+fn tidy(v: f32) -> f32 { std.f32.round(v * 100.0) / 100.0 }
+
+/// How much is left of a sound at a distance: all of it close by, then half for twice as far, and nothing at `reach`.
+fn reached(far: f32, reach: f32) -> f32 {
+    if reach <= 0.0 { return 1.0 }
+    if far >= reach { return 0.0 }
+    let close = std.num.min(reach / 8.0, 4.0)
+    let end = 1.0 - (far / reach) * (far / reach)
+    (if far <= close { 1.0 } else { close / far }) * end * end
+}
+
+/// How loud for the left and the right ear, up to which pitch, how wide, and in a word from where. Far away a sound gets dull, and also
+/// a little behind the head, or nobody could tell front from back.
+fn Act.heard_from(a: Act, ears: Ears) -> (f32, f32, f32, f32, str) {
+    if a.inside { return (a.loud, a.loud, 24000.0, 1.0, "") }
+    let to = a.place.sub(ears.at)
+    let far = to.length()
+    // Something in one's hand is on no side.
+    let much = far / (far + 0.4)
+    let way = to.normalize_or_zero()
+    let side = way.dot(ears.right) * much
+    let behind = std.num.max(-way.dot(ears.ahead), 0.0) * much
+    let turn = (side * 0.86 + 1.0) * 0.7853982
+    let dull = if a.reach > 0.0 { std.num.clamp(far / a.reach, 0.0, 1.0) } else { 0.0 }
+    let cut = 22000.0 * std.f32.pow(1.0 - dull * 0.86, 1.6) * (1.0 - 0.5 * behind)
+    let word = if side < -0.35 { "left" } else if side > 0.35 { "right" } else if behind > 0.6 { "behind" } else { "" }
+    (a.loud * 1.4142135 * std.f32.cos(turn), a.loud * 1.4142135 * std.f32.sin(turn), cut, 1.0 / (1.0 + far * far / 9.0), word)
+}

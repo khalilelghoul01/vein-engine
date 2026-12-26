@@ -1,0 +1,403 @@
+/// Ways from one place to another. They are looked for from their end, so that everybody who wants to go to the same place shares the work, and a few at a time: who
+/// does not get a turn waits for the next step. What was begun is always finished, or waits for a tile, so that a saved game goes on in the same way.
+namespace mind
+
+/// A search may look at this many gates before it gives up.
+const MOST_LOOKS: u64 = 40000
+/// How somebody gets to a place.
+pub struct Found {
+    pub who: u32
+    /// The gates on the way, the next one first.
+    pub gates: Vec<Gate> = []
+    pub end: math.Vec3 = math.Vec3.ZERO
+    /// How long it is, about.
+    pub far: f32 = 0.0
+    /// False when there is no way.
+    pub whole: bool = true
+}
+
+/// Somebody who waits for an answer. Those with the same number above 0 in `with` were looked for together.
+@derive(Copy)
+pub struct Ask { pub who: u32, pub from: math.Vec3, pub to: math.Vec3, pub with: u32 = 0 }
+
+@derive(Copy)
+struct Asker { who: u32, rect: u32, from: math.Vec3, to: math.Vec3, end: math.Vec3 }
+
+/// What a search knows about one rectangle: where one leaves it towards the end, and how far it is from there.
+@derive(Copy)
+struct Node { far: f32 = 1.0e9, at: math.Vec3 = math.Vec3.ZERO, gate: Gate = Gate { of: NONE, to: NONE, a: math.Vec3.ZERO, b: math.Vec3.ZERO }, closed: bool = false }
+
+@derive(Copy)
+struct Open { key: f32, rect: u32 }
+
+struct Search {
+    rect: u32
+    at: math.Vec3
+    askers: Vec<Asker> = []
+    /// The first node of each tile, or `NONE`.
+    base: Vec<u32> = []
+    nodes: Vec<Node> = []
+    open: Vec<Open> = []
+    /// Around all who ask, so that it grows towards them.
+    lo: math.Vec3
+    hi: math.Vec3
+    looks: u64 = 0
+    begun: bool = false
+    /// The map has changed where it was.
+    old: bool = false
+}
+
+/// Somebody wants to go somewhere. The answer comes in `found`, in one of the next calls of `work`. It replaces what the same one asked before.
+pub fn Ground.ask(mut g: Ground, who: u32, from: math.Vec3, to: math.Vec3) {
+    g.forget(who)
+    g.asks.push(Ask { who, from, to })
+}
+
+/// Somebody does not want to go there any more.
+pub fn Ground.forget(mut g: Ground, who: u32) {
+    g.asks.retain { a => a.who != who }
+    for s in mut g.searches { if s.askers.len() > 0 { s.askers.retain { a => a.who != who } } }
+}
+
+/// One step's share: makes tiles, as in `build`, and looks for ways. `metres` is how far away those may want to go who get their turn in this step: 100 m are about
+/// 50 microseconds. `found` and `renewed` are what came of it.
+pub fn Ground.work(mut g: Ground, w: physics.World, tiles: u64, metres: f32) {
+    g.renewed.clear()
+    g.found.clear()
+    if g.queue.len() > 0 { g.build(w, tiles) }
+    if g.renewed.len() > 0 {
+        // What a search found in there does not count any more. It starts again.
+        for s in mut g.searches { for t in g.renewed { if t.to_u64() < s.base.len() && s.base[t.to_u64()] != NONE { s.old = true } } }
+        if g.searches.any({ s => s.old }) { let all = g.open_asks(); g.searches.clear(); g.asks = move all }
+    }
+    for n in 0..g.searches.len() { g.run(n) }
+    g.searches.retain { s => s.askers.len() > 0 }
+    let left = metres
+    let later: Vec<Ask> = []
+    while g.asks.len() > 0 && left > 0.0 {
+        let first = g.asks[0]
+        let from = g.searches.len()
+        let asks = std.mem.take(mut g.asks)
+        let rest: Vec<Ask> = []
+        let end = NONE
+        for k in 0..asks.len() {
+            let a = asks[k]
+            // All who want to go to the same place come along.
+            if k > 0 && (a.with != first.with || (a.with == 0 && a.to.distance_sq(first.to) > 9.0)) { rest.push(a); continue }
+            match g.sort_out(a, mut end) { .Later => later.push(a), .Other => rest.push(a), .Done => () }
+        }
+        g.asks = move rest
+        if first.with == 0 { left -= 10.0 + apart(first.from, first.to) }
+        if g.searches.len() > from { g.run(from); if g.searches[from].askers.len() == 0 { drop_at(mut g.searches, from) } }
+    }
+    later.append_move(std.mem.take(mut g.asks))
+    g.asks = move later
+}
+
+/// All who wait, also those whose search waits for a tile: for a saved game, and to begin again.
+pub fn Ground.open_asks(g: Ground) -> Vec<Ask> {
+    let out: Vec<Ask> = []
+    for n in 0..g.searches.len() { for a in g.searches[n].askers { out.push(Ask { who: a.who, from: a.from, to: a.to, with: n.to_u32() + 1 }) } }
+    for a in g.asks { if a.with == 0 { out.push(a) } else { out.push(Ask { with: a.with + 0x10000, ..a }) } }
+    out
+}
+
+fn Ground.run(mut g: Ground, n: u64) {
+    let s = std.mem.replace(mut g.searches[n], Search { rect: 0, at: math.Vec3.ZERO, lo: math.Vec3.ZERO, hi: math.Vec3.ZERO })
+    g.go_on(mut s)
+    g.searches[n] = move s
+}
+
+/// Answered or taken up, waits for a tile, or wants to go somewhere else than the others.
+enum Sorted { Done, Later, Other }
+
+/// Gives a question to the search for its end, or answers it at once. `end` is the rectangle the others want to go to.
+fn Ground.sort_out(mut g: Ground, a: Ask, mut end: u32) -> Sorted {
+    // The tiles at both ends come first.
+    if !g.knows(a.from) || !g.knows(a.to) {
+        for p in [a.from, a.to] { let _ = g.want(down_to(p.x / TILE), down_to(p.z / TILE)) }
+        return .Later
+    }
+    let none = Found { who: a.who, end: a.from, whole: false }
+    let .Some(from) = g.near(a.from, 1.6, NONE) else { g.found.push(none); return .Done }
+    let island = g.island(from.rect)
+    let closed = !g.is_open(island)
+    let to = g.near(a.to, 0.9, NONE)
+    // Somewhere that cannot be reached, such as the top of a crate: next to it will do.
+    if to is .None || (closed && to is .Some(t) && g.island(t.rect) != island) { to = g.near(a.to, 2.6, if closed { island } else { NONE }) }
+    let .Some(to) = to else { g.found.push(none); return .Done }
+    if closed && g.island(to.rect) != island { g.found.push(none); return .Done }
+    if from.rect == to.rect { g.found.push(Found { who: a.who, end: to.at, far: apart(from.at, to.at) }); return .Done }
+    let one = Asker { who: a.who, rect: from.rect, from: from.at, to: a.to, end: to.at }
+    if end == NONE {
+        end = to.rect
+        g.searches.push(Search { rect: to.rect, at: to.at, lo: one.from, hi: one.from })
+    } else if end != to.rect { return .Other }
+    let n = g.searches.len() - 1
+    g.searches[n].join(one)
+    .Done
+}
+
+/// One more who wants to go to the end of this search, which has not begun yet.
+fn Search.join(mut s: Search, one: Asker) {
+    s.lo = v(low(s.lo.x, one.from.x), low(s.lo.y, one.from.y), low(s.lo.z, one.from.z))
+    s.hi = v(high(s.hi.x, one.from.x), high(s.hi.y, one.from.y), high(s.hi.z, one.from.z))
+    s.askers.push(one)
+}
+
+@inline(always)
+fn apart(a: math.Vec3, b: math.Vec3) -> f32 { let d = sub(a, b); std.f32.sqrt(d.x * d.x + d.y * d.y + d.z * d.z) }
+
+@inline(always)
+fn node_of(s: Search, rect: u32) -> Node { s.nodes[(s.base[(rect >> 12).to_u64()] + (rect & 4095)).to_u64()] }
+
+/// How far it is at least from a place to the nearest of those who ask.
+@inline(always)
+fn Search.guess(s: Search, p: math.Vec3) -> f32 { apart(p, s.nearest(p)) }
+
+@inline(always)
+fn Search.nearest(s: Search, p: math.Vec3) -> math.Vec3 { v(low(high(p.x, s.lo.x), s.hi.x), low(high(p.y, s.lo.y), s.hi.y), low(high(p.z, s.lo.z), s.hi.z)) }
+
+@inline(always)
+fn before(a: Open, b: Open) -> bool { a.key < b.key || (a.key == b.key && a.rect < b.rect) }
+
+fn heap_down(mut h: Vec<Open>, from: u64) {
+    let i = from
+    let x = h[i]
+    while true {
+        let c = i * 2 + 1
+        if c >= h.len() { break }
+        if c + 1 < h.len() && before(h[c + 1], h[c]) { c += 1 }
+        if !before(h[c], x) { break }
+        h[i] = h[c]
+        i = c
+    }
+    h[i] = x
+}
+
+fn heap_push(mut h: Vec<Open>, x: Open) {
+    let i = h.len()
+    h.push(x)
+    while i > 0 {
+        let p = (i - 1) / 2
+        if !before(x, h[p]) { break }
+        h[i] = h[p]
+        i = p
+    }
+    h[i] = x
+}
+
+fn heap_pop(mut h: Vec<Open>) -> Open {
+    let top = h[0]
+    let last = h[h.len() - 1]
+    h.truncate(h.len() - 1)
+    if h.len() > 0 { h[0] = last; heap_down(mut h, 0) }
+    top
+}
+
+/// The nodes of a tile, made when the search gets there.
+@inline
+fn Search.node(mut s: Search, g: Ground, rect: u32) -> u64 {
+    let t = (rect >> 12).to_u64()
+    while s.base.len() < g.tiles.len() { s.base.push(NONE) }
+    if s.base[t] == NONE {
+        s.base[t] = s.nodes.len().to_u32()
+        for _ in 0..g.tiles[t].rects.len() { s.nodes.push(Node {}) }
+    }
+    (s.base[t] + (rect & 4095)).to_u64()
+}
+
+/// Whether this rectangle lies at the edge of what is known. The tile behind it is then asked for.
+fn Ground.at_edge(mut g: Ground, rect: u32) -> bool {
+    let t = (rect >> 12).to_u64()
+    let r = g.tiles[t].rects[(rect & 4095).to_u64()]
+    let (x, z) = (g.tiles[t].x, g.tiles[t].z)
+    let edge = false
+    for (is, dx, dz) in [(r.x0 == 0, -1i64, 0i64), (r.x1 == 63, 1, 0), (r.z0 == 0, 0, -1), (r.z1 == 63, 0, 1)] {
+        if !is || !g.is_in(x + dx, z + dz) { continue }
+        let o = g.tile_at(x + dx, z + dz)
+        if o != NONE && g.tiles[o.to_u64()].built { continue }
+        let _ = g.want(x + dx, z + dz)
+        edge = true
+    }
+    edge
+}
+
+/// Goes on with a search until all who ask are answered, or a tile is missing.
+fn Ground.go_on(mut g: Ground, mut s: Search) {
+    if !s.begun {
+        s.begun = true
+        let n = s.node(g, s.rect)
+        s.nodes[n] = Node { far: 0.0, at: s.at }
+        s.open.push(Open { key: s.guess(s.at), rect: s.rect })
+    }
+    g.answer(mut s)
+    while s.askers.len() > 0 {
+        if s.open.len() == 0 || s.looks > MOST_LOOKS {
+            for a in s.askers { g.found.push(Found { who: a.who, end: a.from, whole: false }) }
+            s.askers.clear()
+            break
+        }
+        let top = s.open[0]
+        let here = s.node(g, top.rect)
+        if s.nodes[here].closed { let _ = heap_pop(mut s.open); continue }
+        // It goes on when the tiles behind it are there.
+        if g.at_edge(top.rect) { return }
+        let _ = heap_pop(mut s.open)
+        s.nodes[here].closed = true
+        let from = s.nodes[here]
+        let t = (top.rect >> 12).to_u64()
+        let r = g.tiles[t].rects[(top.rect & 4095).to_u64()]
+        let goal = s.nearest(from.at)
+        for k in r.first.to_u64()..(r.first + r.gates).to_u64() {
+            let q = g.tiles[t].gates[k]
+            let n = s.node(g, q.to)
+            if s.nodes[n].closed { continue }
+            let (p, far) = if q.pass == .Walk { let p = through(q, from.at, goal); (p, from.far + apart(p, from.at)) } else { (q.a, from.far + apart(q.b, from.at) + q.cost) }
+            if far < s.nodes[n].far {
+                s.nodes[n] = Node { far, at: p, gate: q }
+                heap_push(mut s.open, Open { key: far + s.guess(p), rect: q.to })
+            }
+        }
+        s.looks += 1 + r.gates.to_u64()
+        let mine = false
+        for a in s.askers { if a.rect == top.rect { mine = true } }
+        if mine { g.answer(mut s) }
+    }
+}
+
+/// Where the shortest line from one place to another goes through a gate, which runs along x or along z.
+@inline
+fn through(q: Gate, from: math.Vec3, to: math.Vec3) -> math.Vec3 {
+    if q.a.z == q.b.z {
+        let d = (from.z - q.a.z).abs(); let e = (to.z - q.a.z).abs()
+        let x = if d + e < 0.001 { to.x } else { from.x + (to.x - from.x) * d / (d + e) }
+        let x = low(high(x, low(q.a.x, q.b.x)), high(q.a.x, q.b.x))
+        return v(x, (q.a.y + q.b.y) * 0.5, q.a.z)
+    }
+    let d = (from.x - q.a.x).abs(); let e = (to.x - q.a.x).abs()
+    let z = if d + e < 0.001 { to.z } else { from.z + (to.z - from.z) * d / (d + e) }
+    v(q.a.x, (q.a.y + q.b.y) * 0.5, low(high(z, low(q.a.z, q.b.z)), high(q.a.z, q.b.z)))
+}
+
+/// Answers all whose rectangle the search has got to.
+fn Ground.answer(mut g: Ground, mut s: Search) {
+    let k: u64 = 0
+    while k < s.askers.len() {
+        let a = s.askers[k]
+        let n = s.node(g, a.rect)
+        if !s.nodes[n].closed { k += 1; continue }
+        let f = Found { who: a.who, end: a.end, far: s.nodes[n].far + apart(a.from, s.nodes[n].at) }
+        let at = a.rect
+        while at != s.rect && f.gates.len() < 4096 {
+            let m = node_of(s, at)
+            f.gates.push(m.gate)
+            at = m.gate.of
+        }
+        g.found.push(move f)
+        drop_at(mut s.askers, k)
+    }
+}
+
+/// A way that somebody is on.
+pub struct Way {
+    pub gates: Vec<Gate> = []
+    /// The next gate.
+    pub at: u64 = 0
+    pub end: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy)
+pub struct Next {
+    /// The next corner, straight ahead. Or the end.
+    pub to: math.Vec3
+    /// Where it goes on after the corner, for a round turn.
+    pub then: math.Vec3
+    /// To the end, about.
+    pub left: f32
+    /// What to do when the corner is reached: jump, climb. The place one arrives at is `then`.
+    pub pass: Pass = .Walk
+    /// Not on the way any more: ask again.
+    pub lost: bool = false
+}
+
+/// Where somebody on a way has to go now. It notices which gates are behind.
+pub fn Ground.follow(g: Ground, mut way: Way, p: math.Vec3) -> Next {
+    let here = g.under(p, 0.6, 1.2)
+    let lost = false
+    if way.at < way.gates.len() {
+        if here is .Some(s) {
+            if s.rect != way.gates[way.at].to {
+                lost = true
+                let k = way.at
+                while k < way.gates.len() && k < way.at + 12 {
+                    if way.gates[k].of == s.rect { way.at = k + 1; lost = false; break }
+                    k += 1
+                }
+            }
+        }
+    }
+    let (a, b, pass) = pull(p, way)
+    let left = apart(p, a)
+    if way.at < way.gates.len() {
+        let last = a
+        for k in way.at..way.gates.len() { let q = way.gates[k]; let m = math.Vec3 { x: (q.a.x + q.b.x) * 0.5, y: q.a.y, z: (q.a.z + q.b.z) * 0.5 }; if k > way.at + 1 { left += apart(m, last) }; last = m; if k > way.at + 40 { break } }
+        left = high(left, apart(p, way.end))
+    }
+    // Pushed aside, but the corner can still be walked to.
+    if lost && g.line(p, a).1 { lost = false }
+    Next { to: a, then: b, left, pass, lost }
+}
+
+@inline(always)
+fn side(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> f32 { (b.x - a.x) * (c.z - a.z) - (b.z - a.z) * (c.x - a.x) }
+
+/// Pulls the line through the gates tight, from a place to the first corner and to the one after it.
+fn pull(from: math.Vec3, way: Way) -> (math.Vec3, math.Vec3, Pass) {
+    let (a, k, pass) = corner(from, way, way.at)
+    if pass != .Walk { return (a, way.gates[k].b, pass) }
+    if a == way.end { return (a, a, .Walk) }
+    let (b, _, _) = corner(a, way, k)
+    (a, b, .Walk)
+}
+
+/// Every place where somebody on this way has to turn, and its end, seen from `from`.
+pub fn Way.corners(way: Way, from: math.Vec3) -> Vec<math.Vec3> {
+    let out: Vec<math.Vec3> = []
+    let at = from
+    let k = way.at
+    for _ in 0..1024 {
+        let (p, next, pass) = corner(at, way, k)
+        out.push(p)
+        at = p
+        if pass != .Walk { at = way.gates[next].b; out.push(at); k = next + 1; continue }
+        if next >= way.gates.len() && p == way.end { break }
+        k = next
+    }
+    out
+}
+
+/// The first place where a tight line from `from` through the gates from `first` on has to turn, and the gate it goes on with.
+fn corner(from: math.Vec3, way: Way, first: u64) -> (math.Vec3, u64, Pass) {
+    let l = from; let r = from
+    let at_l = first; let at_r = first
+    let open = false
+    let k = first
+    let last = std.num.min(way.gates.len(), first + 48)
+    while k <= last {
+        let end = k == last
+        let (a, b) = if !end { let q = way.gates[k]; if q.pass != .Walk { (q.a, q.a) } else { (q.a, q.b) } } else if last < way.gates.len() { (way.gates[k].a, way.gates[k].b) } else { (way.end, way.end) }
+        if !open { l = a; r = b; at_l = k; at_r = k; open = true } else {
+            // `side` is positive to the right, as z points towards the viewer.
+            if side(from, r, b) <= 0.0 {
+                if side(from, l, b) >= 0.0 { r = b; at_r = k } else { return (l, at_l + 1, .Walk) }
+            }
+            if side(from, l, a) >= 0.0 {
+                if side(from, r, a) <= 0.0 { l = a; at_l = k } else { return (r, at_r + 1, .Walk) }
+            }
+        }
+        if !end && way.gates[k].pass != .Walk { return (way.gates[k].a, k, way.gates[k].pass) }
+        k += 1
+    }
+    (if last < way.gates.len() { l } else { way.end }, last, .Walk)
+}

@@ -1,0 +1,74 @@
+/// How every value of a project is named. See docs/M1-SPEC.md, section 1.
+namespace doc
+
+pub fn is_scene(doc: str) -> bool { std.text.starts_with(doc, "scenes/") }
+pub fn is_prefab(doc: str) -> bool { std.text.starts_with(doc, "prefabs/") }
+
+pub fn entity_key(doc: str, id: str) -> str { "${doc}#${id}" }
+pub fn attr_key(doc: str, id: str, attr: str) -> str { "${doc}#${id}@${attr}" }
+pub fn component_key(doc: str, id: str, component: str) -> str { "${doc}#${id}:${component}" }
+pub fn field_key(doc: str, id: str, component: str, field: str) -> str { "${doc}#${id}:${component}/${field}" }
+pub fn setting_key(name: str) -> str { "project@${name}" }
+
+/// A key taken apart. Parts that are not there are empty.
+@derive(Eq, Show)
+pub struct Key { pub doc: str, pub id: str = "", pub attr: str = "", pub component: str = "", pub field: str = "" }
+
+pub fn Key.parse(text: str) -> Key {
+    let hash = find(text, '#', 0)
+    let .Some(hash) = hash else {
+        let .Some(at) = find(text, '@', 0) else { return Key { doc: text.clone() } }
+        return Key { doc: text[0..at].clone(), attr: text[at + 1..text.len()].clone() }
+    }
+    let doc = text[0..hash].clone()
+    let from = hash + 1
+    if find(text, '@', from) is .Some(at) {
+        return Key { doc, id: text[from..at].clone(), attr: text[at + 1..text.len()].clone() }
+    }
+    let .Some(colon) = find(text, ':', from) else { return Key { doc, id: text[from..text.len()].clone() } }
+    let id = text[from..colon].clone()
+    let .Some(slash) = find(text, '/', colon) else { return Key { doc, id, component: text[colon + 1..text.len()].clone() } }
+    Key { doc, id, component: text[colon + 1..slash].clone(), field: text[slash + 1..text.len()].clone() }
+}
+
+fn find(s: str, b: u8, from: u64) -> Option<u64> {
+    for i in from..s.len() { if s.byte(i) == b { return .Some(i) } }
+    .None
+}
+
+/// The first part of `copy.child`, and the rest. `None` for an id that is not inside a prefab copy.
+pub fn split_id(id: str) -> Option<(str, str)> {
+    let .Some(dot) = find(id, '.', 0) else { return .None }
+    .Some((id[0..dot].clone(), id[dot + 1..id.len()].clone()))
+}
+
+/// Ids, component and field names: letters, digits, `_` and `-`.
+pub fn is_name(s: str) -> bool {
+    if s.len() == 0 || s.len() > 64 { return false }
+    for i in 0..s.len() {
+        let b = s.byte(i)
+        let ok = (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '_' || b == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+/// `scenes/a/b` or `prefabs/a`: a known folder, then plain names.
+pub fn is_doc(path: str) -> bool {
+    let parts = std.text.split(path, "/")
+    if parts.len() < 2 || (parts[0] != "scenes" && parts[0] != "prefabs") { return false }
+    for p in parts { if !is_name(p) { return false } }
+    true
+}
+
+pub fn file_of(doc: str) -> str {
+    if is_scene(doc) { "${doc}.scene.json" } else if is_prefab(doc) { "${doc}.prefab.json" } else { "${doc}.json" }
+}
+
+/// The document stored in a file, given its path inside the project.
+pub fn doc_of(path: str) -> Option<str> {
+    let ending = if is_scene(path) { ".scene.json" } else if is_prefab(path) { ".prefab.json" } else { return .None }
+    if !std.text.ends_with(path, ending) { return .None }
+    let name = path[0..path.len() - ending.len()].clone()
+    if is_doc(name) { .Some(name) } else { .None }
+}

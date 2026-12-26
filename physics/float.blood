@@ -1,0 +1,157 @@
+/// Things in water. A body is taken apart into a few cells, each lifted by the water that it pushes away and slowed down against the water around
+/// it, so that a crate lies as deep as it is heavy, rights itself, turns over when it is laden badly, and goes along with the waves.
+namespace physics
+
+/// The water at one of the points of `float_points`: how high it stands there, in the world, and how fast it goes.
+@derive(Copy)
+pub struct Wet {
+    pub height: f32 = -1_000_000.0
+    pub flow: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Below this nothing is water.
+const DRY: f32 = -100_000.0
+/// Kilograms of a cubic metre of water.
+const WATER_WEIGHS: f32 = 1000.0
+/// How much of the water around a body has to go along when it gets faster, against what it pushes away. Without it a ball would shoot out of the water.
+const GOES_ALONG: f32 = 0.5
+/// A sleeper that water would make faster than this in a step wakes up, in metres a second.
+const STIRS_SLEEP: f32 = 0.02
+
+/// A piece of a body: its middle, how far it reaches up and down, and whether it is round, so that its ends take less water than its middle.
+@derive(Copy)
+priv struct Cell { at: math.Vec3, reach: f32, round: bool }
+
+/// The cells of a body, always in the same order, and how many cubic metres it takes.
+priv fn cells_of(w: World, t: Thing, mut out: Vec<Cell>) -> f32 {
+    out.clear()
+    match t.form {
+        .Ball => {
+            // Set apart as far as a ball is hard to turn.
+            for d in [math.Vec3.X, math.Vec3.X.neg(), math.Vec3.Z, math.Vec3.Z.neg()] { out.push(Cell { at: along(t.place, d, t.round * 0.45), reach: t.round, round: true }) }
+            4.18879 * t.round * t.round * t.round
+        }
+        .Capsule => {
+            let far = t.half.y + t.round * 0.67
+            let steep = t.ax.y.y.abs()
+            let reach = steep * far * 0.25 + std.f32.sqrt(std.num.max(1.0 - steep * steep, 0.0)) * t.round
+            for k in 0u32..4 { out.push(Cell { at: along(t.place, t.ax.y, far * (k.to_f32() * 0.5 - 0.75)), reach, round: steep < 0.5 }) }
+            3.14159265 * t.round * t.round * (2.0 * t.half.y + 1.33333 * t.round)
+        }
+        _ => {
+            let (half, middle, full): (math.Vec3, math.Vec3, f32) = (t.half, t.place, 1.0)
+            if t.form == .Cylinder { half = math.Vec3 { x: t.half.x * 0.886227, y: t.half.y, z: t.half.x * 0.886227 } }
+            if t.form == .Surface {
+                // A broken piece: its box, and as much of that as such pieces fill.
+                let s = w.nets[t.net.to_u64()].tree.nodes[0].span
+                half = times(minus(s.hi, s.lo), 0.5)
+                let m = times(plus(s.hi, s.lo), 0.5)
+                middle = along(along(along(t.place, t.ax.x, m.x), t.ax.y, m.y), t.ax.z, m.z)
+                full = 0.6
+            }
+            // Two by two by two. Lying flat they are as far apart as it takes to right a box as strongly as a whole one, and one over the other they fill it.
+            let (ux, uy, uz) = (t.ax.x.y.abs(), t.ax.y.y.abs(), t.ax.z.y.abs())
+            let (ax, ay, az) = ((0.57735 - 0.07735 * ux * ux) * half.x, (0.57735 - 0.07735 * uy * uy) * half.y, (0.57735 - 0.07735 * uz * uz) * half.z)
+            let reach = std.num.max((ux * half.x + uy * half.y + uz * half.z) * 0.5, 0.001)
+            for k in 0u32..8 {
+                let (x, y, z) = (if k & 1 == 0 { 0.0 - ax } else { ax }, if k & 2 == 0 { 0.0 - ay } else { ay }, if k & 4 == 0 { 0.0 - az } else { az })
+                out.push(Cell { at: along(along(along(middle, t.ax.x, x), t.ax.y, y), t.ax.z, z), reach, round: false })
+            }
+            8.0 * half.x * half.y * half.z * full
+        }
+    }
+}
+
+/// Where to look how high the water stands for a body: 4 to 8 places in the world, always in the same order. None when it cannot float.
+pub fn World.float_points(w: World, id: BodyId, mut out: Vec<math.Vec3>) {
+    out.clear()
+    let .Some(i) = find(w, id) else { return }
+    if w.all[i].kind != .Falling || w.all[i].ghost { return }
+    let cells: Vec<Cell> = Vec.with_capacity(8)
+    let _ = cells_of(w, w.all[i], mut cells)
+    for c in cells { out.push(c.at) }
+}
+
+/// The water around a body, at its `float_points`, for the next step: call it once before each `World.step`. Says how many cubic metres of the body are
+/// under water. A body that lies still is only woken when the water moves it.
+pub fn World.float(mut w: World, id: BodyId, water: Vec<Wet>, dt: f32) -> f32 {
+    let .Some(i) = find(w, id) else { return 0.0 }
+    let t = w.all[i]
+    if t.kind != .Falling || t.ghost || t.light <= 0.0 { return 0.0 }
+    let cells: Vec<Cell> = Vec.with_capacity(8)
+    let volume = cells_of(w, t, mut cells)
+    if water.len() < cells.len() { return 0.0 }
+
+    // How the water slopes here: on the side of a wave it pushes along the slope, as it does with itself.
+    let (n, mx, mz, mh): (f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0)
+    for k in 0..cells.len() { if water[k].height > DRY { n += 1.0; mx += cells[k].at.x; mz += cells[k].at.z; mh += water[k].height } }
+    // Nothing holds a sleeper any more when the water is gone.
+    if n == 0.0 { if t.asleep && t.swims { wake(mut w, i) }; return 0.0 }
+    mx /= n; mz /= n; mh /= n
+    let (xx, xz, zz, xh, zh): (f32, f32, f32, f32, f32) = (0.0, 0.0, 0.0, 0.0, 0.0)
+    for k in 0..cells.len() {
+        if water[k].height <= DRY { continue }
+        let (x, z, h) = (cells[k].at.x - mx, cells[k].at.z - mz, water[k].height - mh)
+        xx += x * x; xz += x * z; zz += z * z; xh += x * h; zh += z * h
+    }
+    let soft = (xx + zz) * 0.02 + 0.0001
+    let whole = (xx + soft) * (zz + soft) - xz * xz
+    let slope_x = std.num.clamp((xh * (zz + soft) - zh * xz) / whole, -0.7, 0.7)
+    let slope_z = std.num.clamp((zh * (xx + soft) - xh * xz) / whole, -0.7, 0.7)
+
+    let count = cells.len().to_f32()
+    let (mass, each) = (1.0 / t.light, volume / cells.len().to_f32())
+    let pull = std.num.max(0.0 - w.gravity.y, 0.0) * t.pull
+    let (lift, lift_twist, sum): (math.Vec3, math.Vec3, f32) = (math.Vec3.ZERO, math.Vec3.ZERO, 0.0)
+    let (slowed, slowed_twist) = (math.Vec3.ZERO, math.Vec3.ZERO)
+    // The weight works in every cut of a step and the water only before it. So a thing that lies still in water seems to sink between two steps.
+    let seems = if t.asleep { 0.0 } else { pull * dt * (CUTS.to_f32() - 1.0) / (2.0 * CUTS.to_f32()) }
+    let moves = plus(t.linear, math.Vec3 { x: 0.0, y: seems, z: 0.0 })
+    // A thing bobs a few times and then lies still, the small ones sooner.
+    let bobs = std.f32.sqrt(9.81 / std.num.max(cells[0].reach * 2.0, 0.02))
+    let area = std.f32.cbrt(each * each)
+    for k in 0..cells.len() {
+        if water[k].height <= DRY { continue }
+        let c = cells[k]
+        let deep = std.num.clamp((water[k].height - c.at.y + c.reach) / (2.0 * c.reach), 0.0, 1.0)
+        if deep <= 0.0 { continue }
+        let under = if c.round { deep * deep * (3.0 - 2.0 * deep) } else { deep }
+        let arm = minus(c.at, t.place)
+        let up = WATER_WEIGHS * each * under * pull * dt
+        // The slope works on what is at the surface. Deep down the waves are weaker.
+        let push = math.Vec3 { x: 0.0 - slope_x * up, y: up, z: 0.0 - slope_z * up }
+        lift = plus(lift, push)
+        lift_twist = plus(lift_twist, cross(arm, push))
+        sum += under
+        let past = minus(plus(moves, cross(t.turning, arm)), water[k].flow)
+        let (part, own) = (WATER_WEIGHS * each * under, mass / count)
+        let slows = 0.5 * WATER_WEIGHS * area * size(past) / (own + GOES_ALONG * part)
+        // A light thing that hardly dips in makes waves as well, and those take its bobbing away.
+        let waves = bobs * std.num.min(under * 4.0, 1.0)
+        // Never more than all of it, or the water would throw it back.
+        let level = 1.0 - std.f32.exp(0.0 - (under * slows * 0.7 + 0.10 * waves) * dt)
+        let upright = 1.0 - std.f32.exp(0.0 - (under * slows * 1.1 + 0.55 * waves) * dt)
+        let back = math.Vec3 { x: 0.0 - past.x * level * own, y: 0.0 - past.y * upright * own, z: 0.0 - past.z * level * own }
+        slowed = plus(slowed, back)
+        slowed_twist = plus(slowed_twist, cross(arm, back))
+    }
+    let wet = sum * each
+    if wet <= 0.0 { if t.asleep && t.swims { wake(mut w, i) }; return 0.0 }
+
+    // Water that has to go along makes it slower to get faster, both up and down.
+    let own = mass / (mass + GOES_ALONG * WATER_WEIGHS * wet)
+    let change = times(plus(times(lift, own), slowed), t.light)
+    change.y += (1.0 - own) * pull * dt
+    let twist = turned_by(heft_of(t), plus(times(lift_twist, own), slowed_twist))
+    if t.asleep {
+        let rest = change.y - pull * dt
+        // What lies on the ground is held by that, and stays.
+        let held = !t.swims && rest < 0.0 && change.y < pull * dt * 0.8
+        if (held || rest.abs() < STIRS_SLEEP) && std.f32.sqrt(change.x * change.x + change.z * change.z) < STIRS_SLEEP { return wet }
+        wake(mut w, i)
+    }
+    w.all[i].afloat = true
+    w.all[i].linear = plus(w.all[i].linear, change)
+    w.all[i].turning = plus(w.all[i].turning, twist)
+    wet
+}

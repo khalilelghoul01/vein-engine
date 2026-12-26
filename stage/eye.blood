@@ -1,0 +1,282 @@
+/// Looking at a scene: the editor's camera, and what any camera sees on a picture of a given size.
+namespace stage
+
+/// A camera at work on a picture of `w` by `h` pixels.
+@derive(Copy)
+pub struct View {
+    pub view_from: math.Mat4
+    pub projection: math.Mat4
+    /// Both of them together.
+    pub clip: math.Mat4
+    pub eye: math.Vec3
+    /// Where it looks, length 1.
+    pub forward: math.Vec3
+    pub right: math.Vec3
+    pub up: math.Vec3
+    pub w: f32
+    pub h: f32
+    /// Without perspective.
+    pub flat: bool
+    /// Pixels per point of the screen, 2 on a Retina display. Handles, signs and lines grow with it.
+    pub unit: f32 = 1.0
+    /// Since the game began, for the wind. It stands still while nothing plays.
+    pub seconds: f64 = 0.0
+    /// Further seconds for fire, smoke and other particles only: in the window they move while one builds.
+    pub flow: f64 = 0.0
+    /// How the picture is finished as far as the camera decides it. `through`: it is a camera of the scene, so what moves may leave a trail.
+    pub film: render.Film = render.Film {}
+    pub through: bool = false
+    /// The first picture after a jump: a cut, a door, a scene just loaded. Nothing of the picture before is mixed in, and the brightness is right at once. A camera that
+    /// is suddenly more than 3 metres farther, or among other things, counts as one by itself.
+    pub cut: bool = false
+    /// The only layers it sees, see layer.blood. All 0 is everything.
+    layers: [u32; 8] = [0; 8]
+}
+
+/// The editor's camera. It looks at `target` from `distance` metres away.
+@derive(Copy)
+pub struct Eye {
+    pub target: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    /// Degrees around y and x, as in a Transform's rotation. 0 and 0 looks along negative z.
+    pub yaw: f32 = 35.0
+    pub pitch: f32 = -25.0
+    pub distance: f32 = 12.0
+    /// Vertical field of view in degrees.
+    pub fov: f32 = 50.0
+    /// Without perspective, for the views from above, the front and the side. Things keep the size they have at `target`.
+    pub flat: bool = false
+}
+
+@derive(Copy, Eq, Show)
+pub enum Side { Top, Front, Side }
+
+const NEAREST: f32 = 0.05
+const FARTHEST: f32 = 50000.0
+
+fn axes(turn: math.Quat) -> (math.Vec3, math.Vec3, math.Vec3) {
+    (turn.mul_vec3(math.Vec3.X), turn.mul_vec3(math.Vec3.Y), turn.mul_vec3(math.Vec3.NEG_Z))
+}
+
+fn View.make(eye: math.Vec3, right: math.Vec3, up: math.Vec3, forward: math.Vec3, projection: math.Mat4, w: f32, h: f32, flat: bool) -> View {
+    let out = forward.neg()
+    let view_from = math.Mat4.from_cols(
+        math.Vec4.new(right.x, up.x, out.x, 0.0),
+        math.Vec4.new(right.y, up.y, out.y, 0.0),
+        math.Vec4.new(right.z, up.z, out.z, 0.0),
+        math.Vec4.new(-right.dot(eye), -up.dot(eye), -out.dot(eye), 1.0)
+    )
+    let clip = projection.mul(view_from)
+    View { view_from, projection, clip, eye, forward, right, up, w, h, flat }
+}
+
+pub fn Eye.forward(e: Eye) -> math.Vec3 { e.turn().mul_vec3(math.Vec3.NEG_Z) }
+fn Eye.turn(e: Eye) -> math.Quat { spin(core.Vec3 { x: e.pitch, y: e.yaw }) }
+
+/// Where the camera is.
+pub fn Eye.position(e: Eye) -> math.Vec3 { e.target.sub(e.forward().scale(e.distance)) }
+
+/// The same place and direction as a Transform, to put a camera of the scene where the editor looks from.
+pub fn Eye.transform(e: Eye) -> core.Transform {
+    let p = e.position()
+    core.Transform { position: core.Vec3 { x: p.x, y: p.y, z: p.z }, rotation: core.Vec3 { x: e.pitch, y: e.yaw } }
+}
+
+pub fn Eye.view(e: Eye, w: f32, h: f32) -> View {
+    let (right, up, forward) = axes(e.turn())
+    let aspect = std.num.max(w, 1.0) / std.num.max(h, 1.0)
+    let projection = if e.flat {
+        let tall = e.half()
+        // Reaches behind the camera too, or a large scene would be cut open while zoomed in.
+        let deep = std.num.max(e.distance * 50.0, 2000.0)
+        math.Mat4.orthographic_rh_zo(-tall * aspect, tall * aspect, -tall, tall, -deep, deep)
+    } else {
+        let near = std.num.clamp(e.distance * 0.01, 0.01, 10.0)
+        math.Mat4.perspective_rh_zo(e.fov * TURN, aspect, near, std.num.max(near * 100000.0, e.distance * 20.0))
+    }
+    View.make(e.position(), right, up, forward, projection, w, h, e.flat)
+}
+
+/// Half the height of what is seen at `target`, in metres.
+fn Eye.half(e: Eye) -> f32 { e.distance * std.f32.tan(e.fov * TURN * 0.5) }
+
+/// Turns around `target`. `dx` and `dy` are how far the pointer moved, in pixels of the screen's own points.
+pub fn Eye.orbit(mut e: Eye, dx: f32, dy: f32) {
+    e.flat = false
+    e.turn_by(dx, dy)
+}
+
+fn Eye.turn_by(mut e: Eye, dx: f32, dy: f32) {
+    e.yaw = around(e.yaw - dx * 0.3)
+    e.pitch = std.num.clamp(e.pitch - dy * 0.3, -90.0, 90.0)
+}
+
+/// Looks around from where the camera is, for flying.
+pub fn Eye.look(mut e: Eye, dx: f32, dy: f32) {
+    let from = e.position()
+    e.flat = false
+    e.turn_by(dx * 0.5, dy * 0.5)
+    e.target = from.add(e.forward().scale(e.distance))
+}
+
+/// Flies for `dt` seconds. `right`, `up` and `forward` are -1, 0 or 1, from the keys held down.
+pub fn Eye.fly(mut e: Eye, right: f32, up: f32, forward: f32, metres_per_second: f32, dt: f32) {
+    let (r, _, f) = axes(e.turn())
+    let way = r.scale(right).add(math.Vec3.Y.scale(up)).add(f.scale(forward))
+    e.target = e.target.add(way.normalize_or_zero().scale(metres_per_second * dt))
+}
+
+/// Moves the picture so that the point `held`, which was under the pointer when it went down, is under it now.
+pub fn Eye.pan(mut e: Eye, held: math.Vec3, x: f32, y: f32, w: f32, h: f32) {
+    let v = e.view(w, h)
+    if v.on_plane(x, y, held, v.forward) is .Some(now) { e.target = e.target.add(held.sub(now)) }
+}
+
+/// What a pan should hold on to: `hit` when something is under the pointer, else the point as far away as `target`.
+pub fn Eye.hold(e: Eye, hit: Option<math.Vec3>, x: f32, y: f32, w: f32, h: f32) -> math.Vec3 {
+    if hit is .Some(p) { return p }
+    let v = e.view(w, h)
+    v.on_plane(x, y, e.target, v.forward) ?? e.target
+}
+
+/// Comes closer for positive `steps` (one notch of a wheel is 1) and keeps `held` under the pointer.
+pub fn Eye.zoom(mut e: Eye, steps: f32, held: math.Vec3) {
+    let f = std.f32.exp(-steps * 0.12)
+    let to = std.num.clamp(e.distance * f, NEAREST, FARTHEST)
+    let real = to / e.distance
+    e.target = held.add(e.target.sub(held).scale(real))
+    e.distance = to
+    // So close that nothing changes any more: go on, straight ahead.
+    if real > f * 1.0001 && steps > 0.0 && !e.flat { e.target = e.target.add(e.forward().scale(steps * NEAREST)) }
+}
+
+/// Shows a box in full, with some room around it, from the direction the camera has now.
+pub fn Eye.frame(mut e: Eye, b: math.Aabb, w: f32, h: f32) {
+    if b.is_empty() { return }
+    let (right, up, forward) = axes(e.turn())
+    e.target = b.center()
+    let tall = std.f32.tan(e.fov * TURN * 0.5) / 1.15
+    let wide = tall * std.num.max(w, 1.0) / std.num.max(h, 1.0)
+    let far: f32 = 0.5
+    for c in corners(b) {
+        let d = c.sub(e.target)
+        let near = if e.flat { 0.0 } else { -d.dot(forward) }
+        far = std.num.max(far, std.num.max(d.dot(right).abs() / wide, d.dot(up).abs() / tall) + near)
+    }
+    e.distance = std.num.min(far, FARTHEST)
+}
+
+/// From above, the front or the side, without perspective.
+pub fn Eye.side(mut e: Eye, s: Side) {
+    e.flat = true
+    let (yaw, pitch): (f32, f32) = match s { .Top => (0.0, -90.0), .Front => (0.0, 0.0), .Side => (90.0, 0.0) }
+    e.yaw = yaw
+    e.pitch = pitch
+}
+
+/// Between two eyes, for a short glide after `frame` or `side`. `t` goes from 0 to 1.
+pub fn Eye.between(a: Eye, b: Eye, t: f32) -> Eye {
+    if t >= 1.0 { return b }
+    let s = t * t * (3.0 - 2.0 * t)
+    Eye {
+        target: a.target.lerp(b.target, s)
+        yaw: a.yaw + around(b.yaw - a.yaw) * s
+        pitch: a.pitch + (b.pitch - a.pitch) * s
+        distance: a.distance * std.f32.pow(b.distance / a.distance, s)
+        fov: a.fov + (b.fov - a.fov) * s
+        flat: a.flat && b.flat
+    }
+}
+
+/// Degrees, brought between -180 and 180.
+fn around(d: f32) -> f32 { d - std.f32.round(d / 360.0) * 360.0 }
+
+/// What a Camera of the scene sees from its place in the world.
+pub fn camera_view(place: math.Mat4, c: core.Camera, w: f32, h: f32) -> View {
+    let (right, up, forward) = facing(place)
+    let near = std.num.max(c.near, 0.001)
+    let far = std.num.max(c.far, near * 1.01)
+    let aspect = std.num.max(w, 1.0) / std.num.max(h, 1.0)
+    let flat = c.flat > 0.0
+    let projection = if flat { math.Mat4.orthographic_rh_zo(-c.flat * 0.5 * aspect, c.flat * 0.5 * aspect, -c.flat * 0.5, c.flat * 0.5, near, far) } else { math.Mat4.perspective_rh_zo(std.num.clamp(c.fov, 1.0, 175.0) * TURN, aspect, near, far) }
+    let out = View.make(origin(place), right, up, forward, projection, w, h, flat)
+    out.film.edges = match c.edges { .Best => .Best, .Fast => .Fast, .None => .None }
+    out.film.detail = if c.detail > 0.0 { std.num.clamp(c.detail, 0.5, 1.0) } else { 0.0 }
+    out.through = true
+    out.layers = layers_named(c.layers)
+    out
+}
+
+/// The view from one point to another.
+pub fn view_at(from: math.Vec3, at: math.Vec3, fov: f32, w: f32, h: f32) -> View {
+    let e = Eye.looking(from, at, fov)
+    e.view(w, h)
+}
+
+/// The camera at `from` that looks at `at`.
+pub fn Eye.looking(from: math.Vec3, at: math.Vec3, fov: f32) -> Eye {
+    let d = at.sub(from)
+    let far = std.num.max(d.length(), 0.001)
+    let level = std.f32.sqrt(d.x * d.x + d.z * d.z)
+    let yaw = if level < far * 0.0001 { 0.0 } else { std.f32.atan2(-d.x, -d.z) / TURN }
+    Eye { target: at, yaw, pitch: std.f32.atan2(d.y, level) / TURN, distance: far, fov, flat: false }
+}
+
+/// The directions right, up and forward of something in the world, whatever its scale.
+fn facing(place: math.Mat4) -> (math.Vec3, math.Vec3, math.Vec3) {
+    let forward = place.transform_vector3(math.Vec3.NEG_Z).try_normalize() ?? math.Vec3.NEG_Z
+    let up = place.transform_vector3(math.Vec3.Y)
+    let right = forward.cross(up).try_normalize() ?? (forward.cross(math.Vec3.X).try_normalize() ?? math.Vec3.X)
+    (right, right.cross(forward), forward)
+}
+
+pub fn origin(place: math.Mat4) -> math.Vec3 { math.Vec3.new(place.w_axis.x, place.w_axis.y, place.w_axis.z) }
+
+/// The line from the camera through a pixel. `dir` has length 1.
+pub fn View.ray(v: View, x: f32, y: f32) -> math.Ray {
+    let nx = x / v.w * 2.0 - 1.0
+    let ny = 1.0 - y / v.h * 2.0
+    // Built from the projection's own numbers: going through the inverse of the whole matrix loses digits far away.
+    let p = v.projection
+    if v.flat {
+        let from = v.eye.add(v.right.scale(nx / p.x_axis.x)).add(v.up.scale(ny / p.y_axis.y))
+        return math.Ray.new(from, v.forward)
+    }
+    let way = v.forward.add(v.right.scale(nx / p.x_axis.x)).add(v.up.scale(ny / p.y_axis.y))
+    math.Ray.new(v.eye, way.normalize_or_zero())
+}
+
+/// Where a point shows, in pixels from the top left, and how far in front of the camera it is, in metres.
+/// `None` when it is behind the camera.
+pub fn View.place(v: View, p: math.Vec3) -> Option<(f32, f32, f32)> {
+    let c = v.clip.mul_vec4(p.extend(1.0))
+    if c.w <= 0.000001 { return .None }
+    .Some(((c.x / c.w + 1.0) * 0.5 * v.w, (1.0 - c.y / c.w) * 0.5 * v.h, p.sub(v.eye).dot(v.forward)))
+}
+
+/// How many metres one pixel covers at a point.
+pub fn View.metres(v: View, p: math.Vec3) -> f32 {
+    let one = 2.0 / (v.projection.y_axis.y * v.h)
+    if v.flat { one } else { one * std.num.max(p.sub(v.eye).dot(v.forward), 0.001) }
+}
+
+/// From a point towards the camera, length 1.
+pub fn View.toward(v: View, p: math.Vec3) -> math.Vec3 {
+    if v.flat { v.forward.neg() } else { v.eye.sub(p).try_normalize() ?? v.forward.neg() }
+}
+
+/// Where the line through a pixel meets a plane.
+pub fn View.on_plane(v: View, x: f32, y: f32, point: math.Vec3, normal: math.Vec3) -> Option<math.Vec3> {
+    let r = v.ray(x, y)
+    let down = r.dir.dot(normal)
+    if down.abs() < 0.00001 { return .None }
+    let t = point.sub(r.origin).dot(normal) / down
+    if t < 0.0 && !v.flat { return .None }
+    .Some(r.origin.add(r.dir.scale(t)))
+}
+
+/// The eight corners of a box.
+pub fn corners(b: math.Aabb) -> [math.Vec3; 8] {
+    let (l, h) = (b.min, b.max)
+    [l, math.Vec3.new(h.x, l.y, l.z), math.Vec3.new(l.x, h.y, l.z), math.Vec3.new(h.x, h.y, l.z),
+        math.Vec3.new(l.x, l.y, h.z), math.Vec3.new(h.x, l.y, h.z), math.Vec3.new(l.x, h.y, h.z), h]
+}

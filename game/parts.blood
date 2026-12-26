@@ -1,0 +1,1519 @@
+/// The components of the engine, for the code of a game. Written from `core/` by the test in `code/`: change them there.
+namespace game
+
+/// Walks along points while the scene plays, as a guard or a train.
+@derive(game.Component)
+pub struct Path {
+    /// Where it goes, one place after the other, in metres from where it stands in the scene, along the x, y and z of its parent.
+    pub points: Vec<Vec3> = []
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// Seconds it waits at each point.
+    pub pause: f32 = 0.0
+    /// `back` returns the same way, `again` goes from the last point straight to the first, `once` stays at the last.
+    pub repeat: MoverRepeat = .Back
+    /// Looks where it goes, with its front, negative z.
+    pub turns: bool = true
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+/// Turns to an angle and back while the scene plays: doors on hinges, pendulums, hammers. The point that stays is the entity's own position.
+@derive(game.Component)
+pub struct Swing {
+    /// How far, in degrees around its own x, y and z.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 1.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.0
+    pub repeat: MoverRepeat = .Back
+    /// As for a Mover, and `walks`: legs, arms and wheels that hang on a player or a creature swing half of it to each side while that walks, the
+    /// faster the faster it goes, and hang still when it stands. `seconds` then counts at 1 metre per second. For the other leg, turn `by` round.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// Goes after another entity and keeps a distance: a pet, a drone, a balloon.
+@derive(game.Component)
+pub struct Follow {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Metres it stays away.
+    pub distance: f32 = 2.0
+    /// Metres per second.
+    pub speed: f32 = 3.0
+    /// Flies at its own height instead of standing on the ground.
+    pub flies: bool = false
+}
+
+/// The character of a Creature.
+@derive(Copy, game.Value)
+pub enum Mind { Hunter, Guard, Shy, Calm, Herd, Friend }
+
+/// Lives by itself: an enemy that hunts, a guard, a deer that runs away, sheep that graze together, a dog that comes along. It finds its way around walls, up
+/// stairs and over bridges, sees and hears, remembers, and gets past others. Its feet are on the ground, and its front is negative z. With a Path it patrols
+/// along the points of that. It can be hurt: without a Health of its own it has one of 3 points.
+@derive(game.Component)
+pub struct Creature {
+    /// Its character. `hunter` strolls, chases its foes and searches where they were. `guard` patrols, and calls the others of its side. `shy` runs away and hides.
+    /// `calm` minds nobody until it is hurt. `herd` stays with its side and flees together. `friend` comes along with the player and fights whoever hunts it.
+    pub mind: Mind = .Hunter
+    /// What it does and when, one rule each, instead of those of its character: `sees player: chase`, `health under 0.3: flee`, `else: patrol`. The first rule
+    /// that is true counts. When: `sees foe`, `remembers foe`, `hears noise`, `hurt`, `called`, `alone`, `near player 5`, `far from home`, `signal WORD`, `health under 0.3`,
+    /// `else`, also with `not` and `and`. Then: `chase`, `flee`, `hide`, `look there`, `search`, `patrol`, `guard`, `stroll`, `graze`, `follow player`, `stand`, `go home`,
+    /// and before one of them `call` or `send WORD`.
+    pub rules: Vec<str> = []
+    /// A word for those who belong together. They do not hurt each other, and come when one of them calls. Empty is everybody of the same character.
+    pub side: str = ""
+    /// Whom it hunts or fears: `player`, the names of others or the words of their sides, with commas between them.
+    pub foes: str = "player"
+    /// Walking, in metres per second.
+    pub speed: f32 = 1.5
+    /// Hunting and fleeing, in metres per second.
+    pub runs: f32 = 5.0
+    /// How far it sees, in metres. Nothing through walls.
+    pub sees: f32 = 15.0
+    /// How wide it sees, in degrees. 360 is all around.
+    pub angle: f32 = 140.0
+    /// How well it hears. 1 hears somebody run 12 metres away, 2 twice as far, and 0 is deaf.
+    pub hears: f32 = 1.0
+    /// How near it has to be to hurt somebody, in metres between the two.
+    pub reach: f32 = 0.6
+    /// Points it takes from the Health of its foes. A player without a Health loses a life. 0 never hurts anybody.
+    pub harm: f32 = 1.0
+    /// Seconds from one attack to the next.
+    pub every: f32 = 1.2
+    /// How far from where it stands in the scene it strolls and grazes, in metres.
+    pub home: f32 = 10.0
+    /// Seconds until it gives up on somebody it does not see any more, and goes back.
+    pub forgets: f32 = 8.0
+    /// How deep it jumps down and how far it leaps over gaps on its way, in metres. 0 does neither.
+    pub jumps: f32 = 0.0
+}
+
+/// Turns its front, negative z, towards something: a turret, a sunflower, a sign that always faces the player.
+@derive(game.Component)
+pub struct LookAt {
+    /// The name of the entity. Empty is the player.
+    pub target: str = ""
+    /// Degrees per second.
+    pub speed: f32 = 180.0
+    /// Turns only to the sides and stays level.
+    pub level: bool = true
+}
+
+/// How much something can take. A player without any left loses a life. Anything else breaks and is gone.
+@derive(Copy, game.Component)
+pub struct Health {
+    pub points: f32 = 3.0
+    /// Seconds after being hurt in which nothing hurts again. Shots do not wait for it, except on the player.
+    pub rest: f32 = 0.8
+    /// Points the player gets when it breaks.
+    pub worth: f32 = 0.0
+}
+
+/// Hurts what touches it. Things without a Health are not hurt. To lose at once, use Hazard.
+@derive(Copy, game.Component)
+pub struct Harm {
+    /// Points it takes from the Health.
+    pub points: f32 = 1.0
+    /// Seconds until it hurts again while the touch lasts.
+    pub every: f32 = 1.0
+    /// Pushes the one it hurts away, in metres per second.
+    pub push: f32 = 4.0
+}
+
+@derive(Copy, game.Value)
+pub enum SwitchWhen { Touch, Near, Press, Weight }
+
+/// Sends a signal: a button, a pressure plate, a trip wire, a locked door's keyhole.
+@derive(game.Component)
+pub struct Switch {
+    /// The word it sends. Everything that waits for the same word starts.
+    pub sends: str = "open"
+    /// `touch` when the player touches it, `near` within 3 metres, `press` when the player is near and presses the use key,
+    /// `weight` when anything rests on it.
+    pub when: SwitchWhen = .Touch
+    /// Works only for a player who has collected a Pickup with this `key`.
+    pub needs: str = ""
+    /// Works a single time.
+    pub once: bool = true
+}
+
+/// Throws whoever steps on it into the air: a trampoline, a cannon, a jump pad.
+@derive(Copy, game.Component)
+pub struct Launcher {
+    /// Metres per second along its own x, y and z. 10 upwards is about 5 metres high.
+    pub speed: Vec3 = Vec3 { x: 0.0, y: 10.0, z: 0.0 }
+}
+
+/// Whoever touches it is somewhere else at once.
+@derive(game.Component)
+pub struct Portal {
+    /// The name of the entity to arrive at, often another portal. The way it looks, negative z, is where the player looks then.
+    pub to: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum Transition { None, Fade, Circle, Wipe, Slide, Blocks }
+
+/// Leads to another scene: the end of a level, a door into a house. Points, health, lives and keys go with the player.
+@derive(game.Component)
+pub struct Passage {
+    /// The scene, such as `scenes/level-2`.
+    pub scene: str = ""
+    /// The name of the entity to arrive at. Empty is where the player stands in that scene.
+    pub arrive: str = ""
+    /// How the picture changes over. `circle` closes around the player and opens again, `wipe` runs across, `blocks` covers it bit by bit.
+    pub change: Transition = .Fade
+    /// How long that takes in all.
+    pub seconds: f32 = 0.8
+    /// Red, green and blue from 0 to 1, of the cover.
+    pub color: Vec3 = Vec3 {}
+    /// Opens with this signal. Empty is always open.
+    pub signal: str = ""
+}
+
+/// Once touched, the player comes back here after losing a life.
+@derive(Copy, game.Component)
+pub struct Checkpoint {}
+
+@derive(Copy, game.Value)
+pub enum ShooterWhen { Press, Sees, Always, Signal }
+
+/// Shoots balls out of its front, negative z. On the Player it shoots where the player looks.
+@derive(game.Component)
+pub struct Shooter {
+    /// `press` with the shoot key, for the Player. `sees` when the player is within `reach` and nothing is between. `always` without
+    /// stopping. `signal` once for each signal. With `sees` it aims at the player, as far as 30 degrees from its front.
+    pub when: ShooterWhen = .Press
+    pub signal: str = ""
+    /// Seconds between two shots.
+    pub every: f32 = 0.4
+    /// Metres per second.
+    pub speed: f32 = 20.0
+    /// How far a shot goes, in metres.
+    pub reach: f32 = 30.0
+    /// Points a shot takes from a Health.
+    pub harm: f32 = 1.0
+    /// How large a shot is, in metres.
+    pub size: f32 = 0.18
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.75, z: 0.2 }
+    /// How strongly shots fall. 0 is straight, 1 as everything falls.
+    pub falls: f32 = 0.0
+}
+
+/// Makes copies of a prefab while the scene plays: enemies, coins, falling rocks.
+@derive(game.Component)
+pub struct Spawner {
+    /// The prefab, such as `prefabs/enemy`.
+    pub prefab: str = ""
+    /// Seconds between two.
+    pub every: f32 = 3.0
+    /// How many there may be at the same time.
+    pub most: f32 = 5.0
+    /// How many in all. 0 is without end.
+    pub total: f32 = 0.0
+    /// They appear anywhere within this many metres.
+    pub around: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum CountdownThen { Lose, Win, Signal }
+
+/// A clock on the screen that runs down.
+@derive(game.Component)
+pub struct Countdown {
+    pub seconds: f32 = 60.0
+    /// What happens at 0.
+    pub then: CountdownThen = .Lose
+    /// The signal it sends, with `then` at `signal`.
+    pub sends: str = ""
+    /// Starts with this signal, and again from the beginning each time. Empty starts at once.
+    pub signal: str = ""
+    /// Shows it on the screen.
+    pub shown: bool = true
+}
+
+/// A space where moving is different, as large as its mesh, or 1 metre times its scale without one: wind, water, the moon.
+@derive(Copy, game.Component)
+pub struct Zone {
+    /// Pushes everything in it, in metres per second each second.
+    pub push: Vec3 = Vec3 {}
+    /// 1 falls as usual, 0 floats, 0.17 is the moon.
+    pub gravity: f32 = 1.0
+    /// From 0, nothing, to 1, as thick as honey.
+    pub slows: f32 = 0.0
+    /// The player swims in it: jump goes up, and it does not fall.
+    pub swim: bool = false
+}
+
+/// The player climbs it by walking against it.
+@derive(Copy, game.Component)
+pub struct Ladder {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+}
+
+/// Words on the screen while the player is near: a sign, somebody who talks.
+@derive(game.Component)
+pub struct Sign {
+    /// What it says. A new line starts the next page, turned with the use key.
+    pub text: str = ""
+    /// Who says it. Empty is nobody.
+    pub who: str = ""
+    /// How near the player has to be, in metres.
+    pub near: f32 = 2.5
+}
+
+/// The player can pick it up with the use key, carry it and throw it. It needs a falling Body.
+@derive(Copy, game.Component)
+pub struct Holdable {
+    /// How fast it is thrown, in metres per second. 0 only puts it down.
+    pub throw: f32 = 6.0
+}
+
+@derive(Copy, game.Value)
+pub enum JointKind { Fixed, Hinge, Ball, Slider, Rope, Spring }
+
+/// Holds a falling Body to another thing, or to the world: hinges, ropes, wheels.
+@derive(game.Component)
+pub struct Joint {
+    /// `fixed` as if glued, `hinge` turns around `axis`, `ball` turns every way, `slider` moves along `axis`, `rope` is only a longest
+    /// distance, `spring` pulls back to `length`.
+    pub kind: JointKind = .Hinge
+    /// The name of the entity it is held to. Empty is the world. A rope or a spring ends at the place of that entity, and in the world
+    /// `length` metres above.
+    pub to: str = ""
+    /// The point that holds, in metres from this entity's position, along its own x, y and z.
+    pub at: Vec3 = Vec3 {}
+    pub axis: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
+    /// For a rope and a spring, in metres. 0 is the distance in the beginning.
+    pub length: f32 = 0.0
+    /// The lowest and highest angle in degrees, or place in metres. Both 0 is without an end.
+    pub from: f32 = 0.0
+    pub until: f32 = 0.0
+    /// Drives it, in degrees or metres per second. 0 is loose.
+    pub motor: f32 = 0.0
+    /// Breaks at this much force, in newtons. 0 never breaks.
+    pub breaks: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum SoftKind { Cloth, Jelly, Rope }
+
+/// A thing that bends: a flag, a curtain, a cushion, a hanging bridge. It needs a Mesh, and moves its corners.
+@derive(game.Component)
+pub struct Soft {
+    /// `cloth` is a sheet, `jelly` keeps its volume, `rope` hangs between its ends.
+    pub kind: SoftKind = .Cloth
+    /// From 0, silk, to 1, leather.
+    pub stiff: f32 = 0.3
+    /// Kilograms.
+    pub mass: f32 = 1.0
+    /// What holds it: `top`, `corners`, `left`, `ends`, `middle` or `none`.
+    pub held: str = "top"
+    /// How much the wind moves it, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Tears where it is pulled this many times its length. 0 never tears.
+    pub tears: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum Ease { Smooth, Even, Jump, Bounce, Elastic }
+
+/// One value at one moment of an Animation.
+@derive(game.Value)
+pub struct KeyFrame {
+    /// Seconds after the start.
+    pub at: f32 = 0.0
+    /// One number, or three for a place, an angle, a size or a colour.
+    pub value: Vec<f32> = []
+    /// How it gets from here to the next.
+    pub ease: Ease = .Smooth
+}
+
+/// One field that an Animation changes.
+@derive(game.Value)
+pub struct Track {
+    /// The name of an entity under this one. Empty is this one.
+    pub of: str = ""
+    /// Component and field, such as `Transform.position`, `Mesh.color` or `Light.intensity`.
+    pub field: str = "Transform.position"
+    pub keys: Vec<KeyFrame> = []
+}
+
+/// Changes any number or colour over time, by moments that are set on a time line: a bouncing logo, a cut scene, a light that warns.
+@derive(game.Component)
+pub struct Animation {
+    pub tracks: Vec<Track> = []
+    /// 2 is twice as fast.
+    pub speed: f32 = 1.0
+    pub repeat: MoverRepeat = .Again
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    /// The signal it sends at its end.
+    pub sends: str = ""
+}
+
+/// Looks along a straight line and says what it meets: a laser barrier, a guard's eye, a tripwire.
+@derive(game.Component)
+pub struct Ray {
+    /// Metres it reaches along its own negative z.
+    pub reach: f32 = 10.0
+    /// How thick it is, in metres. 0 is as thin as a thread.
+    pub thick: f32 = 0.0
+    /// What it notices: `player`, `all`, or the word of a Body's `group`. Everything else that is solid stops it.
+    pub sees: str = "player"
+    /// The signal it sends when something comes into it, and when it is free again.
+    pub sends: str = ""
+    pub leaves: str = ""
+    /// Points of Health it takes per second.
+    pub harm: f32 = 0.0
+    /// How many times it is thrown back by a Mesh that is metallic and smooth.
+    pub mirrors: f32 = 0.0
+    /// Seen as a beam of light in the game.
+    pub shows: bool = true
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.2, z: 0.15 }
+    /// Is off until this signal, and changes with each one. Empty is always on.
+    pub signal: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum SwarmMoves { Still, Drift, Flock, Chase, Flee, Orbit, Fall }
+
+/// A great many simple things at once, up to a million: birds, fish, bees, asteroids, a crowd. The graphics card moves and draws them all,
+/// so that they cost the game nothing. With `flock`, `chase` and `flee` they see each other, fly around what is in the way, and run from
+/// the player and from hunters, or after the player. For things that push each other, use a Body.
+@derive(game.Component)
+pub struct Swarm {
+    /// A model file, a built-in shape, or a creature that moves its wings or fins: `starling`, `bat`, `goose`, `butterfly`, `bee` or `fish`, 1 metre wide at a `scale` of 1.
+    pub model: str = "sphere"
+    pub count: f32 = 1000.0
+    /// They begin anywhere within this many metres, and stay about there.
+    pub around: f32 = 20.0
+    pub moves: SwarmMoves = .Drift
+    /// Metres per second.
+    pub speed: f32 = 2.0
+    /// How large one is, and how much that differs, from 0 to 1.
+    pub scale: f32 = 0.2
+    pub differs: f32 = 0.3
+    /// Two colours they are mixed from. Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub other: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub glow: f32 = 0.0
+    /// They stand and run on the ground instead of flying.
+    pub ground: bool = false
+    /// How far those of a flock keep from each other, how much they stay together, and how easily they are startled. 1 is as usual, 2 twice as
+    /// much, 0 not at all.
+    pub apart: f32 = 1.0
+    pub together: f32 = 1.0
+    pub shy: f32 = 1.0
+    /// The player collects one by touching it, for this many points. 0 is not at all.
+    pub points: f32 = 0.0
+    /// Points a touch takes from the player's Health.
+    pub harm: f32 = 0.0
+    /// Starts with this signal. Empty starts at once.
+    pub signal: str = ""
+    pub seed: f32 = 1.0
+}
+
+/// Keeps the game for the next time: points, health, keys, where everything is, what is gone, and what game code wants to keep. The file is
+/// encrypted, lies in the player's own folder, and is refused when somebody has changed it. One in a scene is enough.
+@derive(game.Component)
+pub struct Save {
+    /// Saves at every Checkpoint.
+    pub checkpoints: bool = true
+    /// Saves again after this many seconds. 0 does not.
+    pub every: f32 = 60.0
+    /// Saves when the game is left.
+    pub leaving: bool = true
+    /// Saves at this signal, as from a Switch at a bed or a camp fire.
+    pub signal: str = ""
+    /// How many games a player can keep beside each other.
+    pub slots: f32 = 3.0
+    /// Goes on by itself where the player stopped the last time.
+    pub resumes: bool = false
+    /// The player chooses a password. Without it nobody can open the file, not even on the same computer, and nobody can help when it is forgotten.
+    pub password: bool = false
+}
+
+/// Where the entity is, relative to its parent.
+@derive(Copy, game.Component)
+pub struct Transform {
+    /// Metres. Y is up.
+    pub position: Vec3 = Vec3 {}
+    /// Degrees around x, y and z, applied in the order y, x, z.
+    pub rotation: Vec3 = Vec3 {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+@derive(Copy, game.Value)
+pub enum LightKind { Sun, Point, Spot }
+
+/// A light. A sun lights everything from one direction, so its position does not matter.
+@derive(Copy, game.Component)
+pub struct Light {
+    pub kind: LightKind = .Point
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub intensity: f32 = 1.0
+    /// How far a point or spot light reaches, in metres.
+    pub range: f32 = 10.0
+    /// Full opening angle of a spot light, in degrees.
+    pub angle: f32 = 45.0
+    pub shadows: bool = false
+    /// How big the light itself is: a larger one makes softer shadows. For a lamp in m across, for the sun in ° of the sky, where the
+    /// real one has 0.53. 0 is a bulb, or the real sun.
+    pub size: f32 = 0.0
+    /// How much it flickers, from 0 to 1, as a flame does.
+    pub flicker: f32 = 0.0
+    /// How much it shows in the air where there is Fog: 1 is as usual, 0 lights things but not the fog, 3 makes a strong beam.
+    pub air: f32 = 1.0
+}
+
+/// How the edges of things get smooth.
+@derive(Copy, game.Value)
+pub enum Edges { Best, Fast, None }
+
+/// A viewpoint. It looks along its own negative z axis.
+@derive(game.Component)
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov: f32 = 60.0
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+    /// The game starts on the active camera.
+    pub active: bool = true
+    /// Metres of the scene from the lower to the upper edge of a picture without depth, for 2D games. 0 is a usual camera with depth.
+    pub flat: f32 = 0.0
+    /// Which part of the window it fills: x and y of its lower left corner, from 0 to 1. For two players, or a mirror in a corner.
+    pub corner: Vec3 = Vec3 {}
+    /// Its width and height in the window, from 0 to 1.
+    pub part: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 0.0 }
+    /// Among several active cameras, higher ones are drawn over lower ones. Of two that fill the same part only the higher one is seen, and
+    /// a change between them glides.
+    pub order: f32 = 0.0
+    /// A word: the camera then draws onto a picture instead of the window. A Mesh shows it with `picture` at `camera:WORD`, as a screen or a mirror.
+    pub onto: str = ""
+    /// How many pixels wide and high that picture is. 0 for the height is as high as wide.
+    pub wide: f32 = 512.0
+    pub tall: f32 = 0.0
+    /// How often a second that picture is drawn again. 0 is with every picture of the window. 10 is enough for a small map or a guard's screen
+    /// and costs little.
+    pub often: f32 = 0.0
+    /// Sees only things on these layers, up to eight words with spaces between. Light, fog and sky are there all the same. Empty sees all.
+    pub layers: str = ""
+    /// How edges get smooth. `best` puts many pictures together, so that wires, twigs and leaves stay whole. `fast` uses one picture only: nothing can leave a
+    /// trail, but thin things flicker. `none` leaves every pixel hard, for pixel games.
+    pub edges: Edges = .Best
+    /// How finely the picture is worked out while something moves, from 0.5, half as wide and high, to 1. 0 finds it by itself: as fine as there is time for
+    /// at 120 pictures a second.
+    pub detail: f32 = 0.0
+}
+
+/// A visible 3D model.
+@derive(game.Component)
+pub struct Mesh {
+    /// A model file such as `assets/robot.glb`, or a built-in shape: `cube`, `sphere`, `plane`, `cylinder`.
+    /// Built-in shapes are 1 metre in every direction, with their middle at the entity's position. A plane is flat, facing up.
+    /// `man` and `woman`, and hundreds of others by a number (`man-12`, `woman-7`), the doll `person`, `wolf`, `dog`, `deer` and `stag` have bones and stand on
+    /// the entity's position in their own size, looking along -z. Animated moves them.
+    pub model: str = "cube"
+    /// Red, green and blue from 0 to 1, multiplied with the model's own colour.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// 0 is plastic, wood or stone, 1 is bare metal.
+    pub metallic: f32 = 0.0
+    /// 0 is a mirror, 1 leaves the model as matt as it is.
+    pub roughness: f32 = 1.0
+    /// Light the surface gives off in its own colour. It does not light other things.
+    pub glow: f32 = 0.0
+    pub visible: bool = true
+    /// `camera:WORD` shows what the Camera with this word in `onto` sees, as a screen. `mirror` makes it a mirror, `portal` a window to where its
+    /// Portal leads. An image file such as `assets/bricks.png` (PNG, JPEG or WebP) lies on it instead of its own surface, and where the image is see-through
+    /// the model has holes. Empty keeps the model's own.
+    pub picture: str = ""
+    /// How often the image repeats. On built-in shapes and terrain that is along one metre, and its height follows the image, so nothing is stretched however
+    /// long a wall is: 0.5 makes it 2 metres wide. 0 lays it once over each side. On a model file it multiplies the model's own layout.
+    pub tiles: f32 = 1.0
+    /// 1 is solid, 0 cannot be seen. Below 1 it looks like thin glass in its colour: it mirrors, and its shadow is lighter. Things that show through are
+    /// drawn after one another, so keep it for windows, ghosts and what fades away. With a `shader`, the shader decides.
+    pub opacity: f32 = 1.0
+    /// A shader file such as `shaders/lava.shader`. Empty is the usual surface.
+    pub shader: str = ""
+    /// What is set differently from the shader's own values, such as `{"speed": 0.8}`. The shader file says what there is.
+    /// A material file such as `materials/gold.material.json`, shared by many things. It replaces the fields from `color` to `shader`.
+    pub material: str = ""
+}
+
+/// The surroundings of a scene: what is behind everything, and the soft light that comes from it. Without a Sky,
+/// the surroundings follow the suns of the scene.
+@derive(game.Component)
+pub struct Sky {
+    /// Straight up. Red, green and blue from 0 to 1.
+    pub top: Vec3 = Vec3 { x: 0.2, y: 0.42, z: 0.75 }
+    /// Red, green and blue from 0 to 1.
+    pub horizon: Vec3 = Vec3 { x: 0.75, y: 0.84, z: 0.92 }
+    /// Below the horizon. Red, green and blue from 0 to 1.
+    pub ground: Vec3 = Vec3 { x: 0.32, y: 0.31, z: 0.3 }
+    /// How bright the surroundings are, and how much soft light they give.
+    pub strength: f32 = 1.0
+    /// A picture all around instead of the colours, such as `assets/sunset.hdr`: twice as wide as high, or six squares in a cross. It gives
+    /// the soft light too.
+    pub picture: str = ""
+    /// Turns the picture, in degrees to the left.
+    pub turn: f32 = 0.0
+    /// How many clouds there are, from 0 to 1, without a picture.
+    pub clouds: f32 = 0.35
+    /// Metres until things are half hidden in fog. 0 is no fog.
+    pub fog: f32 = 0.0
+}
+
+@derive(Copy, game.Value)
+pub enum BodyKind { Falling, Still, Ghost }
+
+@derive(Copy, game.Value)
+pub enum BodyShape { Auto, Box, Ball, Capsule, Cylinder, Exact }
+
+/// How a thing behaves while the scene plays. Without a Body, everything visible is solid and stays where it is.
+@derive(game.Component)
+pub struct Body {
+    /// `falling` falls, rolls and can be pushed. `still` is solid and never moves by itself. `ghost` lets everything through.
+    pub kind: BodyKind = .Falling
+    /// What it bumps with. `auto` takes the best fit: the model's exact form when it is still, a box or ball when it falls.
+    pub shape: BodyShape = .Auto
+    /// Kilograms. 0 works it out from the size.
+    pub mass: f32 = 0.0
+    /// From 0, slippery as ice, to 1, rubber on stone.
+    pub friction: f32 = 0.6
+    /// From 0, stays down, to 1, bounces back as high as it fell.
+    pub bounce: f32 = 0.1
+    /// Stays the way it stands instead of tipping over.
+    pub upright: bool = false
+    /// 1 falls as usual, 0 floats.
+    pub gravity: f32 = 1.0
+    /// How quickly it loses its speed in the air, from 0 to 1.
+    pub drag: f32 = 0.02
+    /// Its speed in the beginning, in metres per second.
+    pub velocity: Vec3 = Vec3 {}
+    /// A word for things that belong together, such as `shot`. Empty bumps into everything.
+    pub group: str = ""
+    /// Words of groups it goes through, with spaces between.
+    pub ignores: str = ""
+    /// Stays in one plane, x and y, for games seen from the side.
+    pub flat: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum PlayerView { First, Behind, Above, Side }
+
+/// The one the person plays. It walks with the keys, stands with its feet at the bottom of its own mesh, or at its position
+/// without one, and is seen as `view` says.
+@derive(Copy, game.Component)
+pub struct Player {
+    /// `first` looks through its eyes, `behind` follows it, `above` looks down on it, `side` watches it from the side.
+    pub view: PlayerView = .First
+    /// Walking, in metres per second.
+    pub speed: f32 = 4.0
+    /// How many times faster it runs than it walks.
+    pub run: f32 = 1.8
+    /// How high it jumps, in metres. 0 is not at all.
+    pub jump: f32 = 1.1
+    /// Its height in metres. It is a sixth of that to each side, or as wide as its Sprite when it has one.
+    pub height: f32 = 1.75
+    /// How often it may come to harm. After the last one the game is lost.
+    pub lives: f32 = 1.0
+    /// It can jump again in the air this many times.
+    pub extra_jumps: f32 = 0.0
+}
+
+/// Turns all the time while the scene plays.
+@derive(Copy, game.Component)
+pub struct Spin {
+    /// Degrees per second around the x, y and z of its parent, or of the world without one.
+    pub turn: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+}
+
+@derive(Copy, game.Value)
+pub enum MoverRepeat { Back, Again, Once }
+
+@derive(Copy, game.Value)
+pub enum MoverStart { Always, Near, Touch, Signal, Walks }
+
+/// Moves along a line while the scene plays, and carries what stands on it: platforms, lifts, doors.
+@derive(game.Component)
+pub struct Mover {
+    /// How far it goes from where it is, in metres, along the x, y and z of its parent, or of the world without one.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 2.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.5
+    /// `back` goes there and back, `again` starts over from the beginning, `once` stays at the end.
+    pub repeat: MoverRepeat = .Back
+    /// `always` runs from the start, `near` while a player is within 3 metres, as a door, `touch` once a player touched it, `signal` when
+    /// a Switch, a Countdown or enough points send its word. `walks` is for a Swing.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// The player collects it by touching it. Without a Goal, collecting all of them wins.
+@derive(game.Component)
+pub struct Pickup {
+    pub points: f32 = 1.0
+    /// Points it gives back to the player's Health.
+    pub heals: f32 = 0.0
+    /// The word on this key. A Switch with the same word in `needs` then works.
+    pub key: str = ""
+}
+
+/// The player wins by touching it.
+@derive(game.Component)
+pub struct Goal {
+    /// Points the player needs before it counts. More than there are in this scene means those of the whole game.
+    pub points: f32 = 0.0
+    /// A signal it sends as soon as the player has them, for a door or a light.
+    pub sends: str = ""
+    /// The scene that comes next, such as `scenes/level-2`. Empty ends the game.
+    pub next: str = ""
+}
+
+/// The player loses by touching it.
+@derive(Copy, game.Component)
+pub struct Hazard {
+    /// Seconds it takes to come to harm. 0 is at once.
+    pub patience: f32 = 0.0
+}
+
+/// Runs after the player on the ground when it is near enough.
+@derive(Copy, game.Component)
+pub struct Chaser {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+    /// How near the player has to be, in metres.
+    pub sees: f32 = 10.0
+}
+
+@derive(Copy, game.Value)
+pub enum Corner { TopLeft, Top, TopRight, Left, Middle, Right, BottomLeft, Bottom, BottomRight }
+
+@derive(Copy, game.Value)
+pub enum Order { Column, Row, Free }
+
+@derive(Copy, game.Value)
+pub enum PanelPlace { Screen, Over, World }
+
+/// An area on the screen that holds other parts of the interface and puts them in order.
+@derive(game.Component)
+pub struct Panel {
+    /// `screen` lies on the picture. `over` floats at the thing it is on, or hangs under, always turned to the player and always readable: a name, the
+    /// health of an enemy, what somebody says. Its own `Transform.position` says where, and without one it finds the place above by itself.
+    /// In it `{name}` in a Text is the name of that thing, and a Bar without `of` belongs to it.
+    /// `world` stands in the scene as a real surface: a terminal, the buttons of a lift, a sign. It is as wide and high as its `Transform.scale` says, in metres, and lies on the front of
+    /// a Mesh on the same thing. Its Buttons are pressed by looking at them from nearby, with the use key or the mouse, or with the pointer where it can be seen.
+    pub place: PanelPlace = .Screen
+    /// `over`: from so many metres it can be seen, and whether through things in front of it. 0 is from everywhere.
+    pub far: f32 = 25.0
+    pub through: bool = false
+    /// Where it is held, on the screen or in the panel around it.
+    pub at: Corner = .Middle
+    /// How far from there to the right and up, in hundredths of the picture's height.
+    pub shift: Vec3 = Vec3 {}
+    /// `world`: paint that needs light to be seen, as on a sign. Otherwise it shines by itself, as a screen does.
+    pub lit: bool = false
+    /// Width and height in hundredths of the picture's height. 0 is as large as what is in it. In the `world`, `width` is how many of them fit across it, 60 at 0: fewer make everything
+    /// on it larger.
+    pub width: f32 = 0.0
+    pub height: f32 = 0.0
+    /// `column` puts what is in it below each other, `row` side by side, `free` lets each part be where it says.
+    /// They follow their `Transform.position`: the highest first in a column, the leftmost first in a row.
+    pub order: Order = .Column
+    /// Space between parts, and around them, in hundredths of the picture's height.
+    pub gap: f32 = 2.0
+    pub space: f32 = 3.0
+    /// Red, green and blue from 0 to 1, and how solid, from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.06, y: 0.065, z: 0.08 }
+    pub opacity: f32 = 0.7
+    /// Rounding of the corners, in hundredths of the picture's height.
+    pub round: f32 = 2.5
+    /// An image file that fills it, such as `assets/title.png`, or `camera:WORD` for what the Camera with this word in `onto` sees.
+    pub image: str = ""
+    /// It can only be seen after this signal. Empty is from the start.
+    pub signal: str = ""
+    /// The game stands still while it is seen, as behind a menu.
+    pub holds: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum ButtonDoes { Signal, Close, Restart, Save, Load, Scene, Quit }
+
+/// Something to press on the screen, in a Panel or alone.
+@derive(game.Component)
+pub struct Button {
+    pub text: str = "Start"
+    /// `signal` sends `sends`, `close` hides the panel around it, `restart` begins again, `save` saves the game in the slot named in `sends`, `load` goes back to it, or to the newest
+    /// when `sends` is empty, `scene` goes to `scene`, `quit` ends the game.
+    pub does: ButtonDoes = .Signal
+    pub sends: str = ""
+    pub scene: str = ""
+    /// Height of its letters, in hundredths of the picture's height.
+    pub size: f32 = 2.6
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.98, y: 0.56, z: 0.16 }
+}
+
+/// A bar that fills and empties, for health, time or points.
+@derive(game.Component)
+pub struct Bar {
+    /// `health`, `time`, `points`, or a field of your own as `Component.field` of the entity named in `of`.
+    pub shows: str = "health"
+    /// The name of the entity. Empty is the player.
+    pub of: str = ""
+    /// The value at which it is full. 0 is the value in the beginning.
+    pub full: f32 = 0.0
+    /// In hundredths of the picture's height.
+    pub width: f32 = 30.0
+    pub height: f32 = 2.0
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.92, y: 0.27, z: 0.22 }
+}
+
+/// A small map on the screen, seen from above, with the player in the middle.
+@derive(game.Component)
+pub struct Minimap {
+    pub at: Corner = .TopRight
+    /// How wide it is, in hundredths of the picture's height.
+    pub size: f32 = 24.0
+    /// Metres of the scene from its middle to its edge.
+    pub reach: f32 = 25.0
+    pub round: bool = true
+    /// Turns with the player instead of keeping north at the top.
+    pub turns: bool = false
+    /// The word of a Camera's `onto`: the map then shows what that camera sees, in the real light and colours. Empty draws a calm map by itself.
+    pub camera: str = ""
+    /// Shows only where the player has been. The rest stays dark until then.
+    pub discover: bool = false
+    /// The letter that opens it large over the whole picture, while the game stands still. Empty has none.
+    pub opens: str = "m"
+}
+
+/// Shows on the small map where this is.
+@derive(game.Component)
+pub struct Marker {
+    /// `dot`, `star`, `flag`, `heart`, `key`, `door`, `person`, `danger` or `house`.
+    pub symbol: str = "dot"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 0.76, z: 0.2 }
+    /// 1 is the usual size.
+    pub size: f32 = 1.0
+    /// When it is farther away than the map reaches, it stays at the edge, so that one knows the way.
+    pub edge: bool = true
+    /// Also floats over the thing itself in the picture, with the metres to go.
+    pub floats: bool = false
+    /// Stands beside it on the large map.
+    pub words: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum PromptWhen { Near, Look, Click }
+
+/// Asks for a key at the thing itself: `E` Open. It floats beside what it belongs to, and says what that key does.
+///
+/// A Switch that is pressed, a Sign and a Holdable show their key by themselves. A Prompt on the same thing gives them other words, a card, or a key that
+/// has to be held. Prompts on things below this one stand under each other, as several answers. Only one thing asks at a time, others are a small point.
+@derive(game.Component)
+pub struct Prompt {
+    /// What the key does, in one or two words, such as `Open` or `Talk`.
+    pub words: str = "Open"
+    /// The letter to press. The picture shows what is printed on the player's own keyboard at that place.
+    pub key: str = "e"
+    /// `near` as soon as the player is close, `look` when the player also looks at it, `click` after it was clicked.
+    /// A click finds what is solid, what bends, and what the player can pick up. It goes through plants, water and birds.
+    pub when: PromptWhen = .Near
+    /// From how many metres.
+    pub near: f32 = 2.5
+    /// Seconds the key has to be kept down, while a ring fills. 0 is a short press.
+    pub hold: f32 = 0.0
+    /// The word it sends, as a Switch does. Everything that waits for the same word starts.
+    /// Empty starts every Mover and Swing on the same thing or below it that waits for a signal without naming one, such as the lid of a chest,
+    /// or leaves the work to the Switch, Sign or Holdable on it, or to the game's own code.
+    pub sends: str = ""
+    /// Works only for a player who has collected a Pickup with this `key`. Without it there is a small lock.
+    pub needs: str = ""
+    /// Works a single time, and then does not ask again.
+    pub once: bool = true
+    /// The name of the thing, larger and above the key. Empty has none.
+    pub title: str = ""
+    /// One line under the name.
+    pub note: str = ""
+    /// Metres above the thing. 0 finds a good place by itself.
+    pub above: f32 = 0.0
+    /// A fine bright edge around the thing while it asks.
+    pub outline: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum TextPlace { World, Screen }
+
+/// Words, standing in the scene or lying on the screen. In the scene they are sharp from near and far, their middle is at the entity's position, and light
+/// and shadow leave them alone. A line ends where you end it.
+@derive(game.Component)
+pub struct Text {
+    /// `{points}`, `{health}`, `{lives}` and `{time}` are filled in while the scene plays.
+    pub text: str = "Text"
+    /// `world` stands in the scene, readable from its front, positive z. `screen` lies on the picture: `position` is then a place from
+    /// -1 to 1, left to right and bottom to top.
+    pub place: TextPlace = .World
+    /// Height of a capital letter: in metres in the world, in hundredths of the picture's height on the screen.
+    pub size: f32 = 0.5
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Light the letters give off, for signs at night. From about 3 on they shine a little beyond their edges. They do not light up what is around them.
+    pub glow: f32 = 0.0
+    /// Always turns towards the camera, in the world.
+    pub faces: bool = false
+}
+
+/// A flat picture in the scene, from an image file: for 2D games, plants, signs. It is seen from both sides. Its middle is at the
+/// entity's position, and on a Player or a Creature its feet are.
+@derive(game.Component)
+pub struct Sprite {
+    /// An image file such as `assets/hero.png`: PNG, JPEG or WebP. Without one it is a plain card in `color`.
+    pub image: str = ""
+    /// Metres high. The width follows the image.
+    pub height: f32 = 1.0
+    /// Red, green and blue from 0 to 1, multiplied with the image.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Pictures side by side in the image, shown one after the other. 1 is a still picture. On a Player or a Creature, or right under one, the first shows while it
+    /// stands, the others while it walks, and the second in the air.
+    pub frames: f32 = 1.0
+    /// Pictures per second.
+    pub speed: f32 = 8.0
+    /// Takes light and shadow, and throws one. Without, it shows exactly the colours of the file, however bright the scene is.
+    pub lit: bool = false
+    /// Always turns towards the camera, and is mirrored when the entity looks to the left: draw it looking to the right. One on a Player or a Creature, or right under one, does so by itself.
+    pub faces: bool = false
+    /// Hard edges for pixel art. With a Camera whose `flat` is set, the picture then moves by whole pixels, so nothing swims.
+    pub pixels: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum ParticleKind { Fire, Smoke, Sparks, Dust, Rain, Snow, Bubbles, Magic, Leaves, Burst, Embers, Steam, Splash, Confetti, Electric, Explosion }
+
+@derive(Copy, game.Value)
+pub enum ParticlePlace { Usual, Point, Ball, Box, Disc, Ring, Line, Cone }
+
+/// Many small things that fly: fire, smoke, rain.
+@derive(game.Component)
+pub struct Particles {
+    pub kind: ParticleKind = .Fire
+    /// 1 is the usual amount.
+    pub amount: f32 = 1.0
+    /// How wide the place is where they begin, in metres. Rain and snow fall over this much around the camera.
+    pub size: f32 = 0.5
+    /// Red, green and blue from 0 to 1, multiplied with their own colours.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How fast they fly, 1 is as usual.
+    pub speed: f32 = 1.0
+    /// Starts with this signal. Empty flies all the time. `burst`, `explosion`, `splash`, `confetti` and `electric` happen once for each signal, the others go on.
+    pub signal: str = ""
+    /// How long each of them lives. 1 is as usual.
+    pub life: f32 = 1.0
+    /// How large each of them is. 1 is as usual.
+    pub scale: f32 = 1.0
+    /// How much smoke, steam and what is kicked up swell as they grow older. 1 is as usual, 0 keeps them as they begin.
+    pub grows: f32 = 1.0
+    /// How far apart they fly. 1 is as usual, 0 is all the same way.
+    pub spread: f32 = 1.0
+    /// How strongly they are pulled down. 1 is as usual, 0 floats, below 0 falls up. Smoke and steam rise less from 1 on and sink above 2.
+    pub gravity: f32 = 1.0
+    /// How much the air whirls them about. 1 is as usual, 0 is still air.
+    pub swirl: f32 = 1.0
+    /// How high sparks and other small things jump off what they hit. 1 is as usual, 0 is not at all.
+    pub bounce: f32 = 1.0
+    /// How strongly fire, flashes and magic light up what stands around. 1 is as usual, 0 is not at all.
+    pub light: f32 = 1.0
+    /// Wind that takes them along, in metres per second.
+    pub drifts: Vec3 = Vec3 {}
+    /// Seconds of their way that sparks and embers leave behind them as a glowing line. 0 is none.
+    pub trail: f32 = 0.0
+    /// An image file such as `assets/heart.png`: each of them shows it instead of what is usual for the kind, and flies as that does. `scale` 1 is then 10 cm wide.
+    pub picture: str = ""
+    /// A model, named as in Mesh: each of them is such a piece, bounces and comes to rest. `scale` 1 is then 10 cm wide.
+    pub model: str = ""
+    /// Where they begin, `size` metres wide: `point`, all of a `ball` or `box`, a flat `disc`, its rim as a `ring`, a `line` from side to side, or a `cone` that opens upwards.
+    pub from: ParticlePlace = .Usual
+    /// An effect file such as `effects/blast.effect.json`: several of these together, each at its own time and place. It replaces all other fields but `signal`.
+    pub effect: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum WaterKind { Pool, Sea, River }
+
+/// Water with a surface that moves, mirrors, bends light and foams at its edges. What falls in makes waves that run and come back, things float
+/// by their weight, and the player swims.
+@derive(Copy, game.Component)
+pub struct Water {
+    /// `pool` is calm and shows every wave that is made in it, `sea` has wind waves of all sizes as far as one sees, `river` flows along its
+    /// negative z: tilt it to let it fall. It digs its own bed into a Terrain and runs around whatever stands in it.
+    pub kind: WaterKind = .Pool
+    /// Metres along x and z.
+    pub width: f32 = 20.0
+    pub length: f32 = 20.0
+    /// How high the waves are, in metres.
+    pub waves: f32 = 0.08
+    /// Red, green and blue from 0 to 1, deep down.
+    pub color: Vec3 = Vec3 { x: 0.05, y: 0.36, z: 0.42 }
+    /// How many metres one sees into it.
+    pub clear: f32 = 10.0
+    /// Metres down to its ground. Things float and players swim in this much.
+    pub deep: f32 = 4.0
+    /// Metres per second, in a river.
+    pub flow: f32 = 1.0
+    /// How easily it foams, from 0 to 1.
+    pub foam: f32 = 0.4
+}
+
+@derive(Copy, game.Value)
+pub enum TerrainGround { Grass, Sand }
+
+/// Ground with hills, made from a number. It is solid.
+@derive(Copy, game.Component)
+pub struct Terrain {
+    /// Metres along x and z.
+    pub size: f32 = 100.0
+    /// From the lowest to the highest place, in metres.
+    pub height: f32 = 12.0
+    /// How wide hills are, in metres.
+    pub hills: f32 = 35.0
+    /// From 0, round, to 1, broken rock.
+    pub rough: f32 = 0.35
+    /// Metres around the middle that stay level, for building on.
+    pub level: f32 = 0.0
+    /// Another number gives other hills.
+    pub seed: f32 = 1.0
+    /// What lies on level ground. `grass` is turf, or earth with fallen leaves when its colour is not green. `sand` has ripples and pebbles, for
+    /// beaches and deserts.
+    pub ground: TerrainGround = .Grass
+    /// The colour of level ground. Red, green and blue from 0 to 1. Sand that is left at the usual green has the colour of sand.
+    pub grass: Vec3 = Vec3 { x: 0.33, y: 0.42, z: 0.2 }
+    /// On steep slopes. Red, green and blue from 0 to 1.
+    pub rock: Vec3 = Vec3 { x: 0.33, y: 0.3, z: 0.27 }
+}
+
+/// Many copies of a model spread over the ground: grass, trees, stones. They are drawn together, so thousands cost little.
+@derive(game.Component)
+pub struct Scatter {
+    /// A model file, a built-in shape, `grass`, or a kind of Plant as `oak`, `pine`, `flower` or `rock`. Several with spaces between are mixed.
+    pub model: str = "grass"
+    pub count: f32 = 500.0
+    /// They stand anywhere within this many metres.
+    pub around: f32 = 10.0
+    /// How large they are, and how much that differs, from 0 to 1.
+    pub scale: f32 = 1.0
+    pub differs: f32 = 0.3
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Moves in the wind, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Another number gives other places.
+    pub seed: f32 = 1.0
+    /// Players and things bump into them.
+    pub solid: bool = false
+    /// They keep this many metres from each other. 0 leaves it to chance.
+    pub apart: f32 = 0.0
+    /// From 0, everywhere alike, to 1, in thick clumps with clearings between.
+    pub clumps: f32 = 0.0
+    /// None on slopes steeper than this, in degrees.
+    pub steep: f32 = 40.0
+    /// Only between these two heights in the world, in metres. Both 0 is at any height.
+    pub low: f32 = 0.0
+    pub high: f32 = 0.0
+    /// Metres that stay free around everything that stands on the ground: houses, stones, paths.
+    pub clear: f32 = 0.2
+    /// The name of the entity they stand on. Empty is any ground.
+    pub on: str = ""
+}
+
+@derive(Copy, game.Value)
+pub enum PlantKind {
+    Oak, Birch, Pine, Palm, Dead, Bush, Fern, Flower, Cactus, Rock
+    /// Tall grass that stands in a tuft, with some seeds. A lawn is Scatter with `grass`.
+    Tuft
+    /// Fallen leaves that lie on the ground.
+    Litter
+    /// Low green that covers the ground of a wood: moss, and small leaves in threes.
+    Moss
+    /// A full crown of large leaves like open hands, which light shines through.
+    Maple
+    /// A trunk that fell long ago, with moss on it and dry sticks around it. It lies along x, and its height is how thick it is.
+    Log
+}
+
+/// A tree, a bush, a flower or a rock, grown from a number: no two are alike. For whole meadows and forests use Scatter.
+@derive(game.Component)
+pub struct Plant {
+    pub kind: PlantKind = .Oak
+    /// Metres from the ground to its top. 0 is the usual height of its kind.
+    pub height: f32 = 0.0
+    /// From 0, bare as in winter, to 1, full of leaves.
+    pub leaves: f32 = 0.8
+    /// Tints the leaves, or the rock. Red, green and blue from 0 to 1. White leaves them as they are, and autumn is about `[1, 0.45, 0.1]`.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// From 0, straight, to 1, bent by many storms.
+    pub crooked: f32 = 0.3
+    /// Moves in the wind, from 0 to 1.
+    pub wind: f32 = 0.3
+    /// Another number gives another one of its kind.
+    pub seed: f32 = 1.0
+    /// Players and things bump into the trunk or the rock.
+    pub solid: bool = true
+}
+
+/// Plays a movement that is in the model file: a figure that walks, a flag in the wind.
+@derive(game.Component)
+pub struct Animated {
+    /// The name of a movement in the file, empty for the first, or `auto`: it stands, walks, runs and jumps as it really goes, and a deer grazes.
+    /// Whoever has the bones of a person can do `stand`, `walk`, `run`, `jump`, `sit`, `wave`, `talk` and `strike` without a file, and an animal
+    /// on four legs `stand`, `walk`, `trot`, `run`, `jump`, `sit`, `eat` and `strike`. With `auto` a Creature that attacks strikes or bites by itself.
+    pub clip: str = "auto"
+    pub speed: f32 = 1.0
+    pub repeat: bool = true
+}
+
+/// Goes along with a bone of the figure it belongs to: a hat on the head, a torch in the hand, a saddle on the back. The entity is under the figure,
+/// or next to it under the same parent. Its Transform counts from the bone, with the figure standing upright and its arms hanging: x to its right, y up, -z ahead.
+@derive(game.Component)
+pub struct Worn {
+    /// `head`, `neck`, `chest`, `back`, `belt`, `hips`, `left hand`, `right hand`, `left elbow`, `right foot` and so on, `mouth` for an animal, or the name of a bone in the
+    /// model file.
+    pub on: str = "right hand"
+}
+
+/// A liquid made of many drops that flow, fill things and splash: a fountain, a glass that tips over, lava. The graphics card moves them.
+@derive(game.Component)
+pub struct Liquid {
+    /// Drops a second that come out of it. 0 is only what is there in the beginning.
+    pub flow: f32 = 0.0
+    /// Metres of the block of liquid that is there in the beginning, along x, y and z.
+    pub block: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How large a drop is, in metres. A block of 1 m has 8,000 drops of 0.05, and one liquid can have up to 200,000.
+    pub drop: f32 = 0.05
+    /// Metres per second along its own negative z with which it comes out.
+    pub speed: f32 = 2.0
+    /// From 0, water, to 1, honey.
+    pub thick: f32 = 0.0
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.35, y: 0.62, z: 0.75 }
+    /// How bright it shines by itself. What is thick as well is lava: it gets a dark crust that tears open where it is pulled about.
+    pub glow: f32 = 0.0
+    /// How many metres one sees into it.
+    pub clear: f32 = 1.0
+}
+
+/// The layer that an entity and everything under it belongs to. A Camera with `layers` sees only what is on one of those.
+@derive(game.Component)
+pub struct Layer {
+    /// A word of your own, such as `ghosts`.
+    pub name: str = ""
+}
+
+/// How the whole picture is finished, as a photographer would. The first one in the scene counts.
+@derive(Copy, game.Component)
+pub struct Finish {
+    /// 1 is as it is, 2 twice as bright.
+    pub exposure: f32 = 1.0
+    /// How much bright places shine beyond their edges.
+    pub shine: f32 = 1.0
+    pub contrast: f32 = 1.0
+    /// 0 is black and white.
+    pub saturation: f32 = 1.0
+    /// From -1, cold, to 1, warm.
+    pub warmth: f32 = 0.0
+    /// Darker towards the corners, from 0 to 1.
+    pub corners: f32 = 0.0
+    /// Metres from the camera at which things are sharpest, and everything else gets soft. 0 is sharp everywhere.
+    pub focus: f32 = 0.0
+    /// Gets used to dark and bright places as an eye does (photographers: automatic exposure), from 0, not at all, to 1. A room by day gets up to 3 stops brighter, which
+    /// is 8 times, within 1.5 seconds; snow in the sun gets darker; a night stays a night. With 0 the brightness is fixed, and `exposure` alone decides.
+    pub eye: f32 = 1.0
+    /// Fast movements leave a soft trail, from 0 to 1 (photographers: motion blur). 1 is what a cinema camera shows, whose shutter is open for 1/48 of a second.
+    /// Things that stand still, and things in front of what moves, stay sharp. Only in the game, never in the editor's own view.
+    pub trail: f32 = 0.0
+    /// Fine grain of a film, from 0 to 1.
+    pub grain: f32 = 0.0
+    /// Uses the full brightness of an HDR screen, where there is one. Others get the same picture, fitted to them.
+    pub hdr: bool = true
+}
+
+@derive(Copy, game.Value)
+pub enum SoundWhen { Start, Touch, Near, Signal, Gone }
+
+/// Something to hear.
+@derive(game.Component)
+pub struct Sound {
+    /// A sound file such as `assets/bell.wav`, or a built-in one: `jump`, `step`, `land`, `coin`, `win`, `lose`, `hurt`, `shoot`, `door`,
+    /// `click`, `explosion`, `splash`, `knock`, `whoosh`, `chime`,
+    /// `wind`, `rain`, `sea`, `fire`, `night`, `hum`, and as music `calm` and `chase`.
+    pub sound: str = "coin"
+    /// `start` when the scene starts, `touch` when the player touches it, `near` while the player is within `reach`, `signal` with each
+    /// signal, `gone` when the entity is collected or breaks.
+    pub when: SoundWhen = .Start
+    pub signal: str = ""
+    pub volume: f32 = 1.0
+    /// 2 is twice as fast and an octave higher.
+    pub pitch: f32 = 1.0
+    pub repeat: bool = false
+    /// Metres at which it can no longer be heard. 0 is equally loud everywhere, as music.
+    pub reach: f32 = 20.0
+}
+
+/// What one letter of a Map stands for.
+@derive(game.Value)
+pub struct Tile {
+    /// The letter, such as `#`. A space is always empty.
+    pub mark: str = "#"
+    /// A built-in shape, which fills its field, or a prefab such as `prefabs/coin` or a model file, which keep their size and stand in the middle of the field.
+    /// In a map that stands, `plane` is a flat picture, for games of pictures only.
+    pub model: str = "cube"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// An image file on it, once per field, going on from field to field.
+    pub picture: str = ""
+    /// Of one field: 1 is as high as wide.
+    pub height: f32 = 1.0
+    /// Only for `model` at `plane` in a Map that `stands`: the picture takes light and shadow, and throws one, instead of showing exactly the colours of
+    /// its file. Everything else is always lit.
+    pub lit: bool = false
+    /// Only for `model` at `plane` in a Map that `stands`: hard edges for pixel art. It does nothing for anything else.
+    pub pixels: bool = false
+    /// Players and things bump into it.
+    pub solid: bool = true
+}
+
+/// A level drawn with letters, one row of text per row of fields. Equal fields next to each other are drawn and touched as one, so large
+/// maps cost little. One letter stands for one thing: for a coin on a floor, draw the coins in a second Map in the same place.
+@derive(game.Component)
+pub struct Map {
+    /// The first row is at the back, negative z, or at the top when it stands. The middle of the map is the entity's position, and there its floor is. A space,
+    /// and a letter that no tile has, stays empty.
+    pub rows: Vec<str> = ["#####", "#   #", "#   #", "#####"]
+    pub tiles: Vec<Tile> = [Tile {}]
+    /// How wide one field is, in metres.
+    pub size: f32 = 2.0
+    /// Stands upright, for a game seen from the side, instead of lying on the ground. Shapes are one field deep.
+    pub stands: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum FogKind { Fog, Mist, Forest, Haze, Dust, Smoke, Steam, Sandstorm }
+
+@derive(Copy, game.Value)
+pub enum FogSpace { Scene, Box, Ball }
+
+/// Air that one does not see through as far as usual, and in which light shows: beams of the sun between trees, a glow around a lantern, morning
+/// mist over a meadow. Where there are several, they add up. Whoever walks through leaves a trail in it that closes again after a few seconds.
+@derive(Copy, game.Component)
+pub struct Fog {
+    /// What it is like as long as the numbers below are left alone. `fog` is even, `mist` lies low over the ground in banks, `forest` is thin
+    /// and full of beams between the trees, `haze` only shows far away, `dust` hangs in rooms and old barns, `smoke` is dark, `steam` rises in
+    /// shreds, `sandstorm` races past.
+    pub kind: FogKind = .Fog
+    /// How many metres one sees through it: 300 is a light veil, 60 is fog, 10 is so thick that one loses the way. 0 is the usual of its kind.
+    pub thick: f32 = 0.0
+    /// `scene` is everywhere. `box` and `ball` are only inside of the entity, 1 metre wide times its scale: a valley, a cave, a dusty room.
+    pub within: FogSpace = .Scene
+    /// How soft the edge of a box or ball is, from 0 to 1: over which part of the way to its middle it gets thicker.
+    pub edge: f32 = 0.35
+    /// It is thickest at this many metres above the entity, and everywhere below.
+    pub floor: f32 = 0.0
+    /// How many metres above that it ends, thinner and thinner on the way. 0 is the usual of its kind.
+    pub top: f32 = 0.0
+    /// Tints it. Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How strongly it lights up around the sun and lamps when one looks towards them, and so how clear beams of light are. 1 is as usual.
+    pub sun: f32 = 1.0
+    /// How much it comes in banks and shreds instead of evenly. 1 is the usual of its kind, 0 is even.
+    pub patches: f32 = 1.0
+    /// How much those move and curl by themselves. 1 is as usual, 0 keeps them still.
+    pub swirl: f32 = 1.0
+    /// Wind that takes it along, in metres per second.
+    pub drifts: Vec3 = Vec3 {}
+    /// How many fine specks shine in the beams of light. 1 is the usual of its kind, 0 is none. `forest`, `dust` and `sandstorm` have some.
+    pub dust: f32 = 1.0
+}
+
+/// One material of a Voxels world.
+@derive(game.Value)
+pub struct Block {
+    pub name: str = "stone"
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 0.5, y: 0.5, z: 0.5 }
+    /// An image file for its sides, and another for its top. Empty is the plain colour.
+    pub picture: str = ""
+    pub top: str = ""
+    pub glow: f32 = 0.0
+    /// 1 is solid, 0.5 is like glass.
+    pub opacity: f32 = 1.0
+    /// Seconds the player needs to dig it out. 0 is at once, below 0 never.
+    pub hard: f32 = 0.5
+    /// Falls down when nothing is under it, as sand does.
+    pub falls: bool = false
+    /// Flows, as water does.
+    pub flows: bool = false
+}
+
+@derive(Copy, game.Value)
+pub enum VoxelsMade { Hills, Islands, Caves, Flat, City, Model, Empty }
+
+/// A world, or a thing, made of small blocks that can be dug out and built with. It has no end when `reach` is 0, is made while the player
+/// walks, and only what was changed is kept.
+@derive(game.Component)
+pub struct Voxels {
+    /// `model` turns the Mesh of this entity into blocks, `empty` is for building and for code.
+    pub made: VoxelsMade = .Hills
+    /// How wide one block is, in metres: 1 as in a building game, 0.1 for fine things that crumble.
+    pub block: f32 = 1.0
+    /// Metres from the middle to the edge. 0 is without an end.
+    pub reach: f32 = 0.0
+    /// From the lowest to the highest place, in metres.
+    pub height: f32 = 40.0
+    /// The first is the ground, the second lies on top, the third below, the fourth is water. More are for building.
+    pub blocks: Vec<Block> = []
+    /// Round and smooth like real ground instead of blocks.
+    pub smooth: bool = false
+    /// The player digs and builds: a click takes a block out, a right click puts one there.
+    pub build: bool = true
+    /// Parts that hang on nothing fall down as a piece.
+    pub collapse: bool = false
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, game.Value)
+pub enum BreaksLike { Stone, Glass, Wood, Metal, Dust }
+
+/// Breaks into pieces that fall, roll and hurt. Where it is hit it breaks smallest, and what still stands keeps standing.
+@derive(game.Component)
+pub struct Breakable {
+    /// `stone` in lumps, `glass` in long splinters from the place of the hit, `wood` along its length, `metal` bends before it tears.
+    pub like: BreaksLike = .Stone
+    /// How hard a hit has to be, in metres per second for something as heavy as itself. 0 breaks at a touch.
+    pub strength: f32 = 4.0
+    /// About how many pieces it falls into.
+    pub pieces: f32 = 24.0
+    /// Pieces that break again, how many times.
+    pub again: f32 = 1.0
+    /// Its lowest part is fast to the ground, as a wall or a pillar. What it carried falls when it is gone.
+    pub stands: bool = true
+    /// Seconds until the pieces are cleared away. 0 is never.
+    pub lasts: f32 = 20.0
+    /// Colour inside, where it broke. Red, green and blue from 0 to 1.
+    pub inside: Vec3 = Vec3 { x: 0.45, y: 0.42, z: 0.4 }
+    /// The signal it sends when it breaks, and the one that breaks it.
+    pub sends: str = ""
+    pub signal: str = ""
+}
+
+/// An explosion: it throws, breaks, hurts, and digs into Voxels.
+@derive(game.Component)
+pub struct Blast {
+    /// Metres to its edge.
+    pub reach: f32 = 5.0
+    /// How fast it throws a thing next to it, in metres per second.
+    pub force: f32 = 12.0
+    /// Points of Health it takes in the middle.
+    pub harm: f32 = 50.0
+    /// Goes off with this signal, or `after` seconds later. Empty is when something hits it, or `after` seconds. What stands still goes off at a touch, as a mine.
+    pub signal: str = ""
+    /// Seconds after the start, or after a Holdable was thrown, as a hand grenade. 0 is not by time.
+    pub after: f32 = 0.0
+    /// Flash, fire and smoke.
+    pub shows: bool = true
+}
+
+/// What fills a World: one kind of thing, spread by rules.
+@derive(game.Value)
+pub struct Filling {
+    /// A prefab, a model file or a built-in shape.
+    pub model: str = "cube"
+    /// About how many on 100 by 100 metres.
+    pub many: f32 = 20.0
+    /// Only on ground this many degrees steep, at most.
+    pub steep: f32 = 30.0
+    /// Only between these heights, in metres.
+    pub low: f32 = -1000.0
+    pub high: f32 = 1000.0
+    /// From 0, evenly spread, to 1, in dense groups with empty places between.
+    pub groups: f32 = 0.4
+    pub scale: f32 = 1.0
+    pub differs: f32 = 0.3
+    /// Follows the slope instead of standing upright.
+    pub leans: bool = false
+}
+
+/// A world as large as wanted, up to 1,000 km. Only what is near is in memory, everything far away is drawn in a simple form, down to the
+/// horizon. Entities that lie in it are loaded with their part.
+@derive(game.Component)
+pub struct World {
+    /// Kilometres from its middle to its edge.
+    pub reach: f32 = 4.0
+    /// Metres of one part that is loaded and left as a whole.
+    pub part: f32 = 256.0
+    /// Metres around the player in which everything is there and moves.
+    pub near: f32 = 400.0
+    /// What grows and stands in it, besides the entities placed by hand. It goes on the Terrain or the Voxels of the scene.
+    pub fill: Vec<Filling> = []
+    /// Another number gives another world.
+    pub seed: f32 = 1.0
+}
+
+/// Streets with houses, pavements, lamps and trees, laid out by rules. Houses can be entered when their prefab has rooms.
+@derive(game.Component)
+pub struct City {
+    /// Metres from its middle to its edge.
+    pub reach: f32 = 400.0
+    /// Metres from one street to the next.
+    pub streets: f32 = 80.0
+    /// From 0, a grid, to 1, an old town.
+    pub crooked: f32 = 0.2
+    /// Metres of the highest houses, in the middle.
+    pub high: f32 = 60.0
+    /// Prefabs or models of houses. Empty takes built-in ones with windows that are lit at night.
+    pub houses: Vec<str> = []
+    /// From 0, no cars and people, to 1, a full street.
+    pub busy: f32 = 0.5
+    pub seed: f32 = 1.0
+}
+
+@derive(Copy, game.Value)
+pub enum VehicleKind { Car, Bike, Boat, Plane, Helicopter, Tank }
+
+/// Can be driven. The player gets in with the use key and out again, others drive it along streets by themselves.
+@derive(game.Component)
+pub struct Vehicle {
+    pub kind: VehicleKind = .Car
+    /// Kilometres per hour at most.
+    pub fast: f32 = 140.0
+    /// Seconds to 100 km/h.
+    pub pull: f32 = 7.0
+    /// From 0, ice, to 1, a race car.
+    pub grip: f32 = 0.7
+    /// From 0, soft, to 1, hard springs.
+    pub hard: f32 = 0.4
+    /// Names of the wheels under it. Empty finds everything whose name has `wheel` in it.
+    pub wheels: str = ""
+    /// Who sits in it: `player` when the game starts, `nobody`, or `itself` drives along the streets.
+    pub driver: str = "nobody"
+    /// It gets dents and loses parts.
+    pub dents: bool = true
+}
+
+/// People, animals or cars that live around the player: as many as wanted are thought of, those that are near walk, look, talk and get out of
+/// the way.
+@derive(game.Component)
+pub struct Crowd {
+    /// Prefabs or models they are chosen from. Empty takes built-in figures.
+    pub models: Vec<str> = []
+    pub count: f32 = 100.0
+    /// Metres within which they live. 0 is the whole World.
+    pub around: f32 = 0.0
+    /// Metres per second.
+    pub speed: f32 = 1.4
+    /// They run away from danger.
+    pub afraid: bool = true
+    pub seed: f32 = 1.0
+}
+
+/// The hour of the day, which moves the sun, the moon, the stars and the colour of the sky, and lights lamps at night. While it runs every full hour is a
+/// signal, such as `hour 8`, and `sunrise` (6), `noon`, `sunset` (18) and `midnight` as well.
+@derive(Copy, game.Component)
+pub struct Daytime {
+    /// The hour at the start, from 0 to 24.
+    pub hour: f32 = 10.0
+    /// Minutes that a whole day takes. 0 is standing still.
+    pub minutes: f32 = 0.0
+    /// From 0, clear, to 1, storm with rain.
+    pub weather: f32 = 0.1
+}
+
+/// Moves more slowly than the camera, as things far away do: for layers behind each other in a 2D game. Everything under this entity goes with it. When the camera is
+/// where it begins, all is where you put it. It shows in the game and through a Camera, not while you look around freely.
+@derive(Copy, game.Component)
+pub struct Parallax {
+    /// From 0, stands still in the scene, to 1, goes with the camera as the sky.
+    pub by: f32 = 0.5
+    /// Repeats its pictures sideways without an end, those of this entity and of all under it. One is as wide as the Sprite here, or else as all of them together.
+    pub repeat: bool = false
+}
+
+/// One picture of a Cutscene: which camera, and for how long.
+@derive(game.Value)
+pub struct Shot {
+    /// Seconds after the start of the cut scene.
+    pub at: f32 = 0.0
+    /// The name of an entity with a Camera.
+    pub camera: str = ""
+    /// Seconds it glides there from the camera before. 0 cuts.
+    pub glide: f32 = 0.0
+    /// The name of what it keeps in the picture. Empty looks where the camera looks.
+    pub looks: str = ""
+    /// From 0, steady, to 1, held by hand.
+    pub shakes: f32 = 0.0
+    /// What is said, and by whom. The name of an entity there turns its head and moves its lips.
+    pub says: str = ""
+    pub who: str = ""
+    /// A sound file or a built-in sound.
+    pub sound: str = ""
+    /// A signal it sends, for doors, lights and an Animation.
+    pub sends: str = ""
+}
+
+/// A little film inside the game: cameras, words, sounds and movements, one after the other. Things move by an Animation with the same signal.
+@derive(game.Component)
+pub struct Cutscene {
+    pub shots: Vec<Shot> = []
+    /// Seconds in all. 0 ends with the last shot, 3 seconds after its beginning.
+    pub seconds: f32 = 0.0
+    /// Starts with this signal. Empty starts with the scene.
+    pub signal: str = ""
+    /// The signal at its end, also when it was skipped.
+    pub sends: str = ""
+    /// Black bars above and below, as in the cinema.
+    pub bars: bool = true
+    /// The person can skip it.
+    pub skip: bool = true
+}
+
+/// One bone of a Rig.
+@derive(game.Value)
+pub struct Bone {
+    pub name: str = ""
+    /// The name of the bone it hangs on. Empty is the root.
+    pub on: str = ""
+    /// Where it begins, in metres along the model's x, y and z.
+    pub at: Vec3 = Vec3 {}
+}
+
+@derive(Copy, game.Value)
+pub enum RigLike { Person, Animal, Bird, Snake, Own }
+
+/// Puts a skeleton into a model that has none, so that it can walk and be posed. The engine finds the joints by itself and works out how the
+/// skin follows them. Everything found can be corrected.
+@derive(game.Component)
+pub struct Rig {
+    pub like: RigLike = .Person
+    /// Bones that are set by hand. They take the place of those that were found with the same name.
+    pub bones: Vec<Bone> = []
+    /// Falls like a doll when it loses its Health or is hit hard.
+    pub limp: bool = true
+    /// Hands and feet reach for these: `left hand: Wheel, right hand: Door handle`, by the names of entities.
+    pub reach: str = ""
+}

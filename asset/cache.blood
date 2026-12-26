@@ -1,0 +1,189 @@
+/// Models that were read before, ready for the renderer, in `.engine/cache/`. Always safe to delete.
+///
+/// A file is: `BLDMODEL`, a checksum of all that follows, five counts, the box, then vertices, indices, parts,
+/// materials, pictures and
+/// the four lists of its coarser forms. Numbers are little-endian.
+namespace asset
+
+/// Changes when the reader or the cache does, so that older cache files are not used any more.
+priv const VERSION: u64 = 3
+/// More than this in the folder, and the files that were written first go.
+priv const MAX_CACHE: u64 = 4_294_967_296
+priv const MAX_CACHED: u64 = 2_147_483_648
+priv const NO_PICTURE: u32 = 0xFFFF_FFFF
+
+/// The model file `model` of the project in `root`, such as `assets/robot.glb`. One that did not come in through `import`,
+/// or whose cache is gone, has no coarser forms: `Model.detail.missing` says so, and `prepare_apart` makes them.
+pub fn load(root: str, model: str) -> Model needs { std.sys.Host } fails { core.Refused } {
+    let s = open_source(find_model(root, model)?, model)?
+    let file = cache_file(root, source_key(s))
+    if read_cached(file) is .Some(m) { return m }
+    let m = read(s)?.model
+    m.detail.missing = m.triangles() >= HEAVY
+    write_cached(root, file, m)
+    m
+}
+
+/// Makes the coarser forms of a heavy model of the project and keeps them in the cache, where `load` finds them.
+/// Takes seconds for millions of triangles.
+pub fn prepare(root: str, model: str) needs { std.sys.Host, Cook } fails { core.Refused } {
+    let s = open_source(find_model(root, model)?, model)?
+    let file = cache_file(root, source_key(s))
+    let m = load(root, model)?
+    if !m.detail.missing { return }
+    m.detail = detail_of(m)
+    write_cached(root, file, m)
+}
+
+priv fn cache_file(root: str, key: str) -> str { "${root}/.engine/cache/${key}.model" }
+
+/// A cache file that is missing, damaged or from another version counts as not there.
+priv fn read_cached(file: str) -> Option<Model> needs { std.sys.Host } {
+    let bytes = try { std.sys.Fs.read_regular_bounded(file, MAX_CACHED)?.into_vec() } catch { std.sys.IoError { .. } => return .None }
+    unpack(bytes)
+}
+
+/// Failing to write is no trouble: the model is read again next time.
+priv fn write_cached(root: str, file: str, m: Model) needs { std.sys.Host } {
+    let size = m.vertices.len() * 4 + m.indices.len() * 4 + m.pictures.fold(0, { n, p => n + p.rgba.len() }) + m.detail.words() * 4
+    if size > MAX_CACHED - 1_048_576 { return }
+    let _ = try std.sys.Fs.make_dir_all("${root}/.engine/cache")
+    make_space("${root}/.engine/cache", size)
+    let _ = try std.sys.Fs.write_atomic(file, pack(m))
+}
+
+/// Deletes the oldest files until `size` more bytes fit.
+priv fn make_space(dir: str, size: u64) needs { std.sys.Host } {
+    let entries = try { std.sys.Fs.list(dir)? } catch { std.sys.IoError { .. } => return }
+    let files: Vec<(i64, u64, str)> = []
+    let total = size
+    for e in entries {
+        let path = "${dir}/${e.name}"
+        if (try std.sys.Fs.stat(path)).ok() is .Some(st) { if st.kind is .File { total += st.len; files.push((st.modified.ns, st.len, path)) } }
+    }
+    if total <= MAX_CACHE { return }
+    files.sort_by { a, b => a.0.cmp(b.0) }
+    for (_, len, path) in files {
+        if total <= MAX_CACHE { break }
+        let _ = try std.sys.Fs.remove(path)
+        total -= len
+    }
+}
+
+priv fn pack(m: Model) -> Vec<u8> {
+    let out: Vec<u8> = []
+    out.push_bytes(b"BLDMODEL")
+    out.push_u64_le(0)
+    for n in [m.vertices.len(), m.indices.len(), m.parts.len(), m.materials.len(), m.pictures.len()] { out.push_u64_le(n) }
+    for x in [m.low.x, m.low.y, m.low.z, m.high.x, m.high.y, m.high.z] { out.push_u32_le(x.to_bits()) }
+    let at = out.len()
+    let _ = out.write_zeroed_u8((m.vertices.len() + m.indices.len()) * 4, { mut dst => dst.len() })
+    let all: [u8] = out.view_of_mut()
+    for i in 0..m.vertices.len() { std.bytes.store_u32_le_slice(mut all, at + i * 4, m.vertices[i].to_bits()) }
+    let next = at + m.vertices.len() * 4
+    for i in 0..m.indices.len() { std.bytes.store_u32_le_slice(mut all, next + i * 4, m.indices[i]) }
+    for p in m.parts { for n in [p.first, p.count, p.material] { out.push_u32_le(n) } }
+    for k in m.materials {
+        out.push_u32_le(k.name.len().to_u32())
+        out.push_bytes(std.bytes.of_str(k.name))
+        for x in [k.color[0], k.color[1], k.color[2], k.color[3], k.metallic, k.roughness, k.glow[0], k.glow[1], k.glow[2], k.cutoff] { out.push_u32_le(x.to_bits()) }
+        for p in [k.color_map, k.normal_map, k.orm_map, k.glow_map] { out.push_u32_le(p ?? NO_PICTURE) }
+        out.push(if k.see_through { 1 } else { 0 })
+        out.push(if k.two_sided { 1 } else { 0 })
+    }
+    for p in m.pictures {
+        out.push_u32_le(p.w)
+        out.push_u32_le(p.h)
+        out.push_bytes(p.rgba)
+    }
+    out.push(if m.detail.missing { 1 } else { 0 })
+    push_words(mut out, m.detail.vertices)
+    push_words(mut out, m.detail.triangles)
+    push_words(mut out, m.detail.clusters)
+    push_words(mut out, m.detail.groups)
+    out.push(if m.figure is .Some { 1 } else { 0 })
+    if m.figure is .Some(f) { pack_figure(mut out, f) }
+    let sum = std.hash.xxh64(out.view_of()[16..out.len()], VERSION)
+    out.put_u64_le(8, sum)
+    out
+}
+
+/// `None` unless every byte is as `pack` wrote it, and every number points to something that is there.
+priv fn unpack(bytes: Vec<u8>) -> Option<Model> {
+    if bytes.len() < 80 || !bytes.view_of()[0..8].eq(b"BLDMODEL") { return .None }
+    if std.bytes.load_u64_le(bytes, 8) != std.hash.xxh64(bytes.view_of()[16..bytes.len()], VERSION) { return .None }
+    let r = std.bytes.Reader.new(bytes)
+    r.skip(16)?
+    let counts: [u64; 5] = [r.u64_le()?, r.u64_le()?, r.u64_le()?, r.u64_le()?, r.u64_le()?]
+    for n in counts { if n > bytes.len() { return .None } }
+    let m = Model {}
+    m.low = math.Vec3.new(float(mut r)?, float(mut r)?, float(mut r)?)
+    m.high = math.Vec3.new(float(mut r)?, float(mut r)?, float(mut r)?)
+
+    let floats: [u8] = r.take(counts[0] * 4)?
+    m.vertices = Vec.filled(counts[0], 0.0)
+    for i in 0..counts[0] { m.vertices[i] = std.f32.from_bits(std.bytes.load_u32_le(floats, i * 4)) }
+    let wholes: [u8] = r.take(counts[1] * 4)?
+    m.indices = Vec.filled(counts[1], 0)
+    let most: u32 = 0
+    for i in 0..counts[1] {
+        let n = std.bytes.load_u32_le(wholes, i * 4)
+        m.indices[i] = n
+        if n > most { most = n }
+    }
+    if counts[1] > 0 && most.to_u64() >= counts[0] / STRIDE { return .None }
+
+    for _ in 0..counts[2] {
+        let p = Part { first: r.u32_le()?, count: r.u32_le()?, material: r.u32_le()? }
+        if p.first.to_u64() + p.count.to_u64() > counts[1] || p.material.to_u64() >= counts[3] { return .None }
+        m.parts.push(p)
+    }
+    for _ in 0..counts[3] {
+        let name: [u8] = r.take(r.u32_le()?.to_u64())?
+        let k = Material { name: std.text.from_utf8_lossy(name) }
+        for c in 0..4 { k.color[c] = float(mut r)? }
+        k.metallic = float(mut r)?
+        k.roughness = float(mut r)?
+        for c in 0..3 { k.glow[c] = float(mut r)? }
+        k.cutoff = float(mut r)?
+        let maps: [u32; 4] = [r.u32_le()?, r.u32_le()?, r.u32_le()?, r.u32_le()?]
+        for n in maps { if n != NO_PICTURE && n.to_u64() >= counts[4] { return .None } }
+        k.color_map = map_of(maps[0])
+        k.normal_map = map_of(maps[1])
+        k.orm_map = map_of(maps[2])
+        k.glow_map = map_of(maps[3])
+        k.see_through = r.u8()? != 0
+        k.two_sided = r.u8()? != 0
+        m.materials.push(k)
+    }
+    for _ in 0..counts[4] {
+        let p = Picture { w: r.u32_le()?, h: r.u32_le()?, rgba: [] }
+        if p.w > 65536 || p.h > 65536 { return .None }
+        p.rgba.push_bytes(r.take(p.w.to_u64() * p.h.to_u64() * 4)?)
+        m.pictures.push(p)
+    }
+    m.detail = Detail { missing: r.u8()? != 0, vertices: words(mut r)?, triangles: words(mut r)?, clusters: words(mut r)?, groups: words(mut r)? }
+    if r.u8()? != 0 { m.figure = .Some(unpack_figure(mut r, counts[0] / STRIDE)?) }
+    if r.remaining() == 0 && m.detail.fits(m) { .Some(m) } else { .None }
+}
+
+priv fn push_words(mut out: Vec<u8>, list: Vec<u32>) {
+    out.push_u64_le(list.len())
+    let at = out.len()
+    let _ = out.write_zeroed_u8(list.len() * 4, { mut dst => dst.len() })
+    let all: [u8] = out.view_of_mut()
+    for i in 0..list.len() { std.bytes.store_u32_le_slice(mut all, at + i * 4, list[i]) }
+}
+
+priv fn words(mut r: std.bytes.Reader) -> Option<Vec<u32>> {
+    let n = r.u64_le()?
+    if n > r.remaining() / 4 { return .None }
+    let bytes: [u8] = r.take(n * 4)?
+    let out: Vec<u32> = Vec.filled(n, 0)
+    for i in 0..n { out[i] = std.bytes.load_u32_le(bytes, i * 4) }
+    .Some(out)
+}
+
+priv fn float(mut r: std.bytes.Reader) -> Option<f32> { .Some(std.f32.from_bits(r.u32_le()?)) }
+
+priv fn map_of(n: u32) -> Option<u32> { if n == NO_PICTURE { .None } else { .Some(n) } }

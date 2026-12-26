@@ -1,0 +1,637 @@
+/// A scene read out of the project's copy: every entity once, with its prefab and the defaults worked in.
+namespace stage
+
+/// How deep prefabs may hold copies of each other, as in `doc`.
+const DEEPEST: u64 = 16
+const NONE: u32 = 0xffff_ffff
+/// How many components the engine has, numbered as in `part_number`.
+const KINDS: u64 = 70
+
+/// What the engine's own components say. `None` is a component the entity does not have.
+@derive(Eq)
+pub struct Parts {
+    pub transform: Option<core.Transform> = .None
+    pub mesh: Option<core.Mesh> = .None
+    pub light: Option<core.Light> = .None
+    pub camera: Option<core.Camera> = .None
+    pub sky: Option<core.Sky> = .None
+    // What it does while the scene plays.
+    pub body: Option<core.Body> = .None
+    pub player: Option<core.Player> = .None
+    pub spin: Option<core.Spin> = .None
+    pub mover: Option<core.Mover> = .None
+    pub pickup: Option<core.Pickup> = .None
+    pub goal: Option<core.Goal> = .None
+    pub hazard: Option<core.Hazard> = .None
+    pub chaser: Option<core.Chaser> = .None
+    pub path: Option<core.Path> = .None
+    pub swing: Option<core.Swing> = .None
+    pub follow: Option<core.Follow> = .None
+    pub look_at: Option<core.LookAt> = .None
+    pub health: Option<core.Health> = .None
+    pub harm: Option<core.Harm> = .None
+    pub switch: Option<core.Switch> = .None
+    pub launcher: Option<core.Launcher> = .None
+    pub portal: Option<core.Portal> = .None
+    pub checkpoint: Option<core.Checkpoint> = .None
+    pub shooter: Option<core.Shooter> = .None
+    pub spawner: Option<core.Spawner> = .None
+    pub countdown: Option<core.Countdown> = .None
+    pub zone: Option<core.Zone> = .None
+    pub ladder: Option<core.Ladder> = .None
+    pub sign: Option<core.Sign> = .None
+    pub holdable: Option<core.Holdable> = .None
+    pub joint: Option<core.Joint> = .None
+    pub swarm: Option<core.Swarm> = .None
+    pub text: Option<core.Text> = .None
+    pub sprite: Option<core.Sprite> = .None
+    pub particles: Option<core.Particles> = .None
+    pub water: Option<core.Water> = .None
+    pub terrain: Option<core.Terrain> = .None
+    pub scatter: Option<core.Scatter> = .None
+    pub animated: Option<core.Animated> = .None
+    pub finish: Option<core.Finish> = .None
+    pub sound: Option<core.Sound> = .None
+    pub panel: Option<core.Panel> = .None
+    pub button: Option<core.Button> = .None
+    pub bar: Option<core.Bar> = .None
+    pub map: Option<core.Map> = .None
+    pub passage: Option<core.Passage> = .None
+    pub minimap: Option<core.Minimap> = .None
+    pub liquid: Option<core.Liquid> = .None
+    pub layer: Option<core.Layer> = .None
+    pub soft: Option<core.Soft> = .None
+    pub animation: Option<core.Animation> = .None
+    pub voxels: Option<core.Voxels> = .None
+    pub breakable: Option<core.Breakable> = .None
+    pub blast: Option<core.Blast> = .None
+    pub world: Option<core.World> = .None
+    pub city: Option<core.City> = .None
+    pub vehicle: Option<core.Vehicle> = .None
+    pub crowd: Option<core.Crowd> = .None
+    pub daytime: Option<core.Daytime> = .None
+    pub parallax: Option<core.Parallax> = .None
+    pub cutscene: Option<core.Cutscene> = .None
+    pub rig: Option<core.Rig> = .None
+    pub creature: Option<core.Creature> = .None
+    pub ray: Option<core.Ray> = .None
+    pub plant: Option<core.Plant> = .None
+    pub marker: Option<core.Marker> = .None
+    pub save: Option<core.Save> = .None
+    pub fog: Option<core.Fog> = .None
+    pub prompt: Option<core.Prompt> = .None
+    pub worn: Option<core.Worn> = .None
+}
+
+/// One entity of a scene.
+pub struct Thing {
+    pub id: str
+    pub name: str
+    pub parts: Parts
+    /// Its place relative to its parent.
+    pub local: math.Mat4
+    /// For what is Worn: the place on the body it counts from instead, relative to its parent, as `play.pose_figures` knows it.
+    pub hold: math.Mat4 = math.Mat4.IDENTITY
+    /// Its parent's number in `Scene.things`, always smaller than its own. `NONE` at the top.
+    parent: u32
+    /// Everything under it follows it directly, up to here.
+    end: u32
+}
+
+/// An entity of one document, before it has a place among the others.
+struct Entry {
+    id: str
+    name: Option<str> = .None
+    parent: Option<str> = .None
+    parts: Parts = Parts {}
+}
+
+/// A document with its prefab copies unfolded.
+struct Unfolded {
+    list: Vec<Entry> = []
+    at: Map<str, u32>
+    root: Option<u32> = .None
+}
+
+/// What a document says about one entity, unread.
+struct Written {
+    id: str
+    /// `Some(false)`: taken out of the prefab copy.
+    there: Option<bool> = .None
+    name: Option<str> = .None
+    parent: Option<str> = .None
+    prefab: Option<str> = .None
+    has: Vec<Option<bool>> = Vec.filled(KINDS, .None)
+    /// Component, field and value.
+    fields: Vec<(u8, str, str)> = []
+}
+
+/// A figure as it stands: which thing, where that was then, and what the renderer gets.
+pub struct Posed { pub of: u64, pub at: math.Mat4, pub skin: str, pub bent: render.Bent }
+
+pub struct Scene {
+    pub doc: str
+    pub things: Vec<Thing> = []
+    /// Prefabs that copies are made of while it plays.
+    pub kits: Vec<Kit> = []
+    /// Those that code may ask for.
+    wants: Vec<str> = []
+    /// How figures stand while nobody plays, see `play.pose_figures`. While it plays, the game knows.
+    pub posed: Vec<Posed> = []
+    at: Map<str, u32>
+    prefabs: Map<str, Unfolded>
+    read: bool = false
+}
+
+pub fn Scene.new(scene: str) -> Scene { Scene { doc: scene.clone(), at: Map.new(), prefabs: Map.new() } }
+
+/// The scene as it is in `m`.
+pub fn Scene.of(m: mirror.Mirror, scene: str) -> Scene {
+    let s = Scene.new(scene)
+    s.follow(m, [])
+    s
+}
+
+pub fn Scene.find(s: Scene, id: str) -> Option<u64> {
+    let .Some(i) = s.at.get_cloned(id) else { return s.find_made(id) }
+    .Some(i.to_u64())
+}
+
+pub fn Scene.parent(s: Scene, i: u64) -> Option<u64> {
+    let p = s.things[i].parent
+    if p == NONE { .None } else { .Some(p.to_u64()) }
+}
+
+/// The number after the last entity under `i`: `i..end(i)` is the entity with everything under it.
+pub fn Scene.end(s: Scene, i: u64) -> u64 { s.things[i].end.to_u64() }
+
+/// The prefab copy an entity is part of, or the entity itself. A click means the whole copy first.
+pub fn whole(id: str) -> str { match doc.split_id(id) { .Some(parts) => parts.0.clone(), .None => id.clone() } }
+
+/// Takes in what changed. `touched` is what `Mirror.refresh` answered. Reads the whole scene the first time, and when
+/// entities came, went or moved to another parent. `false` when nothing of it concerns this scene.
+pub fn Scene.follow(mut s: Scene, m: mirror.Mirror, touched: Vec<str>) -> bool {
+    if touched.len() > 0 { s.posed = [] }
+    if !s.read { s.read_all(m.tree); return true }
+    let changed: Vec<str> = []
+    let mine = "${s.doc}#"
+    for key in touched {
+        let k = doc.Key.parse(key)
+        if !key.starts_with(mine) {
+            if k.doc == s.doc || s.prefabs.contains(k.doc) || s.stocked(k.doc) { s.read_all(m.tree); return true }
+            continue
+        }
+        if (k.attr != "name" && k.component.len() == 0) || k.component == "Map" { s.read_all(m.tree); return true }
+        if changed.len() == 0 || changed[changed.len() - 1] != k.id { changed.push(k.id.clone()) }
+    }
+    if changed.len() > 200 { s.read_all(m.tree); return true }
+    for id in changed { s.read_one(m.tree, id) }
+    if s.lacks() { s.stock(m.tree) }
+    if changed.len() > 0 { s.dig_beds() }
+    changed.len() > 0
+}
+
+fn Scene.read_one(mut s: Scene, t: doc.Tree, id: str) {
+    let .Some(i) = s.find(id) else { return }
+    let w = Written { id: id.clone() }
+    let about = "${s.doc}#${id}"
+    for (key, value) in t.under("${about}:") { take(mut w, key[about.len()..key.len()], value) }
+    for attr in ["name", "prefab"] { if t.get("${about}@${attr}") is .Some(v) { take(mut w, "@${attr}", v) } }
+    let base: Option<Entry> = if doc.split_id(id) is .Some(parts) {
+        entry_of(s.prefabs, t.own_text(s.doc, parts.0, "prefab") ?? "", parts.1)
+    } else if w.prefab is .Some(source) { root_of(s.prefabs, source) } else { .None }
+    let e = resolve(w, move base)
+    s.things[i].name = e.name ?? id.clone()
+    s.things[i].local = local_of(e.parts)
+    s.things[i].parts = e.parts.clone()
+}
+
+fn Scene.read_all(mut s: Scene, t: doc.Tree) { s.read_things(t); s.stock(t); s.dig_beds() }
+
+fn Scene.read_things(mut s: Scene, t: doc.Tree) {
+    let known: Map<str, Unfolded> = Map.new()
+    let all = unfold(t, s.doc, mut known, 0)
+    all.lay_maps(t, mut known)
+    let count = all.list.len()
+    // Parents first, and each one's children right behind it.
+    let first: Vec<u32> = Vec.filled(count, NONE)
+    let next: Vec<u32> = Vec.filled(count, NONE)
+    let up: Vec<u32> = Vec.filled(count, NONE)
+    let open: Vec<u32> = []
+    for back in 0..count {
+        let i = count - 1 - back
+        let above = if all.list[i].parent is .Some(p) { if all.at.get_cloned(p) is .Some(n) { n } else { NONE } } else { NONE }
+        up[i] = above
+        if above == NONE { open.push(i.to_u32()) } else { next[i] = first[above.to_u64()]; first[above.to_u64()] = i.to_u32() }
+    }
+    s.things = Vec.with_capacity(count)
+    s.at = Map.with_capacity(count)
+    let place: Vec<u32> = Vec.filled(count, NONE)
+    // Entities in a circle of parents are never reached, so they are not shown.
+    while (try open.pop()).ok() is .Some(i) {
+        let n = i.to_u64()
+        let here = s.things.len().to_u32()
+        place[n] = here
+        let e = all.list[n].clone()
+        s.at.insert(e.id.clone(), here)
+        let parent = if up[n] == NONE { NONE } else { place[up[n].to_u64()] }
+        let local = local_of(e.parts)
+        s.things.push(Thing { name: e.name ?? e.id.clone(), id: e.id, parts: e.parts, local, parent, end: here + 1 })
+        let from = open.len()
+        let c = first[n]
+        while c != NONE { open.push(c); c = next[c.to_u64()] }
+        // The last one in comes out first.
+        let to = open.len()
+        for k in 0..(to - from) / 2 { let a = open[from + k]; open[from + k] = open[to - 1 - k]; open[to - 1 - k] = a }
+    }
+    for back in 0..s.things.len() {
+        let i = s.things.len() - 1 - back
+        let p = s.things[i].parent
+        if p == NONE { continue }
+        let end = s.things[i].end
+        if s.things[p.to_u64()].end < end { s.things[p.to_u64()].end = end }
+    }
+    s.prefabs = move known
+    s.read = true
+}
+
+/// Where everything is in the world. `over` replaces the places of some entities, and what is under them follows.
+pub fn Scene.places(s: Scene, over: Vec<(str, math.Mat4)>) -> Vec<math.Mat4> {
+    let set: Vec<(u64, math.Mat4)> = []
+    for (id, place) in over { if s.find(id) is .Some(i) { set.push((i, place)) } }
+    let out: Vec<math.Mat4> = Vec.with_capacity(s.things.len())
+    for i in 0..s.things.len() {
+        let p = s.things[i].parent
+        let place = if p == NONE { s.things[i].local } else if s.things[i].parts.worn is .Some { out[p.to_u64()].mul(s.things[i].hold).mul(s.things[i].local) } else { out[p.to_u64()].mul(s.things[i].local) }
+        for (n, other) in set { if n == i { place = other } }
+        out.push(place)
+    }
+    out
+}
+
+/// Every entity of a document, as `doc.Tree` would answer it, in one pass over the keys.
+fn unfold(t: doc.Tree, from: str, mut known: Map<str, Unfolded>, depth: u64) -> Unfolded {
+    let list: Vec<Written> = []
+    let at: Map<str, u32> = Map.new()
+    let skip = from.len() + 1
+    let last: u64 = 0
+    t.slots.for_each_range(std.Bound<str>.Included("${from}#"), std.Bound<str>.Excluded("${from}#~"), |k: str, slot: doc.Slot| {
+        if slot.value is .Some(value) {
+            let end = id_end(k, skip)
+            let id: view str = k[skip..end]
+            if last >= list.len() || list[last].id != id {
+                match at.get_cloned_str(id) {
+                    .Some(n) => { last = n.to_u64() }
+                    .None => {
+                        last = list.len()
+                        at.insert(id.to_owned(), last.to_u32())
+                        list.push(Written { id: id.to_owned() })
+                    }
+                }
+            }
+            take(mut list[last], k[end..k.len()], value)
+        }
+    })
+    let out = Unfolded { at: Map.with_capacity(list.len()) }
+    for w in list {
+        if w.there != Option.Some(true) || inside(w.id) { continue }
+        let .Some(source) = w.prefab else { out.add(resolve(w, .None)); continue }
+        if depth < DEEPEST && !known.contains(source) {
+            // Stands there empty meanwhile, so that a prefab that contains itself comes to an end.
+            known.insert(source.clone(), Unfolded { at: Map.new() })
+            let inner = unfold(t, source, mut known, depth + 1)
+            known.insert(source.clone(), move inner)
+        }
+        out.add(resolve(w, root_of(known, source)))
+        let .Some(p) = known.get_view(source) else { continue }
+        for i in 0..p.list.len() {
+            if p.root == Option.Some(i.to_u32()) { continue }
+            let id = "${w.id}.${p.list[i].id}"
+            let own: Written = if at.get_cloned(id) is .Some(n) { list[n.to_u64()].clone() } else { Written { id: id.clone() } }
+            if own.there == Option.Some(false) { continue }
+            let e = resolve(own, .Some(p.list[i].clone()))
+            if own.parent is .None {
+                e.parent = match p.list[i].parent {
+                    .None => .None
+                    .Some(u) => if tops(p, u) { .Some(w.id.clone()) } else { .Some("${w.id}.${u}") }
+                }
+            }
+            out.add(move e)
+        }
+    }
+    out
+}
+
+fn Unfolded.add(mut u: Unfolded, move e: Entry) {
+    let n = u.list.len().to_u32()
+    if u.root is .None && e.parent is .None && !inside(e.id) { u.root = .Some(n) }
+    u.at.insert(e.id.clone(), n)
+    u.list.push(move e)
+}
+
+/// Whether an entity of a prefab is one a copy stands for as a whole.
+fn tops(p: Unfolded, id: str) -> bool {
+    if inside(id) { return false }
+    let .Some(n) = p.at.get_cloned(id) else { return true }
+    p.list[n.to_u64()].parent is .None
+}
+
+fn entry_of(known: Map<str, Unfolded>, source: str, id: str) -> Option<Entry> {
+    let .Some(p) = known.get_view(source) else { return .None }
+    let .Some(n) = p.at.get_cloned(id) else { return .None }
+    .Some(p.list[n.to_u64()].clone())
+}
+
+fn root_of(known: Map<str, Unfolded>, source: str) -> Option<Entry> {
+    let .Some(p) = known.get_view(source) else { return .None }
+    let .Some(n) = p.root else { return .None }
+    .Some(p.list[n.to_u64()].clone())
+}
+
+fn inside(id: str) -> bool {
+    for i in 0..id.len() { if id.byte(i) == '.' { return true } }
+    false
+}
+
+fn id_end(k: str, from: u64) -> u64 {
+    for i in from..k.len() { let b = k.byte(i); if b == '@' || b == ':' { return i } }
+    k.len()
+}
+
+fn part_number(name: str) -> Option<u8> {
+    match name { "Transform" => .Some(0), "Mesh" => .Some(1), "Light" => .Some(2), "Camera" => .Some(3), "Sky" => .Some(4)
+        "Body" => .Some(5), "Player" => .Some(6), "Spin" => .Some(7), "Mover" => .Some(8), "Pickup" => .Some(9), "Goal" => .Some(10), "Hazard" => .Some(11), "Chaser" => .Some(12)
+        "Path" => .Some(13), "Swing" => .Some(14), "Follow" => .Some(15), "LookAt" => .Some(16), "Health" => .Some(17), "Harm" => .Some(18), "Switch" => .Some(19)
+        "Launcher" => .Some(20), "Portal" => .Some(21), "Checkpoint" => .Some(22), "Shooter" => .Some(23), "Spawner" => .Some(24), "Countdown" => .Some(25), "Zone" => .Some(26)
+        "Ladder" => .Some(27), "Sign" => .Some(28), "Holdable" => .Some(29), "Joint" => .Some(30), "Swarm" => .Some(31), "Text" => .Some(32), "Sprite" => .Some(33)
+        "Particles" => .Some(34), "Water" => .Some(35), "Terrain" => .Some(36), "Scatter" => .Some(37), "Animated" => .Some(38), "Finish" => .Some(39), "Sound" => .Some(40)
+        "Panel" => .Some(41), "Button" => .Some(42), "Bar" => .Some(43), "Map" => .Some(44), "Passage" => .Some(45), "Minimap" => .Some(46)
+        "Liquid" => .Some(47), "Layer" => .Some(48), "Soft" => .Some(49), "Animation" => .Some(50)
+        "Voxels" => .Some(51), "Breakable" => .Some(52), "Blast" => .Some(53), "World" => .Some(54), "City" => .Some(55), "Vehicle" => .Some(56), "Crowd" => .Some(57), "Daytime" => .Some(58), "Parallax" => .Some(59), "Cutscene" => .Some(60), "Rig" => .Some(61)
+        "Ray" => .Some(62), "Plant" => .Some(63), "Marker" => .Some(64), "Save" => .Some(65), "Fog" => .Some(66)
+        "Creature" => .Some(67)
+        "Prompt" => .Some(68)
+        "Worn" => .Some(69)
+        _ => .None
+    }
+}
+
+/// `rest` is what follows the id in a key: nothing, `@attribute`, `:Component` or `:Component/field`.
+fn take(mut w: Written, rest: str, value: str) {
+    if rest.len() == 0 { w.there = .Some(value == "true"); return }
+    if rest.byte(0) == '@' {
+        match rest {
+            "@name" => { w.name = core.unquoted(value) }
+            "@parent" => { w.parent = core.unquoted(value) }
+            "@prefab" => { w.prefab = core.unquoted(value) }
+            _ => ()
+        }
+        return
+    }
+    let slash = rest.len()
+    for i in 1..rest.len() { if rest.byte(i) == '/' { slash = i; break } }
+    let .Some(part) = part_number(rest[1..slash]) else { return }
+    if slash == rest.len() { w.has[part.to_u64()] = .Some(value == "true") }
+    else { w.fields.push((part, rest[slash + 1..rest.len()].clone(), value.clone())) }
+}
+
+/// An entity's own values on top of what it is a copy of.
+fn resolve(w: Written, move base: Option<Entry>) -> Entry {
+    let e = Entry { id: w.id.clone(), name: w.name.clone(), parent: w.parent.clone() }
+    let under = Parts {}
+    if move base is .Some(b) {
+        if e.name is .None { e.name = b.name.clone() }
+        under = b.parts.clone()
+    }
+    if w.has[0] ?? (under.transform is .Some) {
+        let v = under.transform ?? core.Transform {}
+        for (part, field, json) in w.fields { if part == 0 { set_transform(mut v, field, json) } }
+        e.parts.transform = .Some(v)
+    }
+    if w.has[1] ?? (under.mesh is .Some) {
+        let v = if under.mesh is .Some(old) { old.clone() } else { core.Mesh {} }
+        for (part, field, json) in w.fields { if part == 1 { set_mesh(mut v, field, json) } }
+        e.parts.mesh = .Some(move v)
+    }
+    if w.has[2] ?? (under.light is .Some) {
+        let v = under.light ?? core.Light {}
+        for (part, field, json) in w.fields { if part == 2 { set_light(mut v, field, json) } }
+        e.parts.light = .Some(v)
+    }
+    if w.has[3] ?? (under.camera is .Some) {
+        let v = under.camera.clone() ?? core.Camera {}
+        for (part, field, json) in w.fields { if part == 3 { set_camera(mut v, field, json) } }
+        e.parts.camera = .Some(v)
+    }
+    if w.has[4] ?? (under.sky is .Some) {
+        let v = under.sky.clone() ?? core.Sky {}
+        for (part, field, json) in w.fields { if part == 4 { set_sky(mut v, field, json) } }
+        e.parts.sky = .Some(v)
+    }
+    if w.has[5] ?? (under.body is .Some) { e.parts.body = .Some(settle(under.body.clone() ?? core.Body {}, w, 5)) }
+    if w.has[6] ?? (under.player is .Some) { e.parts.player = .Some(settle(under.player ?? core.Player {}, w, 6)) }
+    if w.has[7] ?? (under.spin is .Some) { e.parts.spin = .Some(settle(under.spin ?? core.Spin {}, w, 7)) }
+    if w.has[8] ?? (under.mover is .Some) { e.parts.mover = .Some(settle(under.mover.clone() ?? core.Mover {}, w, 8)) }
+    if w.has[9] ?? (under.pickup is .Some) { e.parts.pickup = .Some(settle(under.pickup.clone() ?? core.Pickup {}, w, 9)) }
+    if w.has[10] ?? (under.goal is .Some) { e.parts.goal = .Some(settle(under.goal.clone() ?? core.Goal {}, w, 10)) }
+    if w.has[11] ?? (under.hazard is .Some) { e.parts.hazard = .Some(settle(under.hazard ?? core.Hazard {}, w, 11)) }
+    if w.has[12] ?? (under.chaser is .Some) { e.parts.chaser = .Some(settle(under.chaser ?? core.Chaser {}, w, 12)) }
+    if w.has[13] ?? (under.path is .Some) { e.parts.path = .Some(settle(under.path.clone() ?? core.Path {}, w, 13)) }
+    if w.has[14] ?? (under.swing is .Some) { e.parts.swing = .Some(settle(under.swing.clone() ?? core.Swing {}, w, 14)) }
+    if w.has[15] ?? (under.follow is .Some) { e.parts.follow = .Some(settle(under.follow.clone() ?? core.Follow {}, w, 15)) }
+    if w.has[16] ?? (under.look_at is .Some) { e.parts.look_at = .Some(settle(under.look_at.clone() ?? core.LookAt {}, w, 16)) }
+    if w.has[17] ?? (under.health is .Some) { e.parts.health = .Some(settle(under.health.clone() ?? core.Health {}, w, 17)) }
+    if w.has[18] ?? (under.harm is .Some) { e.parts.harm = .Some(settle(under.harm.clone() ?? core.Harm {}, w, 18)) }
+    if w.has[19] ?? (under.switch is .Some) { e.parts.switch = .Some(settle(under.switch.clone() ?? core.Switch {}, w, 19)) }
+    if w.has[20] ?? (under.launcher is .Some) { e.parts.launcher = .Some(settle(under.launcher.clone() ?? core.Launcher {}, w, 20)) }
+    if w.has[21] ?? (under.portal is .Some) { e.parts.portal = .Some(settle(under.portal.clone() ?? core.Portal {}, w, 21)) }
+    if w.has[22] ?? (under.checkpoint is .Some) { e.parts.checkpoint = .Some(settle(under.checkpoint.clone() ?? core.Checkpoint {}, w, 22)) }
+    if w.has[23] ?? (under.shooter is .Some) { e.parts.shooter = .Some(settle(under.shooter.clone() ?? core.Shooter {}, w, 23)) }
+    if w.has[24] ?? (under.spawner is .Some) { e.parts.spawner = .Some(settle(under.spawner.clone() ?? core.Spawner {}, w, 24)) }
+    if w.has[25] ?? (under.countdown is .Some) { e.parts.countdown = .Some(settle(under.countdown.clone() ?? core.Countdown {}, w, 25)) }
+    if w.has[26] ?? (under.zone is .Some) { e.parts.zone = .Some(settle(under.zone.clone() ?? core.Zone {}, w, 26)) }
+    if w.has[27] ?? (under.ladder is .Some) { e.parts.ladder = .Some(settle(under.ladder.clone() ?? core.Ladder {}, w, 27)) }
+    if w.has[28] ?? (under.sign is .Some) { e.parts.sign = .Some(settle(under.sign.clone() ?? core.Sign {}, w, 28)) }
+    if w.has[29] ?? (under.holdable is .Some) { e.parts.holdable = .Some(settle(under.holdable.clone() ?? core.Holdable {}, w, 29)) }
+    if w.has[30] ?? (under.joint is .Some) { e.parts.joint = .Some(settle(under.joint.clone() ?? core.Joint {}, w, 30)) }
+    if w.has[31] ?? (under.swarm is .Some) { e.parts.swarm = .Some(settle(under.swarm.clone() ?? core.Swarm {}, w, 31)) }
+    if w.has[32] ?? (under.text is .Some) { e.parts.text = .Some(settle(under.text.clone() ?? core.Text {}, w, 32)) }
+    if w.has[33] ?? (under.sprite is .Some) { e.parts.sprite = .Some(settle(under.sprite.clone() ?? core.Sprite {}, w, 33)) }
+    if w.has[34] ?? (under.particles is .Some) { e.parts.particles = .Some(settle(under.particles.clone() ?? core.Particles {}, w, 34)) }
+    if w.has[35] ?? (under.water is .Some) { e.parts.water = .Some(settle(under.water.clone() ?? core.Water {}, w, 35)) }
+    if w.has[36] ?? (under.terrain is .Some) { e.parts.terrain = .Some(settle(under.terrain.clone() ?? core.Terrain {}, w, 36)) }
+    if w.has[37] ?? (under.scatter is .Some) { e.parts.scatter = .Some(settle(under.scatter.clone() ?? core.Scatter {}, w, 37)) }
+    if w.has[38] ?? (under.animated is .Some) { e.parts.animated = .Some(settle(under.animated.clone() ?? core.Animated {}, w, 38)) }
+    if w.has[39] ?? (under.finish is .Some) { e.parts.finish = .Some(settle(under.finish.clone() ?? core.Finish {}, w, 39)) }
+    if w.has[40] ?? (under.sound is .Some) { e.parts.sound = .Some(settle(under.sound.clone() ?? core.Sound {}, w, 40)) }
+    if w.has[41] ?? (under.panel is .Some) { e.parts.panel = .Some(settle(under.panel.clone() ?? core.Panel {}, w, 41)) }
+    if w.has[42] ?? (under.button is .Some) { e.parts.button = .Some(settle(under.button.clone() ?? core.Button {}, w, 42)) }
+    if w.has[43] ?? (under.bar is .Some) { e.parts.bar = .Some(settle(under.bar.clone() ?? core.Bar {}, w, 43)) }
+    if w.has[44] ?? (under.map is .Some) { e.parts.map = .Some(settle(under.map.clone() ?? core.Map {}, w, 44)) }
+    if w.has[45] ?? (under.passage is .Some) { e.parts.passage = .Some(settle(under.passage.clone() ?? core.Passage {}, w, 45)) }
+    if w.has[46] ?? (under.minimap is .Some) { e.parts.minimap = .Some(settle(under.minimap.clone() ?? core.Minimap {}, w, 46)) }
+    if w.has[47] ?? (under.liquid is .Some) { e.parts.liquid = .Some(settle(under.liquid.clone() ?? core.Liquid {}, w, 47)) }
+    if w.has[48] ?? (under.layer is .Some) { e.parts.layer = .Some(settle(under.layer.clone() ?? core.Layer {}, w, 48)) }
+    if w.has[49] ?? (under.soft is .Some) { e.parts.soft = .Some(settle(under.soft.clone() ?? core.Soft {}, w, 49)) }
+    if w.has[50] ?? (under.animation is .Some) { e.parts.animation = .Some(settle(under.animation.clone() ?? core.Animation {}, w, 50)) }
+    if w.has[51] ?? (under.voxels is .Some) { e.parts.voxels = .Some(settle(under.voxels.clone() ?? core.Voxels {}, w, 51)) }
+    if w.has[52] ?? (under.breakable is .Some) { e.parts.breakable = .Some(settle(under.breakable.clone() ?? core.Breakable {}, w, 52)) }
+    if w.has[53] ?? (under.blast is .Some) { e.parts.blast = .Some(settle(under.blast.clone() ?? core.Blast {}, w, 53)) }
+    if w.has[54] ?? (under.world is .Some) { e.parts.world = .Some(settle(under.world.clone() ?? core.World {}, w, 54)) }
+    if w.has[55] ?? (under.city is .Some) { e.parts.city = .Some(settle(under.city.clone() ?? core.City {}, w, 55)) }
+    if w.has[56] ?? (under.vehicle is .Some) { e.parts.vehicle = .Some(settle(under.vehicle.clone() ?? core.Vehicle {}, w, 56)) }
+    if w.has[57] ?? (under.crowd is .Some) { e.parts.crowd = .Some(settle(under.crowd.clone() ?? core.Crowd {}, w, 57)) }
+    if w.has[58] ?? (under.daytime is .Some) { e.parts.daytime = .Some(settle(under.daytime.clone() ?? core.Daytime {}, w, 58)) }
+    if w.has[59] ?? (under.parallax is .Some) { e.parts.parallax = .Some(settle(under.parallax.clone() ?? core.Parallax {}, w, 59)) }
+    if w.has[60] ?? (under.cutscene is .Some) { e.parts.cutscene = .Some(settle(under.cutscene.clone() ?? core.Cutscene {}, w, 60)) }
+    if w.has[61] ?? (under.rig is .Some) { e.parts.rig = .Some(settle(under.rig.clone() ?? core.Rig {}, w, 61)) }
+    if w.has[62] ?? (under.ray is .Some) { e.parts.ray = .Some(settle(under.ray.clone() ?? core.Ray {}, w, 62)) }
+    if w.has[63] ?? (under.plant is .Some) { e.parts.plant = .Some(settle(under.plant.clone() ?? core.Plant {}, w, 63)) }
+    if w.has[64] ?? (under.marker is .Some) { e.parts.marker = .Some(settle(under.marker.clone() ?? core.Marker {}, w, 64)) }
+    if w.has[65] ?? (under.save is .Some) { e.parts.save = .Some(settle(under.save.clone() ?? core.Save {}, w, 65)) }
+    if w.has[66] ?? (under.fog is .Some) { e.parts.fog = .Some(settle(under.fog ?? core.Fog {}, w, 66)) }
+    if w.has[67] ?? (under.creature is .Some) { e.parts.creature = .Some(settle(under.creature.clone() ?? core.Creature {}, w, 67)) }
+    if w.has[68] ?? (under.prompt is .Some) { e.parts.prompt = .Some(settle(under.prompt.clone() ?? core.Prompt {}, w, 68)) }
+    if w.has[69] ?? (under.worn is .Some) { e.parts.worn = .Some(settle(under.worn.clone() ?? core.Worn {}, w, 69)) }
+    e.parts.grounded()
+    // Whoever lives can be hurt, also when nobody thought of it.
+    if e.parts.creature is .Some && e.parts.health is .None { e.parts.health = .Some(core.Health {}) }
+    // The built-in people and animals have bones, so they move, unless their Animated was taken away.
+    if e.parts.animated is .None && w.has[38] is .None && e.parts.soft is .None && e.parts.breakable is .None {
+        if e.parts.mesh is .Some(k) { if k.model == "person" || bone.is_beast(k.model) || bone.person_of(k.model) is .Some { e.parts.animated = .Some(core.Animated {}) } }
+    }
+    e
+}
+
+/// `v` with the fields that `w` writes for this component. One that cannot be read keeps what it was.
+fn settle<T: std.Json>(move v: T, w: Written, part: u8) -> T {
+    let out = move v
+    for (at, field, json) in w.fields {
+        if at != part { continue }
+        let all = core.members(std.json.Value.parse(std.json.encode(out)) ?? .Null) ?? []
+        let new = std.json.Value.parse(json) ?? .Null
+        for i in 0..all.len() { if all[i].0 == field { all[i].1 = new.clone() } }
+        match try std.json.decode<T>(std.json.Value.encode(core.object(move all))) { .Ok(v) => { out = v }, .Err(_) => () }
+    }
+    out
+}
+
+// A value of the wrong type can only come from a file edited by hand. The default takes its place.
+
+fn set_transform(mut v: core.Transform, field: str, json: str) {
+    match field {
+        "position" => { v.position = triple(json, core.Vec3 {}) }
+        "rotation" => { v.rotation = triple(json, core.Vec3 {}) }
+        "scale" => { v.scale = triple(json, core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+        _ => ()
+    }
+}
+
+fn set_mesh(mut v: core.Mesh, field: str, json: str) {
+    match field {
+        "model" => { v.model = core.unquoted(json) ?? "cube" }
+        "color" => { v.color = triple(json, core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }) }
+        "metallic" => { v.metallic = number(json, 0.0) }
+        "roughness" => { v.roughness = number(json, 1.0) }
+        "glow" => { v.glow = number(json, 0.0) }
+        "visible" => { v.visible = truth(json, true) }
+        "picture" => { v.picture = core.unquoted(json) ?? "" }
+        "tiles" => { v.tiles = number(json, 1.0) }
+        "opacity" => { v.opacity = number(json, 1.0) }
+        "shader" => { v.shader = core.unquoted(json) ?? "" }
+        "settings" => { v.settings = json.clone() }
+        "material" => { v.material = core.unquoted(json) ?? "" }
+        _ => ()
+    }
+}
+
+fn set_light(mut v: core.Light, field: str, json: str) {
+    let d = core.Light {}
+    match field {
+        "kind" => { v.kind = std.json.decode<core.LightKind>(json) ?? d.kind }
+        "color" => { v.color = triple(json, d.color) }
+        "intensity" => { v.intensity = number(json, d.intensity) }
+        "range" => { v.range = number(json, d.range) }
+        "size" => { v.size = number(json, d.size) }
+        "angle" => { v.angle = number(json, d.angle) }
+        "shadows" => { v.shadows = truth(json, d.shadows) }
+        "flicker" => { v.flicker = number(json, d.flicker) }
+        "air" => { v.air = number(json, d.air) }
+        _ => ()
+    }
+}
+
+fn set_camera(mut v: core.Camera, field: str, json: str) {
+    let d = core.Camera {}
+    match field {
+        "fov" => { v.fov = number(json, d.fov) }
+        "near" => { v.near = number(json, d.near) }
+        "far" => { v.far = number(json, d.far) }
+        "active" => { v.active = truth(json, d.active) }
+        "flat" => { v.flat = number(json, d.flat) }
+        "corner" => { v.corner = triple(json, d.corner) }
+        "part" => { v.part = triple(json, d.part) }
+        "order" => { v.order = number(json, d.order) }
+        "onto" => { v.onto = core.unquoted(json) ?? "" }
+        "wide" => { v.wide = number(json, d.wide) }
+        "tall" => { v.tall = number(json, d.tall) }
+        "often" => { v.often = number(json, d.often) }
+        "layers" => { v.layers = core.unquoted(json) ?? "" }
+        "edges" => { v.edges = match core.unquoted(json) ?? "" { "fast" => .Fast, "none" => .None, _ => .Best } }
+        "detail" => { v.detail = number(json, d.detail) }
+        _ => ()
+    }
+}
+
+fn set_sky(mut v: core.Sky, field: str, json: str) {
+    let d = core.Sky {}
+    match field {
+        "top" => { v.top = triple(json, d.top) }
+        "horizon" => { v.horizon = triple(json, d.horizon) }
+        "ground" => { v.ground = triple(json, d.ground) }
+        "strength" => { v.strength = number(json, d.strength) }
+        "fog" => { v.fog = number(json, d.fog) }
+        "picture" => { v.picture = core.unquoted(json) ?? "" }
+        "turn" => { v.turn = number(json, d.turn) }
+        "clouds" => { v.clouds = number(json, d.clouds) }
+        _ => ()
+    }
+}
+
+fn number(json: str, other: f32) -> f32 { (std.num.parse_f64(json) ?? other.to_f64()).to_f32() }
+fn truth(json: str, other: bool) -> bool { if json == "true" { true } else if json == "false" { false } else { other } }
+fn triple(json: str, other: core.Vec3) -> core.Vec3 { std.json.decode<core.Vec3>(json) ?? other }
+
+const TURN: f32 = 0.017453292
+
+/// Degrees around x, y and z, applied in the order y, x, z.
+pub fn spin(r: core.Vec3) -> math.Quat {
+    math.Quat.from_rotation_y(r.y * TURN).mul(math.Quat.from_rotation_x(r.x * TURN)).mul(math.Quat.from_rotation_z(r.z * TURN))
+}
+
+pub fn matrix(t: core.Transform) -> math.Mat4 {
+    math.Mat4.from_scale_rotation_translation(vec(t.scale), spin(t.rotation), vec(t.position))
+}
+
+fn vec(v: core.Vec3) -> math.Vec3 { math.Vec3.new(v.x, v.y, v.z) }
+
+fn local_of(p: Parts) -> math.Mat4 { if p.transform is .Some(t) { matrix(t) } else { math.Mat4.IDENTITY } }
+
+/// Only one model, for its picture.
+pub fn Scene.single(model: str) -> Scene {
+    let s = Scene.new("")
+    let parts = Parts { transform: .Some(core.Transform {}), mesh: .Some(core.Mesh { model: model.clone() }) }
+    s.things.push(Thing { id: "one", name: "", parts, local: math.Mat4.IDENTITY, parent: NONE, end: 1 })
+    s
+}
+
+test "every component of the engine has its own number in a scene" {
+    let names = core.Types.engine().names()
+    let used = Vec.filled(KINDS, false)
+    for n in names {
+        let at = (part_number(n) ?? 255).to_u64()
+        assert at < KINDS && !used[at]
+        used[at] = true
+    }
+    assert names.len() == KINDS
+}

@@ -1,0 +1,1127 @@
+/// Creatures that live by themselves: they see, hear and remember, do what the first true rule of theirs says, and find their way.
+///
+/// Each one thinks six times a second, in turns, and moves in every step. They walk over the map of `mind`, which costs next to nothing, and only where the map
+/// does not help, in the air, on a lift, among things that are falling, they walk through the world of physics like the player.
+///
+/// Whatever is by chance here comes from `Game.chance`, nothing looks at a clock, and what lives from step to step is in `SavedMind`, so that a game that was
+/// saved goes on in the same way.
+namespace play
+
+/// Steps between two thoughts.
+const THINK: u64 = 10
+/// Work for the maps in one step, about 0.3 ms, and how far away those may want to go who are told their way in it.
+const TILES_A_STEP: u64 = 8000
+const METRES_A_STEP: f32 = 160.0
+/// Steps something has to lie still until creatures count on it: an open door, a crate that fell.
+const LIES: u32 = 12
+/// Steps from raising the paw to the blow.
+const RAISE: u64 = 14
+/// Metres in which others of its side hear a call.
+const CALL: f32 = 22.0
+/// Metres a creature keeps from another one, on each side.
+const ELBOW: f32 = 0.05
+/// The word that means the player.
+const PLAYER_WORD: u32 = 0
+
+/// What it knows about those that one word stands for. The first one of each creature is about its foes.
+struct Eye {
+    /// The word in a rule, empty for its foes, and which words that means.
+    who: str = ""
+    words: Vec<u32> = []
+    /// The one it is about, whether it sees it now, and the step in which it saw it last. 0 is never.
+    of: Whom = .Nobody
+    sees: bool = false
+    seen: u64 = 0
+    /// Where it was then, and which way it went, in metres per second.
+    spot: math.Vec3 = math.Vec3.ZERO
+    heading: math.Vec3 = math.Vec3.ZERO
+    /// From 0 to 1: whether it has noticed it. Somebody far away needs a moment longer.
+    notice: f32 = 0.0
+}
+
+struct Brain {
+    of: u64
+    /// Its number in `Game.hunters`, where it stands and how large it is, and in `Game.grounds`, the map for its size.
+    hunter: u64
+    ground: u64 = 0
+    /// The component its rules were read from. Not saved: it is read again.
+    written: Option<core.Creature> = .None
+    rules: Vec<core.Rule> = []
+    /// Its name, its side, and whom it is against.
+    name: u32 = 0
+    side: u32 = 0
+    against_player: bool = false
+    /// It attacks, and does not only run away: a friend of the player leaves the others in peace.
+    attacks: bool = false
+    /// Everything from here on is saved.
+    eyes: Vec<Eye> = []
+    /// Which rule counts, and since which step. One bit for each rule that was true at the last thought, and when each one's signal was sent last.
+    rule: u32 = NONE
+    since: u64 = 0
+    true_now: u64 = 0
+    rang: Vec<u64> = []
+    /// The latest noise, call and blow: the step, and where it came from. 0 is none.
+    heard: u64 = 0
+    noise: math.Vec3 = math.Vec3.ZERO
+    called: u64 = 0
+    call: math.Vec3 = math.Vec3.ZERO
+    hurt: u64 = 0
+    blow: math.Vec3 = math.Vec3.ZERO
+    /// The step in which it called itself.
+    cried: u64 = 0
+    /// Where it is going, whether it runs, how near is near enough, and whether it got there.
+    goes: bool = false
+    goal: math.Vec3 = math.Vec3.ZERO
+    near: f32 = 0.3
+    runs: bool = false
+    /// Between walking and running, as a hunter that heard something.
+    trots: bool = false
+    there: bool = false
+    /// Nothing is in between, so that it needs no way.
+    straight: bool = false
+    way: mind.Way = mind.Way {}
+    /// It has asked for a way in this step, and there is none until that one. 0 is no.
+    asked: u64 = 0
+    shut: u64 = 0
+    /// It waits, looks around, or stays somewhere until this step.
+    wait: u64 = 0
+    /// The point of its Path it goes to, and how often it has looked for somebody.
+    leg: u64 = 0
+    back: bool = false
+    tries: u32 = 0
+    /// Where it looks while it stands, in degrees around y.
+    aim: Option<f32> = .None
+    /// When it may strike again, and when the blow lands that it is raising its paw for. 0 is none.
+    ready: u64 = 0
+    lands: u64 = 0
+    /// Metres since it set a foot down, and steps in which it did not get on.
+    stride: f32 = 0.0
+    stuck: u32 = 0
+    /// Its place around the one it hunts: the direction in the plane, in radians, and which ring.
+    slot: Option<(f32, u32)> = .None
+    /// Something falling or moving is near.
+    beside: bool = false
+    /// Where the code of the game has sent it. Its rules wait until it is there.
+    sent: Option<math.Vec3> = .None
+    /// Until when it runs from something frightening, and where that was. 0 is not at all.
+    scared: u64 = 0
+    fright: math.Vec3 = math.Vec3.ZERO
+}
+
+/// Something that may be in the way, and whether creatures count on it: where it was when it came to rest.
+@derive(Copy)
+struct Lying { body: physics.BodyId = physics.BodyId {}, still: u32 = 0, laid: bool = false, place: math.Vec3 = math.Vec3.ZERO, lo: math.Vec3 = math.Vec3.ZERO, hi: math.Vec3 = math.Vec3.ZERO }
+
+/// All that creatures need besides themselves.
+struct Life {
+    /// The words of all sides, names and foes, in small letters. The first is `player`.
+    words: Vec<str> = ["player"]
+    /// For each faller and each solid, whether it lies. Not saved: worked out from how fast things are.
+    fallers: Vec<Lying> = []
+    solids: Vec<Lying> = []
+    /// Where something came or went since the maps were looked at. Not saved: the maps are made after the world.
+    changed: Vec<(math.Vec3, math.Vec3)> = []
+    /// Around what is falling and moving now. Made anew in every step, as the two after it.
+    loose: Vec<(math.Vec3, math.Vec3)> = []
+    crowd: mind.Crowd = mind.Crowd {}
+    heights: Vec<(f32, f32)> = []
+    others: Vec<mind.Other> = []
+    /// Things that hurt, as they were when the maps were told last.
+    bans: Vec<mind.Ban> = []
+    begun: bool = false
+    /// Things were made or went away since the bans were worked out.
+    shuffled: bool = false
+    /// Until this step nobody looks for the player, who has just lost a life.
+    truce: u64 = 0
+    /// The answer to `Game.path`, which does not wait for the next step.
+    answer: Option<mind.Found> = .None
+}
+
+@inline(always)
+fn level(v: math.Vec3) -> f32 { std.f32.sqrt(v.x * v.x + v.z * v.z) }
+
+fn Life.word(mut l: Life, w: str) -> u32 {
+    let low = std.text.lower(std.text.trim(w))
+    if l.words.find_index({ x => x == low }) is .Some(n) { return n.to_u32() }
+    l.words.push(low)
+    l.words.len().to_u32() - 1
+}
+
+/// Notes that something solid came or went, so that the maps are looked at again there. Costs nothing without creatures.
+fn Game.redraw(mut g: Game, b: physics.BodyId) {
+    if !g.life_of_all.begun { return }
+    if g.world.around(b) is .Some(box) { g.life_of_all.changed.push(box) }
+}
+
+/// A new creature. They stand in the order of the entities, so that a game that was saved has them in the same one.
+fn Game.add_brain(mut g: Game, i: u64, hunter: u64) {
+    for k in 0..g.grounds.len() { g.grounds[k].forget(i.to_u32()) }
+    let n = g.brain_from(i)
+    if n < g.brains.len() { if g.brains[n].of == i { g.brains[n] = Brain { of: i, hunter }; return } }
+    g.brains.push(Brain { of: i, hunter })
+    let k = g.brains.len() - 1
+    while k > n { g.brains.swap(k, k - 1); k -= 1 }
+}
+
+/// The number of the first creature whose entity is `of` or a later one.
+fn Game.brain_from(g: Game, of: u64) -> u64 {
+    let lo: u64 = 0
+    let hi = g.brains.len()
+    while lo < hi { let mid = (lo + hi) / 2; if g.brains[mid].of < of { lo = mid + 1 } else { hi = mid } }
+    lo
+}
+
+fn Game.brain_of(g: Game, of: u64) -> Option<u64> { let n = g.brain_from(of); if n < g.brains.len() { if g.brains[n].of == of { return .Some(n) } }; .None }
+
+/// The map for somebody of this size. Somebody a little smaller uses the same one.
+fn Game.ground_for(mut g: Game, w: physics.Walker, jumps: f32) -> u64 {
+    let _ = jumps
+    let radius: f32 = 1.6
+    for r in [1.0f32, 0.6, 0.4, 0.25] { if w.radius <= r + 0.02 { radius = r } }
+    let height: f32 = std.f32.ceil(std.num.max(w.height, 0.3) / 0.6 - 0.05) * 0.6
+    let k = mind.Kind { radius, height, step: std.num.min(0.35, std.num.max(w.height * 0.3, 0.12)), ignores: w.ignores }
+    for n in 0..g.grounds.len() { let o = g.grounds[n].kind; if o.radius == k.radius && o.height == k.height && o.ignores == k.ignores { return n } }
+    let (lo, hi) = g.world.extent() ?? (w.feet, w.feet)
+    // Half a kilometre around it is more than anybody goes.
+    lo = lo.max(w.feet.sub(math.Vec3.splat(600.0)))
+    hi = hi.min(w.feet.add(math.Vec3.splat(600.0)))
+    g.grounds.push(mind.Ground.new(k, lo.min(w.feet).sub(math.Vec3.splat(13.0)), hi.max(w.feet).add(math.Vec3.splat(13.0))))
+    let n = g.grounds.len() - 1
+    g.grounds[n].bans = g.life_of_all.bans.clone()
+    n
+}
+
+/// Once before the first step in which there are creatures: what lies already, and the maps around everybody.
+fn Game.begin_life(mut g: Game, s: stage.Scene) {
+    if g.life_of_all.begun { return }
+    g.life_of_all.begun = true
+    g.life_of_all.bans = g.bans_now(s)
+    for n in 0..g.brains.len() {
+        let k = g.ground_for(g.hunters[g.brains[n].hunter].walker, 0.0)
+        g.brains[n].ground = k
+        g.grounds[k].want_around(g.hunters[g.brains[n].hunter].walker.feet, 6.0)
+    }
+    g.look_around_for_loose(s, true)
+}
+
+/// What stands still and hurts. Nobody walks in there.
+fn Game.bans_now(g: Game, s: stage.Scene) -> Vec<mind.Ban> {
+    let out: Vec<mind.Ban> = []
+    for (of, box) in g.dangers {
+        if g.gone[of] { continue }
+        let p = stage.origin(g.now[of]).sub(stage.origin(g.made_place(of)))
+        let up: Option<u64> = .Some(of)
+        let moves = false
+        while up is .Some(i) { if g.role[i] is .Driven { .. } { if s.things[i].parts.spin is .None { moves = true } }; if g.role[i] is .Falls { .. } | .Hunts { .. } { moves = true }; let over = s.parent(i); if g.role[i] == .Rides && g.moves[i] && (if over is .Some(o) { !g.moves[o] } else { true }) { moves = true }; up = over }
+        if !moves { out.push(mind.Ban { of: of.to_u32(), lo: box.min.add(p), hi: box.max.add(p) }) }
+    }
+    out
+}
+
+/// Finds out what lies and what moves, and tells the maps.
+fn Game.look_around_for_loose(mut g: Game, s: stage.Scene, first: bool) {
+    let l = std.mem.replace(mut g.life_of_all, Life {})
+    let touched = std.mem.take(mut l.changed)
+    l.loose.clear()
+    while l.fallers.len() < g.fallers.len() { l.fallers.push(Lying {}) }
+    // Numbers of bodies that are gone may be somebody else's by now.
+    for n in 0..g.fallers.len() { if l.fallers[n].body != g.fallers[n].body || g.fallers[n].lost || g.gone[g.fallers[n].of] { g.show(l.fallers[n].body) } }
+    for n in 0..l.solids.len() { if l.solids[n].body != g.solids[n].body || g.solids[n].of == GONE { g.show(l.solids[n].body) } }
+    for n in 0..g.fallers.len() {
+        let f: view Faller = g.fallers[n]
+        let was = l.fallers[n]
+        // Its place in the list was given to another one.
+        if was.body != f.body { if was.laid { touched.push((was.lo, was.hi)) }; was = Lying { body: f.body } }
+        if f.lost || g.gone[f.of] { if was.laid { touched.push((was.lo, was.hi)) }; l.fallers[n] = Lying { body: f.body }; continue }
+        l.fallers[n] = g.settle_down(was, f.pose.place, first, mut touched, mut l.loose)
+    }
+    // Movers, Animations and what code moves: whatever is carried.
+    while l.solids.len() < g.solids.len() { l.solids.push(Lying {}) }
+    for n in 0..g.solids.len() {
+        let x = g.solids[n]
+        if !x.carried { continue }
+        let was = l.solids[n]
+        if was.body != x.body { if was.laid { touched.push((was.lo, was.hi)) }; was = Lying { body: x.body } }
+        if x.of == GONE { l.solids[n] = Lying { body: x.body }; continue }
+        if g.world.is_ghost(x.body) { continue }
+        l.solids[n] = g.settle_down(was, if g.stirred[x.of] { math.Vec3.splat(1.0e9) } else { was.place }, first, mut touched, mut l.loose)
+    }
+    if l.shuffled || g.went.len() + g.came.len() > 0 || first {
+        l.shuffled = false
+        let bans = g.bans_now(s)
+        if bans != l.bans {
+            for b in bans { if !l.bans.contains(b) { touched.push((b.lo, b.hi)) } }
+            for b in l.bans { if !bans.contains(b) { touched.push((b.lo, b.hi)) } }
+            for k in 0..g.grounds.len() { g.grounds[k].bans = bans.clone() }
+            l.bans = move bans
+        }
+    }
+    if !first { for (lo, hi) in touched { for k in 0..g.grounds.len() { g.grounds[k].touch(lo, hi) } } }
+    g.life_of_all = move l
+}
+
+/// This body counts for the maps, whatever stood there before.
+fn Game.show(mut g: Game, b: physics.BodyId) { for k in 0..g.grounds.len() { if b.index() < g.grounds[k].blind.len() { g.grounds[k].blind[b.index()] = false } } }
+
+/// One thing that can move: whether it lies by now. `place` far away says that it moved in this step.
+fn Game.settle_down(mut g: Game, was: Lying, place: math.Vec3, first: bool, mut touched: Vec<(math.Vec3, math.Vec3)>, mut loose: Vec<(math.Vec3, math.Vec3)>) -> Lying {
+    let l = was
+    let i = l.body.index()
+    if place.distance_sq(l.place) > 0.0009 {
+        if l.laid { touched.push((l.lo, l.hi)); l.laid = false }
+        l.place = if place.x > 1.0e8 { math.Vec3.ZERO } else { place }
+        l.still = if first { LIES } else { 0 }
+    } else { l.still += 1 }
+    if !l.laid && l.still >= LIES {
+        if g.world.around(l.body) is .Some((lo, hi)) { l.lo = lo; l.hi = hi; l.laid = true; touched.push((lo, hi)) }
+    }
+    if !l.laid { if g.world.around(l.body) is .Some(box) { loose.push(box) } }
+    for k in 0..g.grounds.len() {
+        while g.grounds[k].blind.len() <= i { g.grounds[k].blind.push(false) }
+        g.grounds[k].blind[i] = !l.laid
+    }
+    l
+}
+
+/// All creatures, for one step.
+fn Game.live(mut g: Game, s: stage.Scene) {
+    if g.brains.len() == 0 && !g.life_of_all.begun { return }
+    g.begin_life(s)
+    g.look_around_for_loose(s, false)
+    let now = g.steps
+    // One map at a time, a tile or two in each step: nobody sees that a creature starts to think a moment later, but everybody sees a picture that comes late.
+    let mine = g.grounds.find_index({ m => m.waiting() > 0 })
+    for k in 0..g.grounds.len() { g.tend(k, if mine == Option.Some(k) { TILES_A_STEP } else { 0 }) }
+    if g.brains.len() == 0 { return }
+    g.gather_crowd()
+    let ring = g.heard.len() > 0
+    for n in 0..g.brains.len() {
+        let h = g.brains[n].hunter
+        if !g.hunts(g.hunters[h]) || s.things[g.brains[n].of].parts.creature is .None { continue }
+        let b = std.mem.replace(mut g.brains[n], Brain { of: 0, hunter: 0 })
+        if ring { for r in 0..b.rules.len() { for w in b.rules[r].when { if w.sense == .Signal && g.hears(w.who) && r < b.rang.len() { b.rang[r] = now } } } }
+        if (now + b.of) % THINK == 0 || b.written is .None { g.think(s, n, mut b) }
+        let truce = g.life_of_all.truce
+        g.creep(s, n, mut b)
+        // Its own bite took the life: it has to forget like the others, and its brain was not in the list just then.
+        if g.life_of_all.truce > truce { for k in 0..g.grounds.len() { g.grounds[k].forget(b.of.to_u32()) }; g.brains[n] = Brain { of: b.of, hunter: b.hunter, ground: b.ground }; continue }
+        g.brains[n] = move b
+    }
+}
+
+/// One share of the work on a map, and what came of it for those who waited.
+fn Game.tend(mut g: Game, k: u64, tiles: u64) {
+    let now = g.steps
+    g.grounds[k].work(g.world, tiles, METRES_A_STEP)
+    for f in move std.mem.take(mut g.grounds[k].found) {
+        if f.who == ASKS { g.life_of_all.answer = .Some(f); continue }
+        let .Some(n) = g.brain_of(f.who.to_u64()) else { continue }
+        if g.brains[n].asked == 0 { continue }
+        g.brains[n].asked = 0
+        if f.whole { g.brains[n].way = mind.Way { gates: f.gates, end: f.end }; g.brains[n].shut = 0 } else { g.brains[n].way = mind.Way {}; g.brains[n].shut = now + RATE }
+    }
+    if g.grounds[k].renewed.len() == 0 { return }
+    // Whoever goes through there asks again, and goes on until the answer comes.
+    for n in 0..g.brains.len() {
+        if g.brains[n].ground != k { continue }
+        g.brains[n].shut = 0
+        let hit = false
+        for q in g.brains[n].way.at..g.brains[n].way.gates.len() { if g.grounds[k].renewed.contains(g.brains[n].way.gates[q].to >> 12) { hit = true; break } }
+        if hit { g.brains[n].way = mind.Way {}; g.ask_way(n) }
+    }
+}
+
+/// Everybody who walks, for getting past each other.
+fn Game.gather_crowd(mut g: Game) {
+    g.life_of_all.crowd.all.clear()
+    g.life_of_all.heights.clear()
+    // First the creatures by their number, then the others.
+    for b in g.brains {
+        let h: view Hunter = g.hunters[b.hunter]
+        let k: view physics.Walker = h.walker
+        if !g.hunts(h) { g.life_of_all.crowd.all.push(mind.Other { x: 1.0e7, z: 1.0e7, vx: 0.0, vz: 0.0, radius: 0.0 }); g.life_of_all.heights.push((0.0, 0.0)); continue }
+        g.life_of_all.crowd.all.push(mind.Other { x: k.feet.x, z: k.feet.z, vx: h.pace.x, vz: h.pace.z, radius: k.radius + ELBOW + h.nose * 0.4 })
+        g.life_of_all.heights.push((k.feet.y, k.feet.y + k.height))
+    }
+    for h in g.hunters {
+        if h.ghost || !g.hunts(h) || g.is_creature(h.of) { continue }
+        let k: view physics.Walker = h.walker
+        g.life_of_all.crowd.all.push(mind.Other { x: k.feet.x, z: k.feet.z, vx: h.pace.x, vz: h.pace.z, radius: k.radius + ELBOW, ours: 0.0 })
+        g.life_of_all.heights.push((k.feet.y, k.feet.y + k.height))
+    }
+    let k: view physics.Walker = g.walker
+    g.life_of_all.crowd.all.push(mind.Other { x: k.feet.x, z: k.feet.z, vx: k.velocity.x, vz: k.velocity.z, radius: k.radius + ELBOW, ours: 0.0 })
+    g.life_of_all.heights.push((k.feet.y, k.feet.y + k.height))
+    g.life_of_all.crowd.sort()
+}
+
+/// Whether a hunter is one of the creatures.
+fn Game.is_creature(g: Game, of: u64) -> bool { g.brain_of(of) is .Some }
+
+
+// Sensing.
+
+/// Reads its component again after somebody changed it.
+fn Game.read_creature(mut g: Game, s: stage.Scene, mut b: Brain, c: core.Creature) {
+    b.written = .Some(c.clone())
+    b.rules = c.read()
+    b.name = g.life_of_all.word(s.things[b.of].name)
+    // Without a word, everybody of the same character belongs together: a herd flees as one, and a dog fights a wolf.
+    b.side = g.life_of_all.word(if std.text.trim(c.side).len() == 0 { "side of every ${c.mind}" } else { "side ${std.text.trim(c.side)}" })
+    b.rule = NONE
+    b.true_now = 0
+    while b.rang.len() < b.rules.len() { b.rang.push(0) }
+    // Its foes, and everybody else the rules speak about.
+    let whos: Vec<str> = [""]
+    for r in b.rules {
+        for w in r.when { if (w.sense == .Sees || w.sense == .Remembers || w.sense == .Near || w.sense == .Far) && w.who != "home" && !whos.contains(w.who) { whos.push(w.who.clone()) } }
+        if !whos.contains(r.whom) { whos.push(r.whom.clone()) }
+    }
+    let old = std.mem.take(mut b.eyes)
+    for w in whos {
+        let e = Eye { who: w.clone() }
+        if old.find_index({ x => x.who == w }) is .Some(k) { e = Eye { who: w.clone(), of: old[k].of, sees: old[k].sees, seen: old[k].seen, spot: old[k].spot, heading: old[k].heading, notice: old[k].notice } }
+        for one in std.text.split(if w.len() == 0 { c.foes.clone() } else { w.clone() }, ",") {
+            if std.text.trim(one).len() == 0 { continue }
+            e.words.push(g.life_of_all.word(one)); e.words.push(g.life_of_all.word("side ${std.text.trim(one)}"))
+        }
+        b.eyes.push(move e)
+    }
+    b.against_player = c.mind != .Friend && b.eyes[0].words.contains(PLAYER_WORD)
+    b.attacks = c.harm > 0.0 && b.rules.any({ r => r.does == Option.Some(core.Deed.Chase) })
+    g.hunters[b.hunter].whom = if c.mind == .Friend { .Player } else { .Nobody }
+}
+
+/// Whether one of these words means this creature. A friend is also against whoever is against the player.
+fn Game.is_meant(g: Game, b: Brain, friend: bool, e: Eye, m: u64) -> bool {
+    let o: view Brain = g.brains[m]
+    if e.words.contains(o.name) || e.words.contains(o.side) { return true }
+    friend && e.who.len() == 0 && o.against_player && o.attacks && o.side != b.side
+}
+
+/// Nothing solid between two points, except those who walk.
+fn Game.is_clear(g: Game, from: math.Vec3, to: math.Vec3, mine: u32, theirs: u32) -> bool {
+    let without: Vec<u32> = [mine, theirs, PLAYER]
+    let d = to.sub(from)
+    let far = d.length()
+    if far < 0.05 { return true }
+    for _ in 0..5 {
+        let .Some(hit) = g.world.cast(from, d.scale(1.0 / far), far, without) else { return true }
+        if g.whom(hit.tag) is .Some(i) { if g.role[i] is .Hunts { .. } { without.push(hit.tag); continue } }
+        return false
+    }
+    false
+}
+
+/// Looks for those that `e` is about. `m` is the number of the creature, which nobody else has.
+fn Game.look_for(mut g: Game, s: stage.Scene, me: u64, b: Brain, mut e: Eye, c: core.Creature) {
+    let now = g.steps
+    let flocks = if g.flocks.len() > 0 { g.flocks_meant(s, e) } else { [] }
+    let h: view Hunter = g.hunters[b.hunter]
+    let feet = h.walker.feet
+    let eye = feet.add(math.Vec3.Y.scale(h.walker.height * 0.9))
+    let yaw = (yaw_of(h.start) + h.turned) * TURN
+    let (fx, fz) = (-std.f32.sin(yaw), -std.f32.cos(yaw))
+    let wide = std.f32.cos(std.num.clamp(c.angle, 0.0, 360.0) * 0.5 * TURN)
+    let far = std.num.clamp(c.sees, 0.0, 500.0)
+    // The nearest three within its sight, whom it knows already first.
+    let best: [(f32, Whom); 3] = [(1.0e9, .Nobody); 3]
+    let friend = c.mind == .Friend
+    let took = e.of
+    let consider = g.brains.len()
+    for m in 0..consider + 1 + flocks.len() {
+        let (at, tall, whom): (math.Vec3, f32, Whom) = if m > consider { let (at, n) = flocks[m - consider - 1]; (at, 0.5, .Thing { n }) } else if m == consider {
+            if !e.words.contains(PLAYER_WORD) || (friend && e.who.len() == 0) || g.state != .Playing || (c.mind != .Friend && now < g.life_of_all.truce) { continue }
+            (g.walker.feet, g.walker.height, .Player)
+        } else {
+            if m == me { continue }
+            let o: view Hunter = g.hunters[g.brains[m].hunter]
+            // Whoever has not read its own component yet has no name.
+            if g.gone[o.of] || o.ended || g.brains[m].written is .None { continue }
+            let dx = o.walker.feet.x - feet.x; let dz = o.walker.feet.z - feet.z
+            if dx * dx + dz * dz > far * far || !g.is_meant(b, friend, e, m) { continue }
+            (o.walker.feet, o.walker.height, .Thing { n: o.of })
+        }
+        let d = at.sub(feet)
+        let l = d.length()
+        if l > far || d.y.abs() > far * 0.7 + tall { continue }
+        let flat_far = std.num.max(level(d), 0.001)
+        // Somebody who breathes down its neck is noticed from behind as well.
+        if flat_far > 1.3 + h.walker.radius && (d.x * fx + d.z * fz) / flat_far < wide { continue }
+        let score = if whom == took { l * 0.6 } else { l }
+        let k: u64 = 3
+        while k > 0 && best[k - 1].0 > score { k -= 1 }
+        if k < 3 { let j: u64 = 2; while j > k { best[j] = best[j - 1]; j -= 1 }; best[k] = (score, whom) }
+    }
+    let seen: Option<(Whom, math.Vec3, math.Vec3, f32)> = .None
+    for (score, whom) in best {
+        if score >= 1.0e9 { break }
+        let (at, tall, going, tag) = g.body_of(whom)
+        let (chest, head) = (at.add(math.Vec3.Y.scale(tall * 0.6)), at.add(math.Vec3.Y.scale(tall * 0.95)))
+        if g.fog_lets_see(eye, chest) && g.is_clear(eye, chest, h.walker.tag, tag) || g.fog_lets_see(eye, head) && g.is_clear(eye, head, h.walker.tag, tag) { seen = .Some((whom, at, going, at.distance(feet))); break }
+    }
+    if seen is .Some((whom, at, going, l)) {
+        let known = e.seen > 0 && now - e.seen < steps_of(c.forgets)
+        let part = l / std.num.max(far, 0.1)
+        // A tenth of a second in front of its nose, and nearly a second at the end of its sight.
+        e.notice = if known { 1.0 } else { std.num.min(e.notice + THINK.to_f32() / RATE.to_f32() / (0.1 + 0.8 * part * part), 1.0) }
+        if e.notice >= 1.0 {
+            if !known && e.who.len() == 0 { let name = g.name_of(s, whom); g.tell(s, .Some(b.of), News { what: "noticed", word: name, strength: 1.0 }) }
+            e.of = whom
+            e.sees = true
+            e.seen = now
+            e.spot = at
+            e.heading = going
+        }
+    } else {
+        e.notice = std.num.max(e.notice - 0.08, 0.0)
+        if now - e.seen > 20 { e.sees = false }
+    }
+    if e.of is .Thing { n } { if g.gone[n] { e.of = .Nobody; e.sees = false; e.seen = 0; e.notice = 0.0 } }
+}
+
+/// Its feet, its height, its speed and its number in the world of physics.
+fn Game.body_of(g: Game, w: Whom) -> (math.Vec3, f32, math.Vec3, u32) {
+    match w {
+        .Player => (g.walker.feet, g.walker.height, g.walker.velocity, PLAYER)
+        .Thing { n } => { if g.role[n] is .Hunts { n: h } { let k: view Hunter = g.hunters[h]; (k.walker.feet, k.walker.height, k.pace, k.walker.tag) } else { (g.where_is(n), 1.0, math.Vec3.ZERO, n.to_u32() + 1) } }
+        .Nobody => (math.Vec3.ZERO, 0.0, math.Vec3.ZERO, 0)
+    }
+}
+
+fn Game.name_of(g: Game, s: stage.Scene, w: Whom) -> str {
+    match w { .Player => if g.played is .Some(p) { s.things[p].name.clone() } else { "player" }, .Thing { n } => s.things[n].name.clone(), .Nobody => "" }
+}
+
+/// How far a noise can be heard, in metres. 0 is nothing anybody listens to.
+fn loud(n: News) -> f32 {
+    match n.what {
+        "stepped" => n.strength * 1.7
+        "landed" => std.num.min(n.strength * 1.6, 18.0)
+        "jumped" => 4.0
+        "knocked" => std.num.min(n.strength * 2.5, 20.0)
+        "broke" => 18.0
+        "shot" | "exploded" => 45.0
+        "sound" => 14.0
+        "attacked" => 9.0
+        _ => 0.0
+    }
+}
+
+/// At the end of a step: who heard what.
+fn Game.overhear(mut g: Game) {
+    if g.brains.len() == 0 { return }
+    if g.went.len() + g.came.len() > 0 { g.life_of_all.shuffled = true }
+    let now = g.steps
+    for k in 0..g.fresh.len() {
+        let far = loud(g.fresh[k])
+        if far <= 0.0 { continue }
+        let place = g.fresh[k].place
+        let by = g.fresh[k].of
+        let from: u32 = NONE
+        if by != NOBODY { if g.brain_of(by.to_u64()) is .Some(m) { from = g.brains[m].side } }
+        if now < g.life_of_all.truce && (by == NOBODY || g.played == Option.Some(by.to_u64())) { continue }
+        for n in 0..g.brains.len() {
+            let b: view Brain = g.brains[n]
+            if b.of == by.to_u64() || (from != NONE && from == b.side) { continue }
+            let .Some(c) = b.written else { continue }
+            let d = place.sub(g.hunters[b.hunter].walker.feet)
+            let r = far * std.num.clamp(c.hears, 0.0, 100.0)
+            if d.x * d.x + d.z * d.z + d.y * d.y * 4.0 > r * r { continue }
+            // A friend does not start at the steps of its player.
+            if c.mind == .Friend { continue }
+            g.brains[n].heard = now
+            g.brains[n].noise = place
+        }
+    }
+}
+
+/// Somebody was hurt by somebody.
+fn Game.was_hit(mut g: Game, who: u64, by: Option<u64>) {
+    if g.brains.len() == 0 { return }
+    let from: Whom = if by is .Some(i) { if g.role[i] == .Played { .Player } else { .Thing { n: i } } } else { .Nobody }
+    let .Some(n) = g.brain_of(who) else { return }
+    let (at, _, going, _) = g.body_of(from)
+    g.brains[n].hurt = g.steps
+    if from == .Player { g.life_of_all.truce = 0 }
+    g.brains[n].blow = if from == .Nobody { g.hunters[g.brains[n].hunter].walker.feet } else { at }
+    // Now it knows who that was, if it is one of its foes.
+    if from == .Nobody || g.brains[n].eyes.len() == 0 { return }
+    let meant = if by is .Some(i) { if from == .Player { g.brains[n].against_player } else if g.brain_of(i) is .Some(m) { g.is_meant(g.brains[n], false, g.brains[n].eyes[0], m) } else { false } } else { false }
+    if meant { g.brains[n].eyes[0].of = from; g.brains[n].eyes[0].seen = g.steps; g.brains[n].eyes[0].spot = at; g.brains[n].eyes[0].heading = going; g.brains[n].eyes[0].notice = 1.0 }
+}
+
+/// Steps after a lost life in which nobody hunts the player, unless the player hurts somebody.
+const TRUCE: u64 = 720
+
+/// The player lost a life: whoever hunted has forgotten it and starts at home.
+fn Game.forget_all(mut g: Game) {
+    g.life_of_all.truce = g.steps + TRUCE
+    for n in 0..g.brains.len() {
+        for k in 0..g.grounds.len() { g.grounds[k].forget(g.brains[n].of.to_u32()) }
+        let b: view Brain = g.brains[n]
+        g.brains[n] = Brain { of: b.of, hunter: b.hunter, ground: b.ground }
+    }
+}
+
+
+// Thinking.
+
+fn lately(now: u64, step: u64, most: u64) -> bool { step > 0 && now - step <= most }
+
+fn Game.is_true(g: Game, b: Brain, r: u64, w: core.When, c: core.Creature, share: f32) -> bool {
+    let now = g.steps
+    let feet = g.hunters[b.hunter].walker.feet
+    let long = steps_of(c.forgets)
+    let yes = match w.sense {
+        .Always => true
+        .Sees => b.eye(w.who).sees
+        .Remembers => { let e = b.eye(w.who); !e.sees && lately(now, e.seen, long) }
+        .Hears => lately(now, b.heard, long)
+        .Hurt => lately(now, b.hurt, std.num.min(long, 5 * RATE))
+        .Called => lately(now, b.called, long)
+        .Signal => r < b.rang.len() && lately(now, b.rang[r], long)
+        .Near | .Far => {
+            let near = w.number
+            let far: f32 = 1.0e9
+            if w.who == "home" { far = level(feet.sub(g.hunters[b.hunter].feet)); if near == 0.0 { near = std.num.max(c.home, 1.0) } } else { far = g.nearest_of(b, b.eye(w.who), feet) }
+            // Once a rule counts it holds a little longer, or somebody would turn round and round at the edge.
+            let on = b.rule == r.to_u32()
+            if w.sense == .Near { far <= near * (if !on { 1.0 } else if w.not { 0.8 } else { 1.25 }) } else { far > near * (if !on { 1.0 } else if w.not { 1.25 } else { 0.6 }) }
+        }
+        .Under => share < w.number
+        .Over => share > w.number
+        .Alone => {
+            let alone = true
+            for o in g.brains { if o.side == b.side && o.of != b.of && o.written is .Some && !g.gone[o.of] && level(g.hunters[o.hunter].walker.feet.sub(feet)) < 12.0 { alone = false; break } }
+            alone
+        }
+    }
+    yes != w.not
+}
+
+fn Brain.eye(b: Brain, who: str) -> view Eye {
+    for n in 0..b.eyes.len() { if b.eyes[n].who == who { return b.eyes[n] } }
+    b.eyes[0]
+}
+
+/// Metres to the nearest one that a word means, seen or not.
+fn Game.nearest_of(g: Game, b: Brain, e: Eye, feet: math.Vec3) -> f32 {
+    let best: f32 = 1.0e9
+    if e.words.contains(PLAYER_WORD) { best = g.walker.feet.distance(feet) }
+    for m in 0..g.brains.len() {
+        let o: view Brain = g.brains[m]
+        if o.of == b.of || o.written is .None || g.gone[o.of] || !(e.words.contains(o.name) || e.words.contains(o.side)) { continue }
+        best = std.num.min(best, g.hunters[o.hunter].walker.feet.distance(feet))
+    }
+    best
+}
+
+fn Game.think(mut g: Game, s: stage.Scene, n: u64, mut b: Brain) {
+    let .Some(c) = s.things[b.of].parts.creature.clone() else { return }
+    let now = g.steps
+    let changed = if b.written is .Some(w) { w != c } else { true }
+    if changed { g.read_creature(s, mut b, c) }
+    let feet = g.hunters[b.hunter].walker.feet
+    let k = g.ground_for(g.hunters[b.hunter].walker, c.jumps)
+    if k != b.ground { g.grounds[b.ground].forget(b.of.to_u32()); b.ground = k; b.way = mind.Way {}; b.asked = 0 }
+    g.grounds[k].want_around(feet, 3.0)
+    b.beside = false
+    for (lo, hi) in g.life_of_all.loose {
+        let r = g.hunters[b.hunter].walker.radius + 0.8
+        if feet.x > lo.x - r && feet.x < hi.x + r && feet.z > lo.z - r && feet.z < hi.z + r && feet.y < hi.y + 0.5 && feet.y + g.hunters[b.hunter].walker.height > lo.y - 0.5 { b.beside = true; break }
+    }
+    for i in 0..b.eyes.len() {
+        let e = std.mem.replace(mut b.eyes[i], Eye {})
+        g.look_for(s, n, b, mut e, c)
+        b.eyes[i] = move e
+    }
+    if g.sent_or_scared(s, n, mut b, c) { return }
+    let share: f32 = 1.0
+    let h = g.frail[b.of]
+    if h != NONE { if s.things[h.to_u64()].parts.health is .Some(k) { share = g.life[h.to_u64()] / std.num.max(k.points, 0.001) } }
+    let does: Option<u64> = .None
+    let bits: u64 = 0
+    for r in 0..b.rules.len() {
+        let all = true
+        for w in b.rules[r].when { if !g.is_true(b, r, w, c, share) { all = false; break } }
+        if !all { continue }
+        let bit = 1u64 << std.num.min(r, 63)
+        bits |= bit
+        let begins = b.true_now & bit == 0
+        if b.rules[r].calls && (begins || now - b.cried > 3 * RATE) { b.cried = now; g.cry(s, n, b) }
+        if begins { for w in b.rules[r].sends { g.send(w); g.tell(s, .Some(b.of), News { what: "signal", word: w.clone(), text: w.clone() }) } }
+        if b.rules[r].does is .Some { does = .Some(r); break }
+    }
+    b.true_now = bits
+    let r = if does is .Some(r) { r.to_u32() } else { NONE }
+    if r != b.rule {
+        b.rule = r
+        b.since = now
+        b.tries = 0
+        b.wait = 0
+        b.there = false
+        b.goes = false
+        b.runs = false
+        b.trots = false
+        b.aim = .None
+        b.stuck = 0
+        b.slot = .None
+    }
+    if does is .Some(r) {
+        let e = b.rules[r].whom.clone()
+        let deed = b.rules[r].does ?? .Stand
+        g.do_it(s, n, mut b, c, deed, e)
+    } else { b.goes = false }
+}
+
+/// Calls the others of its side to where it saw somebody, or was hurt.
+fn Game.cry(mut g: Game, s: stage.Scene, me: u64, b: Brain) {
+    let feet = g.hunters[b.hunter].walker.feet
+    let about = if b.eyes[0].seen > 0 && (b.eyes[0].sees || b.eyes[0].seen >= b.hurt) { b.eyes[0].spot } else if b.hurt > 0 { b.blow } else { feet }
+    for m in 0..g.brains.len() {
+        if m == me || g.brains[m].side != b.side || g.brains[m].written is .None { continue }
+        if g.hunters[g.brains[m].hunter].walker.feet.distance(feet) > CALL { continue }
+        g.brains[m].called = g.steps
+        g.brains[m].call = about
+    }
+    let _ = s
+    g.whisper("called", b.of, feet, 1.0)
+}
+
+
+// Doing.
+
+/// Goes to a place, until it is `near` metres away from it.
+fn Game.head_for(mut g: Game, n: u64, mut b: Brain, to: math.Vec3, near: f32, runs: bool) {
+    let feet = g.hunters[b.hunter].walker.feet
+    let moved = to.distance(b.goal)
+    b.goal = to
+    b.near = near
+    b.runs = runs
+    b.trots = false
+    b.goes = true
+    let far = to.distance(feet)
+    b.there = level(to.sub(feet)) <= near && (to.y - feet.y).abs() < 1.6
+    if b.there { return }
+    b.straight = far < 60.0 && g.grounds[b.ground].line(feet, to).1
+    if b.straight { b.way = mind.Way {}; if b.asked > 0 { g.grounds[b.ground].forget(b.of.to_u32()); b.asked = 0 }; b.shut = 0; return }
+    if moved > 0.5 { b.shut = std.num.min(b.shut, g.steps + 20) }
+    let old = b.way.gates.len() == 0 || b.way.end.distance(to) > 0.7 + far * 0.12
+    if old && b.asked == 0 && g.steps >= b.shut { b.asked = g.steps; g.grounds[b.ground].ask(b.of.to_u32(), feet, to) }
+}
+
+/// Asks once more, from outside of a thought.
+fn Game.ask_way(mut g: Game, n: u64) {
+    if !g.brains[n].goes || g.brains[n].straight { return }
+    g.brains[n].asked = g.steps
+    g.grounds[g.brains[n].ground].ask(g.brains[n].of.to_u32(), g.hunters[g.brains[n].hunter].walker.feet, g.brains[n].goal)
+}
+
+/// A place by chance, `least` to `most` metres from `from`, that it can walk to from where it is. Nothing when the first tries find none.
+fn Game.some_place(mut g: Game, b: Brain, from: math.Vec3, least: f32, most: f32) -> Option<math.Vec3> {
+    let feet = g.hunters[b.hunter].walker.feet
+    let island = if g.grounds[b.ground].near(feet, 1.6, mind.NONE) is .Some(s) { g.grounds[b.ground].island(s.rect) } else { return .None }
+    for _ in 0..4 {
+        let turn = g.chance.roll() * 6.2831853
+        let far = least + (most - least) * std.f32.sqrt(g.chance.roll())
+        let p = math.Vec3.new(from.x + std.f32.cos(turn) * far, from.y, from.z + std.f32.sin(turn) * far)
+        if g.grounds[b.ground].near(p, 1.5, island) is .Some(s) { return .Some(s.at) }
+    }
+    .None
+}
+
+fn Game.do_it(mut g: Game, s: stage.Scene, n: u64, mut b: Brain, c: core.Creature, deed: core.Deed, whom: str) {
+    let now = g.steps
+    let h: view Hunter = g.hunters[b.hunter]
+    let (feet, home, radius) = (h.walker.feet, h.feet, h.walker.radius)
+    let e = { let x = b.eye(whom); (x.of, x.sees, x.seen, x.spot, x.heading) }
+    let (of, sees, seen, spot, heading) = e
+    match deed {
+        .Chase => {
+            if seen == 0 || of == .Nobody { b.goes = false; return }
+            let (at, _, going, _) = g.body_of(of)
+            let to = g.under_flock(s, of, if sees { at } else { spot }, feet)
+            let far = level(to.sub(feet))
+            // Where it will be when we get there, so that running past does not help it.
+            if sees && far > 2.0 { to = to.add(flat(going).scale(std.num.min(far / std.num.max(c.runs, 0.5), 0.8))) }
+            let stand = radius + h.nose + g.edge_of(s, of) + std.num.max(c.reach * 0.6, 0.05)
+            let place = g.place_around(n, mut b, of, to, stand, far)
+            g.head_for(n, mut b, place, 0.12, true)
+            b.aim = .Some(std.f32.atan2(-(at.x - feet.x), -(at.z - feet.z)) / TURN)
+            if !sees && b.there { b.eyes[0].seen = if b.eyes[0].seen > 0 { std.num.max(b.eyes[0].seen, 1) } else { 0 } }
+        }
+        .Flee => {
+            let from = if sees || (seen > 0 && now - seen < steps_of(c.forgets)) { spot } else if b.hurt > 0 && now - b.hurt < 5 * RATE { b.blow } else if b.called > b.heard { b.call } else if b.heard > 0 { b.noise } else { spot }
+            g.run_from(n, mut b, c, if sees { let (at, _, _, _) = g.body_of(of); at } else { from })
+        }
+        .Hide => {
+            if b.there { b.goes = false; b.aim = .Some(std.f32.atan2(-(spot.x - feet.x), -(spot.z - feet.z)) / TURN); return }
+            if b.goes { let (to, near) = (b.goal, b.near); g.head_for(n, mut b, to, near, true); return }
+            if g.cover_from(b, spot, 12.0) is .Some(p) { g.head_for(n, mut b, p, 0.4, true) } else { g.run_from(n, mut b, c, spot) }
+        }
+        .Look => {
+            let to = if b.called > b.heard { b.call } else if b.heard > 0 { b.noise } else { spot }
+            if b.wait > 0 {
+                // It is there and looks around.
+                if now >= b.wait { b.wait = 0; b.heard = 0; b.called = 0; b.there = false; return }
+                b.goes = false
+                b.aim = .Some(yaw_of(g.hunters[b.hunter].start) + g.hunters[b.hunter].turned + (if (b.wait - now) / 50 % 2 == 0 { 55.0 } else { -55.0 }))
+                return
+            }
+            g.head_for(n, mut b, to, 1.0, true)
+            b.runs = b.called > b.heard
+            b.trots = c.mind == .Hunter && !b.runs
+            if b.there || (now < b.shut && b.asked == 0) { b.wait = now + 170; b.goes = false }
+        }
+        .Search => {
+            if b.wait > now { b.goes = false; b.aim = .Some(yaw_of(g.hunters[b.hunter].start) + g.hunters[b.hunter].turned + (if (b.wait - now) / 25 % 2 == 0 { 70.0 } else { -70.0 })); return }
+            if b.goes && !b.there && !(now < b.shut && b.asked == 0) { let (to, near) = (b.goal, b.near); g.head_for(n, mut b, to, near, true); return }
+            let to: Option<math.Vec3> = if b.tries == 0 { .Some(spot) }
+                else if b.tries == 1 && level(heading) > 0.5 { .Some(g.grounds[b.ground].line(spot, spot.add(flat(heading).scale(1.6))).0) }
+                else { g.some_place(b, b.goal, 2.5, 7.0) }
+            if b.tries > 1 { b.wait = now + 45 }
+            b.tries += 1
+            if to is .Some(p) { g.head_for(n, mut b, p, 0.6, true) }
+        }
+        .Patrol => {
+            let .Some(path) = s.things[b.of].parts.path else { g.do_it(s, n, mut b, c, .Guard, whom); return }
+            if path.points.len() == 0 { g.do_it(s, n, mut b, c, .Guard, whom); return }
+            if b.wait > now { b.goes = false; return }
+            if b.goes && (b.there || (now < b.shut && b.asked == 0)) {
+                if b.wait == 0 && path.pause > 0.05 { b.wait = now + steps_of(path.pause); b.goes = false; return }
+                b.wait = 0
+                let last = path.points.len()
+                match path.repeat {
+                    .Once => { if b.leg < last { b.leg += 1 } }
+                    .Again => { b.leg = if b.leg >= last { 0 } else { b.leg + 1 } }
+                    .Back => { if b.leg >= last { b.back = true } else if b.leg == 0 { b.back = false }; b.leg = if b.back { b.leg - 1 } else { b.leg + 1 } }
+                }
+            }
+            let to = g.patrol_point(s, b, path, b.leg)
+            g.head_for(n, mut b, to, 0.35, false)
+        }
+        .Guard => {
+            g.head_for(n, mut b, home, 0.4, false)
+            if !b.there { b.aim = .None; return }
+            b.goes = false
+            if now >= b.wait { b.wait = now + 120 + (g.chance.roll() * 150.0).to_u64(); b.aim = .Some(yaw_of(g.hunters[b.hunter].start) + (if b.tries % 2 == 0 { 0.0 } else { g.chance.roll() * 100.0 - 50.0 })); b.tries += 1 }
+        }
+        .Stroll | .Graze => {
+            if b.wait > now { b.goes = false; return }
+            if b.goes && !b.there && !(now < b.shut && b.asked == 0) { let (to, near) = (b.goal, b.near); g.head_for(n, mut b, to, near, false); return }
+            let graze = deed == .Graze
+            if b.wait == 0 && b.tries > 0 {
+                // A while in every place: long for whoever eats.
+                b.wait = now + (if graze { 150.0 + g.chance.roll() * 360.0 } else { 40.0 + g.chance.roll() * 160.0 }).to_u64()
+                b.goes = false
+                return
+            }
+            b.wait = 0
+            b.tries += 1
+            let middle = home
+            let most = std.num.clamp(c.home, 0.5, 200.0)
+            if graze && c.mind == .Herd {
+                // Where the others are, but not too far from home.
+                let sum = math.Vec3.ZERO
+                let many: f32 = 0.0
+                for o in g.brains { if o.side == b.side && o.written is .Some && o.of != b.of && !g.gone[o.of] { let p = g.hunters[o.hunter].walker.feet; if p.distance(feet) < 30.0 { sum = sum.add(p); many += 1.0 } } }
+                if many > 0.0 { middle = sum.scale(1.0 / many); if level(middle.sub(home)) > most { middle = home.add(flat(middle.sub(home)).normalize_or_zero().scale(most)) }; most = std.num.min(most, 2.0 + std.f32.sqrt(many) * 1.6) }
+            }
+            // Those who eat go a few steps, the others all over the place.
+            let away = level(feet.sub(middle)) > most
+            let to = if graze && !away { g.some_place(b, feet, 1.5, 5.0) } else { g.some_place(b, middle, 0.0, most) }
+            if to is .Some(p) { if level(p.sub(middle)) <= most + 1.0 || away { g.head_for(n, mut b, p, 0.4, away && level(feet.sub(middle)) > most * 2.0) } }
+        }
+        .Follow => {
+            let to: Option<math.Vec3> = if whom == "player" { .Some(g.walker.feet) } else if of != .Nobody && seen > 0 { let (at, _, _, _) = g.body_of(of); .Some(at) } else { .None }
+            let .Some(to) = to else { b.goes = false; return }
+            let far = to.distance(feet)
+            // Several of them keep a little room between each other.
+            let near = 2.0 + radius + (b.of % 4).to_f32() * 0.5
+            if far > near + (if b.goes && !b.there { 0.0 } else { 1.0 }) { g.head_for(n, mut b, to, near, far > 5.0 || b.runs && far > 3.0) } else { b.goes = false; b.there = true; b.aim = if far > 0.3 { .Some(std.f32.atan2(-(to.x - feet.x), -(to.z - feet.z)) / TURN) } else { .None } }
+        }
+        .Stand => { b.goes = false; if sees { let (at, _, _, _) = g.body_of(of); b.aim = .Some(std.f32.atan2(-(at.x - feet.x), -(at.z - feet.z)) / TURN) } }
+        .Home => { g.head_for(n, mut b, home, 0.4, false); if b.there { b.goes = false; b.aim = .Some(yaw_of(g.hunters[b.hunter].start)) } }
+    }
+}
+
+/// The point of its Path, on the map. Number 0 is where it stood in the beginning.
+fn Game.patrol_point(mut g: Game, s: stage.Scene, b: Brain, p: core.Path, leg: u64) -> math.Vec3 {
+    let home = g.hunters[b.hunter].feet
+    if leg == 0 || leg > p.points.len() { return home }
+    let v = p.points[leg - 1]
+    let by = math.Vec3.new(v.x, v.y, v.z)
+    if s.parent(b.of) is .Some(u) { by = pose_of(g.now[u]).turn.mul_vec3(by) }
+    let to = home.add(by)
+    if g.grounds[b.ground].near(to, 2.5, mind.NONE) is .Some(x) { x.at } else { to }
+}
+
+/// How many rings of hunters there are around somebody.
+const RINGS: u32 = 4
+
+/// Where to go around somebody, so that many hunters come from all sides instead of queueing up. Each one claims a place on a ring and keeps it. On the way to one
+/// on the other side it goes round those who stand there already.
+fn Game.place_around(mut g: Game, me: u64, mut b: Brain, of: Whom, at: math.Vec3, stand: f32, far: f32) -> math.Vec3 {
+    if far > 7.0 { b.slot = .None; return at }
+    let feet = g.hunters[b.hunter].walker.feet
+    let mine = std.f32.atan2(feet.z - at.z, feet.x - at.x)
+    let radius = g.hunters[b.hunter].walker.radius + ELBOW
+    let deep = radius * 2.1 + g.hunters[b.hunter].nose
+    let taken: Vec<(f32, u32)> = []
+    let many: f32 = 1.0
+    for m in 0..g.brains.len() {
+        let o: view Brain = g.brains[m]
+        if m == me || o.rule == NONE || o.eyes.len() == 0 || o.eyes[0].of != of { continue }
+        if o.slot is .Some(t) { taken.push(t); many += 1.0 }
+    }
+    let keeps = b.slot
+    b.slot = .None
+    for r in 0..RINGS {
+        let ring = stand + deep * r.to_f32()
+        // How much of the circle one of them takes. Few of them spread out, many stand side by side.
+        let part = 2.0 * std.f32.asin(std.num.min(radius / std.num.max(ring, radius), 1.0)) * 1.12
+        if keeps is .Some((a, k)) { if k == r && is_free(taken, a, r, part) && g.can_stand(b, at, a, ring) { b.slot = keeps; break } }
+        let wide = std.num.clamp(6.2831853 / many, part, 1.9)
+        for room in [wide, part] {
+            if b.slot is .Some { break }
+            let turns = (6.2831853 / (part * 0.5)).to_u64()
+            for k in 0..turns + 1 {
+                // From its own side outwards, to the left and to the right.
+                let a = mine + part * 0.5 * ((k + 1) / 2).to_f32() * (if k % 2 == 0 { 1.0 } else { -1.0 })
+                if is_free(taken, a, r, room) && g.can_stand(b, at, a, ring) { b.slot = .Some((a, r)); break }
+            }
+        }
+        if b.slot is .Some { break }
+    }
+    let .Some((a, r)) = b.slot else { return at }
+    let ring = stand + deep * r.to_f32()
+    let to = math.Vec3.new(at.x + std.f32.cos(a) * ring, at.y, at.z + std.f32.sin(a) * ring)
+    let turn = turn_to(a, mine)
+    if turn.abs() < 0.8 { return to }
+    // Round the others, the shorter way when there is one.
+    let out = std.num.clamp(far, stand + radius * 2.7, stand + radius * 5.0)
+    for way in [turn, -turn] {
+        let p = mine + (if way > 0.0 { 0.7 } else { -0.7 })
+        if g.can_stand(b, at, p, out) { return math.Vec3.new(at.x + std.f32.cos(p) * out, at.y, at.z + std.f32.sin(p) * out) }
+    }
+    to
+}
+
+/// From direction `b` to direction `a`, between minus and plus half a turn, in radians.
+@inline(always)
+fn turn_to(a: f32, b: f32) -> f32 { let d = a - b; d - std.f32.round(d / 6.2831853) * 6.2831853 }
+
+fn is_free(taken: Vec<(f32, u32)>, a: f32, ring: u32, room: f32) -> bool {
+    for (t, r) in taken { if r == ring && turn_to(a, t).abs() < room * 0.98 { return false } }
+    true
+}
+
+/// Whether one can get to a place on a ring from its middle: not behind a wall, and not beside a bridge.
+fn Game.can_stand(g: Game, b: Brain, at: math.Vec3, a: f32, ring: f32) -> bool { g.grounds[b.ground].line(at, math.Vec3.new(at.x + std.f32.cos(a) * ring, at.y, at.z + std.f32.sin(a) * ring)).1 }
+
+/// Away from a place: to where it gets furthest, a little the way the others of its side go.
+fn Game.run_from(mut g: Game, n: u64, mut b: Brain, c: core.Creature, from: math.Vec3) {
+    let h: view Hunter = g.hunters[b.hunter]
+    let feet = h.walker.feet
+    let pace = flat(h.pace)
+    let away = flat(feet.sub(from)).normalize_or_zero()
+    let with = math.Vec3.ZERO
+    for o in g.brains { if o.side == b.side && o.written is .Some && o.of != b.of { let k: view Hunter = g.hunters[o.hunter]; if k.walker.feet.distance_sq(feet) < 100.0 { with = with.add(flat(k.pace)) } } }
+    with = with.normalize_or_zero()
+    let going = pace.normalize_or_zero()
+    let best: f32 = -1.0e9
+    let to = feet
+    let reach = std.num.clamp(c.runs * 1.6, 3.0, 12.0)
+    for k in 0..12u64 {
+        let (z, x) = std.f32.sin_cos(k.to_f32() * 0.5235988 + (b.of % 7).to_f32() * 0.07)
+        let (p, _) = g.grounds[b.ground].line(feet, feet.add(math.Vec3.new(x * reach, 0.0, z * reach)))
+        let free = level(p.sub(feet))
+        let score = level(p.sub(from)) + free * 0.6 + (x * away.x + z * away.z) * 1.5 + (x * with.x + z * with.z) * 1.6 + (x * going.x + z * going.z) * 1.4
+        // Not past the one it runs from.
+        let past = (from.x - feet.x) * x + (from.z - feet.z) * z
+        if past > 0.0 && past < free { let side = ((from.x - feet.x) * z - (from.z - feet.z) * x).abs(); if side < 2.5 { score -= 8.0 } }
+        if score > best { best = score; to = p }
+    }
+    if level(to.sub(feet)) < 1.2 {
+        // In a corner: anywhere else, on whatever way there is.
+        if b.goes && !b.straight && !b.there { let (old, near) = (b.goal, b.near); g.head_for(n, mut b, old, near, true); return }
+        if g.some_place(b, feet, 8.0, 18.0) is .Some(p) { g.head_for(n, mut b, p, 0.6, true) }
+        return
+    }
+    g.head_for(n, mut b, to, 0.4, true)
+}
+
+/// The nearest place within `most` metres where nobody can see it from `eye`.
+fn Game.cover_from(mut g: Game, b: Brain, from: math.Vec3, most: f32) -> Option<math.Vec3> {
+    let h: view Hunter = g.hunters[b.hunter]
+    let (feet, tall, tag) = (h.walker.feet, h.walker.height, h.walker.tag)
+    let eye = from.add(math.Vec3.Y.scale(1.6))
+    let island = if g.grounds[b.ground].near(feet, 1.6, mind.NONE) is .Some(s) { g.grounds[b.ground].island(s.rect) } else { return .None }
+    let best: Option<math.Vec3> = .None
+    let least: f32 = 1.0e9
+    for ring in 1..5u64 {
+        for k in 0..8u64 {
+            let (z, x) = std.f32.sin_cos((k.to_f32() + (ring % 2).to_f32() * 0.5) * 0.7853982)
+            let r = most * ring.to_f32() / 4.0
+            let .Some(p) = g.grounds[b.ground].near(math.Vec3.new(feet.x + x * r, feet.y, feet.z + z * r), 0.8, island) else { continue }
+            let cost = r - level(p.at.sub(from)) * 0.5
+            if cost >= least || level(p.at.sub(from)) < 4.0 || g.is_clear(eye, p.at.add(math.Vec3.Y.scale(tall * 0.7)), tag, PLAYER) { continue }
+            least = cost
+            best = .Some(p.at)
+        }
+        if best is .Some { break }
+    }
+    best
+}
+
+
+// Moving.
+
+/// One step on its way, and the blow when somebody is near enough.
+fn Game.creep(mut g: Game, s: stage.Scene, n: u64, mut b: Brain) {
+    let now = g.steps
+    let .Some(c) = b.written.clone() else { return }
+    let h = g.hunters[b.hunter].clone()
+    let feet = h.walker.feet
+    let top = std.num.clamp(if b.runs { c.runs } else if b.trots { (c.speed + c.runs) * 0.5 } else { c.speed }, 0.0, 30.0)
+    let want = math.Vec3.ZERO
+    let map = b.ground
+    if b.goes && !b.there {
+        let to = b.goal
+        let left = level(b.goal.sub(feet))
+        if !b.straight {
+            if b.way.gates.len() == 0 { left = 0.0 } else {
+                let next = g.grounds[map].follow(mut b.way, feet)
+                to = next.to
+                left = next.left
+                if next.lost && b.asked == 0 { b.asked = now; g.grounds[map].ask(b.of.to_u32(), feet, b.goal) }
+                // Round the corner before it is reached.
+                let near = level(next.to.sub(feet))
+                if near < 0.5 && next.then != next.to { let t = 1.0 - near / 0.5; to = to.lerp(next.then, t * 0.5) }
+            }
+        }
+        let d = flat(to.sub(feet))
+        let l = level(d)
+        if left <= b.near && level(b.goal.sub(feet)) <= b.near { b.there = true } else if l > 0.001 && left > 0.0 {
+            // Slower on the last half metre, and slower when it has to turn round first.
+            let speed = top * std.num.clamp((left - b.near) * 2.5 / std.num.max(top, 0.5) + 0.15, 0.0, 1.0)
+            want = d.scale(speed / l)
+        }
+    }
+    let raised = b.lands > 0
+    if raised { want = math.Vec3.ZERO }
+    // Past the others.
+    let speed = h.pace
+    if want != math.Vec3.ZERO || true {
+        g.life_of_all.crowd.near(n, g.life_of_all.heights, mut g.life_of_all.others)
+        if g.life_of_all.others.len() > 0 {
+            let (x, z) = mind.avoid(feet.x, feet.z, h.walker.radius + ELBOW + h.nose * 0.4, speed.x, speed.z, want.x, want.z, std.num.max(top, 1.0), g.life_of_all.others)
+            want = math.Vec3.new(x, 0.0, z)
+        }
+    }
+    h.pace = toward(speed, want, std.num.max(top, 1.5) * (if raised { 9.0 } else { 6.0 }) * DT)
+    if want == math.Vec3.ZERO && level(h.pace) < 0.03 { h.pace = math.Vec3.ZERO }
+    let far = g.walker.feet.distance_sq(feet) < 36.0
+    let done = false
+    if h.walker.on_ground && h.toss <= 0.0 && !b.beside {
+        if g.grounds[map].under(feet, 0.4, 0.45) is .Some(_) {
+            if h.pace == math.Vec3.ZERO { g.world.stroll(mut h.walker, feet, far, DT); done = true }
+            else if g.grounds[map].slide(feet, h.pace.scale(DT)) is .Some(p) {
+                let went = level(p.sub(feet))
+                g.world.stroll(mut h.walker, p, far, DT)
+                // What the edge took away is gone from its speed as well.
+                if went < level(h.pace) * DT * 0.7 { h.pace = h.walker.velocity.scale(1.0) }
+                done = true
+            } else { h.pace = math.Vec3.ZERO; g.world.stroll(mut h.walker, feet, far, DT); done = true }
+        } else if g.grounds[map].knows(feet) && b.wait <= now {
+            // Beside the map, as when it was pushed against a wall: back to it.
+            if g.grounds[map].near(feet, 1.6, mind.NONE) is .Some(x) { let d = flat(x.at.sub(feet)); if level(d) > 0.02 { h.pace = d.scale(std.num.min(std.num.max(c.speed, 1.0), level(d) * 8.0) / level(d)) } }
+        }
+    }
+    if !done { g.world.walk(mut h.walker, h.pace, h.toss, DT); h.toss = 0.0 }
+    let went = level(h.walker.feet.sub(feet))
+    if b.goes && !b.there && !raised && went < top * DT * 0.15 { b.stuck += 1 } else { b.stuck = 0 }
+    // It does not get on, whatever the reason: another try from here.
+    if b.stuck > 90 { b.stuck = 0; b.way = mind.Way {}; b.straight = false; b.shut = 0; if b.asked == 0 { b.asked = now; g.grounds[map].ask(b.of.to_u32(), feet, b.goal) } }
+    b.stride += went
+    if b.stride > 0.75 + h.walker.height * 0.12 { b.stride = 0.0; if h.walker.on_ground && g.walker.feet.distance_sq(feet) < 900.0 { g.whisper("stepped", b.of, h.walker.feet, went / DT) } }
+
+    // Where it looks: where it goes, and at its foe when it stands.
+    let yaw: Option<f32> = if went > 0.35 * DT && level(h.pace) > 0.35 && !raised { .Some(std.f32.atan2(-h.pace.x, -h.pace.z) / TURN) } else { b.aim }
+    if g.at_its_throat(b, h.walker.feet) is .Some(y) { yaw = .Some(y) }
+    if yaw is .Some(y) {
+        let by = rest_of(y - yaw_of(h.start) - h.turned)
+        let most = (if b.runs || b.aim is .Some && b.runs { 540.0 } else { 260.0 }) * DT
+        h.turned = rest_of(h.turned + std.num.clamp(by * 0.2, -most, most))
+    }
+    if h.walker.feet.y < g.lowest { g.hunters[b.hunter] = move h; g.take_out(s, b.of); return }
+    g.hunters[b.hunter] = move h
+    if g.state == .Playing && c.harm > 0.0 { g.strike(s, mut b, c) }
+}
+
+/// Raises its paw when a foe it chases is near enough, and hurts it a moment later if it is still there.
+/// Where the one it hunts is, in degrees around y, as soon as that one is near: it keeps an eye on it whichever way its feet go.
+fn Game.at_its_throat(g: Game, b: Brain, feet: math.Vec3) -> Option<f32> {
+    if b.rule == NONE || b.scared > 0 { return .None }
+    let r: view core.Rule = b.rules[b.rule.to_u64()]
+    if r.does != Option.Some(core.Deed.Chase) { return .None }
+    let e = b.eye(r.whom)
+    if !e.sees || e.of == .Nobody { return .None }
+    let (at, _, _, _) = g.body_of(e.of)
+    let d = at.sub(feet)
+    if level(d) > 3.0 || level(d) < 0.05 { return .None }
+    .Some(std.f32.atan2(-d.x, -d.z) / TURN)
+}
+
+/// Whoever hunts a flock runs along the ground below it. For anybody else `at` stays as it is.
+fn Game.under_flock(g: Game, s: stage.Scene, of: Whom, at: math.Vec3, feet: math.Vec3) -> math.Vec3 {
+    let .Thing { n } = of else { return at }
+    if s.things[n].parts.swarm is .None { return at }
+    let y = if g.world.cast(at, math.Vec3.NEG_Y, 60.0, g.unseen_ghosts()) is .Some(hit) { hit.point.y } else { feet.y }
+    math.Vec3.new(at.x, y, at.z)
+}
+
+/// From the middle of somebody to the edge, about.
+fn Game.edge_of(g: Game, s: stage.Scene, of: Whom) -> f32 {
+    if of == .Player { return g.walker.radius }
+    let .Thing { n } = of else { return 0.5 }
+    // Among a flock it snaps at whoever is there.
+    if s.things[n].parts.swarm is .Some(k) { return std.num.min(k.around * 0.5, 4.0) }
+    if g.role[n] is .Hunts { n: h } { g.hunters[h].walker.radius + g.hunters[h].nose * 0.5 } else { 0.5 }
+}
+
+fn Game.strike(mut g: Game, s: stage.Scene, mut b: Brain, c: core.Creature) {
+    let now = g.steps
+    if b.rule == NONE { return }
+    let r: view core.Rule = b.rules[b.rule.to_u64()]
+    if r.does != Option.Some(core.Deed.Chase) { b.lands = 0; return }
+    let e = b.eye(r.whom)
+    if !e.sees || e.of == .Nobody { b.lands = 0; return }
+    let of = e.of
+    let (at, tall, _, _) = g.body_of(of)
+    let k: view physics.Walker = g.hunters[b.hunter].walker
+    let d = at.sub(k.feet)
+    let gap = level(d) - k.radius - g.hunters[b.hunter].nose - g.edge_of(s, of)
+    let high = d.y < k.height + c.reach && d.y > -tall - c.reach
+    if b.lands == 0 {
+        if gap > c.reach || !high || now < b.ready { return }
+        b.lands = now + RAISE
+        b.ready = now + std.num.max(steps_of(c.every), RAISE + 2)
+        g.whisper("raised", b.of, k.feet, 1.0)
+        g.swing(s, b.of)
+        return
+    }
+    if now < b.lands { return }
+    b.lands = 0
+    g.whisper("attacked", b.of, k.feet, 1.0)
+    if gap > c.reach + 0.25 || !high { return }
+    match of {
+        .Player => {
+            let hurts = if g.played is .Some(p) { g.frail[p] == p.to_u32() } else { false }
+            if hurts { if g.played is .Some(p) { let _ = g.hurt(s, p, c.harm, d, 3.5, .Some(b.of)) } } else { g.perish(s, "${s.things[b.of].name} caught you", .Some(b.of)) }
+        }
+        .Thing { n } => { if s.things[n].parts.swarm is .Some { g.bite(b.of, k.feet.add(math.Vec3.Y.scale(k.height * 0.5)).add(d.normalize_or_zero().scale(k.radius + c.reach * 0.5)), c.reach + 0.5) } else if g.frail[n] != NONE { let _ = g.hurt(s, g.frail[n].to_u64(), c.harm, d, 2.0, .Some(b.of)) } }
+        .Nobody => ()
+    }
+}

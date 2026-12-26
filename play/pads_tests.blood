@@ -1,0 +1,35 @@
+/// The wrong button on the screen, and a body that leaves its plane by a hair, are seen by nobody until a game is lost by them.
+namespace play
+
+test "a gamepad knows which letters are asked for, the use key first as long as it does something" {
+    let chest = r#"{"Transform":{"position":[0,0.5,-2]},"Mesh":{},"Prompt":{"key":"f","sends":"one","once":false}}"#
+    let lever = r#"{"Transform":{"position":[1.1,0.5,-2.6]},"Mesh":{},"Switch":{"when":"press","sends":"x","once":false}}"#
+    let (g, h) = provide { std.sys.Host } {
+        let (s, t) = (scene([("floor", FLOOR), ("me", ME), ("chest", chest.clone())]), scene([("floor", FLOOR), ("me", ME), ("chest", chest), ("lever", lever)]))
+        (Game.start(s, models_of(s)), Game.start(t, models_of(t)))
+    }
+    go(mut g, 0.2, Input {})
+    go(mut h, 0.2, Input {})
+    assert g.wanted_letters() == [F]
+    assert h.wanted_letters() == [USE, F]
+    go(mut g, 0.1, Input { keys: g.wanted_letters()[0] })
+    assert count(g, "answered") == 1 && !g.drives()
+}
+
+test "Body.flat: what is pushed from the side stays in its plane, also after loading" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR)
+        ("box", r#"{"Transform":{"position":[0,3,0],"rotation":[0,0,20]},"Mesh":{},"Body":{"mass":2,"flat":true}}"#)
+        ("free", r#"{"Transform":{"position":[8,3,0]},"Mesh":{},"Body":{"mass":2}}"#)
+        ("ram", r#"{"Transform":{"position":[0.2,2.4,3]},"Mesh":{"model":"sphere"},"Body":{"mass":40,"gravity":0,"drag":0,"velocity":[0,0,-9]}}"#)
+        ("other", r#"{"Transform":{"position":[8.2,2.4,3]},"Mesh":{"model":"sphere"},"Body":{"mass":40,"gravity":0,"drag":0,"velocity":[0,0,-9]}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 2.0, Input {})
+    assert at(g, g.copy, "box").z == 0.0
+    assert at(g, g.copy, "free").z < -1.0
+    provide { std.sys.Host } {
+        let models = models_of(g.copy)
+        let n = Game.start(g.copy, models)
+        let _ = n.take_back(std.json.decode<Saved>(std.json.encode(g.kept()))?, models)?
+        go(mut n, 0.5, Input {})
+        assert at(n, n.copy, "box").z == 0.0
+    }
+}

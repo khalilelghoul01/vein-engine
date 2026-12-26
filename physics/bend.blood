@@ -1,0 +1,866 @@
+/// How things that bend move. Each of them is a job of its own that only looks at the world and changes nothing but itself, so that any
+/// number of cores comes to the same result. What it did to bodies is handed over afterwards, one soft thing after the other.
+///
+/// A knot goes where its speed, its weight and the wind take it. Then the threads pull it back to their length, and what it touches pushes
+/// it out. Its speed is how far it really came.
+namespace physics
+
+priv const XYZ: simd<f32, 4> = std.simd.f32x4.from_array([1.0, 1.0, 1.0, 0.0])
+
+/// How much air weighs, half of it, in kilograms per cubic metre.
+priv const AIR: f32 = 0.6
+/// The wind that `Soft.wind` is meant for, in metres per second.
+priv const USUAL: f32 = 4.5
+/// How many times its own weight the wind pushes at a cloth with `wind` 1.
+priv const BREEZE: f32 = 16.0
+/// How many triangles of a surface hold one knot at most.
+priv const FRONTS: u64 = 3
+
+/// Moves everything that bends by one step.
+priv fn bend_all(mut w: World, dt: f32) {
+    if w.limps.len() == 0 { return }
+    look_out(mut w, dt)
+    let limps = std.mem.replace(mut w.limps, [])
+    for l in mut limps { bend(w, mut l, dt) }
+    w.limps = move limps
+    hand_over(mut w)
+}
+
+/// Finds what flies so quickly that it could have come through a cloth in this step and be far away from it now.
+priv fn look_out(mut w: World, dt: f32) {
+    w.quick.clear()
+    for i in w.awake {
+        let t: view Thing = w.all[i.to_u64()]
+        if size(t.linear) * dt > 0.1 + 0.5 * t.thin && !t.ghost { w.quick.push(i) }
+    }
+}
+
+/// Gives the bodies what the knots pushed.
+priv fn hand_over(mut w: World) {
+    for n in 0..w.limps.len() {
+        if w.limps[n].nudges.len() == 0 { continue }
+        let all = std.mem.replace(mut w.limps[n].nudges, [])
+        for g in all {
+            let i = g.thing.to_u64()
+            // A cloth that lies on a sleeping crate does not wake it.
+            if w.all[i].asleep && size(g.linear) + size(g.turning) * w.all[i].big < STILL { continue }
+            wake(mut w, i)
+            w.all[i].linear = plus(w.all[i].linear, g.linear)
+            w.all[i].turning = plus(w.all[i].turning, g.turning)
+            // Something quick is through the cloth already when the cloth stops it.
+            if size(g.back) > 0.003 { w.all[i].place = plus(w.all[i].place, g.back); moved(mut w, i) }
+        }
+        all.clear()
+        w.limps[n].nudges = move all
+    }
+}
+
+/// Whether something comes near that could move it.
+priv fn stirred(w: World, mut l: Limp) -> bool {
+    if l.pins.len() > 0 { if size(minus(pinned(w, l, 0, 0.0), three(l.at[l.pins[0].knot.to_u64()]))) > 0.0001 { return true } }
+    l.ids.clear()
+    let area = wider(l.span, l.thick + NEAR)
+    grove_find(w.moving, area, mut l.ids)
+    // Something quick does not stop to be looked at.
+    if w.quick.len() > 0 { for i in w.quick { let t: view Thing = w.all[i.to_u64()]; if meets(both(t.span, Span { lo: plus(t.span.lo, t.linear.scale(-0.05)), hi: plus(t.span.hi, t.linear.scale(-0.05)) }), area) { return true } } }
+    let falling = l.ids.len()
+    grove_find(w.resting, area, mut l.ids)
+    for n in 0..l.ids.len() {
+        let t: view Thing = w.all[l.ids[n].to_u64()]
+        if t.ghost || (l.inside && l.ids[n] == l.holds) { continue }
+        if n < falling || (t.kind == .Carried && size(t.linear) + size(t.turning) > 0.001) { return true }
+    }
+    false
+}
+
+/// Where the pin `n` is, `left` seconds before the end of the step.
+priv fn pinned(w: World, l: Limp, n: u64, left: f32) -> math.Vec3 {
+    if l.holds == NOBODY { return l.pins[n].on }
+    let t: view Thing = w.all[l.holds.to_u64()]
+    let far = out_of(t.ax, l.pins[n].on)
+    along(plus(t.place, far), plus(t.linear, cross(t.turning, far)), -left)
+}
+
+priv fn bend(w: World, mut l: Limp, dt: f32) {
+    if !l.alive { return }
+    l.nudges.clear()
+    hold_on(w, mut l)
+    if l.asleep || (l.paused && l.pins.len() > 0) {
+        let blown = !l.paused && l.wind > 0.0 && w.wind != math.Vec3.ZERO
+        if !blown && !stirred(w, mut l) { l.stopped = true; return }
+        if l.asleep { rouse(mut l) }
+    }
+    l.stopped = false
+    let h = dt / CUTS.to_f32()
+    let many = l.at.len()
+    // A rope is short work, and stays its length better this way.
+    let often: u64 = if l.kind == .Rope { 6 } else { 1 }
+    if l.cut > 0.0 && l.cut != h {
+        let k = all_four(h / l.cut)
+        for i in 0..many { l.was[i] = l.at[i] - (l.at[i] - l.was[i]) * k }
+    }
+    l.cut = h
+    for i in 0..many { l.last[i] = l.at[i] }
+    let slow = breathe(w, mut l, h, dt)
+    find_mates(w, mut l, dt)
+    // Each time through the threads carries a push one knot further. What is quicker than that would tear a hole into the cloth.
+    let fast: f32 = 0.0
+    for m in l.mates { fast = high(fast, size(m.linear)) }
+    // Threads give way to nothing. What is pulled farther than it reaches and then slips off would fly around the room.
+    let most = (high(high(l.usual * 2.5, fast * 3.0), high(l.blown, if l.holds == NOBODY { 0.0 } else { speed_of(w.all[l.holds.to_u64()]) })) + 2.0) * h
+    often += std.num.min((fast * h / (0.35 * l.space)).to_u64(), 5)
+    for c in 1..CUTS + 1 {
+        let left = dt - h * c.to_f32()
+        swing(mut l.at.view_of_mut(), mut l.was.view_of_mut(), l.drift, slow)
+        for n in 0..l.pins.len() { l.at[l.pins[n].knot.to_u64()] = four(pinned(w, l, n, left)) }
+        pull(mut l.at.view_of_mut(), l.folds)
+        for _ in 0..often { pull(mut l.at.view_of_mut(), l.threads) }
+        if l.kind == .Jelly { back_to_form(mut l) }
+        rein_in(mut l.at.view_of_mut(), l.leashes)
+        if l.mates.len() + l.fronts.len() > 0 {
+            for i in 0..l.plane_of.len() { l.plane_of[i] = 0 }
+            push_out(w, mut l, h, left)
+            hold_back(mut l.at.view_of_mut(), l.was, most)
+        }
+    }
+    even_out(mut l.at.view_of_mut(), mut l.was.view_of_mut(), l.threads)
+    come_to_rest(w, mut l, dt)
+}
+
+/// Looks after what holds it. When that is gone, it falls. When that jumped, it jumps along.
+priv fn hold_on(w: World, mut l: Limp) {
+    if l.holder.n == 0 { return }
+    let .Some(i) = find(w, l.holder) else {
+        for p in l.pins { l.at[p.knot.to_u64()] = l.at[p.knot.to_u64()] + (all_four(1.0) - XYZ); l.was[p.knot.to_u64()] = l.at[p.knot.to_u64()] }
+        l.pins.clear()
+        l.leashes.clear()
+        l.holder = BodyId {}
+        l.holds = NOBODY
+        l.inside = false
+        rouse(mut l)
+        return
+    }
+    let t: view Thing = w.all[i]
+    l.holds = i.to_u32()
+    let far = size(minus(t.place, l.held_at))
+    if far > 0.5 && far > 0.1 * size(t.linear) {
+        for k in 0..l.at.len() {
+            let free = l.at[k] - l.at[k] * XYZ
+            let p = plus(t.place, out_of(t.ax, into(l.held_ax, minus(three(l.at[k]), l.held_at))))
+            let v = out_of(t.ax, into(l.held_ax, three(l.at[k] - l.was[k])))
+            l.at[k] = four(p) + free
+            l.was[k] = four(minus(p, v)) + free
+        }
+        rouse(mut l)
+    }
+    l.held_at = t.place
+    l.held_ax = t.ax
+}
+
+/// Something like a sine, from -1 to 1. `x` is in turns.
+@inline(always)
+priv fn wave(x: f32) -> f32 {
+    let t = x - std.f32.floor(x) - 0.5
+    16.0 * t * (0.5 - t.abs())
+}
+
+/// What weight, wind and air add to each knot in a cut. The answer is what is left of its speed after a cut.
+priv fn breathe(w: World, mut l: Limp, h: f32, dt: f32) -> f32 {
+    let pull = w.gravity
+    let lost: f32 = if l.kind == .Rope { 0.6 } else { 0.25 }
+    if w.fields.len() > 0 {
+        let f = w.field_at(middle(l.span.lo, l.span.hi))
+        pull = plus(pull.scale(f.gravity), f.push)
+        lost += thick(f.slows)
+    }
+    // What hardly moves any more comes to rest.
+    if l.quick < 0.2 { lost += 3.0 }
+    let speed = size(w.wind)
+    let blows = l.wind > 0.0 && speed > 0.01 && !l.paused
+    let way = unit(w.wind, math.Vec3.X)
+    let up = unit(w.gravity.neg(), math.Vec3.Y)
+    let side = unit(cross(up, way), across(way))
+    if blows {
+        // The gusts go with the wind, and it swings from side to side.
+        l.gusts[0] = rest_after(l.gusts[0] + speed * dt / 2.6)
+        l.gusts[1] = rest_after(l.gusts[1] + speed * dt / 1.1)
+        l.gusts[2] = rest_after(l.gusts[2] + 0.11 * dt)
+        speed *= if l.kind == .Cloth { own_wind(l) / USUAL } else { 0.4 + 0.6 * l.wind }
+        speed *= 0.9 + 0.15 * wave(l.gusts[2])
+    }
+    l.blown = if blows { speed } else { 0.0 }
+    let ahead = way.scale(1.0 / 2.6)
+    let sway = plus(way.scale(1.0 / 1.1), up.scale(-0.4))
+    let blow = way.scale(speed)
+    let swing_by = side.scale(speed * 0.3)
+    let catches = AIR * (0.25 + 1.75 * l.wind) / l.heavy / 6.0 * dt
+    let weight = four(pull.scale(h * h))
+    let per = 1.0 / h
+    let turn_back = all_four(h / CUTS.to_f32())
+    if l.kind == .Rope {
+        for i in 0..l.at.len() {
+            if l.at[i].lane(3) == 0.0 { continue }
+            let v = three(l.at[i] - l.was[i]).scale(per)
+            let p = three(l.at[i])
+            let wind = if blows { along(along(blow, blow, 0.3 * wave(l.gusts[0] - dot(p, ahead))), swing_by, wave(l.gusts[1] - dot(p, sway))) } else { math.Vec3.ZERO }
+            let d = minus(wind, v)
+            l.drift[i] = weight + four(d.scale(low(catches * 6.0 * l.area[i] * size(d), 0.8))) * turn_back
+        }
+        return 1.0 - low(lost * h, 0.5)
+    }
+    let along_it: f32 = 0.2
+    let at = l.at.view_of()
+    let was = l.was.view_of()
+    let area = l.area.view_of()
+    let shades = l.shades.view_of()
+    let which = l.knot_shade.view_of()
+    let drift = l.drift.view_of_mut()
+    for i in 0..at.len() {
+        if at[i].lane(3) == 0.0 { drift[i] = all_four(0.0); continue }
+        let n = shades[which[i].to_u64()]
+        let v = (was[i] - at[i]) * all_four(per)
+        if blows {
+            let p = three(at[i])
+            v = v + four(along(along(blow, blow, 0.3 * wave(l.gusts[0] - dot(p, ahead))), swing_by, wave(l.gusts[1] - dot(p, sway))))
+        }
+        // The air pushes across the cloth, takes it along a little, and never makes it quicker than itself.
+        let q = v * n
+        let a = 1.0 / area[i]
+        let d = (q.lane(0) + q.lane(1) + q.lane(2)) * a
+        let c = catches * area[i]
+        drift[i] = weight + (n * all_four(low(c * d.abs(), 0.8) * d * a) + v * all_four(low(c * along_it * std.f32.sqrt(square(v)), 0.2))) * turn_back
+    }
+    1.0 - low(lost * h, 0.5)
+}
+
+/// The wind that lifts a cloth as far as its `wind` says, whatever it weighs and however large it is: silk in a true wind of 4 metres per
+/// second is a sail, and nobody who hangs up a curtain wants that. A third of the way up it breathes, halfway it slants, at the end it is
+/// a storm. What is heavy for its size hangs a little calmer.
+priv fn own_wind(l: Limp) -> f32 {
+    let k = l.wind * l.wind * std.f32.sqrt(std.f32.sqrt(l.wind))
+    k * std.f32.sqrt(BREEZE * 9.81 * std.f32.sqrt(0.3 * l.sheet) / (AIR * (0.25 + 1.75 * l.wind)))
+}
+
+@inline(always)
+priv fn rest_after(x: f32) -> f32 { x - std.f32.floor(x) }
+
+/// The knots go on as before, with what is new.
+priv fn swing(mut at: [simd<f32, 4>], mut was: [simd<f32, 4>], drift: [simd<f32, 4>], slow: f32) {
+    let k = all_four(slow)
+    for i in 0..at.len() {
+        let p = at[i]
+        at[i] = std.simd.f32x4.fma(p - was[i], k, p + drift[i])
+        was[i] = p
+    }
+}
+
+/// No knot goes farther than `most` in a cut.
+priv fn hold_back(mut at: [simd<f32, 4>], was: [simd<f32, 4>], most: f32) {
+    let much = most * most
+    for i in 0..at.len() {
+        let d = at[i] - was[i]
+        let l = square(d)
+        if l > much && at[i].lane(3) > 0.0 { at[i] = at[i] - d * all_four(1.0 - most / std.f32.sqrt(l)) }
+    }
+}
+
+/// How fast the quickest part of a thing is, about.
+@inline
+priv fn speed_of(t: Thing) -> f32 { size(t.linear) + size(t.turning) * t.big }
+
+/// Every thread pulls or pushes its two knots, one thread after the other, so that each already sees what the one before did.
+priv fn pull(mut at: [simd<f32, 4>], threads: [Thread]) {
+    for t in threads {
+        let i = t.a.to_u64(); let k = t.b.to_u64()
+        let a = at[i]; let b = at[k]
+        let d = (b - a) * XYZ
+        let l = square(d)
+        let wa = a.lane(3); let wb = b.lane(3)
+        // Nearly how much is missing, without a root: right where it matters, at its own length.
+        let f = t.pull * (l - t.long) / ((l + t.long) * (wa + wb))
+        at[i] = std.simd.f32x4.fma(d, all_four(f * wa), a)
+        at[k] = std.simd.f32x4.fma(d, all_four(-f * wb), b)
+    }
+}
+
+/// Brings back what is farther from where it is held than it can be. That spares most of the pulling.
+priv fn rein_in(mut at: [simd<f32, 4>], leashes: [Leash]) {
+    for s in leashes {
+        let p = at[s.knot.to_u64()]
+        let d = (p - at[s.to.to_u64()]) * XYZ
+        let l = square(d)
+        if l > s.long * s.long { at[s.knot.to_u64()] = p - d * all_four(1.0 - s.long / std.f32.sqrt(l)) }
+    }
+}
+
+/// How far a place is from a simple form, below 0 inside, and the shortest way out.
+@derive(Copy)
+priv struct Skin { far: f32, way: math.Vec3 }
+
+@inline
+priv fn skin(s: Solid, p: math.Vec3) -> Skin {
+    let v = minus(p, s.at)
+    match s.form {
+        .Box => {
+            let q = into(s.ax, v)
+            let x = q.x.abs() - s.half.x; let y = q.y.abs() - s.half.y; let z = q.z.abs() - s.half.z
+            let ax = if q.x < 0.0 { s.ax.x.neg() } else { s.ax.x }
+            let ay = if q.y < 0.0 { s.ax.y.neg() } else { s.ax.y }
+            let az = if q.z < 0.0 { s.ax.z.neg() } else { s.ax.z }
+            if x > 0.0 || y > 0.0 || z > 0.0 {
+                let o = math.Vec3 { x: high(x, 0.0), y: high(y, 0.0), z: high(z, 0.0) }
+                let far = size(o)
+                return Skin { far, way: times(along(along(times(ax, o.x), ay, o.y), az, o.z), 1.0 / far) }
+            }
+            if y >= x && y >= z { Skin { far: y, way: ay } } else if x >= z { Skin { far: x, way: ax } } else { Skin { far: z, way: az } }
+        }
+        .Cylinder => {
+            let u = dot(v, s.ax.y)
+            let side = along(v, s.ax.y, -u)
+            let r = size(side)
+            let out = if r > 1.0e-6 { times(side, 1.0 / r) } else { s.ax.x }
+            let ay = if u < 0.0 { s.ax.y.neg() } else { s.ax.y }
+            let x = r - s.half.x; let y = u.abs() - s.half.y
+            if x > 0.0 && y > 0.0 { let far = std.f32.sqrt(x * x + y * y); return Skin { far, way: times(along(times(out, x), ay, y), 1.0 / far) } }
+            if x > y { Skin { far: x, way: out } } else { Skin { far: y, way: ay } }
+        }
+        _ => {
+            if s.form == .Capsule { v = along(v, s.ax.y, -within(dot(v, s.ax.y), -s.half.y, s.half.y)) }
+            let r = size(v)
+            Skin { far: r - s.round, way: if r > 1.0e-6 { times(v, 1.0 / r) } else { math.Vec3.Y } }
+        }
+    }
+}
+
+/// The same for a place that came from `was`, both seen from the middle of the form: it goes out where it came in, and not on the other
+/// side of a thin board.
+priv fn back_out(s: Solid, was: math.Vec3, p: math.Vec3) -> Skin {
+    let q = minus(p, s.at)
+    match s.form {
+        .Box => {
+            let a = into(s.ax, was); let b = into(s.ax, q)
+            let from: [f32; 3] = [a.x, a.y, a.z]; let to: [f32; 3] = [b.x, b.y, b.z]; let half: [f32; 3] = [s.half.x, s.half.y, s.half.z]
+            let best: f32 = -1.0
+            let which: u64 = 3
+            for i in 0..3u64 {
+                let side: f32 = if from[i] < 0.0 { -1.0 } else { 1.0 }
+                let x = from[i] * side; let y = to[i] * side
+                if x < half[i] { continue }
+                if y >= half[i] { return skin(s, p) }
+                let t = (x - half[i]) / high(x - y, 1.0e-9)
+                if t > best { best = t; which = i }
+            }
+            if which == 3 { return skin(s, p) }
+            for i in 0..3u64 { if i != which && (from[i] + (to[i] - from[i]) * best).abs() > half[i] { return skin(s, p) } }
+            let side: f32 = if from[which] < 0.0 { -1.0 } else { 1.0 }
+            let way = if which == 0 { s.ax.x } else if which == 1 { s.ax.y } else { s.ax.z }
+            Skin { far: to[which] * side - half[which], way: times(way, side) }
+        }
+        .Ball | .Capsule => {
+            let a = was; let b = q
+            if s.form == .Capsule {
+                a = along(a, s.ax.y, -within(dot(a, s.ax.y), -s.half.y, s.half.y))
+                b = along(b, s.ax.y, -within(dot(b, s.ax.y), -s.half.y, s.half.y))
+            }
+            if dot(a, b) >= 0.0 { return skin(s, p) }
+            let d = minus(b, a)
+            if size(along(a, d, -dot(a, d) / high(dot(d, d), 1.0e-12))) > s.round { return skin(s, p) }
+            let way = unit(a, math.Vec3.Y)
+            Skin { far: dot(b, way) - s.round, way }
+        }
+        _ => skin(s, p)
+    }
+}
+
+@inline
+priv fn swung_by(a: Axes, by: math.Vec3) -> Axes { Axes { x: plus(a.x, cross(by, a.x)), y: plus(a.y, cross(by, a.y)), z: plus(a.z, cross(by, a.z)) } }
+
+/// Finds what each knot may touch in this step.
+priv fn find_mates(w: World, mut l: Limp, dt: f32) {
+    l.mates.clear()
+    l.near.clear()
+    l.fronts.clear()
+    l.ids.clear()
+    let reach = l.quick * dt + size(w.gravity) * dt * dt + l.thick + 0.01
+    let area = wider(l.span, reach)
+    around(w, area, mut l.ids)
+    for i in w.quick {
+        let t: view Thing = w.all[i.to_u64()]
+        let from = t.linear.scale(-dt)
+        if meets(both(t.span, Span { lo: plus(t.span.lo, from), hi: plus(t.span.hi, from) }), area) && !l.ids.contains(i) { l.ids.push(i) }
+    }
+    // What gives way first, so that the ground has the last word.
+    for turn in 0..2 {
+        for n in 0..l.ids.len() {
+            let i = l.ids[n]
+            let t: view Thing = w.all[i.to_u64()]
+            let gives = t.kind == .Falling
+            if gives != (turn == 0) || t.ghost || t.form == .Surface || (l.inside && i == l.holds) { continue }
+            let m = Mate { thing: i, solid: solid_of(t), linear: t.linear, turning: t.turning, grip: t.friction, light: t.light, heft: heft_of(t) }
+            if t.asleep { m.linear = math.Vec3.ZERO; m.turning = math.Vec3.ZERO }
+            if gives && t.big < 1.3 * l.space {
+                if l.tris.len() > 0 { m.pebble = true; m.solid.form = .Ball; m.solid.round = 0.5 * (t.thin + t.big) }
+                else if t.form == .Ball { m.solid.round = high(t.round, 0.75 * l.space) }
+            }
+            // It was here at the beginning of the step.
+            m.solid.at = along(m.solid.at, m.linear, -dt)
+            m.solid.ax = swung_by(m.solid.ax, m.turning.scale(-dt))
+            let s = span_of(m.solid)
+            let thin = if t.form == .Ball || t.form == .Capsule { m.solid.round } else { low(low(t.half.x, t.half.y), t.half.z) }
+            m.slim = (l.quick + size(m.linear) + size(m.turning) * t.big) * dt / CUTS.to_f32() > 0.5 * thin
+            // A quick ball would push the knots aside and be through.
+            if gives && m.slim && t.form == .Ball && l.tris.len() > 0 { m.pebble = true }
+            m.first = l.near.len().to_u32()
+            knots_in(l.at, wider(both(s, Span { lo: along(s.lo, m.linear, dt), hi: along(s.hi, m.linear, dt) }), reach + size(m.turning) * t.big * dt + if m.pebble { l.space } else { 0.0 }), mut l.near)
+            m.end = l.near.len().to_u32()
+            if m.end > m.first { l.mates.push(m) }
+        }
+    }
+    for n in 0..l.ids.len() {
+        let t: view Thing = w.all[l.ids[n].to_u64()]
+        if t.form == .Surface && !t.ghost && !(l.inside && l.ids[n] == l.holds) { find_fronts(w, mut l, n, dt) }
+    }
+}
+
+/// The free knots in a box.
+priv fn knots_in(at: [simd<f32, 4>], s: Span, mut out: Vec<u32>) {
+    // Those that are held have 0 as their fourth number, and it is not above 0.5.
+    let lo = four(s.lo) + std.simd.f32x4.from_array([0.0, 0.0, 0.0, 0.5])
+    let hi = four(s.hi) + std.simd.f32x4.from_array([0.0, 0.0, 0.0, 2.0])
+    for i in 0..at.len() { if std.simd.boolx4.bitmask((at[i] > lo) & (at[i] < hi)) == 15 { out.push(i.to_u32()) } }
+}
+
+/// A place in front of a triangle, while it is not certain that it counts.
+@derive(Copy)
+priv struct Wall { way: math.Vec3 = math.Vec3.Y, level: f32 = 0.0, on: math.Vec3 = math.Vec3.ZERO, deep: f32 = 0.0, flat: bool = false, shell: u32 = 0, tri: u32 = 0 }
+
+/// The triangles of a surface that knots come near to in this step, as planes.
+priv fn find_fronts(w: World, mut l: Limp, which: u64, dt: f32) {
+    let t: view Thing = w.all[l.ids[which].to_u64()]
+    let net: view Net = w.nets[t.net.to_u64()]
+    let come = t.linear.scale(dt)
+    let ahead = all_four(CUTS.to_f32())
+    let falls = all_four((CUTS * (CUTS + 1) / 2).to_f32())
+    let from: u64 = 0
+    // Eight neighbours together first: most of them are nowhere near.
+    while from < l.at.len() {
+        let end = std.num.min(from + 8, l.at.len())
+        let lo = l.at[from]; let hi = l.at[from]
+        for k in from..end {
+            let to = l.at[k] + (l.at[k] - l.was[k]) * ahead + l.drift[k] * falls
+            lo = lesser(lo, lesser(l.at[k], to)); hi = greater(hi, greater(l.at[k], to))
+        }
+        let close = l.thick + 0.005
+        let s = wider(Span { lo: three(lo), hi: three(hi) }, close)
+        if meets(both(s, Span { lo: plus(s.lo, come), hi: plus(s.hi, come) }), t.span) {
+            for k in from..end {
+                if l.at[k].lane(3) == 0.0 { continue }
+                // Seen from where the surface is at the end of the step, and as it lies in its own model: so its triangles can stay as they are.
+                let p = into(t.ax, minus(plus(three(l.at[k]), come), t.place))
+                let q = into(t.ax, minus(three(l.at[k] + (l.at[k] - l.was[k]) * ahead + l.drift[k] * falls), t.place))
+                // It may be as deep inside as `walls_of` still brings it out.
+                l.tri_ids.clear()
+                tree_find(net.tree, wider(Span { lo: lows(p, q), hi: highs(p, q) }, high(close, 0.03)), mut l.tri_ids)
+                if l.tri_ids.len() > 0 { walls_of(mut l, which, t, net, k, p, q) }
+            }
+        }
+        from = end
+    }
+}
+
+/// `p` and `q`: where a knot is and where it would go, seen from the surface.
+priv fn walls_of(mut l: Limp, which: u64, t: Thing, net: Net, k: u64, p: math.Vec3, q: math.Vec3) {
+    let walls: [Wall; 8] = [Wall {}; 8]
+    let n: u64 = 0
+    let gapped = l.thick + 0.005
+    for i in l.tri_ids {
+        let f: view Tri = net.tris[i.to_u64()]
+        let dp = dot(f.n, minus(p, f.a)); let dq = dot(f.n, minus(q, f.a))
+        // Closed things have an outside. Of a sheet, it is where the knot is.
+        let side: f32 = if f.shell != 0 || dp >= 0.0 { 1.0 } else { -1.0 }
+        let a = dp * side; let b = dq * side
+        if low(a, b) > gapped || a < -0.03 { continue }
+        // Where it comes near enough.
+        let part = if a <= l.thick || a - b < 1.0e-6 { 0.0 } else { within((a - l.thick) / (a - b), 0.0, 1.0) }
+        let x = along(p, minus(q, p), part)
+        let up = f.n.scale(side)
+        let on = near_triangle(f.a, f.b, f.c, x)
+        let v = minus(x, on)
+        let aside = along(v, up, -dot(v, up))
+        if dot(aside, aside) < 1.0e-8 {
+            if n < 8 { walls[n] = Wall { way: up, level: dot(up, f.a), on, deep: -a, flat: true, shell: f.shell, tri: i }; n += 1 }
+            continue
+        }
+        let far = size(v)
+        if far > gapped || a < 0.0 || n == 8 { continue }
+        walls[n] = Wall { way: times(v, 1.0 / far), level: dot(times(v, 1.0 / far), on), on, deep: -a, shell: f.shell, tri: i }
+        n += 1
+    }
+    let taken: u64 = 0
+    for i in 0..n {
+        let a = walls[i]
+        let counts = true
+        for j in 0..n {
+            let b = walls[j]
+            if j == i || !b.flat { continue }
+            if !a.flat {
+                // An edge in a flat side is not in the way of what slides over it.
+                if dot(b.way, a.on) < b.level + 0.001 { counts = false }
+            } else if a.deep > 0.0 && b.shell == a.shell && (b.deep < a.deep || (b.deep == a.deep && j < i)) {
+                // Not really inside, or out by the shorter way.
+                counts = false
+            } else if a.deep <= 0.0 && j < i && dot(a.way, b.way) > 0.999 && (a.level - b.level).abs() < 0.0005 { counts = false }
+        }
+        if !counts || taken == FRONTS { continue }
+        let way = out_of(t.ax, a.way)
+        l.fronts.push(Front { knot: k.to_u32(), thing: l.ids[which], tri: a.tri, way, level: a.level + dot(way, t.place) + l.thick, linear: t.linear, grip: t.friction })
+        taken += 1
+    }
+}
+
+/// What the knots touch pushes them out and holds them by its roughness, and they push back.
+priv fn push_out(w: World, mut l: Limp, h: f32, left: f32) {
+    let at = l.at.view_of_mut()
+    let was = l.was.view_of_mut()
+    let planes = l.planes.view_of_mut()
+    let plane_of = l.plane_of.view_of_mut()
+    let near = l.near.view_of()
+    let firm = l.pins.len() > 0 || l.kind == .Jelly
+    let whole = l.heavy * at.len().to_f32()
+    let next_to = 0.5 * l.space
+    for m in mut l.mates {
+        let before = m.solid.at
+        m.solid.at = along(m.solid.at, m.linear, h)
+        if m.pebble {
+            let many = high(m.solid.round * m.solid.round / (l.space * l.space), 1.5)
+            let share = weighs(m, firm, l.tight, l.heavy, whole, many) / h
+            // What moves one triangle out of the way can move the next one into it.
+            for _ in 0..4 { if !catch_it(mut at, was, l.tris, mut m, before, l.thick, l.space, share) { break } }
+            continue
+        }
+        if m.turning != math.Vec3.ZERO { m.solid.ax = swung_by(m.solid.ax, m.turning.scale(h)) }
+        let share: f32 = 0.0
+        if m.light > 0.0 {
+            let many: f32 = 0.0
+            for n in m.first.to_u64()..m.end.to_u64() { if skin(m.solid, three(at[near[n].to_u64()])).far < l.thick { many += 1.0 } }
+            if many == 0.0 && !m.slim { continue }
+            share = weighs(m, firm, l.tight, l.heavy, whole, high(many, 4.0)) / h
+        }
+        for n in m.first.to_u64()..m.end.to_u64() {
+            let k = near[n].to_u64()
+            let p = three(at[k])
+            let g = skin(m.solid, p)
+            if g.far < 0.0 || m.slim { g = back_out(m.solid, minus(three(was[k]), before), p) }
+            if g.far < next_to { planes[k] = plane(g.way, dot(g.way, p) - g.far + l.thick); plane_of[k] = m.thing + 1 }
+            let deep = l.thick - g.far
+            if deep <= 0.0 { continue }
+            let arm = minus(p, m.solid.at)
+            let goes = plus(m.linear, cross(m.turning, arm)).scale(h)
+            let by = held_off(mut at[k], mut was[k], g.way, deep, goes, m.grip)
+            if m.light == 0.0 { continue }
+            // What bounces on a cloth loses some of its speed: it gets back less than it gave.
+            let gives = times(by, -share * (1.0 - 0.65 * within(-dot(m.linear, g.way), 0.0, 1.0)))
+            m.push = plus(m.push, gives)
+            m.twist = plus(m.twist, cross(arm, gives))
+            m.linear = along(m.linear, gives, m.light)
+            m.turning = plus(m.turning, turned_by(m.heft, cross(arm, gives)))
+        }
+    }
+    for f in l.fronts {
+        let k = f.knot.to_u64()
+        let level = f.level - dot(f.way, f.linear) * left
+        let far = dot(f.way, three(at[k])) - level
+        if far < next_to { planes[k] = plane(f.way, level); plane_of[k] = f.thing + 1 }
+        if far >= 0.0 || (far < -0.01 && gone_past(w, f, three(at[k]), left)) { continue }
+        let _ = held_off(mut at[k], mut was[k], f.way, -far, f.linear.scale(h), f.grip)
+    }
+}
+
+/// Whether a knot that seems to be deep inside only went past the end of the triangle, which is as good as endless until here.
+priv fn gone_past(w: World, f: Front, p: math.Vec3, left: f32) -> bool {
+    let t: view Thing = w.all[f.thing.to_u64()]
+    let s = tri_out(t.place, t.ax, w.nets[t.net.to_u64()].tris[f.tri.to_u64()])
+    let x = along(p, f.linear, left)
+    let v = minus(x, near_triangle(s.at, s.ax.x, s.ax.y, x))
+    size(along(v, f.way, -dot(v, f.way))) > 0.01
+}
+
+/// How heavy a knot is for something that `many` of them push against. What lies on a cloth weighs far more than the knots under it, and
+/// they would give way like nothing, though they hang on all the others. Something quick only feels the weight of a cloth that can swing away.
+priv fn weighs(m: Mate, firm: bool, tight: bool, knot: f32, whole: f32, many: f32) -> f32 {
+    if !firm { return knot }
+    let mass = 1.0 / m.light
+    let slow = if tight { 1.0 } else { within((8.0 - size(m.linear)) / 5.0, 0.0, 1.0) }
+    high(knot, 0.15 * (low(mass, whole) + high(mass - whole, 0.0) * slow) / many)
+}
+
+/// How far `q` is from the plane through three places, times how big their triangle is.
+@inline(always)
+priv fn above(a: math.Vec3, b: math.Vec3, c: math.Vec3, q: math.Vec3) -> f32 { dot(cross(minus(b, a), minus(c, a)), minus(q, a)) }
+
+/// Something small meets the triangles, on the side it comes from. It came from `before`, and pushes back by `share` for each metre.
+priv fn catch_it(mut at: [simd<f32, 4>], was: [simd<f32, 4>], tris: [Patch3], mut m: Mate, before: math.Vec3, close: f32, space: f32, share: f32) -> bool {
+    let r = m.solid.round + close
+    let goes = minus(m.solid.at, before)
+    let mid = four(middle(before, m.solid.at))
+    let reach = size(goes) * 0.5 + r + 1.5 * space
+    let much = reach * reach
+    let met = false
+    for t in tris {
+        let i = t.a.to_u64()
+        if square((at[i] - mid) * XYZ) > much && square((was[i] - mid) * XYZ) > much { continue }
+        let j = t.b.to_u64(); let k = t.c.to_u64()
+        let a = three(at[i]); let b = three(at[j]); let c = three(at[k])
+        let oa = three(was[i]); let ob = three(was[j]); let oc = three(was[k])
+        let first = above(oa, ob, oc, before); let end = above(a, b, c, m.solid.at)
+        let side: f32 = if first < 0.0 { -1.0 } else { 1.0 }
+        let n = unit(cross(minus(b, a), minus(c, a)), math.Vec3.ZERO).scale(side)
+        let now = dot(n, minus(m.solid.at, a))
+        if now >= r { continue }
+        let on: math.Vec3 = a
+        let way = n
+        let deep = r - now
+        let through = end * side < 0.0
+        if through {
+            // Both moved. This is where they were when one went through the other.
+            let lo: f32 = 0.0; let hi: f32 = 1.0
+            let at_lo = first * side; let at_hi = end * side
+            let when: f32 = 0.0
+            for _ in 0..5 {
+                when = lo + (hi - lo) * within(at_lo / high(at_lo - at_hi, 1.0e-20), 0.05, 0.95)
+                let f = above(along(oa, minus(a, oa), when), along(ob, minus(b, ob), when), along(oc, minus(c, oc), when), along(before, goes, when)) * side
+                if f > 0.0 { lo = when; at_lo = f } else { hi = when; at_hi = f }
+            }
+            let x = along(oa, minus(a, oa), when); let y = along(ob, minus(b, ob), when); let z = along(oc, minus(c, oc), when)
+            let q = along(before, goes, when)
+            on = near_triangle(x, y, z, q)
+            // Nothing slips through between two of them.
+            if size(minus(q, on)) > 0.05 * space { continue }
+            let w = shares_of(x, y, z, on)
+            on = plus(plus(times(a, w.x), times(b, w.y)), times(c, w.z))
+        } else {
+            on = near_triangle(a, b, c, m.solid.at)
+            let v = minus(m.solid.at, on)
+            let far = size(v)
+            if far >= r { continue }
+            if far > 1.0e-5 && far > now * 1.001 { way = times(v, 1.0 / far); deep = r - far }
+        }
+        let w = shares_of(a, b, c, on)
+        let all = w.x * w.x * at[i].lane(3) + w.y * w.y * at[j].lane(3) + w.z * w.z * at[k].lane(3)
+        if all < 1.0e-6 { continue }
+        met = true
+        let by = four(way.scale(-deep / high(all, 0.2)))
+        at[i] = at[i] + by * all_four(w.x * at[i].lane(3))
+        at[j] = at[j] + by * all_four(w.y * at[j].lane(3))
+        at[k] = at[k] + by * all_four(w.z * at[k].lane(3))
+        let gives = way.scale(deep * share * (1.0 - 0.8 * within(dot(m.linear, way), 0.0, 1.0)))
+        m.push = plus(m.push, gives)
+        m.linear = along(m.linear, gives, m.light)
+    }
+    met
+}
+
+/// How much each corner of a triangle has of a place on it.
+@inline
+priv fn shares_of(a: math.Vec3, b: math.Vec3, c: math.Vec3, on: math.Vec3) -> math.Vec3 {
+    let e = minus(b, a); let f = minus(c, a); let g = minus(on, a)
+    let ee = dot(e, e); let ef = dot(e, f); let ff = dot(f, f); let ge = dot(g, e); let gf = dot(g, f)
+    let d = ee * ff - ef * ef
+    if d < 1.0e-14 { return math.Vec3 { x: 1.0, y: 0.0, z: 0.0 } }
+    let y = within((ff * ge - ef * gf) / d, 0.0, 1.0); let z = within((ee * gf - ef * ge) / d, 0.0, 1.0)
+    math.Vec3 { x: high(1.0 - y - z, 0.0), y, z }
+}
+
+@inline(always)
+priv fn plane(way: math.Vec3, level: f32) -> simd<f32, 4> { std.simd.f32x4.from_array([way.x, way.y, way.z, level]) }
+
+/// Where a thread goes around the edge of something, with one knot on the top of a table and the other one at its side, the edge would come
+/// through between them. Only what is drawn makes room for it: knots that are pushed there for real would never come to rest.
+priv fn round_corners(mut at: [simd<f32, 4>], threads: [Thread], planes: [simd<f32, 4>], plane_of: [u32], far: f32) {
+    for t in threads {
+        let i = t.a.to_u64(); let k = t.b.to_u64()
+        if plane_of[i] == 0 || plane_of[i] != plane_of[k] { continue }
+        let u = three(planes[i]); let v = three(planes[k])
+        let c = dot(u, v)
+        if c > 0.95 || c < -0.5 { continue }
+        let p = three(at[i]); let q = three(at[k])
+        // How far each end is outside of each of the two sides.
+        let pu = dot(u, p) - planes[i].lane(3); let qu = dot(u, q) - planes[i].lane(3)
+        let pv = dot(v, p) - planes[k].lane(3); let qv = dot(v, q) - planes[k].lane(3)
+        if qu > -0.0005 || pv > -0.0005 { continue }
+        let part = within((pu - pv) / high(pu - pv + qv - qu, 1.0e-9), 0.0, 1.0)
+        let deep = -(pu + (qu - pu) * part)
+        // More is not an edge between two neighbours, but a cloth that is caught on both sides of something thin.
+        if deep <= 0.0 || deep > far { continue }
+        let by = plus(u, v).scale(deep / (1.0 + c) / (part * part + (1.0 - part) * (1.0 - part)))
+        at[i] = at[i] + four(by.scale((1.0 - part) * at[i].lane(3)))
+        at[k] = at[k] + four(by.scale(part * at[k].lane(3)))
+    }
+}
+
+/// Neighbours take on some of each other's speed. That is what makes cloth come to rest and not shiver, and it swings as before.
+priv fn even_out(mut at: [simd<f32, 4>], mut was: [simd<f32, 4>], threads: [Thread]) {
+    for t in threads {
+        let i = t.a.to_u64(); let k = t.b.to_u64()
+        let d = ((at[k] - was[k]) - (at[i] - was[i])) * all_four(0.1)
+        was[i] = was[i] - d * all_four(at[i].lane(3))
+        was[k] = was[k] + d * all_four(at[k].lane(3))
+    }
+}
+
+/// Moves a knot out of something by `deep`, and slows it where it slides. `goes` is how far that something moves in this cut. The answer is
+/// how far the knot was moved.
+@inline(always)
+priv fn held_off(mut at: simd<f32, 4>, mut was: simd<f32, 4>, way: math.Vec3, deep: f32, goes: math.Vec3, grip: f32) -> math.Vec3 {
+    let v = minus(three(at - was), goes)
+    let u = dot(v, way) + deep
+    let slides = along(v, way, -dot(v, way))
+    let s = size(slides)
+    let by = times(way, deep)
+    if s > 1.0e-9 { by = along(by, slides, -low(1.0, grip * deep / s)) }
+    at = at + four(by)
+    // Being pushed out does not make it fly off.
+    if u > 0.0 { was = was + four(times(way, low(u, deep))) }
+    by
+}
+
+/// Pulls a jelly back to its form, wherever that is now and however it is turned, and to its volume.
+priv fn back_to_form(mut l: Limp) {
+    let many = l.at.len()
+    let sum = all_four(0.0)
+    for p in l.at { sum = sum + p }
+    let mid = sum * all_four(1.0 / many.to_f32()) * XYZ
+    // How the knots lie, against how they lay.
+    let cx = all_four(0.0); let cy = all_four(0.0); let cz = all_four(0.0)
+    for i in 0..many {
+        let p = l.at[i] - mid
+        let r = l.jelly.rest[i]
+        cx = std.simd.f32x4.fma(p, all_four(r.lane(0)), cx)
+        cy = std.simd.f32x4.fma(p, all_four(r.lane(1)), cy)
+        cz = std.simd.f32x4.fma(p, all_four(r.lane(2)), cz)
+    }
+    let a = three(cx); let b = three(cy); let c = three(cz)
+    let turn = l.jelly.turn
+    for _ in 0..3 {
+        let ax = axes_of(turn)
+        let by = plus(plus(cross(ax.x, a), cross(ax.y, b)), cross(ax.z, c))
+        let d = (dot(ax.x, a) + dot(ax.y, b) + dot(ax.z, c)).abs() + 1.0e-9
+        turn = spun(turn, by.scale(1.0 / d))
+    }
+    l.jelly.turn = turn
+    let ax = axes_of(turn)
+    let old = l.jelly.ax; let old_mid = l.jelly.mid
+    let x = four(ax.x); let y = four(ax.y); let z = four(ax.z)
+    let ox = four(old.x); let oy = four(old.y); let oz = four(old.z)
+    let back = all_four(l.jelly.back)
+    // It wobbles, but not forever.
+    let calm = all_four(0.015)
+    for i in 0..many {
+        let r = l.jelly.rest[i]
+        let free = all_four(l.at[i].lane(3))
+        let rx = all_four(r.lane(0)); let ry = all_four(r.lane(1)); let rz = all_four(r.lane(2))
+        let to = mid + x * rx + y * ry + z * rz
+        let from = old_mid + ox * rx + oy * ry + oz * rz
+        let p = l.at[i] + (to - l.at[i]) * XYZ * back * free
+        l.at[i] = p + ((to - from) - (p - l.was[i])) * XYZ * calm * free
+        l.jelly.form[i] = to
+    }
+    // Neighbours go in and out together. Each on its own, a row of them would dent like tin where it is pressed.
+    let form = l.jelly.form.view_of()
+    let at = l.at.view_of_mut()
+    for t in l.threads {
+        let i = t.a.to_u64(); let k = t.b.to_u64()
+        let d = ((at[k] - form[k]) - (at[i] - form[i])) * XYZ * all_four(0.12)
+        at[i] = at[i] + d * all_four(at[i].lane(3))
+        at[k] = at[k] - d * all_four(at[k].lane(3))
+    }
+    l.jelly.ax = ax
+    l.jelly.mid = mid
+    if l.jelly.full <= 0.0 { return }
+    let now = swell(mut l)
+    let all: f32 = 0.0
+    for i in 0..many { all += square(l.jelly.out[i]) * l.at[i].lane(3) }
+    if all < 1.0e-12 { return }
+    let by = (l.jelly.full - now) / all * 0.7
+    for i in 0..many { l.at[i] = l.at[i] + l.jelly.out[i] * all_four(by * l.at[i].lane(3)) }
+}
+
+/// Six times the volume of a closed mesh, and for each knot which way makes it bigger.
+priv fn swell(mut l: Limp) -> f32 {
+    for i in 0..l.jelly.out.len() { l.jelly.out[i] = all_four(0.0) }
+    let out = l.jelly.out.view_of_mut()
+    let at = l.at.view_of()
+    let mid = l.jelly.mid
+    let v: f32 = 0.0
+    for t in l.tris {
+        let i = t.a.to_u64(); let j = t.b.to_u64(); let k = t.c.to_u64()
+        let a = three(at[i] - mid); let b = three(at[j] - mid); let c = three(at[k] - mid)
+        let n = cross(minus(b, a), minus(c, a))
+        v += dot(a, n)
+        let f = four(n)
+        out[i] = out[i] + f; out[j] = out[j] + f; out[k] = out[k] + f
+    }
+    v
+}
+
+/// Works out which way the surface looks everywhere, times how big it is there.
+priv fn shade(mut l: Limp) {
+    for i in 0..l.shades.len() { l.shades[i] = all_four(0.0) }
+    let out = l.shades.view_of_mut()
+    let at = l.seen.view_of()
+    for t in l.tris {
+        let a = at[t.a.to_u64()]
+        let u = three(at[t.b.to_u64()] - a); let v = three(at[t.c.to_u64()] - a)
+        let n = four(cross(u, v))
+        let i = t.sa.to_u64(); let j = t.sb.to_u64(); let k = t.sc.to_u64()
+        out[i] = out[i] + n; out[j] = out[j] + n; out[k] = out[k] + n
+    }
+}
+
+priv fn span_over(l: Limp) -> Span {
+    let lo = l.at[0]; let hi = l.at[0]
+    for p in l.at { lo = lesser(lo, p); hi = greater(hi, p) }
+    let by = if l.kind == .Rope { l.thick } else { 0.0 }
+    wider(Span { lo: three(lo), hi: three(hi) }, by)
+}
+
+/// The end of a step: what is drawn, what it pushed, and whether it may sleep.
+priv fn come_to_rest(w: World, mut l: Limp, dt: f32) {
+    let most: f32 = 0.0
+    let sound: f32 = 0.0
+    let at = l.at.view_of()
+    let last = l.last.view_of()
+    let lo = at[0]; let hi = at[0]
+    for i in 0..at.len() {
+        let p = at[i]
+        let d = square(p - last[i])
+        sound += d
+        if d > most { most = d }
+        lo = lesser(lo, p); hi = greater(hi, p)
+    }
+    if !std.f32.is_finite(sound) {
+        // Better standing still than nowhere.
+        for i in 0..l.at.len() { l.at[i] = l.last[i]; l.was[i] = l.last[i] }
+        l.quick = 0.0
+        l.usual = 0.0
+        return
+    }
+    l.span = wider(Span { lo: three(lo), hi: three(hi) }, if l.kind == .Rope { l.thick } else { 0.0 })
+    l.quick = std.f32.sqrt(most) / dt
+    l.usual = std.f32.sqrt(sound / at.len().to_f32()) / dt
+    if l.tears > 0.0 { rip(mut l) }
+    let old = std.mem.replace(mut l.before, [])
+    l.before = std.mem.replace(mut l.seen, move old)
+    for i in 0..l.at.len() { l.seen[i] = l.at[i] }
+    if l.mates.len() + l.fronts.len() > 0 { for _ in 0..3 { round_corners(mut l.seen.view_of_mut(), l.threads, l.planes, l.plane_of, 0.5 * l.space) } }
+    if l.kind == .Rope { wind_rope(mut l) } else { shade(mut l) }
+    l.moved += 1
+    for m in l.mates { if m.light > 0.0 && m.push != math.Vec3.ZERO { l.nudges.push(Nudge { thing: m.thing, linear: m.push.scale(m.light), turning: turned_by(m.heft, m.twist), back: minus(m.solid.at, w.all[m.thing.to_u64()].place) }) } }
+    l.calm = if l.quick < STILL { l.calm + dt } else { 0.0 }
+    if l.calm > DROWSY {
+        // As long as something moves next to it, it only dozes.
+        for m in l.mates { if m.light > 0.0 && m.linear != math.Vec3.ZERO { return } }
+        l.asleep = true
+        for i in 0..l.at.len() { l.was[i] = l.at[i]; l.before[i] = l.seen[i] }
+    }
+}

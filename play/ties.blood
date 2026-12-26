@@ -1,0 +1,199 @@
+/// Joints: which bodies they hold, and what happens when one is changed or breaks.
+///
+/// A joint is made while both things stand as in the scene, because its angles count from there. Whenever it has to be made again, both go back
+/// there for a moment.
+namespace play
+
+/// What the other end of a Joint is held to.
+@derive(Copy, Eq)
+enum Hook { World, Thing { n: u64 }, Nothing }
+
+/// How the two bodies stood when the joint was made, where its own thing was, and where the other end of a rope hangs.
+@derive(Copy)
+struct Rest { a: Pose = Pose {}, b: Pose = Pose {}, me: Pose = Pose {}, end: math.Vec3 = math.Vec3.ZERO }
+
+/// A Joint and what it holds.
+struct Tie {
+    of: u64
+    to: Hook = .Nothing
+    /// As it was when it was made, and between which bodies.
+    made: core.Joint = core.Joint {}
+    bodies: Option<(physics.BodyId, physics.BodyId)> = .None
+    id: physics.JointId = physics.JointId {}
+    rest: Rest = Rest {}
+    /// It was made in the middle of the game, so the scene does not say where the two stood.
+    late: bool = false
+    broke: bool = false
+}
+
+fn Game.add_tie(mut g: Game, s: stage.Scene, i: u64) {
+    let .Some(k) = s.things[i].parts.joint.clone() else { return }
+    if g.ties.any({ t => t.of == i }) { return }
+    g.ties.push(Tie { of: i, to: g.hook_of(s, i, k.to), made: k })
+}
+
+/// Names are looked for in the same copy first, and then in the scene.
+fn Game.hook_of(g: Game, s: stage.Scene, i: u64, name: str) -> Hook {
+    if name.len() == 0 { return .World }
+    if i >= g.base && i < g.now.len() {
+        let first = g.copies[g.part_of[i - g.base].to_u64()].first
+        for n in first..s.end(first) { if s.things[n].name == name { return .Thing { n } } }
+    }
+    if s.things.find_index({ t => t.name == name }) is .Some(n) { if n != i && g.played != Option.Some(n) { return .Thing { n } } }
+    .Nothing
+}
+
+/// The body that takes `i` along: the falling thing it is a part of, or else its own, that of something under it, or of what it stands under.
+priv fn Game.body_with(g: Game, s: stage.Scene, i: u64) -> physics.BodyId {
+    let up: Option<u64> = .Some(i)
+    while up is .Some(n) {
+        if g.role[n] is .Falls { n: f } { return if g.fallers[f].lost { physics.BodyId {} } else { g.fallers[f].body } }
+        up = s.parent(n)
+    }
+    for n in i..s.end(i) { if g.solid[n] != NONE && !g.gone[n] { return g.solids[g.solid[n].to_u64()].body } }
+    up = s.parent(i)
+    while up is .Some(n) {
+        if g.solid[n] != NONE { return g.solids[g.solid[n].to_u64()].body }
+        up = s.parent(n)
+    }
+    physics.BodyId {}
+}
+
+/// The two bodies as they are now, where 0 is the world, or nothing when there is nothing to hold. An empty thing in the scene is a hook in
+/// the world: that is how the other end of a bridge is fixed.
+priv fn Game.bodies_of(g: Game, s: stage.Scene, t: Tie) -> Option<(physics.BodyId, physics.BodyId)> {
+    if g.gone[t.of] { return .None }
+    let a = g.body_with(s, t.of)
+    let b = match t.to { .Thing { n } => if g.gone[n] { return .None } else { g.body_with(s, n) }, .World => physics.BodyId {}, .Nothing => return .None }
+    if a.n == 0 && b.n == 0 { .None } else { .Some((a, b)) }
+}
+
+/// Holds the two together from now on, as they stand now.
+fn Game.tie_here(mut g: Game, s: stage.Scene, n: u64) {
+    let .Some(k) = s.things[g.ties[n].of].parts.joint.clone() else { return }
+    let both = g.bodies_of(s, g.ties[n])
+    g.world.part(g.ties[n].id)
+    g.ties[n].id = physics.JointId {}
+    g.ties[n].bodies = both
+    g.ties[n].made = k.clone()
+    let .Some((a, b)) = both else { return }
+    let me = pose_of(g.now[g.ties[n].of])
+    let at = me.place.add(me.turn.mul_vec3(point_of(k.at)))
+    let end = if g.ties[n].to is .Thing { n: to } { stage.origin(g.now[to]) } else { at.add(math.Vec3.Y.scale(k.length)) }
+    g.ties[n].rest = Rest { a: g.stands(a), b: g.stands(b), me, end }
+    g.tie(n)
+}
+
+priv fn Game.stands(g: Game, b: physics.BodyId) -> Pose {
+    if b.n == 0 { return Pose {} }
+    let (place, turn) = g.world.place(b)
+    Pose { place, turn }
+}
+
+/// Makes the joint from what `made` says, between the bodies where they stood in the beginning.
+fn Game.tie(mut g: Game, n: u64) {
+    let t = g.ties[n].clone()
+    g.world.part(t.id)
+    g.ties[n].id = physics.JointId {}
+    let .Some((a, b)) = t.bodies else { return }
+    if t.broke { return }
+    let k: view core.Joint = t.made
+    let (was_a, was_b) = (g.stands(a), g.stands(b))
+    let away = was_a != t.rest.a || was_b != t.rest.b
+    let speeds: Vec<(math.Vec3, math.Vec3)> = []
+    if away { for (x, stood) in [(a, t.rest.a), (b, t.rest.b)] { if x.n == 0 { speeds.push((math.Vec3.ZERO, math.Vec3.ZERO)) } else { speeds.push(g.world.velocity(x)); g.world.put(x, stood.place, stood.turn) } } }
+    let unit = if k.kind == .Hinge { TURN } else { 1.0 }
+    let two = k.kind == .Rope || k.kind == .Spring
+    let at = t.rest.me.place.add(t.rest.me.turn.mul_vec3(point_of(k.at)))
+    let end = if two { t.rest.end } else { at }
+    let axis = t.rest.me.turn.mul_vec3(point_of(k.axis)).try_normalize() ?? math.Vec3.Y
+    // The world cannot be the first of the two. Seen from the other one, the axis points the other way.
+    let turned = a.n == 0
+    g.ties[n].id = g.world.join(physics.Joint {
+        kind: match k.kind { .Fixed => .Fixed, .Hinge => .Hinge, .Ball => .Ball, .Slider => .Slider, .Rope => .Rope, .Spring => .Spring }
+        body: if turned { b } else { a }, to: if turned { a } else { b }, at: if turned { end } else { at }, end: if turned { at } else { end }, axis: if turned { axis.neg() } else { axis }
+        length: std.num.clamp(k.length, 0.0, 100000.0), from: k.from * unit, until: k.until * unit, motor: k.motor * unit
+        breaks: std.num.max(k.breaks, 0.0), tag: n.to_u32() + 1
+    })
+    if !away { return }
+    for (x, stood, m) in [(a, was_a, 0u64), (b, was_b, 1)] { if x.n != 0 { g.world.put(x, stood.place, stood.turn); let (speed, turning) = speeds[m]; g.world.set_velocity(x, speed, turning) } }
+}
+
+/// Takes in what changed about them since the step before: values, a body that is another one now, or a thing that is gone.
+fn Game.mind_ties(mut g: Game, s: stage.Scene) {
+    for n in 0..g.ties.len() {
+        let of = g.ties[n].of
+        if g.gone[of] || g.ties[n].broke { continue }
+        let .Some(k) = s.things[of].parts.joint.clone() else {
+            if g.ties[n].bodies is .Some { g.world.part(g.ties[n].id); g.ties[n].bodies = .None; g.ties[n].late = true }
+            continue
+        }
+        let same_end = k.to == g.ties[n].made.to
+        if !same_end { g.ties[n].to = g.hook_of(s, of, k.to) }
+        if g.bodies_of(s, g.ties[n]) != g.ties[n].bodies || !same_end { g.ties[n].late = true; g.tie_here(s, n); continue }
+        if k == g.ties[n].made { continue }
+        let only_motor = core.Joint { motor: g.ties[n].made.motor, ..k.clone() } == g.ties[n].made
+        g.ties[n].made = k.clone()
+        if only_motor { g.world.drive(g.ties[n].id, k.motor * (if k.kind == .Hinge { TURN } else { 1.0 })) } else { g.tie(n) }
+    }
+}
+
+/// What broke in this step.
+fn Game.see_ties(mut g: Game, s: stage.Scene) {
+    for tag in g.world.broken() {
+        if tag == 0 || tag.to_u64() > g.ties.len() { continue }
+        let n = tag.to_u64() - 1
+        g.ties[n].broke = true
+        g.tell(s, .Some(g.ties[n].of), News { what: "snapped" })
+    }
+}
+
+/// The scene was built anew while somebody plays: what broke stays broken, unless it is another joint now.
+fn Game.ties_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
+    let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
+    for t in g.ties {
+        let .Some(of) = now_at[t.of] else { continue }
+        if n.gone[of] { continue }
+        if s.things[of].parts.joint is .Some && !(n.ties.any({ x => x.of == of })) { n.add_tie(s, of) }
+        let .Some(a) = n.ties.find_index({ x => x.of == of }) else { continue }
+        if s.things[of].parts.joint != Option.Some(t.made.clone()) { continue }
+        if t.broke { n.ties[a].broke = true; n.world.part(n.ties[a].id) }
+        else if t.late && t.bodies is .Some { n.ties[a].bodies = n.bodies_of(s, n.ties[a]); n.ties[a].rest = t.rest; n.ties[a].late = true; n.tie(a) }
+    }
+    n.copy = move s
+}
+
+/// For a saved game: what the scene does not say about it.
+@derive(Copy, Eq, std.Json)
+pub struct SavedTie {
+    pub broke: bool = false
+    pub late: bool = false
+    pub a: core.Vec3 = core.Vec3 {}
+    pub a_turn: Turn = Turn {}
+    pub b: core.Vec3 = core.Vec3 {}
+    pub b_turn: Turn = Turn {}
+    pub me: core.Vec3 = core.Vec3 {}
+    pub me_turn: Turn = Turn {}
+    pub end: core.Vec3 = core.Vec3 {}
+}
+
+fn Tie.kept(t: Tie) -> Option<SavedTie> {
+    if !t.broke && !t.late { return .None }
+    let r = t.rest
+    .Some(SavedTie { broke: t.broke, late: t.late, a: put3(r.a.place), a_turn: put4(r.a.turn), b: put3(r.b.place), b_turn: put4(r.b.turn), me: put3(r.me.place), me_turn: put4(r.me.turn), end: put3(r.end) })
+}
+
+/// After everything stands where it was: first what was changed about them, then what broke or was made later.
+fn Game.ties_back(mut n: Game, s: stage.Scene, k: Saved, at: Map<str, u64>) {
+    n.mind_ties(s)
+    for t in k.things {
+        let (.Some(x), .Some(of)) = (t.tie, at.get_cloned(t.id)) else { continue }
+        let .Some(a) = n.ties.find_index({ y => y.of == of }) else { continue }
+        if x.late {
+            n.ties[a].late = true
+            n.ties[a].rest = Rest { a: Pose { place: get3(x.a), turn: get4(x.a_turn) }, b: Pose { place: get3(x.b), turn: get4(x.b_turn) }, me: Pose { place: get3(x.me), turn: get4(x.me_turn) }, end: get3(x.end) }
+        }
+        n.ties[a].broke = x.broke
+        n.tie(a)
+    }
+}

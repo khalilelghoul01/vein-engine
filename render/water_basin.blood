@@ -1,0 +1,118 @@
+/// The longest waves of a pool on the processor, for what floats in it: the same sum as in water_pool.metal, of the 32 longest waves each way.
+namespace render
+
+const LONGEST: u64 = 32
+
+pub struct Basin {
+    width: f32
+    length: f32
+    deep: f32
+    /// Each wave: how high it is, and how fast it falls, so that swinging is turning.
+    high: Vec<f32>
+    falls: Vec<f32>
+    /// How far each one turns in a step of so many seconds, and how much of it is left.
+    turn_c: Vec<f32>
+    turn_s: Vec<f32>
+    step: f32
+    /// False as long as nothing has moved in it.
+    pub awake: bool
+}
+
+pub fn Basin.of(w: Water) -> Basin {
+    let n = LONGEST * LONGEST
+    Basin { width: w.width.max(0.1), length: w.length.max(0.1), deep: w.deep.max(0.05), high: Vec.filled(n, 0.0), falls: Vec.filled(n, 0.0), turn_c: Vec.filled(n, 1.0), turn_s: Vec.filled(n, 0.0), step: 0.0, awake: false }
+}
+
+/// All waves swing on, and die a little.
+pub fn Basin.pass(mut b: Basin, seconds: f32) {
+    if !b.awake { return }
+    if b.step != seconds {
+        b.step = seconds
+        for j in 0..LONGEST {
+            for i in 0..LONGEST {
+                let (x, z) = (i.to_f32() * 3.14159265 / b.width, j.to_f32() * 3.14159265 / b.length)
+                let k2 = x * x + z * z
+                let k = std.f32.sqrt(k2)
+                let w = std.f32.sqrt((EARTH * k + 7.4e-5 * k * k2) * std.f32.tanh((k * b.deep).min(20.0)))
+                let left = if k2 > 0.0 { std.f32.exp(-(0.22 + 4.0e-4 * k2) * seconds) } else { 1.0 }
+                b.turn_c[j * LONGEST + i] = left * std.f32.cos(w * seconds)
+                b.turn_s[j * LONGEST + i] = 0.0 - left * std.f32.sin(w * seconds)
+            }
+        }
+    }
+    for q in 0..LONGEST * LONGEST / 8 {
+        let n = q * 8
+        let (x, y, c, s) = (eight(b.high, n), eight(b.falls, n), eight(b.turn_c, n), eight(b.turn_s, n))
+        std.simd.f32x8.store_slice(x * c - y * s, mut b.high, n)
+        std.simd.f32x8.store_slice(x * s + y * c, mut b.falls, n)
+    }
+}
+
+/// Once no wave is worth a look any more, there is nothing to work out until something moves again.
+pub fn Basin.rest(mut b: Basin) {
+    for n in 0..LONGEST * LONGEST { if b.high[n].abs() > 0.00001 || b.falls[n].abs() > 0.00001 { return } }
+    b.awake = false
+    b.high = Vec.filled(LONGEST * LONGEST, 0.0)
+    b.falls = Vec.filled(LONGEST * LONGEST, 0.0)
+}
+
+/// All that a pool remembers, to go on with later exactly as it is.
+pub fn Basin.numbers(b: Basin) -> Vec<f32> {
+    let out = b.high.clone()
+    out.append_copy(b.falls)
+    out
+}
+/// `false`, and calm, when these are not the numbers of a pool.
+pub fn Basin.go_on(mut b: Basin, numbers: Vec<f32>) -> bool {
+    let n = LONGEST * LONGEST
+    if numbers.len() != n * 2 || numbers.any({ x => !(x.abs() < 100.0) }) { return false }
+    b.high = numbers[0..n].to_vec()
+    b.falls = numbers[n..n * 2].to_vec()
+    b.awake = true
+    true
+}
+
+/// The cosines of all waves at a place between two walls, each made from the two before it.
+priv fn cosines(at: f32, wide: f32) -> [f32; 32] {
+    let c = std.f32.cos(at * 3.14159265 / wide)
+    let out: [f32; 32] = [1.0; 32]
+    out[1] = c
+    for k in 2u64..32 { out[k] = 2.0 * c * out[k - 1] - out[k - 2] }
+    out
+}
+
+/// Something went from one place to another, now. `x`, `z`, `from_x` and `from_z` are along the sides of the pool, from its corner.
+pub fn Basin.stir(mut b: Basin, x: f32, z: f32, from_x: f32, from_z: f32, wide: f32, took: f32, takes: f32) {
+    if took <= 0.0 && takes <= 0.0 { return }
+    b.awake = true
+    let (now_x, now_z, was_x, was_z) = (cosines(x, b.width), cosines(z, b.length), cosines(from_x, b.width), cosines(from_z, b.length))
+    let each = 1.0 / (b.width * b.length)
+    let fine = wide * wide * 0.25
+    let soft: [f32; 32] = [0.0; 32]
+    for k in 0u64..32 {
+        let q = k.to_f32() * 3.14159265 / b.width
+        soft[k] = std.f32.exp(-q * q * fine) * if k > 0 { 2.0 } else { 1.0 }
+    }
+    for j in 0..LONGEST {
+        let q = j.to_f32() * 3.14159265 / b.length
+        let part = std.f32.exp(-q * q * fine) * each * if j > 0 { 2.0 } else { 1.0 }
+        let (new, old) = (all8(part * takes * now_z[j]), all8(part * took * was_z[j]))
+        for i in 0u64..4 {
+            let n = j * LONGEST + i * 8
+            std.simd.f32x8.store_slice(eight(b.high, n) + eight(soft, i * 8) * (new * eight(now_x, i * 8) - old * eight(was_x, i * 8)), mut b.high, n)
+        }
+    }
+}
+
+/// How high the water stands at a place, against a calm pool.
+pub fn Basin.above(b: Basin, x: f32, z: f32) -> f32 {
+    if !b.awake { return 0.0 }
+    let (along, down) = (cosines(std.f32.clamp(x, 0.0, b.width), b.width), cosines(std.f32.clamp(z, 0.0, b.length), b.length))
+    let sum = all8(0.0)
+    for j in 0..LONGEST {
+        let row = all8(0.0)
+        for i in 0u64..4 { row = fuse8(eight(b.high, j * LONGEST + i * 8), eight(along, i * 8), row) }
+        sum = fuse8(row, all8(down[j]), sum)
+    }
+    std.simd.f32x8.reduce_add(sum)
+}

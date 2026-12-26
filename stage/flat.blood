@@ -1,0 +1,295 @@
+/// Flat pictures from image files, for sprites and maps, and layers that move more slowly than the camera.
+namespace stage
+
+/// An image file.
+struct Print {
+    name: str
+    stamp: Option<(u64, i64)> = .None
+    w: u32 = 1
+    h: u32 = 1
+    /// What the renderer calls it, 0 before it has it: as a flat picture, and as one that lies on a model.
+    id: u32 = 0
+    cloth: u32 = 0
+    /// What it is needed as.
+    flat: bool = false
+    worn: bool = false
+    /// It has holes: pixels that one sees through.
+    holes: bool = false
+    /// Its pixels, until the renderer has them.
+    waiting: Vec<u8> = []
+    problem: Option<core.Problem> = .None
+}
+
+/// The image files that scenes need, each read and sent once.
+struct Prints {
+    root: str
+    all: Vec<Print> = []
+    at: Map<str, u64>
+    /// What the renderer can forget.
+    old: Vec<u32> = []
+}
+
+/// Pixels to one side that the graphics card takes.
+const WIDEST_IMAGE: u32 = 16384
+
+fn Prints.new(root: str) -> Prints { Prints { root: root.clone(), at: Map.new() } }
+
+/// An image that was read. None when there is none of this name or it cannot be read.
+fn Prints.of(p: Prints, name: str) -> Option<view Print> {
+    if name.len() == 0 { return .None }
+    if (try p.at.get(name)).ok() is .Some(i) { if p.all[i].problem is .None { return .Some(p.all[i]) } }
+    .None
+}
+
+/// What an image is needed for.
+@derive(Copy, Eq)
+enum Use { Card, Mesh }
+
+fn Prints.want(mut p: Prints, name: str, use_: Use) needs { std.sys.Host } {
+    if name.len() == 0 { return }
+    if !p.at.contains(name) {
+        p.at.insert(name.clone(), p.all.len())
+        p.all.push(read_print(p.root, name))
+    }
+    let .Some(i) = p.at.get_cloned(name) else { return }
+    if if use_ == .Card { p.all[i].flat } else { p.all[i].worn } { return }
+    if use_ == .Card { p.all[i].flat = true } else { p.all[i].worn = true }
+    // Its pixels went to the renderer for the other use already.
+    if p.all[i].waiting.len() == 0 && p.all[i].problem is .None { let k = read_print(p.root, name); p.all[i].waiting = move k.waiting }
+}
+
+/// How high an image is for its width.
+fn Prints.shape_of(p: Prints, name: str) -> f32 { if p.of(name) is .Some(k) { k.h.to_f32() / k.w.to_f32() } else { 1.0 } }
+
+fn Prints.has_holes(p: Prints, name: str) -> bool { if p.of(name) is .Some(k) { k.holes } else { false } }
+
+fn Prints.want_all(mut p: Prints, things: Vec<Thing>) needs { std.sys.Host } {
+    for t in things { if t.parts.sprite is .Some(k) { p.want(k.image, .Card) } }
+}
+
+fn read_print(root: str, name: str) -> Print needs { std.sys.Host } {
+    let p = Print { name: name.clone(), stamp: stamp_of(root, name) }
+    try {
+        if name.starts_with("/") || name.contains(":") || std.text.split(name, "/").contains("..") { fail core.Refused.one(name, "is not a file of this project", "Name it from the folder of the project, as in assets/hero.png") }
+        let bytes = std.sys.Fs.read("${root}/${name}") catch { _ => fail core.Refused.one(name, "there is no such image", "Put the file there, or name one that is there, as in assets/hero.png") }
+        let caps = image.Caps { max_pixels: image.MAX_RASTER_PIXELS }
+        let got = image.decode(bytes, caps) catch {
+            image.Error.Unsupported => fail core.Refused.one(name, "is in a format that cannot be read", "Save it as PNG, JPEG or WebP")
+            image.Error.PixelLimit { w, h } => fail core.Refused.one(name, "has ${w} x ${h} pixels, which is too many", "Make it smaller")
+            image.Error.Malformed => fail core.Refused.one(name, "is damaged and cannot be read", "Save it again")
+        }
+        if std.num.max(got.w, got.h) > WIDEST_IMAGE { fail core.Refused.one(name, "is ${got.w} x ${got.h} pixels", "At most ${WIDEST_IMAGE} to a side can be shown") }
+        p.w = std.num.max(got.w, 1)
+        p.h = std.num.max(got.h, 1)
+        p.waiting = move got.pixels
+        for i in 0..p.waiting.len() / 4 { if p.waiting[i * 4 + 3] < 128 { p.holes = true; break } }
+    } catch { core.Refused { problems } => { p.problem = problems.get_cloned(0) } }
+    p
+}
+
+/// Reads files again that changed. `true` when any did.
+fn Prints.refresh(mut p: Prints) -> bool needs { std.sys.Host } {
+    let any = false
+    for i in 0..p.all.len() {
+        if p.all[i].stamp == stamp_of(p.root, p.all[i].name) { continue }
+        let k = read_print(p.root, p.all[i].name)
+        if p.all[i].id != 0 { p.old.push(p.all[i].id) }
+        if p.all[i].cloth != 0 { p.old.push(p.all[i].cloth) }
+        k.flat = p.all[i].flat
+        k.worn = p.all[i].worn
+        p.all[i] = move k
+        any = true
+    }
+    any
+}
+
+fn Prints.send(mut p: Prints, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try p.old.pop()).ok() is .Some(id) { r.drop_image(id) }
+    for k in mut p.all {
+        if k.waiting.len() == 0 { continue }
+        if k.flat && k.id == 0 { k.id = r.flat_image(k.waiting, k.w, k.h)? }
+        if k.worn && k.cloth == 0 { k.cloth = r.image(k.waiting, k.w, k.h)? }
+        k.waiting = []
+    }
+}
+
+/// How wide an image is for its height, all its frames together.
+pub fn Models.wide_of(m: Models, image: str) -> f32 { if m.prints.of(image) is .Some(p) { p.w.to_f32() / p.h.to_f32() } else { 1.0 } }
+
+/// Metres wide and high. `wide` is what `wide_of` says.
+fn size_of_card(k: core.Sprite, wide: f32) -> (f32, f32) {
+    let high = if k.height.is_finite() { std.num.clamp(k.height, 0.0, 100000.0) } else { 1.0 }
+    (high * wide / frames_of(k).to_f32(), high)
+}
+fn Models.card_size(m: Models, k: core.Sprite) -> (f32, f32) { size_of_card(k, m.wide_of(k.image)) }
+
+/// The box in which a sprite is touched, in its own measure: half as deep as its shorter side. Empty for what has none.
+pub fn card_of(p: Parts, wide: f32) -> math.Aabb {
+    let .Some(k) = p.sprite else { return math.Aabb.EMPTY }
+    let (w, h) = size_of_card(k, wide)
+    let low = if p.stands() { 0.0 } else { h * -0.5 }
+    let deep = std.num.min(w, h) * 0.25
+    math.Aabb.new(math.Vec3.new(w * -0.5, low, -deep), math.Vec3.new(w * 0.5, low + h, deep))
+}
+
+fn frames_of(k: core.Sprite) -> u32 { std.num.clamp(if k.frames >= 1.0 { k.frames } else { 1.0 }, 1.0, 4096.0).to_u32() }
+
+/// The box around what shows flat of an entity, in its own measure. None when there is nothing flat.
+fn Models.card_box(m: Models, p: Parts) -> Option<math.Aabb> {
+    let out: Option<math.Aabb> = .None
+    if p.sprite is .Some(k) {
+        let (wide, high) = m.card_size(k)
+        let low = if p.stands() { 0.0 } else { high * -0.5 }
+        out = .Some(math.Aabb.new(math.Vec3.new(wide * -0.5, low, -0.005), math.Vec3.new(wide * 0.5, low + high, 0.005)))
+    }
+    if p.text is .Some(k) { if k.place == .World { let b = m.words_box(k); out = .Some(if out is .Some(x) { x.expand(b.min).expand(b.max) } else { b }) } }
+    out
+}
+
+/// The box around the model or the flat picture of an entity, in its own measure. None when it shows neither.
+pub fn Models.box_seen(m: Models, p: Parts) -> Option<math.Aabb> {
+    let card = m.card_box(p)
+    let .Some(mesh) = p.mesh else { return card }
+    if !mesh.visible { return card }
+    let own = m.box(mesh.model)
+    .Some(if card is .Some(b) { own.expand(b.min).expand(b.max) } else { own })
+}
+
+/// The Player or Creature whose sprite this is: itself, or the one right over it.
+pub fn Scene.walker_of(s: Scene, i: u64) -> Option<u64> {
+    if s.things[i].goes() { return .Some(i) }
+    let .Some(p) = s.parent(i) else { return .None }
+    if s.things[p].goes() { .Some(p) } else { .None }
+}
+
+fn Thing.goes(t: Thing) -> bool { t.parts.stands() }
+
+/// Those who walk have their feet where they are, and so has their sprite.
+fn Parts.stands(p: Parts) -> bool { p.player is .Some || p.creature is .Some }
+
+/// Puts a sprite into the picture.
+fn Models.show_sprite(m: Models, k: core.Sprite, stands: bool, walks: bool, place: math.Mat4, tag: u32, mark: u32, v: View, mut frame: render.Frame) {
+    let frames = frames_of(k)
+    let (wide, high) = m.card_size(k)
+    let x = render.Flat { color: linear(k.color), lit: k.lit, pixels: k.pixels, tag, mark }
+    if m.prints.of(k.image) is .Some(p) {
+        x.picture = p.id
+        if frames > 1 {
+            let n = if k.speed > 0.0 { (std.num.max(v.seconds * k.speed.to_f64(), 0.0).to_u64() % frames.to_u64()).to_f32() } else { 0.0 }
+            x.part = [n / frames.to_f32(), 0.0, (n + 1.0) / frames.to_f32(), 1.0]
+        }
+    } else if k.image.len() > 0 { x.color = PINK }
+    // Whoever walks turns, and would be as thin as paper.
+    lay_card(mut x, place, wide, high, k.faces || walks, v)
+    if stands { x.middle = x.middle.add(place.transform_vector3(math.Vec3.Y).scale(high * 0.5)) }
+    frame.flats.push(x)
+}
+
+/// Where a card of this size stands. `faces`: turned to the camera, and mirrored when its place mirrors it or when it looks to the left.
+fn lay_card(mut x: render.Flat, place: math.Mat4, wide: f32, high: f32, faces: bool, v: View) {
+    x.middle = origin(place)
+    let (right, up) = (place.transform_vector3(math.Vec3.X), place.transform_vector3(math.Vec3.Y))
+    if faces {
+        let back = place.transform_vector3(math.Vec3.Z)
+        let turned = right.cross(up).dot(back) < 0.0
+        if back.normalize_or_zero().dot(v.right) > 0.3 { turned = !turned }
+        x.right = v.right.scale(if turned { -right.length() * wide } else { right.length() * wide })
+        x.up = v.up.scale(up.length() * high)
+    } else {
+        x.right = right.scale(wide)
+        x.up = up.scale(high)
+    }
+}
+
+/// So many copies of a layer that repeats itself at most.
+const REPEATS: f32 = 256.0
+
+/// Where everything is for a camera of the scene, layers with a Parallax shifted. None when there are none. Everything stands where the project says as long as
+/// the camera is where the project has it.
+fn Scene.drift(s: Scene, places: Vec<math.Mat4>, v: View) -> Option<Vec<math.Mat4>> {
+    if !v.through { return .None }
+    let any = false
+    for t in s.things { if t.parts.parallax is .Some(k) { if k.by != 0.0 { any = true; break } } }
+    if !any { return .None }
+    let home = s.home()
+    let way = v.eye.sub(home)
+    // Without perspective nothing comes nearer, and only the order would change.
+    if v.flat { way = way.sub(v.forward.scale(way.dot(v.forward))) }
+    let out = places.clone()
+    for i in 0..s.things.len() {
+        let .Some(k) = s.things[i].parts.parallax else { continue }
+        if !k.by.is_finite() || !way.is_finite() { continue }
+        let by = way.scale(k.by)
+        for n in i..s.end(i) { out[n].w_axis.x += by.x; out[n].w_axis.y += by.y; out[n].w_axis.z += by.z }
+    }
+    .Some(out)
+}
+
+/// Where the project has the camera: the first one in use, else the player, else the middle.
+fn Scene.home(s: Scene) -> math.Vec3 {
+    let of = s.things.find_index { t => if t.parts.camera is .Some(c) { c.active && c.onto.len() == 0 } else { false } }
+    if of is .None { of = s.things.find_index { t => t.parts.player is .Some } }
+    let .Some(i) = of else { return math.Vec3.ZERO }
+    let place = s.things[i].local
+    let up = s.parent(i)
+    while up is .Some(p) { place = s.things[p].local.mul(place); up = s.parent(p) }
+    origin(place)
+}
+
+/// A sprite, while what is under it comes into the picture.
+@derive(Copy)
+struct Sheet { end: u64, flat: u64 }
+
+/// Tells the pictures from number `from` on that they lie on the sprite `on`, when their middle `at` is in front of or behind it and not beside it.
+fn lie_on(mut frame: render.Frame, on: u64, from: u64, at: math.Vec3) {
+    let q: render.Flat = frame.flats[on]
+    let d = at.sub(q.middle)
+    if d.dot(q.right).abs() > q.right.dot(q.right) * 0.5 || d.dot(q.up).abs() > q.up.dot(q.up) * 0.5 { return }
+    let n = q.right.cross(q.up).normalize_or_zero()
+    let base = q.base ?? q.middle
+    let off = q.off.add(n.scale(d.dot(n)))
+    for k in from..frame.flats.len() {
+        frame.flats[k].base = .Some(base)
+        frame.flats[k].off = off
+    }
+}
+
+/// A Parallax that repeats, while what is under it comes into the picture.
+@derive(Copy)
+struct Layered { end: u64, from: u64, wide: f32 = 0.0 }
+
+fn close_layer(mut all: Vec<Layered>, v: View, mut frame: render.Frame) { if (try all.pop()).ok() is .Some(k) { repeat_flats(mut frame, k.from, k.wide, v) } }
+
+/// Repeats the pictures from number `from` on to both sides, as far as one can see. `wide`: metres from one to the next, 0 for as wide as they are together.
+fn repeat_flats(mut frame: render.Frame, from: u64, wide: f32, v: View) {
+    let end = frame.flats.len()
+    if from >= end { return }
+    let axis = frame.flats[from].right.try_normalize() ?? return
+    let (low, high) = (1e30f32, -1e30f32)
+    let away: f32 = 0.0
+    for n in from..end {
+        let x: view render.Flat = frame.flats[n]
+        let at = x.middle.dot(axis)
+        let half = (x.right.dot(axis).abs() + x.up.dot(axis).abs()) * 0.5
+        low = std.num.min(low, at - half)
+        high = std.num.max(high, at + half)
+        away = std.num.max(away, x.middle.sub(v.eye).dot(v.forward))
+    }
+    let step = if wide > 0.0 { wide } else { high - low }
+    if step <= 1e-4 || !step.is_finite() { return }
+    // How far one sees to each side of the middle of the view there.
+    let side = if v.flat { 1.0 / v.projection.x_axis.x.abs() } else { std.num.max(away, 0.0) / v.projection.x_axis.x.abs() }
+    let slant = std.num.max(axis.dot(v.right).abs(), 0.05)
+    let middle = v.eye.add(v.forward.scale(away)).dot(axis)
+    let many = std.num.min(((2.0 * side / slant + high - low) / step).ceil() + 1.0, REPEATS).to_i32()
+    // The first copy that can be seen, and a number for each copy that stays its own while the camera goes along.
+    let first = ((middle - side / slant - high) / step).ceil().to_i32()
+    let kept: Vec<render.Flat> = []
+    for n in from..end { kept.push(frame.flats[n]) }
+    let _ = frame.flats.truncate(from)
+    for q in 0..many {
+        let k = first + ((q - first) % many + many) % many
+        let on = axis.scale(k.to_f32() * step)
+        for x in kept { let y = x; y.middle = x.middle.add(on); if x.base is .Some(b) { y.base = .Some(b.add(on)) }; frame.flats.push(y) }
+    }
+}

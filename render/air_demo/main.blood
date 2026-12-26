@@ -1,0 +1,77 @@
+/// Fog without a window: `air_demo shot SCENE FILE WIDTH HEIGHT [name=value ..]` draws one picture, `air_demo live SCENE FOLDER WIDTH HEIGHT
+/// [name=value ..]` as many as a window would show, writes the last two and says what they cost. `air_demo check` looks for silent mistakes.
+namespace air_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, asset.Cook } {
+            if args.len() >= 5 && args[0] == "shot" { shot(args)? }
+            else if args.len() >= 5 && args[0] == "live" { live(args)? }
+            else if args.len() == 1 && args[0] == "check" { if check()? > 0 { return 1 } }
+            else { std.sys.Stdio.eprintln("usage: air_demo check | air_demo shot|live wood|oak|crown|field|room|lamps|lake|wakes|zones|forest FILE|FOLDER WIDTH HEIGHT [name=value ..]"); return 2 }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+/// A number given on the command line, or the usual one.
+fn number(args: Vec<str>, name: str, other: f32) -> f32 {
+    let head = "${name}="
+    for a in args { if a.starts_with(head) { let rest = a[head.len()..]; return (std.num.parse_f64(rest) ?? other.to_f64()).to_f32() } }
+    other
+}
+
+fn shot(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let w = std.num.parse_u32(args[3]) ?? 1600
+    let h = std.num.parse_u32(args[4]) ?? 1000
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r, args[1], args)?
+    let f = build(args[1], kit, w.to_f32() / h.to_f32(), number(args, "time", 4.0).to_f64(), 0.0, args)
+    let out: Vec<u8> = []
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(args[2], png(out, w, h)?)?
+    r.close()
+}
+
+fn live(args: Vec<str>) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let w = std.num.parse_u32(args[3]) ?? 1600
+    let h = std.num.parse_u32(args[4]) ?? 1000
+    let pictures = number(args, "pictures", 120.0).to_u64()
+    let walk = number(args, "walk", 1.0)
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r, args[1], args)?
+    if number(args, "whole", 1.0) > 0.0 { r.pace(1_000_000) }
+    let took: Vec<u32> = []
+    let share: u32 = 0
+    let pixels: Vec<u8> = []
+    for n in 0..pictures {
+        let t = n.to_f64() / 60.0
+        let f = build(args[1], kit, w.to_f32() / h.to_f32(), 4.0 + t, t.to_f32() * walk, args)
+        let a = std.perf.now_ns()
+        let got = r.live(f, w, h)?
+        took.push(got.took)
+        share = got.share
+        if n + 3 > pictures {
+            let (pw, ph) = r.live_picture(mut pixels)?
+            std.sys.Fs.write("${args[2]}/${args[1]}.live${n + 3 - pictures}.png", png(pixels, pw, ph)?)?
+        }
+        let due = a + 8333333
+        let now = std.perf.now_ns()
+        // Without a rest, the graphics card always has work and runs as fast as in a full picture. It leaves out pictures then.
+        if number(args, "rest", 1.0) <= 0.0 { std.time.sleep(std.time.millis(1)) } else if now < due { std.time.sleep(std.time.nanos(due - now)) }
+    }
+    let sorted = took.slice(took.len() / 3, took.len())
+    sorted.sort()
+    std.sys.Stdio.write_out("${args[1]} ${w}x${h}: microseconds of the graphics card, middle ${sorted[sorted.len() / 2]}, fast ${sorted[sorted.len() / 20]}, slow ${sorted[sorted.len() * 19 / 20]}; ${share} thousandths of the pixels each way\n")?
+    r.close()
+}

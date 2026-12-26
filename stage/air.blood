@@ -1,0 +1,157 @@
+/// Fog: from what a person says about it to the numbers of the renderer, and how much of a thing one still sees through it.
+namespace stage
+
+/// What a kind is like when nothing else is said.
+@derive(Copy)
+priv struct Usual {
+    thick: f32
+    /// 0 has no end.
+    top: f32 = 0.0
+    patches: f32 = 0.0
+    size: f32 = 20.0
+    swirl: f32 = 0.5
+    sun: f32 = 1.0
+    color: [f32; 3] = [1.0, 1.0, 1.0]
+    moves: math.Vec3 = math.Vec3 { x: 0.25, y: 0.0, z: 0.1 }
+    dust: f32 = 0.0
+}
+
+priv fn usual(kind: core.FogKind) -> Usual {
+    match kind {
+        .Fog => Usual { thick: 60.0, top: 80.0, patches: 0.2, size: 30.0 }
+        .Mist => Usual { thick: 40.0, top: 5.0, patches: 0.85, size: 16.0, swirl: 0.9, sun: 1.2 }
+        .Forest => Usual { thick: 130.0, top: 40.0, patches: 0.35, size: 14.0, sun: 1.7, moves: math.Vec3 { x: 0.12, y: 0.0, z: 0.06 }, dust: 0.5 }
+        .Haze => Usual { thick: 900.0, top: 400.0, sun: 1.2 }
+        .Dust => Usual { thick: 80.0, patches: 0.3, size: 4.0, sun: 1.2, color: [1.0, 0.93, 0.82], moves: math.Vec3 { x: 0.05, y: 0.01, z: 0.03 }, dust: 1.0 }
+        .Smoke => Usual { thick: 12.0, patches: 0.8, size: 5.0, swirl: 1.4, sun: 0.7, color: [0.13, 0.125, 0.125], moves: math.Vec3 { x: 0.4, y: 0.25, z: 0.2 } }
+        .Steam => Usual { thick: 10.0, patches: 0.9, size: 2.5, swirl: 1.5, sun: 0.9, moves: math.Vec3 { x: 0.1, y: 0.7, z: 0.05 } }
+        .Sandstorm => Usual { thick: 22.0, top: 120.0, patches: 0.95, size: 9.0, swirl: 1.4, sun: 0.8, color: [0.86, 0.62, 0.38], moves: math.Vec3 { x: 9.0, y: 0.0, z: 3.0 }, dust: 1.0 }
+    }
+}
+
+/// `seconds`: the moment, which says how far it has drifted.
+fn fog(k: core.Fog, place: math.Mat4, seconds: f64) -> render.Air {
+    let u = usual(k.kind)
+    let scene = k.within == .Scene
+    let c = linear(k.color)
+    let swirl = std.num.clamp(k.swirl, 0.0, 4.0)
+    // In a small cloud the banks are small too, or it would be one smooth lump.
+    let (x, y, z) = (place.x_axis.truncate().length(), place.y_axis.truncate().length(), place.z_axis.truncate().length())
+    let small = std.num.min(x, std.num.min(y, z)) * 0.4
+    // And what comes in shreds is thick enough to be seen, however small it is.
+    let usual = if scene || u.patches < 0.75 { u.thick } else { std.num.clamp(std.f32.cbrt(x * y * z) * 1.6, 0.5, u.thick) }
+    render.Air {
+        thick: if k.thick > 0.0 { std.num.max(k.thick, 0.3) } else { usual }
+        space: match k.within { .Scene => .Everywhere, .Box => .Box, .Ball => .Ball }
+        // From half a metre to each side to one.
+        within: place.mul(math.Mat4.from_scale(math.Vec3.new(0.5, 0.5, 0.5)))
+        edge: k.edge
+        floor: origin(place).y + k.floor
+        // A box or a ball has its own end.
+        top: if k.top > 0.0 { k.top } else if scene { u.top } else { 0.0 }
+        color: [c[0] * u.color[0], c[1] * u.color[1], c[2] * u.color[2]]
+        sun: std.num.clamp(k.sun, 0.0, 10.0) * u.sun
+        patches: std.num.clamp(k.patches, 0.0, 10.0) * u.patches
+        size: if scene { u.size } else { std.num.clamp(small, 0.2, u.size) }
+        swirl: u.swirl * swirl
+        drifts: u.moves.scale(swirl).add(math.Vec3.new(k.drifts.x, k.drifts.y, k.drifts.z))
+        time: seconds
+        dust: std.num.clamp(k.dust, 0.0, 4.0) * u.dust
+    }
+}
+
+/// A fog, ready to be looked through.
+@derive(Copy)
+pub struct Veil { priv air: render.Air, priv inside: math.Mat4 }
+
+/// All fogs of a scene as it is now, for `seen_through`. `gone` as in `build_at`.
+pub fn veils(s: Scene, places: Vec<math.Mat4>, gone: Vec<bool>) -> Vec<Veil> {
+    let out: Vec<Veil> = []
+    for i in 0..s.things.len() {
+        if gone.len() > 0 { if gone[i] { continue } }
+        let .Some(k) = s.things[i].parts.fog else { continue }
+        let air = fog(k, places[i], 0.0)
+        let inside = if air.space is .Everywhere { math.Mat4.IDENTITY } else { air.within.try_inverse() ?? continue }
+        if air.thick.is_finite() && inside.is_finite() { out.push(Veil { air, inside }) }
+    }
+    out
+}
+
+/// How much of something at `to` one still sees from `from` through the fog: 1 is all, 0 nothing. Creatures and people see about the same: below 0.05
+/// a thing is lost in it. Banks count as if they were spread evenly, so that nobody sees better or worse by chance.
+pub fn seen_through(veils: Vec<Veil>, from: math.Vec3, to: math.Vec3) -> f32 {
+    let far = from.distance(to)
+    if veils.len() == 0 || !(far > 0.0) || !far.is_finite() { return 1.0 }
+    let lost: f32 = 0.0
+    for n in 0u32..16 {
+        let at = from.lerp(to, (n.to_f32() + 0.5) / 16.0)
+        for v in veils { lost += 3.0 / v.air.thick * v.there(at) }
+    }
+    std.f32.exp(-lost * far / 16.0)
+}
+
+/// How thick it is at a place, from 0 to 1. The same as `air_here` in render/air.metal, without banks.
+priv fn Veil.there(v: Veil, at: math.Vec3) -> f32 {
+    let much: f32 = 1.0
+    if !(v.air.space is .Everywhere) {
+        let p = v.inside.transform_point3(at).abs()
+        let edge = std.num.max(v.air.edge, 0.01)
+        if v.air.space is .Ball { much = even((1.0 - p.length()) / edge) } else { much = even((1.0 - p.x) / edge) * even((1.0 - p.y) / edge) * even((1.0 - p.z) / edge) }
+    }
+    if v.air.top > 0.0 {
+        let up = std.num.clamp((at.y - v.air.floor) / v.air.top, 0.0, 1.0)
+        much *= (1.0 - up) * (1.0 - up) * (1.0 + 0.5 * up)
+    }
+    much
+}
+
+priv fn even(x: f32) -> f32 { let t = std.num.clamp(x, 0.0, 1.0); t * t * (3.0 - 2.0 * t) }
+
+/// How long the fog takes to close behind somebody, in seconds, and after how many a trail gets its next corner.
+const CLOSES: f32 = 4.2
+const CORNER: f32 = 0.6
+
+/// The way one thing went, as places and moments, the latest last.
+priv struct Trail { who: u64, size: f32, tall: f32, way: Vec<(math.Vec3, f32)> }
+
+/// Where things went through the fog in the last seconds. Whoever moves them tells it a few times a second, and it says what the renderer should show.
+pub struct Trails { priv ways: Vec<Trail> }
+
+pub fn Trails.none() -> Trails { Trails { ways: [] } }
+
+/// `who` is at `at` now, its middle. `size` and `tall`: half as wide and half as high as it is. `now`: seconds that only go up.
+pub fn Trails.moved(mut t: Trails, who: u64, at: math.Vec3, size: f32, tall: f32, now: f32) {
+    if !at.is_finite() || !(size > 0.0) { return }
+    for k in 0..t.ways.len() {
+        if t.ways[k].who != who { continue }
+        let count = t.ways[k].way.len()
+        let (last, then) = t.ways[k].way[count - 1]
+        // Who is put somewhere else was not in between.
+        if last.distance(at) > 4.0 + 90.0 * (now - then).max(0.0) || now < then { t.ways[k].way = [(at, now)]; return }
+        let (corner, since) = if count > 1 { t.ways[k].way[count - 2] } else { (last, then - CORNER) }
+        // The end goes along with it, until it is time for a corner.
+        if count > 1 && now - since < CORNER { t.ways[k].way[count - 1] = (at, now) } else if corner.distance(at) > 0.05 || count == 1 { t.ways[k].way.push((at, now)) }
+        t.ways[k].way.retain { p => now - p.1 < CLOSES }
+        if t.ways[k].way.len() == 0 { t.ways[k].way.push((at, now)) }
+        return
+    }
+    if t.ways.len() >= 64 { t.ways.retain { w => now - w.way[w.way.len() - 1].1 < CLOSES } }
+    if t.ways.len() < 64 { t.ways.push(Trail { who, size, tall, way: [(at, now)] }) }
+}
+
+/// All of them for a picture, the freshest ones first. `now` as in `moved`.
+pub fn Trails.wakes(t: Trails, now: f32) -> Vec<render.Wake> {
+    let out: Vec<render.Wake> = []
+    for back in 0u64..8 {
+        for w in t.ways {
+            if w.way.len() < back + 2 { continue }
+            let (to, end) = w.way[w.way.len() - 1 - back]
+            let (from, begin) = w.way[w.way.len() - 2 - back]
+            if now - end >= CLOSES || end <= begin { continue }
+            // Who only shifts its feet stirs nothing.
+            let much = std.num.clamp(from.distance(to) / (end - begin) / 2.5, 0.0, 1.0)
+            if much > 0.05 { out.push(render.Wake { from, to, from_ago: now - begin, to_ago: now - end, size: w.size, tall: w.tall, much }) }
+        }
+    }
+    out
+}

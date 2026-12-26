@@ -1,0 +1,258 @@
+/// What an entity really is: its own values on top of its prefab's, on top of the defaults.
+namespace doc
+
+const DEEPEST: u64 = 16
+
+/// The entity in a prefab that this one is a copy of.
+pub fn Tree.base(t: Tree, doc: str, id: str) -> Option<(str, str)> {
+    match split_id(id) {
+        .Some(parts) => {
+            let .Some(prefab) = t.own_text(doc, parts.0, "prefab") else { return .None }
+            .Some((prefab, parts.1.clone()))
+        }
+        .None => {
+            let .Some(prefab) = t.own_text(doc, id, "prefab") else { return .None }
+            let .Some(root) = t.root(prefab) else { return .None }
+            .Some((prefab, root))
+        }
+    }
+}
+
+/// An attribute stored on the entity itself, without looking at its prefab.
+pub fn Tree.own_text(t: Tree, doc: str, id: str, attr: str) -> Option<str> {
+    let .Some(json) = t.get(attr_key(doc, id, attr)) else { return .None }
+    core.unquoted(json)
+}
+
+/// The one entity of a prefab that has no parent.
+pub fn Tree.root(t: Tree, prefab: str) -> Option<str> {
+    for id in t.stored_ids(prefab) {
+        if split_id(id) is .None && t.own_text(prefab, id, "parent") is .None { return .Some(id.clone()) }
+    }
+    .None
+}
+
+/// Ids written in the document itself, including differences inside prefab copies.
+pub fn Tree.stored_ids(t: Tree, doc: str) -> Vec<str> {
+    t.written_ids(doc).filter { id => t.get(entity_key(doc, id)) == Option.Some("true") }
+}
+
+/// The same, with the entries that only say something was removed from a copy.
+pub fn Tree.written_ids(t: Tree, doc: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for kv in t.under("${doc}#") {
+        let k = kv.0
+        let from = doc.len() + 1
+        let plain = true
+        for i in from..k.len() { let b = k.byte(i); if b == '@' || b == ':' { plain = false; break } }
+        if plain { out.push(k[from..k.len()].clone()) }
+    }
+    out
+}
+
+pub fn Tree.exists(t: Tree, doc: str, id: str) -> bool { t.exists_at(doc, id, 0) }
+
+fn Tree.exists_at(t: Tree, doc: str, id: str, depth: u64) -> bool {
+    if depth > DEEPEST { return false }
+    let own = t.get(entity_key(doc, id))
+    if own == Option.Some("false") { return false }
+    let .Some(parts) = split_id(id) else { return own is .Some }
+    if !t.exists_at(doc, parts.0, depth + 1) { return false }
+    let .Some(b) = t.base(doc, id) else { return false }
+    t.exists_at(b.0, b.1, depth + 1)
+}
+
+/// Every entity of a document, including those inside prefab copies.
+pub fn Tree.ids(t: Tree, doc: str) -> Vec<str> { t.ids_at(doc, 0) }
+
+fn Tree.ids_at(t: Tree, doc: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    if depth > DEEPEST { return out }
+    for id in t.stored_ids(doc) {
+        if split_id(id) is .Some { continue }
+        out.push(id.clone())
+        out.append_move(t.copied_at(doc, id, depth))
+    }
+    out
+}
+
+/// What a prefab copy has inside. Nothing for an entity that is no copy.
+pub fn Tree.copied(t: Tree, doc: str, id: str) -> Vec<str> { t.copied_at(doc, id, 0) }
+
+fn Tree.copied_at(t: Tree, doc: str, id: str, depth: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let .Some(prefab) = t.own_text(doc, id, "prefab") else { return out }
+    let root = t.root(prefab) ?? ""
+    for child in t.ids_at(prefab, depth + 1) {
+        if child == root { continue }
+        let full = "${id}.${child}"
+        if t.exists(doc, full) { out.push(full) }
+    }
+    out
+}
+
+/// Every parent written in the document: the entity, and what it is under.
+pub fn Tree.parents(t: Tree, doc: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let from = doc.len() + 1
+    t.slots.for_each_range(std.Bound<str>.Included("${doc}#"), std.Bound<str>.Excluded("${doc}#~"), |k: str, s: Slot| {
+        if std.text.ends_with(k, "@parent") {
+            if s.value is .Some(v) { if core.unquoted(v) is .Some(up) { out.push((k[from..k.len() - "@parent".len()].clone(), up)) } }
+        }
+    })
+    out
+}
+
+pub fn Tree.text(t: Tree, doc: str, id: str, attr: str) -> Option<str> { t.text_at(doc, id, attr, 0) }
+
+fn Tree.text_at(t: Tree, doc: str, id: str, attr: str, depth: u64) -> Option<str> {
+    if t.own_text(doc, id, attr) is .Some(v) { return .Some(v) }
+    if depth > DEEPEST { return .None }
+    let .Some(b) = t.base(doc, id) else { return .None }
+    t.text_at(b.0, b.1, attr, depth + 1)
+}
+
+pub fn Tree.name(t: Tree, doc: str, id: str) -> str { t.text(doc, id, "name") ?? id.clone() }
+
+/// How long a name in small letters is without what makes it another one of many, its number and `copy`, and that number.
+pub fn tail(s: str) -> (u64, u64) {
+    let (at, n): (u64, u64) = (s.len(), 0)
+    loop {
+        let from = at
+        while from > 0 && s.byte(from - 1) >= '0' && s.byte(from - 1) <= '9' { from -= 1 }
+        if from < at && at - from <= 15 { n = std.num.parse_u64(s[from..at]) ?? 0 } else if std.text.ends_with(s[0..at], " copy") { from = at - 4 } else { break }
+        at = from
+        while at > 0 && s.byte(at - 1) == ' ' { at -= 1 }
+    }
+    // Only a number: that is the name.
+    if at == 0 { (s.len(), 0) } else { (at, n) }
+}
+
+/// By what names are without their number: the highest number in the document. One without a number is the first.
+pub fn Tree.numbers(t: Tree, doc: str) -> Vec<(str, u64)> {
+    let most: std.Map<str, u64> = std.Map.new()
+    t.slots.for_each_range(std.Bound<str>.Included("${doc}#"), std.Bound<str>.Excluded("${doc}#~"), |k: str, s: Slot| {
+        if !std.text.ends_with(k, "@name") { return }
+        let .Some(v) = s.value else { return }
+        let .Some(name) = core.unquoted(v) else { return }
+        let (end, n) = tail(name)
+        let own = std.num.max(n, 1)
+        if (most.get(name[0..end]) ?? 0) < own { most.insert(name[0..end].clone(), own) }
+    })
+    let out: Vec<(str, u64)> = []
+    for (stem, n) in most.entries() { out.push((stem.clone(), n)) }
+    out
+}
+
+/// Every entity of the document with this name. Names are looked at where they are written, so this is much faster
+/// than asking each entity: only what is inside prefab copies is gone through one by one.
+pub fn Tree.named(t: Tree, doc: str, name: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let copies: Vec<str> = []
+    let from = doc.len() + 1
+    t.slots.for_each_range(std.Bound<str>.Included("${doc}#"), std.Bound<str>.Excluded("${doc}#~"), |k: str, s: Slot| {
+        if s.value is .Some(v) {
+            if std.text.ends_with(k, "@name") { if core.unquoted(v) == Option.Some(name.clone()) { out.push(k[from..k.len() - "@name".len()].clone()) } }
+            else if std.text.ends_with(k, "@prefab") { copies.push(k[from..k.len() - "@prefab".len()].clone()) }
+        }
+    })
+    out = out.filter { id => t.exists(doc, id) }
+    for c in copies {
+        if split_id(c) is .Some { continue }
+        let all = t.copied(doc, c)
+        all.push(c.clone())
+        for id in all { if !out.contains(id) && t.name(doc, id) == name { out.push(id.clone()) } }
+    }
+    out
+}
+
+pub fn Tree.prefab(t: Tree, doc: str, id: str) -> Option<str> { t.text(doc, id, "prefab") }
+
+/// The parent's id in the same document, or `None` at the top.
+pub fn Tree.parent(t: Tree, doc: str, id: str) -> Option<str> { t.parent_at(doc, id, 0) }
+
+fn Tree.parent_at(t: Tree, doc: str, id: str, depth: u64) -> Option<str> {
+    if t.own_text(doc, id, "parent") is .Some(p) { return .Some(p) }
+    if depth > DEEPEST { return .None }
+    let .Some(parts) = split_id(id) else { return .None }
+    let .Some(prefab) = t.own_text(doc, parts.0, "prefab") else { return .None }
+    let .Some(up) = t.parent_at(prefab, parts.1, depth + 1) else { return .None }
+    if t.own_text(prefab, up, "parent") is .None && split_id(up) is .None { return .Some(parts.0.clone()) }
+    .Some("${parts.0}.${up}")
+}
+
+pub fn Tree.has(t: Tree, doc: str, id: str, component: str) -> bool { t.has_at(doc, id, component, 0) }
+
+fn Tree.has_at(t: Tree, doc: str, id: str, component: str, depth: u64) -> bool {
+    if t.get(component_key(doc, id, component)) is .Some(v) { return v == "true" }
+    if depth > DEEPEST { return false }
+    let .Some(b) = t.base(doc, id) else { return false }
+    t.has_at(b.0, b.1, component, depth + 1)
+}
+
+/// Whether the prefab gives the entity this component, whatever the copy says.
+pub fn Tree.inherits(t: Tree, doc: str, id: str, component: str) -> bool {
+    let .Some(b) = t.base(doc, id) else { return false }
+    t.has(b.0, b.1, component)
+}
+
+pub fn Tree.components(t: Tree, doc: str, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let at = (doc.clone(), id.clone())
+    for _step in 0..DEEPEST {
+        for c in t.stored_components(at.0, at.1) { if !out.contains(c) { out.push(c.clone()) } }
+        let .Some(b) = t.base(at.0, at.1) else { break }
+        at = b
+    }
+    let kept = out.filter { c => t.has(doc, id, c) }
+    kept.sort()
+    kept
+}
+
+/// Component names written on the entity itself, removed ones included.
+pub fn Tree.stored_components(t: Tree, doc: str, id: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let prefix = "${doc}#${id}:"
+    for kv in t.under(prefix) {
+        let rest = kv.0[prefix.len()..kv.0.len()].clone()
+        if !std.text.contains(rest, "/") { out.push(rest) }
+    }
+    out
+}
+
+/// The fields that were set, here or in the prefab. Defaults are not included.
+pub fn Tree.fields(t: Tree, doc: str, id: str, component: str) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let at = (doc.clone(), id.clone())
+    for _step in 0..DEEPEST {
+        for kv in t.own_fields(at.0, at.1, component) {
+            if out.find_index({ o => o.0 == kv.0 }) is .None { out.push((kv.0.clone(), kv.1.clone())) }
+        }
+        // A component taken off and put back starts from its defaults, not from the prefab.
+        let .Some(b) = t.base(at.0, at.1) else { break }
+        if !t.has(b.0, b.1, component) { break }
+        at = b
+    }
+    out
+}
+
+pub fn Tree.own_fields(t: Tree, doc: str, id: str, component: str) -> Vec<(str, str)> {
+    let prefix = "${doc}#${id}:${component}/"
+    t.under(prefix).map { kv => (kv.0[prefix.len()..kv.0.len()].clone(), kv.1.clone()) }
+}
+
+/// Every field with its value: set here, set in the prefab, or the default.
+pub fn Tree.full(t: Tree, types: core.Types, doc: str, id: str, component: str) -> std.json.Value {
+    let set = t.fields(doc, id, component)
+    let out: Vec<(str, std.json.Value)> = []
+    if types.find(component) is .Some(kind) {
+        for (name, value) in core.members(kind.defaults) ?? [] {
+            match set.find_index({ f => f.0 == name }) {
+                .Some(i) => out.push((name.clone(), std.json.Value.parse(set[i].1) ?? .Null))
+                .None => out.push((name.clone(), value.clone()))
+            }
+        }
+    }
+    for f in set { if out.find_index({ o => o.0 == f.0 }) is .None { out.push((f.0.clone(), std.json.Value.parse(f.1) ?? .Null)) } }
+    core.object(move out)
+}

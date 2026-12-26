@@ -1,0 +1,235 @@
+/// From one scene of a game to the next: through a Passage, at a Goal with `next`, with a button, or because code says so. And beginning again.
+///
+/// The game itself only says that it wants to go, in `next`. Whoever runs it makes no more steps then and asks `leaves` once per picture, which
+/// covers the picture, and calls `enter` as soon as that is `true`. The player's things go along, and what was collected stays collected.
+namespace play
+
+/// Where the game goes on.
+@derive(Eq, std.Json)
+pub struct Onward {
+    pub scene: str = ""
+    /// The name of the entity to arrive at. Empty is where the player stands in that scene.
+    @std.Json(omit_empty: true) pub arrive: str = ""
+    pub change: core.Transition = .Fade
+    pub seconds: f32 = 0.8
+    pub color: core.Vec3 = core.Vec3 {}
+    /// Not onward but once more: this scene as the player came into it, or the whole game after it was won.
+    pub again: bool = false
+    /// The id of the Passage or Goal that leads there.
+    @std.Json(omit_empty: true) pub by: str = ""
+}
+
+/// What one scene has given so far.
+@derive(Eq, std.Json)
+struct Visit {
+    pub scene: str = ""
+    /// The Pickups that were collected there, by id.
+    @std.Json(omit_empty: true) pub found: Vec<str> = []
+    pub points: f32 = 0.0
+    pub most: f32 = 0.0
+}
+
+/// What the player had when the scene began.
+@derive(Eq, std.Json)
+pub struct Luggage {
+    pub points: f32 = 0.0
+    /// Nothing before a scene with a Player, such as after a menu.
+    @std.Json(omit_empty: true) pub lives: Option<f32> = .None
+    @std.Json(omit_empty: true) pub health: Option<f32> = .None
+    @std.Json(omit_empty: true) pub keys: Vec<str> = []
+    /// Steps played before this scene.
+    pub steps: u64 = 0
+    @std.Json(omit_empty: true) pub visits: Vec<Visit> = []
+    /// The hour of the day, once it ran in a scene.
+    @std.Json(omit_empty: true) pub hour: Option<f64> = .None
+    /// The scene the game began with. Empty in that one.
+    @std.Json(omit_empty: true) pub first: str = ""
+    @std.Json(omit_empty: true) pub arrive: str = ""
+}
+
+/// A Passage. `held`: the player has not left it since it arrived in it, or since it could not go through. `inside` is the latest step it was in it.
+struct Exit { of: u64, open: bool = false, held: bool = false, inside: u64 = 0 }
+
+/// In the first steps of a scene whoever stands in a Passage has just arrived there.
+const ARRIVING: u64 = 10
+
+/// Wants to go on. The first wish counts.
+fn Game.leave(mut g: Game, s: stage.Scene, move to: Onward, by: Option<u64>, why: str) {
+    if g.next is .Some { return }
+    if by is .Some(i) { to.by = s.things[i].id.clone() }
+    g.tell(s, by, News { what: "left", word: to.scene.clone(), text: why.clone() })
+    g.next = .Some(to)
+}
+
+/// The player is in a Passage.
+fn Game.go_into(mut g: Game, s: stage.Scene, of: u64, k: core.Passage) {
+    let .Some(n) = g.exits.find_index({ w => w.of == of }) else { return }
+    let w = g.exits[n]
+    let stayed = w.inside + 1 >= g.steps && g.steps > 1
+    g.exits[n].inside = g.steps
+    g.exits[n].held = g.steps <= ARRIVING || (stayed && w.held)
+    if g.exits[n].held { return }
+    if !w.open && k.signal.len() > 0 {
+        if !stayed { g.tell(s, .Some(of), News { what: "closed", word: k.signal.clone() }) }
+        return
+    }
+    // If there is no such scene, it is tried again only after the player went out and in.
+    g.exits[n].held = true
+    g.leave(s, Onward { scene: k.scene.clone(), arrive: k.arrive.clone(), change: k.change, seconds: k.seconds, color: k.color }, .Some(of), "")
+}
+
+/// It stands in a Passage that is open, and has to leave it before it can go through.
+fn Game.has_to_leave(g: Game, i: u64) -> bool { for x in g.exits { if x.of == i { return x.held && x.inside + 2 > g.steps } }; false }
+
+fn Game.open_exits(mut g: Game, s: stage.Scene) {
+    for n in 0..g.exits.len() {
+        if g.exits[n].open { continue }
+        if s.things[g.exits[n].of].parts.passage is .Some(k) { if g.hears(k.signal) { g.exits[n].open = true } }
+    }
+}
+
+/// Points that this scene has given, now and when the player was here before. That is what a Goal counts, or what was brought along would open it.
+fn Game.earned(g: Game) -> f32 { g.points - g.credit }
+
+/// What counts for a Goal that asks for this many points. When there are not so many in its scene it means the whole game, as a box in the street that
+/// waits for a letter from the room.
+fn Game.toward(g: Game, asked: f32) -> f32 { if asked > g.here + 0.001 { g.points } else { g.earned() } }
+
+/// All steps of this game, also in the scenes before.
+pub fn Game.age(g: Game) -> u64 { g.brought.steps + g.steps }
+
+/// Once more from the beginning. It happens as going on does, but at once.
+pub fn Game.begin_again(mut g: Game) { g.next = .Some(Onward { scene: g.copy.doc.clone(), change: .None, again: true }) }
+
+/// Once per picture, after `face.pass`: covers the picture when the game wants to leave its scene. `true` when nothing of it can be seen any more: then `enter`.
+pub fn Game.leaves(g: Game, mut f: face.Face) -> bool {
+    let .Some(n) = g.next else { return false }
+    if !f.closing() { f.go(n.change, n.seconds, n.color) }
+    f.covered()
+}
+
+/// Goes where `next` says: from here on this is the game in the other scene, and every number stands for something else. Then `face.start` opens
+/// the picture again. `want` are the prefabs that code makes. When there is no such scene, the game goes on where it is.
+pub fn Game.enter(mut g: Game, m: mirror.Mirror, want: Vec<str>, mut models: stage.Models) needs { std.sys.Host } fails { core.Refused } {
+    let .Some(to) = std.mem.replace(mut g.next, .None) else { return }
+    g.stuck = true
+    let bag = if !to.again { g.pack() } else if g.state == .Won { Luggage {} } else { g.brought.clone() }
+    let name = if to.again && g.state == .Won && g.brought.first.len() > 0 { g.brought.first.clone() } else { to.scene.clone() }
+    if !to.again { bag.arrive = to.arrive.clone() }
+    let n = open_scene(m, name, want, mut models)?
+    n.memory = g.memory.clone()
+    // What code wished for in the very last step and does not need the old scene for.
+    for a in g.asked { if a is .Keep { name: k, value } { n.note_down(k, value) } }
+    n.chance = g.chance
+    n.saves = g.saves.clone()
+    // A key that is still down is not pressed anew.
+    n.held = g.held
+    n.using = g.using
+    if !to.again {
+        n.news = std.mem.take(mut g.news)
+        for i in 0..n.news.len() { n.news[i].of = NOBODY }
+    }
+    let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
+    n.unpack(mut s, bag)
+    let there = n.played
+    n.tell(s, there, News { what: if to.again { "started" } else { "entered" }, word: name.clone() })
+    if n.brought.arrive.len() > 0 { let at = n.brought.arrive.clone(); n.arrive_at(s, models, at) }
+    n.copy = move s
+    let _ = std.mem.replace(mut g, move n)
+}
+
+/// A scene of the project as a new game, for `enter` and for `take_back` of a game that was saved in another scene.
+pub fn open_scene(m: mirror.Mirror, name: str, want: Vec<str>, mut models: stage.Models) -> Game needs { std.sys.Host } fails { core.Refused } {
+    is_there(m, name)?
+    let s = stage.Scene.of(m, name)
+    if want.len() > 0 { s.want(m, want) }
+    models.read(s)
+    build(s, models)
+}
+
+fn is_there(m: mirror.Mirror, name: str) fails { core.Refused } {
+    if m.tree.live(name) && (doc.is_scene(name) || doc.is_prefab(name)) { return }
+    let known = m.scenes()
+    for p in m.prefabs() { known.push(p.clone()) }
+    fail core.Refused.one(name, "there is no such scene", core.suggest(name, known))
+}
+
+/// What the player takes along.
+fn Game.pack(g: Game) -> Luggage {
+    // Whoever has lost begins with nothing, wherever that is.
+    if g.state == .Lost { return Luggage {} }
+    let out = g.brought.clone()
+    out.points = g.points
+    out.keys = g.keys.clone()
+    out.steps = g.age()
+    out.hour = g.hour_to_take()
+    if out.first.len() == 0 { out.first = g.copy.doc.clone() }
+    if g.played is .Some {
+        out.lives = .Some(g.lives)
+        if g.most_health > 0.0 { out.health = .Some(g.health) }
+    }
+    let here = Visit { scene: g.copy.doc.clone(), found: g.found.map { i => g.copy.things[i].id.clone() }, points: g.earned(), most: g.most }
+    let visits: Vec<Visit> = []
+    for v in g.brought.visits { if v.scene != here.scene { here.most -= v.most; visits.push(v.clone()) } }
+    visits.push(here)
+    out.visits = visits
+    out
+}
+
+/// What was brought along counts here as well.
+fn Game.unpack(mut g: Game, mut s: stage.Scene, bag: Luggage) {
+    g.settle_up(s, bag)
+    g.points = sound_number(bag.points)
+    g.keys = bag.keys.clone()
+    if bag.hour is .Some(h) { g.arrive_in_time(mut s, h) }
+    if g.played is .Some(p) {
+        if bag.lives is .Some(n) { g.lives = std.num.clamp(sound_number(n), 1.0, 1000.0) }
+        if bag.health is .Some(h) { if g.most_health > 0.0 { g.life[p] = std.num.clamp(sound_number(h), 1.0, g.most_health); g.health = g.life[p] } }
+    }
+    for v in bag.visits {
+        if v.scene != s.doc { continue }
+        for id in v.found {
+            let .Some(i) = s.find(id) else { continue }
+            if !is_pickup(s, i) || g.gone[i] { continue }
+            g.found.push(i)
+            if g.to_find > 0 { g.to_find -= 1 }
+            g.take_out(s, i)
+        }
+    }
+    g.went.clear()
+}
+
+/// Only what the numbers of this scene mean beside the others.
+fn Game.settle_up(mut g: Game, s: stage.Scene, bag: Luggage) {
+    g.credit = sound_number(bag.points)
+    g.here = g.most
+    for v in bag.visits { if v.scene == s.doc { g.credit -= sound_number(v.points) } else { g.most += sound_number(v.most) } }
+    g.brought = bag.clone()
+    g.brought.steps = std.num.min(bag.steps, 5_184_000_000)
+}
+
+/// The player stands at an entity, and looks where that looks.
+fn Game.arrive_at(mut g: Game, s: stage.Scene, models: stage.Models, name: str) {
+    let found = s.things.find_index({ t => t.name == name })
+    if found is .None { found = s.find(name) }
+    let .Some(i) = found else {
+        g.tell(s, .None, News { what: "said", level: .Warning, text: "There is nothing called ${name} in ${s.doc} to arrive at, so the player begins where it stands" })
+        return
+    }
+    let (low, _) = arrival(s, models, g.now, i)
+    let ground = pose_of(g.now[i]).then(Pose { place: low }).place
+    let yaw = yaw_of(g.now[i])
+    let feet = ground
+    // In front of something solid, not in it.
+    for far in [0.0f32, 0.8, 1.6, 2.4, 3.2] {
+        let at = ground.add(way_of(yaw, 0.0).scale(far))
+        let up: f32 = 0.0
+        while up < 0.5 && !g.world.room(at.add(math.Vec3.Y.scale(up + 0.01)), g.walker.radius, g.walker.height) { up += 0.05 }
+        if up < 0.5 { feet = at.add(math.Vec3.Y.scale(up)); break }
+    }
+    g.arrive(s, feet, yaw)
+    g.back = Back { at: feet, yaw }
+    let who = g.who(s)
+    for _n in 0..60 { g.watch(who) }
+    g.earlier = g.look
+}

@@ -1,0 +1,48 @@
+/// Trunks and rocks: nobody walks through a wood.
+namespace play
+
+/// More solid ones than this in one Scatter are too many: those after them can be walked through.
+const MOST_POSTS: u64 = 20000
+
+/// Puts what an entity planted into the world of physics. It stands still and answers with the entity's name.
+fn Game.put_posts(mut g: Game, s: stage.Scene, models: stage.Models, i: u64) {
+    let p: view stage.Parts = s.things[i].parts
+    if !(if p.scatter is .Some(k) { k.solid } else { false } || if p.plant is .Some(k) { k.solid } else { false }) { return }
+    let from = pose_of(g.now[i])
+    let back = from.turn.conjugate()
+    let all = models.posts(s.things[i], g.now[i])
+    for n in 0..std.num.min(all.len(), MOST_POSTS) {
+        let x = all[n]
+        let shape: physics.Shape = match x.form {
+            .Trunk => .Cylinder { radius: x.half.x, half: x.half.y }
+            .Box => .Box(x.half)
+            .Boulder => boulder(x.half)
+        }
+        g.put_in(Part { shape, at: Pose { place: from.from(x.place), turn: back.mul(x.turn).normalize_or_identity() } }, i, i, .None, false, g.moves[i])
+    }
+}
+
+/// A rock is rounded off, and yet one stands well on it: between a ball and a box.
+fn boulder(half: math.Vec3) -> physics.Shape {
+    let points: Vec<f32> = [0.0, -half.y, 0.0, 0.0, half.y, 0.0]
+    for ring in 0..3u64 {
+        let up = (ring.to_f32() - 1.0) * 0.72
+        let wide = if ring == 1 { 1.0f32 } else { 0.76 }
+        for k in 0..8u64 {
+            let a = k.to_f32() * 0.7853982
+            // Its corners reach a little further than those of a ball.
+            let far = wide * if k % 2 == 1 { 1.08f32 } else { 1.0 }
+            points.append_copy([a.cos() * far * half.x, up * half.y, a.sin() * far * half.z])
+        }
+    }
+    let corners: Vec<u32> = []
+    for k in 0..8u32 {
+        let next = (k + 1) % 8
+        corners.append_copy([0, 2 + k, 2 + next, 1, 18 + next, 18 + k])
+        for ring in 0..2u32 {
+            let (a, b) = (2 + ring * 8, 10 + ring * 8)
+            corners.append_copy([a + k, b + k, b + next, a + k, b + next, a + next])
+        }
+    }
+    .Surface { points, corners }
+}

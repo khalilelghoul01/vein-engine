@@ -1,0 +1,132 @@
+/// Water: `water_demo live SCENE FOLDER [WIDTH HEIGHT [PICTURES [whole]]]` goes along as a game does and says what a picture costs,
+/// `water_demo shot SCENE FILE [WIDTH HEIGHT SECONDS]` draws one moment.
+namespace water_demo
+
+pub fn main() -> u8 needs { std.sys.Clock, std.sys.Env, std.sys.Fs, std.sys.Stdio } {
+    let args = std.os.args()
+    try {
+        provide { render.Native, asset.Cook } {
+            let w = if args.len() > 4 { std.num.parse_u32(args[3])? } else { 1600 }
+            let h = if args.len() > 4 { std.num.parse_u32(args[4])? } else { 1000 }
+            if args.len() >= 3 && args[0] == "live" {
+                live(args[1], args[2], w, h, if args.len() > 5 { std.num.parse_u32(args[5])?.to_u64() } else { 240 }, args.len() > 6)?
+            } else if args.len() >= 3 && args[0] == "shot" {
+                shot(args[1], args[2], w, h, if args.len() > 5 { std.num.parse_u32(args[5])?.to_f64() } else { 4.0 })?
+            } else if args.len() == 1 && args[0] == "heights" {
+                heights()?
+            } else {
+                std.sys.Stdio.eprintln("usage: water_demo live ${std.text.join(names(), "|")} FOLDER [WIDTH HEIGHT [PICTURES [whole]]] | shot SCENE FILE [WIDTH HEIGHT SECONDS]")
+                return 2
+            }
+        }
+        0
+    } catch {
+        render.Error { reason } => { std.sys.Stdio.eprintln("renderer: ${reason}"); 1 }
+        _ => { std.sys.Stdio.eprintln("bad input or file error"); 1 }
+    }
+}
+
+fn png(bytes: Vec<u8>, w: u32, h: u32) -> Vec<u8> fails { image.Error } {
+    let out: Vec<u8> = Vec.with_capacity(bytes.len())
+    for i in 0..bytes.len() / 4 { out.append_copy([bytes[i * 4 + 2], bytes[i * 4 + 1], bytes[i * 4], 255]) }
+    image.png_encode(image.Image { w, h, pixels: out })?
+}
+
+fn shot(scene: str, file: str, w: u32, h: u32, seconds: f64) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let kit = Kit.load(mut r)?
+    let out: Vec<u8> = []
+    let f = build(scene, kit, w.to_f32() / h.to_f32(), seconds, 0.0)
+    r.draw(f, w, h, mut out)?
+    std.sys.Fs.write(file, png(out, w, h)?)?
+    let again: Vec<u8> = []
+    r.draw(f, w, h, mut again)?
+    std.sys.Fs.write("${file}.again.png", png(again, w, h)?)?
+    let other: u64 = 0
+    for i in 0..out.len() / 4 { if out[i * 4] != again[i * 4] || out[i * 4 + 1] != again[i * 4 + 1] || out[i * 4 + 2] != again[i * 4 + 2] { other += 1 } }
+    let least: u64 = 0xffffffff
+    for _ in 0u32..5 {
+        let a = std.perf.now_ns()
+        r.draw(f, w, h, mut again)?
+        let b = std.perf.now_ns() - a
+        if b < least { least = b }
+    }
+    let ids: Vec<u32> = []
+    r.tags(f, w, h, mut ids)?
+    let mine: u64 = 0
+    for k in ids { if k == 7 { mine += 1 } }
+    std.sys.Stdio.write_out("${scene}: ${other} pixels differ when drawn again; ${mine} pixels answer to the water; a drawing takes ${least / 1000} us\n")?
+    r.close()
+}
+
+/// As a window would: a picture every 120th of a second, the camera walking. The first pictures are told apart, as a scene has to begin
+/// without a jerk.
+fn live(scene: str, folder: str, w: u32, h: u32, pictures: u64, whole: bool) needs { render.Native, asset.Cook, std.sys.Fs, std.sys.Stdio, std.sys.Clock } fails { render.Error, image.Error, std.sys.IoError } {
+    let r = render.Renderer.open()?
+    let t0 = std.perf.now_ns()
+    let kit = Kit.load(mut r)?
+    let t1 = std.perf.now_ns()
+    // Enough time for all pixels, to see what they cost.
+    if whole { r.pace(1_000_000) }
+    let took: Vec<u32> = []
+    let own: Vec<u64> = []
+    let share: u32 = 0
+    for n in 0..pictures {
+        let t = n.to_f64() / 120.0
+        let f = build(scene, kit, w.to_f32() / h.to_f32(), 4.0 + t, t.to_f32())
+        let a = std.perf.now_ns()
+        let got = r.live(f, w, h)?
+        let ms = (std.perf.now_ns() - a) / 1000
+        own.push(ms)
+        took.push(got.took)
+        share = got.share
+        let due = a + 8333333
+        let now = std.perf.now_ns()
+        if now < due { std.time.sleep(std.time.nanos(due - now)) }
+    }
+    let pixels: Vec<u8> = []
+    let (pw, ph) = r.live_picture(mut pixels)?
+    std.sys.Fs.write("${folder}/${scene}.live.png", png(pixels, pw, ph)?)?
+    let first = own.slice(0, 12)
+    let slowest: u32 = 0
+    for k in took { if k > slowest { slowest = k } }
+    let sorted = took.slice(took.len() / 2, took.len())
+    sorted.sort()
+    let calls = own.slice(own.len() / 2, own.len())
+    calls.sort()
+    std.sys.Stdio.write_out("${scene} ${w}x${h}: preparing ${(t1 - t0) / 1000000} ms; microseconds of the graphics card, quickest ${sorted[0]}, best tenth ${sorted[sorted.len() / 10]}, middle ${sorted[sorted.len() / 2]}, slow ${sorted[sorted.len() * 19 / 20]}, slowest of all ${slowest}; calls, middle ${calls[calls.len() / 2]}, first twelve ${first}; pixels ${share} of 1000 each way\n")?
+    let f = build(scene, kit, w.to_f32() / h.to_f32(), 4.0 + (pictures - 1).to_f64() / 120.0, (pictures - 1).to_f32() / 120.0)
+    r.draw(f, w, h, mut pixels)?
+    std.sys.Fs.write("${folder}/${scene}.drawn.png", png(pixels, w, h)?)?
+    r.close()
+}
+
+/// What the heights for floating cost on the processor.
+fn heights() needs { std.sys.Stdio, std.sys.Clock } fails { std.sys.IoError } {
+    let w = render.Water { kind: .Sea, waves: 1.5, deep: 30.0 }
+    let s = render.Swell.of(w)
+    let b = render.Basin.of(render.Water { width: 16.0, length: 9.0, deep: 2.0 })
+    let (sets, reads, passes, stirs, looks): (u64, u64, u64, u64, u64) = (1000000000, 1000000000, 1000000000, 1000000000, 1000000000)
+    let sum: f32 = 0.0
+    for n in 0u32..200 {
+        let a = std.perf.now_ns()
+        s.set(n.to_f64() / 60.0)
+        let c = std.perf.now_ns()
+        for k in 0u32..1600 { sum += s.above(k.to_f32() * 0.37, k.to_f32() * 0.11) }
+        let d = std.perf.now_ns()
+        b.pass(1.0 / 60.0)
+        let e = std.perf.now_ns()
+        for k in 0u32..50 { b.stir(k.to_f32() * 0.3, 2.0, k.to_f32() * 0.3, 2.1, 0.3, 0.1, 0.1) }
+        let f = std.perf.now_ns()
+        for k in 0u32..1600 { sum += b.above(k.to_f32() * 0.01, k.to_f32() * 0.005) }
+        let g = std.perf.now_ns()
+        if n > 0 {
+            sets = std.num.min(sets, c - a)
+            reads = std.num.min(reads, d - c)
+            passes = std.num.min(passes, e - d)
+            stirs = std.num.min(stirs, f - e)
+            looks = std.num.min(looks, g - f)
+        }
+    }
+    std.sys.Stdio.write_out("microseconds, the quickest of 200: the sea's waves of a moment ${sets / 1000}, 1600 heights in it ${reads / 1000}; a pool's step ${passes / 1000}, 50 things that move ${stirs / 1000}, 1600 heights in it ${looks / 1000} (${sum})\n")?
+}

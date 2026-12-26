@@ -1,0 +1,1096 @@
+/// Where somebody can walk: a map that is made from the solid things of a scene by itself.
+///
+/// The ground is looked at in squares of 20 cm, and each square knows the heights at which somebody of this size can stand with the middle of the feet.
+/// Squares that one can walk between are joined into rectangles, as large as they get, and rectangles that touch have a gate between them. All
+/// ways are ways through rectangles, so that a wide place costs no more than a narrow one.
+///
+/// It lies in tiles, so that a change only makes the tiles around it anew. Nothing in here looks at a clock: work is counted, and the same
+/// scene with the same questions gives the same answers in the same step.
+namespace mind
+
+/// The side of a square, in metres, how many of them a tile has on a side, and how long that is.
+pub const CELL: f32 = 0.2
+const SIDE: u64 = 64
+pub const TILE: f32 = 12.8
+const SQUARES: u64 = 4096
+/// The y of the direction out of the steepest ground that can be walked on: 50 degrees, as in the world of physics.
+const STEEP: f32 = 0.645
+pub const NONE: u32 = 0xffff_ffff
+const LOOSE: u16 = 0xffff
+/// Rectangles in one tile, and heights in one square. What is beyond that is left out.
+const MOST_RECTS: u64 = 4000
+const MOST_LEVELS: u64 = 14
+/// Edges somebody bumps into only with the outside of the round feet may be this much higher than a step.
+const LENIENT: f32 = 0.06
+
+/// Who walks on it. For each kind there is a map of its own.
+@derive(Copy, Eq, Show)
+pub struct Kind {
+    pub radius: f32 = 0.35
+    pub height: f32 = 1.8
+    /// The highest step it climbs.
+    pub step: f32 = 0.35
+    /// The groups of bodies it goes through, as in `physics.Body`.
+    pub ignores: u64 = 0
+}
+
+/// One height in a square.
+@derive(Copy)
+struct Level {
+    y: f32
+    /// How much it rises in a metre.
+    rise: f32
+    /// Which level of the next square one gets to from here, four bits for each: to +x, -x, +z, -z. 15 is none.
+    links: u32 = 0xffff
+    rect: u16 = LOOSE
+}
+
+@derive(Copy)
+struct Rect { x0: u8, z0: u8, x1: u8, z1: u8, first: u32 = 0, gates: u32 = 0, island: u32 = NONE }
+
+@derive(Copy, Eq, Show)
+pub enum Pass { Walk, Drop, Leap, Climb, Portal }
+
+/// Where one gets from the rectangle `to` into the rectangle `of`. Ways are looked for from their end, so it is noted at the one that is
+/// nearer to the end. `a` is on the left of who comes through and `b` on the right. For everything but walking, `a` is where one leaves and `b` where one arrives.
+@derive(Copy)
+pub struct Gate { of: u32, pub to: u32, pub a: math.Vec3, pub b: math.Vec3, pub pass: Pass = .Walk, pub cost: f32 = 0.0 }
+
+/// Squares of a tile, both ends counted in.
+@derive(Copy, Eq)
+struct Area { x0: u64, z0: u64, x1: u64, z1: u64 }
+
+struct Tile {
+    x: i64
+    z: i64
+    /// The levels of square `n` are `levels[first[n]..first[n + 1]]`.
+    first: Vec<u32> = []
+    levels: Vec<Level> = []
+    rects: Vec<Rect> = []
+    /// Between its own rectangles, to the tiles at +x, -x, +z and -z, and all of them in the order of the rectangles.
+    inner: Vec<Gate> = []
+    outer: Vec<Vec<Gate>> = [[], [], [], []]
+    gates: Vec<Gate> = []
+    /// What has to be looked at again, and the levels as far as that has got.
+    stale: Vec<Area> = []
+    new_first: Vec<u32> = []
+    new_levels: Vec<Level> = []
+    built: bool = false
+    queued: bool = false
+}
+
+/// Something nobody walks into although it is not solid, such as lava.
+@derive(Copy, Eq)
+pub struct Ban { pub of: u32, pub lo: math.Vec3, pub hi: math.Vec3 }
+
+@derive(Copy)
+struct Mark { lo: f32, hi: f32, next: u32 }
+@derive(Copy)
+struct Hit { y: f32, rise: f32, flat: bool, next: u32, thin: bool = false }
+
+/// Lists that are used again and again.
+@derive(std.Default)
+struct Desk {
+    lumps: Vec<physics.Lump> = []
+    faces: Vec<math.Vec3> = []
+    marks: Vec<Mark> = []
+    hits: Vec<Hit> = []
+    mark_at: Vec<u32> = []
+    hit_at: Vec<u32> = []
+    low: Vec<f32> = []
+    high: Vec<f32> = []
+    grid: Vec<u32> = []
+    /// The squares lie in here with some of the tiles around them: so many on each side, and so many in a row.
+    pad: u64 = 0
+    row: u64 = 0
+}
+
+pub struct Ground {
+    pub kind: Kind
+    /// Bodies that are not on the map, because they are moving now: `blind[id.index()]`.
+    pub blind: Vec<bool> = []
+    pub bans: Vec<Ban> = []
+    tiles: Vec<Tile> = []
+    /// Which tile lies where, from tile `x0`, `z0` on.
+    table: Vec<u32> = []
+    x0: i64 = 0
+    z0: i64 = 0
+    wide: i64 = 0
+    deep: i64 = 0
+    /// Tiles that wait to be made, the first one first.
+    queue: Vec<u32> = []
+    /// Tiles that were known and are different since `work` was called last. A way through one of them does not count any more.
+    pub renewed: Vec<u32> = []
+    islands_old: bool = true
+    desk: Desk = Desk {}
+    /// Who wants to go somewhere, the first one first.
+    pub asks: Vec<Ask> = []
+    searches: Vec<Search> = []
+    /// Which islands have an edge where nobody has looked on yet.
+    loose_ends: Vec<bool> = []
+    /// Where the ways that were asked for are left.
+    pub found: Vec<Found> = []
+    /// Work done in all, for the numbers in docs/SPEED.md.
+    pub looked: u64 = 0
+}
+
+/// A place on the map.
+@derive(Copy)
+pub struct Spot { pub rect: u32, pub at: math.Vec3 }
+
+@inline(always)
+fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+fn high(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+fn sub(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+fn v(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3 { x, y, z } }
+
+/// Takes one out and keeps the order of the others.
+fn drop_at<T>(mut all: Vec<T>, n: u64) {
+    for k in n..all.len() - 1 { all.swap(k, k + 1) }
+    all.truncate(all.len() - 1)
+}
+
+@inline(always)
+fn down_to(x: f32) -> i64 { std.f32.floor(x).to_i64() }
+
+/// An empty map for everything between two corners.
+pub fn Ground.new(kind: Kind, lo: math.Vec3, hi: math.Vec3) -> Ground {
+    let g = Ground { kind }
+    // Even a plain without an end has one here: 40 km.
+    g.x0 = down_to(std.num.clamp(lo.x, -20000.0, 20000.0) / TILE)
+    g.z0 = down_to(std.num.clamp(lo.z, -20000.0, 20000.0) / TILE)
+    g.wide = down_to(std.num.clamp(hi.x, -20000.0, 20000.0) / TILE) - g.x0 + 1
+    g.deep = down_to(std.num.clamp(hi.z, -20000.0, 20000.0) / TILE) - g.z0 + 1
+    g.table = Vec.filled((g.wide * g.deep).to_u64(), NONE)
+    g
+}
+
+/// The tile at a place in the table, if somebody asked for it already.
+@inline
+fn Ground.tile_at(g: Ground, x: i64, z: i64) -> u32 {
+    let i = x - g.x0; let k = z - g.z0
+    if i < 0 || k < 0 || i >= g.wide || k >= g.deep { return NONE }
+    g.table[(k * g.wide + i).to_u64()]
+}
+
+fn Ground.is_in(g: Ground, x: i64, z: i64) -> bool { x >= g.x0 && z >= g.z0 && x < g.x0 + g.wide && z < g.z0 + g.deep }
+
+/// Notes that this tile is wanted. It is made when its turn comes.
+fn Ground.want(mut g: Ground, x: i64, z: i64) -> u32 {
+    if !g.is_in(x, z) { return NONE }
+    let t = g.tile_at(x, z)
+    if t == NONE {
+        t = g.tiles.len().to_u32()
+        g.tiles.push(Tile { x, z, stale: [Area { x0: 0, z0: 0, x1: SIDE - 1, z1: SIDE - 1 }] })
+        g.table[((z - g.z0) * g.wide + x - g.x0).to_u64()] = t
+    }
+    if !g.tiles[t.to_u64()].queued && g.tiles[t.to_u64()].stale.len() > 0 { g.tiles[t.to_u64()].queued = true; g.queue.push(t) }
+    t
+}
+
+/// All tiles within `reach` metres are wanted.
+pub fn Ground.want_around(mut g: Ground, p: math.Vec3, reach: f32) {
+    for z in down_to((p.z - reach) / TILE)..down_to((p.z + reach) / TILE) + 1 {
+        for x in down_to((p.x - reach) / TILE)..down_to((p.x + reach) / TILE) + 1 { let _ = g.want(x, z) }
+    }
+}
+
+/// Whether the tile there is made, or there is nothing to be made.
+pub fn Ground.knows(g: Ground, p: math.Vec3) -> bool {
+    let (x, z) = (down_to(p.x / TILE), down_to(p.z / TILE))
+    if !g.is_in(x, z) { return true }
+    let t = g.tile_at(x, z)
+    t != NONE && g.tiles[t.to_u64()].built
+}
+
+/// Something between these two corners came, went or changed. Only tiles that somebody asked for before are made again.
+pub fn Ground.touch(mut g: Ground, lo: math.Vec3, hi: math.Vec3) {
+    let r = g.kind.radius + CELL
+    let (ax, az) = (lo.x - r, lo.z - r)
+    let (bx, bz) = (hi.x + r, hi.z + r)
+    // Something without an end is all there is, and looking at each tile that might be there takes for ever.
+    let tx0 = down_to(std.num.max(ax / TILE, g.x0.to_f32())); let tz0 = down_to(std.num.max(az / TILE, g.z0.to_f32()))
+    let tx1 = down_to(std.num.min(bx / TILE, (g.x0 + g.wide - 1).to_f32())); let tz1 = down_to(std.num.min(bz / TILE, (g.z0 + g.deep - 1).to_f32()))
+    for z in tz0..tz1 + 1 {
+        for x in tx0..tx1 + 1 {
+            let t = g.tile_at(x, z)
+            if t == NONE { continue }
+            let a = Area { x0: square_in(ax, x), z0: square_in(az, z), x1: square_in(bx, x), z1: square_in(bz, z) }
+            note_stale(mut g.tiles[t.to_u64()].stale, a)
+            let _ = g.want(x, z)
+        }
+    }
+}
+
+/// The square of tile `n` that is nearest to a place in one direction.
+fn square_in(p: f32, n: i64) -> u64 { std.num.clamp(down_to(p / CELL) - n * 64, 0, 63).to_u64() }
+
+/// Areas that overlap become one, so that nothing is looked at twice.
+fn note_stale(mut all: Vec<Area>, a: Area) {
+    let one = a
+    let n: u64 = 0
+    while n < all.len() {
+        let b = all[n]
+        if b.x0 <= one.x1 && one.x0 <= b.x1 && b.z0 <= one.z1 && one.z0 <= b.z1 {
+            one = Area { x0: std.num.min(one.x0, b.x0), z0: std.num.min(one.z0, b.z0), x1: std.num.max(one.x1, b.x1), z1: std.num.max(one.z1, b.z1) }
+            all.swap(n, all.len() - 1); all.truncate(all.len() - 1)
+            n = 0
+        } else { n += 1 }
+    }
+    all.push(one)
+}
+
+/// How many tiles are still to be made.
+pub fn Ground.waiting(g: Ground) -> u64 { g.queue.len() }
+
+/// Makes tiles until about `budget` is used up, and never half a one: whoever saves a game only has to say which ones there are. A unit is about 40 ns.
+pub fn Ground.build(mut g: Ground, w: physics.World, budget: u64) {
+    let done: u64 = 0
+    while g.queue.len() > 0 && done < budget {
+        let t = g.queue[0].to_u64()
+        let before = g.looked
+        for a in std.mem.take(mut g.tiles[t].stale) { g.look_at(w, t, a) }
+        drop_at(mut g.queue, 0)
+        g.tiles[t].queued = false
+        g.finish(t)
+        g.looked += 400
+        done += g.looked - before
+    }
+}
+
+fn wipe(mut all: Vec<u32>, many: u64) {
+    if all.len() != many { all = Vec.filled(many, NONE) } else { for n in 0..many { all[n] = NONE } }
+}
+
+/// Finds the levels of some squares, and puts them among those the tile had.
+fn Ground.look_at(mut g: Ground, w: physics.World, t: u64, area: Area) {
+    let d = std.mem.take(mut g.desk)
+    let r = g.kind.radius
+    d.pad = std.f32.ceil(r / CELL).to_u64() + 1
+    d.row = SIDE + d.pad * 2
+    wipe(mut d.mark_at, d.row * d.row)
+    wipe(mut d.hit_at, d.row * d.row)
+    d.marks.clear()
+    d.hits.clear()
+    let pad = d.pad.to_f32() * CELL
+    let origin = v(g.tiles[t].x.to_f32() * TILE - pad, 0.0, g.tiles[t].z.to_f32() * TILE - pad)
+    let a = Area { x0: area.x0 + d.pad, z0: area.z0 + d.pad, x1: area.x1 + d.pad, z1: area.z1 + d.pad }
+    let wide = Area { x0: area.x0, z0: area.z0, x1: area.x1 + d.pad * 2, z1: area.z1 + d.pad * 2 }
+    let lo = v(origin.x + wide.x0.to_f32() * CELL, -1.0e6, origin.z + wide.z0.to_f32() * CELL)
+    let hi = v(origin.x + (wide.x1 + 1).to_f32() * CELL, 1.0e6, origin.z + (wide.z1 + 1).to_f32() * CELL)
+    w.lumps(lo, hi, mut d.lumps)
+    let work: u64 = (a.x1 - a.x0 + 1) * (a.z1 - a.z0 + 1) + 200
+    let thin = false
+    for n in 0..d.lumps.len() {
+        let l = d.lumps[n]
+        if l.id.index() < g.blind.len() && g.blind[l.id.index()] { continue }
+        if g.kind.ignores & physics.bit_of(l.group) != 0 { continue }
+        d.faces.clear()
+        w.faces(l.id, lo, hi, mut d.faces)
+        work += 20 + d.faces.len() / 3
+        if l.full { work += fill(mut d, a, r, origin); continue }
+        thin = true
+        for k in 0..d.faces.len() / 3 {
+            let p = sub(d.faces[k * 3], origin); let q = sub(d.faces[k * 3 + 1], origin); let s = sub(d.faces[k * 3 + 2], origin)
+            work += if is_flat(p, q, s) { lay(mut d, wide, p, q, s) } else { press(mut d, a, r, p, q, s, false) }
+        }
+    }
+    if thin { work += rims(mut d, a, wide, r, g.kind.step) }
+    g.gather(mut d, t, area, v(origin.x + pad, 0.0, origin.z + pad))
+    g.looked += work
+    g.desk = move d
+}
+
+/// Whether one can stand on a triangle.
+@inline(always)
+fn is_flat(a: math.Vec3, b: math.Vec3, c: math.Vec3) -> bool {
+    let u = sub(b, a); let w = sub(c, a)
+    let x = u.y * w.z - u.z * w.y; let y = u.z * w.x - u.x * w.z; let z = u.x * w.y - u.y * w.x
+    y * y >= STEEP * STEEP * (x * x + y * y + z * z) && y * y > 1.0e-14
+}
+
+/// A triangle to stand on, which has no thickness: it only counts in the squares whose middle it covers. Ground has many of them, so this is short.
+fn lay(mut d: Desk, area: Area, a: math.Vec3, b: math.Vec3, c: math.Vec3) -> u64 {
+    let (i0, i1) = across(low(a.x, low(b.x, c.x)), high(a.x, high(b.x, c.x)), area.x0, area.x1)
+    let (k0, k1) = across(low(a.z, low(b.z, c.z)), high(a.z, high(b.z, c.z)), area.z0, area.z1)
+    if i0 > i1 || k0 > k1 { return 0 }
+    let u = sub(b, a); let w = sub(c, a)
+    let ny = u.z * w.x - u.x * w.z
+    let gx = -(u.y * w.z - u.z * w.y) / ny; let gz = -(u.x * w.y - u.y * w.x) / ny
+    let rise = std.f32.sqrt(gx * gx + gz * gz)
+    let turn: f32 = if ny < 0.0 { 1.0 } else { -1.0 }
+    let e0 = edge(a, b, turn); let e1 = edge(b, c, turn); let e2 = edge(c, a, turn)
+    for k in k0..k1 + 1 {
+        let z = (k.to_f32() + 0.5) * CELL
+        for i in i0..i1 + 1 {
+            let x = (i.to_f32() + 0.5) * CELL
+            if low(e0.0 * x + e0.1 * z + e0.2, low(e1.0 * x + e1.1 * z + e1.2, e2.0 * x + e2.1 * z + e2.2)) < -0.0005 { continue }
+            let at = k * d.row + i
+            let y = a.y + (x - a.x) * gx + (z - a.z) * gz
+            let h = d.hit_at[at]
+            // On the seam between two triangles both are there.
+            if h != NONE && (d.hits[h.to_u64()].y - y).abs() < 0.002 { continue }
+            d.hits.push(Hit { y, rise, flat: true, next: h, thin: true })
+            d.hit_at[at] = (d.hits.len() - 1).to_u32()
+        }
+    }
+    1 + (i1 - i0 + 1) * (k1 - k0 + 1) / 8
+}
+
+/// Where thin ground ends, its rim is in the way of who stands lower next to it.
+fn rims(mut d: Desk, a: Area, wide: Area, r: f32, step: f32) -> u64 {
+    let work: u64 = 0
+    for k in wide.z0 + 1..wide.z1 {
+        for i in wide.x0 + 1..wide.x1 {
+            let at = k * d.row + i
+            let h = d.hit_at[at]
+            while h != NONE {
+                let one = d.hits[h.to_u64()]
+                h = one.next
+                if !one.thin { continue }
+                if goes_on(d, at + 1, one, step) && goes_on(d, at - 1, one, step) && goes_on(d, at + d.row, one, step) && goes_on(d, at - d.row, one, step) { continue }
+                let x = (i.to_f32() + 0.5) * CELL; let z = (k.to_f32() + 0.5) * CELL
+                let (i0, i1) = across(x - r, x + r, a.x0, a.x1)
+                let (k0, k1) = across(z - r, z + r, a.z0, a.z1)
+                if i0 > i1 || k0 > k1 { continue }
+                work += (i1 - i0 + 1) * (k1 - k0 + 1) / 4
+                for m in k0..k1 + 1 { for n in i0..i1 + 1 {
+                    let ex = (n.to_f32() + 0.5) * CELL - x; let ez = (m.to_f32() + 0.5) * CELL - z
+                    if ex * ex + ez * ez < r * r && (m != k || n != i) { mark(mut d, m * d.row + n, one.y, one.y) }
+                } }
+            }
+        }
+    }
+    work
+}
+
+@inline(always)
+fn goes_on(d: Desk, at: u64, from: Hit, step: f32) -> bool {
+    let h = d.hit_at[at]
+    while h != NONE {
+        let o = d.hits[h.to_u64()]
+        if o.flat && (o.y - from.y).abs() <= step + high(o.rise, from.rise) * CELL { return true }
+        h = o.next
+    }
+    false
+}
+
+/// The squares whose middles lie between two numbers, in one direction.
+@inline(always)
+fn across(lo: f32, hi: f32, a: u64, b: u64) -> (u64, u64) {
+    let x = std.f32.ceil(lo / CELL - 0.5); let y = std.f32.floor(hi / CELL - 0.5)
+    let (x, y) = (high(x, a.to_f32()), low(y, b.to_f32()))
+    if y < x { (1, 0) } else { (x.to_u64(), y.to_u64()) }
+}
+
+/// A line in the plane from `p` to `q`: the part of it that is nearer than `r` to a point, as heights.
+@inline(always)
+fn clip(p: math.Vec3, q: math.Vec3, x: f32, z: f32, r2: f32, mut lo: f32, mut hi: f32) {
+    let dx = q.x - p.x; let dz = q.z - p.z
+    let ex = p.x - x; let ez = p.z - z
+    let a = dx * dx + dz * dz
+    let c = ex * ex + ez * ez - r2
+    if a < 1.0e-9 {
+        if c <= 0.0 { lo = low(lo, low(p.y, q.y)); hi = high(hi, high(p.y, q.y)) }
+        return
+    }
+    let b = ex * dx + ez * dz
+    let k = b * b - a * c
+    if k < 0.0 { return }
+    let s = std.f32.sqrt(k)
+    let t0 = high((-b - s) / a, 0.0); let t1 = low((-b + s) / a, 1.0)
+    if t0 > t1 { return }
+    let dy = q.y - p.y
+    let y0 = p.y + dy * t0; let y1 = p.y + dy * t1
+    lo = low(lo, low(y0, y1)); hi = high(hi, high(y0, y1))
+}
+
+/// The line through two corners in the plane: how far a point is on the inner side of it is `x * .0 + z * .1 + .2`.
+@inline(always)
+fn edge(p: math.Vec3, q: math.Vec3, turn: f32) -> (f32, f32, f32) {
+    let dx = q.x - p.x; let dz = q.z - p.z
+    let l = std.f32.sqrt(dx * dx + dz * dz)
+    if l < 1.0e-9 { return (0.0, 0.0, 1.0e9) }
+    let nx = -dz / l * turn; let nz = dx / l * turn
+    (nx, nz, -(p.x * nx + p.z * nz))
+}
+
+/// Which heights of one triangle somebody bumps into who stands with the middle in a square, for all squares it matters to. `full` gathers them for a whole
+/// body, whose triangles look outwards. Answers how much work it was.
+fn press(mut d: Desk, area: Area, r: f32, a: math.Vec3, b: math.Vec3, c: math.Vec3, full: bool) -> u64 {
+    let x_lo = low(a.x, low(b.x, c.x)); let x_hi = high(a.x, high(b.x, c.x))
+    let z_lo = low(a.z, low(b.z, c.z)); let z_hi = high(a.z, high(b.z, c.z))
+    let (i0, i1) = across(x_lo - r, x_hi + r, area.x0, area.x1)
+    let (k0, k1) = across(z_lo - r, z_hi + r, area.z0, area.z1)
+    if i0 > i1 || k0 > k1 { return 1 }
+    let u = sub(b, a); let w = sub(c, a)
+    let n = v(u.y * w.z - u.z * w.y, u.z * w.x - u.x * w.z, u.x * w.y - u.y * w.x)
+    let long = std.f32.sqrt(n.x * n.x + n.y * n.y + n.z * n.z)
+    if !(long > 1.0e-10) { return 1 }
+    let up = n.y / long
+    let flat = up.abs() >= STEEP
+    let y_lo = low(a.y, low(b.y, c.y)); let y_hi = high(a.y, high(b.y, c.y))
+    let lies = up.abs() > 0.01
+    // How the plane rises along x and z.
+    let gx = if lies { -n.x / n.y } else { 0.0 }; let gz = if lies { -n.z / n.y } else { 0.0 }
+    let rise = std.f32.sqrt(gx * gx + gz * gz)
+    let ease = if flat { r * rise } else { 0.0 }
+    // The inside is on the positive side of every edge.
+    let turn: f32 = if n.y < 0.0 { 1.0 } else { -1.0 }
+    let small = x_hi - x_lo < 0.08 && z_hi - z_lo < 0.08
+    let e0 = edge(a, b, turn); let e1 = edge(b, c, turn); let e2 = edge(c, a, turn)
+    let r2 = r * r
+    let mx = (x_lo + x_hi) * 0.5; let mz = (z_lo + z_hi) * 0.5
+    let gone = r + 0.05
+    for k in k0..k1 + 1 {
+        let z = (k.to_f32() + 0.5) * CELL
+        for i in i0..i1 + 1 {
+            let x = (i.to_f32() + 0.5) * CELL
+            let lo: f32 = 1.0e9; let hi: f32 = -1.0e9
+            let inside = false
+            let y = a.y
+            if lies {
+                let d0 = e0.0 * x + e0.1 * z + e0.2; let d1 = e1.0 * x + e1.1 * z + e1.2; let d2 = e2.0 * x + e2.1 * z + e2.2
+                let m = low(d0, low(d1, d2))
+                if m <= -r { continue }
+                y = a.y + (x - a.x) * gx + (z - a.z) * gz
+                inside = m >= -0.0005
+                if m >= r { lo = y - r * rise; hi = y + r * rise }
+                else if !small {
+                    if inside {
+                        lo = low(lo, y); hi = high(hi, y)
+                        if rise > 0.01 {
+                            let tx = gx / rise * r; let tz = gz / rise * r
+                            let s0 = e0.0 * tx + e0.1 * tz; let s1 = e1.0 * tx + e1.1 * tz; let s2 = e2.0 * tx + e2.1 * tz
+                            if low(d0 + s0, low(d1 + s1, d2 + s2)) >= 0.0 { hi = y + r * rise }
+                            if low(d0 - s0, low(d1 - s1, d2 - s2)) >= 0.0 { lo = y - r * rise }
+                        }
+                    }
+                    clip(a, b, x, z, r2, mut lo, mut hi); clip(b, c, x, z, r2, mut lo, mut hi); clip(c, a, x, z, r2, mut lo, mut hi)
+                }
+            } else if !small { clip(a, b, x, z, r2, mut lo, mut hi); clip(b, c, x, z, r2, mut lo, mut hi); clip(c, a, x, z, r2, mut lo, mut hi) }
+            if small {
+                let ex = x - mx; let ez = z - mz
+                if ex * ex + ez * ez > gone * gone { continue }
+                lo = y_lo; hi = y_hi
+            }
+            if hi < lo { continue }
+            hi -= ease
+            if hi < lo { lo = hi }
+            let at = k * d.row + i
+            if full {
+                d.low[at] = low(d.low[at], lo); d.high[at] = high(d.high[at], hi)
+                // Only its upper side is something to stand on.
+                if inside && up > 0.0 { d.hits.push(Hit { y, rise, flat, next: d.hit_at[at] }); d.hit_at[at] = (d.hits.len() - 1).to_u32() }
+                continue
+            }
+            mark(mut d, at, lo, hi)
+            if inside { d.hits.push(Hit { y, rise, flat, next: d.hit_at[at] }); d.hit_at[at] = (d.hits.len() - 1).to_u32() }
+        }
+    }
+    1 + (i1 - i0 + 1) * (k1 - k0 + 1) / 2
+}
+
+@inline
+fn mark(mut d: Desk, at: u64, lo: f32, hi: f32) {
+    let h = d.mark_at[at]
+    // Neighbouring triangles nearly always go on where the one before them ended.
+    if h != NONE {
+        let m = d.marks[h.to_u64()]
+        if lo <= m.hi + 0.01 && hi >= m.lo - 0.01 { d.marks[h.to_u64()] = Mark { lo: low(lo, m.lo), hi: high(hi, m.hi), next: m.next }; return }
+    }
+    d.marks.push(Mark { lo, hi, next: h })
+    d.mark_at[at] = (d.marks.len() - 1).to_u32()
+}
+
+/// A body without an inside: in each square it is solid from its lowest to its highest point.
+fn fill(mut d: Desk, a: Area, r: f32, origin: math.Vec3) -> u64 {
+    if d.low.len() != d.row * d.row { d.low = Vec.filled(d.row * d.row, 1.0e9); d.high = Vec.filled(d.row * d.row, -1.0e9) }
+    let work: u64 = 0
+    let x_lo: f32 = 1.0e9; let x_hi: f32 = -1.0e9; let z_lo: f32 = 1.0e9; let z_hi: f32 = -1.0e9
+    for k in 0..d.faces.len() / 3 {
+        let p = sub(d.faces[k * 3], origin); let q = sub(d.faces[k * 3 + 1], origin); let s = sub(d.faces[k * 3 + 2], origin)
+        x_lo = low(x_lo, low(p.x, low(q.x, s.x))); x_hi = high(x_hi, high(p.x, high(q.x, s.x)))
+        z_lo = low(z_lo, low(p.z, low(q.z, s.z))); z_hi = high(z_hi, high(p.z, high(q.z, s.z)))
+        work += press(mut d, a, r, p, q, s, true)
+    }
+    let (i0, i1) = across(x_lo - r - 0.1, x_hi + r + 0.1, a.x0, a.x1)
+    let (k0, k1) = across(z_lo - r - 0.1, z_hi + r + 0.1, a.z0, a.z1)
+    if i0 > i1 || k0 > k1 { return work }
+    for k in k0..k1 + 1 {
+        for i in i0..i1 + 1 {
+            let at = k * d.row + i
+            if d.high[at] >= d.low[at] { mark(mut d, at, d.low[at], d.high[at]) }
+            d.low[at] = 1.0e9; d.high[at] = -1.0e9
+        }
+    }
+    work
+}
+
+/// Keeps the levels with room to stand on, the lowest first, and puts them into the tile.
+fn Ground.gather(mut g: Ground, mut d: Desk, t: u64, a: Area, origin: math.Vec3) {
+    let k = g.kind
+    let bans: Vec<Ban> = []
+    let far = k.radius + 0.1
+    for b in g.bans {
+        if b.hi.x + far > origin.x && b.lo.x - far < origin.x + TILE && b.hi.z + far > origin.z && b.lo.z - far < origin.z + TILE { bans.push(b) }
+    }
+    if g.tiles[t].new_first.len() != SQUARES + 1 { g.tiles[t].new_first = Vec.filled(SQUARES + 1, 0) }
+    let old_first = std.mem.take(mut g.tiles[t].new_first)
+    let old = std.mem.take(mut g.tiles[t].new_levels)
+    let first: Vec<u32> = Vec.with_capacity(SQUARES + 1)
+    let out: Vec<Level> = Vec.with_capacity(old.len() + 64)
+    let some: [Hit; 32] = [Hit { y: 0.0, rise: 0.0, flat: false, next: NONE }; 32]
+    for at in 0..SQUARES {
+        first.push(out.len().to_u32())
+        let (x, z) = (at % SIDE, at / SIDE)
+        if x < a.x0 || x > a.x1 || z < a.z0 || z > a.z1 {
+            for n in old_first[at].to_u64()..old_first[at + 1].to_u64() { out.push(Level { links: 0xffff, rect: LOOSE, ..old[n] }) }
+            continue
+        }
+        let many: u64 = 0
+        let seat = (z + d.pad) * d.row + x + d.pad
+        let h = d.hit_at[seat]
+        while h != NONE && many < 32 {
+            let one = d.hits[h.to_u64()]
+            h = one.next
+            // In its place by height.
+            let n = many
+            while n > 0 && some[n - 1].y > one.y { some[n] = some[n - 1]; n -= 1 }
+            some[n] = one
+            many += 1
+        }
+        let kept = out.len()
+        for n in 0..many {
+            let y = some[n].y
+            if !some[n].flat { continue }
+            // What lies a little above it is what one stands on, and what lies higher is in the way.
+            let free = true
+            for m in n + 1..many { if some[m].y < y + k.height && (some[m].y > y + k.step || some[m].flat) { free = false } }
+            if !free { continue }
+            let q = d.mark_at[seat]
+            while q != NONE {
+                let m = d.marks[q.to_u64()]
+                if m.hi > y + k.step + LENIENT && m.lo < y + k.height { free = false; break }
+                q = m.next
+            }
+            if !free { continue }
+            if bans.len() > 0 {
+                let px = origin.x + (x.to_f32() + 0.5) * CELL; let pz = origin.z + (z.to_f32() + 0.5) * CELL
+                for b in bans { if px > b.lo.x - far && px < b.hi.x + far && pz > b.lo.z - far && pz < b.hi.z + far && b.hi.y > y - 0.1 && b.lo.y < y + k.height { free = false } }
+                if !free { continue }
+            }
+            if out.len() - kept < MOST_LEVELS { out.push(Level { y, rise: some[n].rise }) }
+        }
+    }
+    first.push(out.len().to_u32())
+    g.tiles[t].new_first = move first
+    g.tiles[t].new_levels = move out
+}
+
+/// The level of square `at` that one gets to from height `y`.
+@inline
+fn next_level(t: Tile, at: u64, y: f32, rise: f32, step: f32) -> u64 {
+    let best: u64 = 15
+    let least: f32 = 1.0e9
+    let from = t.first[at].to_u64()
+    for n in from..t.first[at + 1].to_u64() {
+        let l = t.levels[n]
+        let d = (l.y - y).abs()
+        if d < least && d <= step + high(rise, l.rise) * CELL { least = d; best = n - from }
+    }
+    best
+}
+
+/// All squares of a tile are known: joins them, and joins it to the tiles around it.
+fn Ground.finish(mut g: Ground, t: u64) {
+    let k = g.kind
+    {
+        let one: view Tile = g.tiles[t]
+        // Nothing is different, as when something came and went that is not in anybody's way.
+        if one.built && one.new_levels.len() == one.levels.len() {
+            let same = true
+            for n in 0..one.first.len() { if one.first[n] != one.new_first[n] { same = false; break } }
+            if same { for n in 0..one.levels.len() { if one.levels[n].y != one.new_levels[n].y { same = false; break } } }
+            if same { return }
+        }
+    }
+    let tile = std.mem.replace(mut g.tiles[t], Tile { x: 0, z: 0 })
+    tile.first = tile.new_first.clone()
+    tile.levels = tile.new_levels.clone()
+    for at in 0..SQUARES {
+        let from = tile.first[at].to_u64()
+        for n in from..tile.first[at + 1].to_u64() {
+            let l = tile.levels[n]
+            if at % SIDE + 1 < SIDE {
+                let m = next_level(tile, at + 1, l.y, l.rise, k.step)
+                if m < 15 { link(mut tile.levels, n, tile.first[at + 1].to_u64() + m, n - from, m, 0) }
+            }
+            if at + SIDE < SQUARES {
+                let m = next_level(tile, at + SIDE, l.y, l.rise, k.step)
+                if m < 15 { link(mut tile.levels, n, tile.first[at + SIDE].to_u64() + m, n - from, m, 2) }
+            }
+        }
+    }
+    cut_up(mut tile, mut g.desk.grid)
+    open_gates(mut tile, t)
+    if tile.built { g.renewed.push(t.to_u32()) }
+    tile.built = true
+    g.tiles[t] = move tile
+    g.islands_old = true
+    let (x, z) = (g.tiles[t].x, g.tiles[t].z)
+    for (way, dx, dz) in [(0u64, 1i64, 0i64), (1, -1, 0), (2, 0, 1), (3, 0, -1)] {
+        g.tiles[t].outer[way].clear()
+        let o = g.tile_at(x + dx, z + dz)
+        if o == NONE || !g.tiles[o.to_u64()].built { continue }
+        // From the other one this is the way back.
+        g.tiles[o.to_u64()].outer[way ^ 1].clear()
+        if dx + dz > 0 { g.seam(t, o.to_u64(), dx != 0) } else { g.seam(o.to_u64(), t, dx != 0) }
+        g.pack(o.to_u64())
+    }
+    g.pack(t)
+}
+
+/// Two levels that one can walk between, there and back.
+@inline
+fn link(mut all: Vec<Level>, a: u64, b: u64, na: u64, nb: u64, way: u32) {
+    // Somebody else may have it already, on very steep and crooked ground.
+    if (all[b].links >> (way * 4 + 4)) & 15 != 15 { return }
+    all[a].links = (all[a].links & ~(15u32 << (way * 4))) | (nb.to_u32() << (way * 4))
+    all[b].links = (all[b].links & ~(15u32 << (way * 4 + 4))) | (na.to_u32() << (way * 4 + 4))
+}
+
+/// The number of the level next to level `n` of square `at`, to +x or to +z.
+@inline(always)
+fn beside(t: Tile, at: u64, n: u64, way: u32) -> u64 {
+    let m = (t.levels[n].links >> (way * 4)) & 15
+    if m == 15 { return 0xffff_ffff }
+    t.first[if way == 0 { at + 1 } else { at + SIDE }].to_u64() + m.to_u64()
+}
+
+/// Joins squares into rectangles, growing each one to both sides as long as it goes.
+fn cut_up(mut t: Tile, mut grid: Vec<u32>) {
+    t.rects.clear()
+    if grid.len() != SQUARES { grid = Vec.filled(SQUARES, 0) }
+    for at in 0..SQUARES {
+        for n in t.first[at].to_u64()..t.first[at + 1].to_u64() {
+            if t.levels[n].rect != LOOSE || t.rects.len() >= MOST_RECTS { continue }
+            let x0 = at % SIDE; let z0 = at / SIDE
+            let wide: u64 = 1; let deep: u64 = 1
+            grid[0] = n.to_u32()
+            let right = true; let down = true
+            while right || down {
+                if right {
+                    if x0 + wide >= SIDE { right = false } else {
+                        for k in 0..deep {
+                            let here = at + k * SIDE + wide
+                            let m = beside(t, here - 1, grid[k * SIDE + wide - 1].to_u64(), 0)
+                            if m == 0xffff_ffff || t.levels[m].rect != LOOSE || (k > 0 && beside(t, here - SIDE, grid[(k - 1) * SIDE + wide].to_u64(), 2) != m) { right = false; break }
+                            grid[k * SIDE + wide] = m.to_u32()
+                        }
+                        if right { wide += 1 }
+                    }
+                }
+                if down {
+                    if z0 + deep >= SIDE { down = false } else {
+                        for k in 0..wide {
+                            let here = at + deep * SIDE + k
+                            let m = beside(t, here - SIDE, grid[(deep - 1) * SIDE + k].to_u64(), 2)
+                            if m == 0xffff_ffff || t.levels[m].rect != LOOSE || (k > 0 && beside(t, here - 1, grid[deep * SIDE + k - 1].to_u64(), 0) != m) { down = false; break }
+                            grid[deep * SIDE + k] = m.to_u32()
+                        }
+                        if down { deep += 1 }
+                    }
+                }
+            }
+            let me = t.rects.len().to_u16()
+            for k in 0..deep { for i in 0..wide { t.levels[grid[k * SIDE + i].to_u64()].rect = me } }
+            t.rects.push(Rect { x0: x0.to_u8(), z0: z0.to_u8(), x1: (x0 + wide - 1).to_u8(), z1: (z0 + deep - 1).to_u8() })
+        }
+    }
+}
+
+/// Which level of a square belongs to a rectangle.
+@inline
+fn level_of(t: Tile, at: u64, rect: u16) -> u64 {
+    for n in t.first[at].to_u64()..t.first[at + 1].to_u64() { if t.levels[n].rect == rect { return n } }
+    0xffff_ffff
+}
+
+/// A gate along the right or the lower side of a rectangle, from square `from` to `to` of that side. Both directions of it.
+fn add_gate(mut a: Vec<Gate>, mut b: Vec<Gate>, one: u32, two: u32, corner: math.Vec3, along_x: bool, from: u64, to: u64, y0: f32, y1: f32) {
+    // Not into the very corner, where the shoulder would be in the wall.
+    let s = if to > from { CELL * 0.5 } else { CELL * 0.3 }
+    let p = from.to_f32() * CELL + s; let q = (to + 1).to_f32() * CELL - s
+    let (u, w) = if along_x { (v(corner.x + p, y0, corner.z), v(corner.x + q, y1, corner.z)) } else { (v(corner.x, y0, corner.z + p), v(corner.x, y1, corner.z + q)) }
+    // The second one lies towards +x, or towards +z. Who comes from there has +z, or -x, to the left.
+    if along_x {
+        a.push(Gate { of: one, to: two, a: u, b: w })
+        b.push(Gate { of: two, to: one, a: w, b: u })
+    } else {
+        a.push(Gate { of: one, to: two, a: w, b: u })
+        b.push(Gate { of: two, to: one, a: u, b: w })
+    }
+}
+
+/// The gates between the rectangles of one tile.
+fn open_gates(mut t: Tile, me: u64) {
+    t.inner.clear()
+    let ox = t.x.to_f32() * TILE; let oz = t.z.to_f32() * TILE
+    let id = me.to_u32() << 12
+    let other: Vec<Gate> = []
+    for r in 0..t.rects.len() {
+        let c = t.rects[r]
+        for way in [0u32, 2] {
+            if (way == 0 && c.x1 == 63) || (way == 2 && c.z1 == 63) { continue }
+            let (lo, hi) = if way == 0 { (c.z0.to_u64(), c.z1.to_u64()) } else { (c.x0.to_u64(), c.x1.to_u64()) }
+            let run = LOOSE; let from = lo; let y0: f32 = 0.0; let y1: f32 = 0.0
+            let corner = if way == 0 { v(ox + (c.x1.to_f32() + 1.0) * CELL, 0.0, oz) } else { v(ox, 0.0, oz + (c.z1.to_f32() + 1.0) * CELL) }
+            for k in lo..hi + 1 {
+                let at = if way == 0 { k * SIDE + c.x1.to_u64() } else { c.z1.to_u64() * SIDE + k }
+                let n = level_of(t, at, r.to_u16())
+                let m = if n == 0xffff_ffff { n } else { beside(t, at, n, way) }
+                let next = if m == 0xffff_ffff { LOOSE } else { t.levels[m].rect }
+                if next != run {
+                    if run != LOOSE { add_gate(mut t.inner, mut other, id | r.to_u32(), id | run.to_u32(), corner, way == 2, from, k - 1, y0, y1) }
+                    run = next
+                    from = k
+                    if m != 0xffff_ffff { y0 = high(t.levels[m].y, t.levels[n].y) }
+                }
+                if m != 0xffff_ffff { y1 = high(t.levels[m].y, t.levels[n].y) }
+            }
+            if run != LOOSE { add_gate(mut t.inner, mut other, id | r.to_u32(), id | run.to_u32(), corner, way == 2, from, hi, y0, y1) }
+        }
+    }
+    t.inner.append_move(move other)
+}
+
+/// The gates between two tiles. `u` lies towards +x of `t`, or towards +z.
+fn Ground.seam(mut g: Ground, t: u64, u: u64, along_z: bool) {
+    let a: Vec<Gate> = []
+    let b: Vec<Gate> = []
+    let run: Vec<(u16, u16, u64, u64, f32, f32)> = []
+    {
+        let one: view Tile = g.tiles[t]
+        let two: view Tile = g.tiles[u]
+        let corner = if along_z { v(two.x.to_f32() * TILE, 0.0, two.z.to_f32() * TILE) } else { v(two.x.to_f32() * TILE, 0.0, two.z.to_f32() * TILE) }
+        for k in 0..SIDE {
+            let (p, q) = if along_z { (k * SIDE + SIDE - 1, k * SIDE) } else { (SQUARES - SIDE + k, k) }
+            for n in one.first[p].to_u64()..one.first[p + 1].to_u64() {
+                let l = one.levels[n]
+                let m = next_level(two, q, l.y, l.rise, g.kind.step)
+                if m == 15 || l.rect == LOOSE { continue }
+                let o = two.levels[two.first[q].to_u64() + m]
+                if o.rect == LOOSE { continue }
+                let y = high(l.y, o.y)
+                let at = run.find_index { x => x.0 == l.rect && x.1 == o.rect && x.3 + 1 == k }
+                if at is .Some(i) { run[i].3 = k; run[i].5 = y } else { run.push((l.rect, o.rect, k, k, y, y)) }
+            }
+        }
+        for (r, s, from, to, y0, y1) in run { add_gate(mut a, mut b, (t.to_u32() << 12) | r.to_u32(), (u.to_u32() << 12) | s.to_u32(), corner, !along_z, from, to, y0, y1) }
+    }
+    g.tiles[t].outer[if along_z { 0u64 } else { 2 }] = move a
+    g.tiles[u].outer[if along_z { 1u64 } else { 3 }] = move b
+}
+
+/// Puts all gates of a tile in the order of its rectangles.
+fn Ground.pack(mut g: Ground, t: u64) {
+    let many = g.tiles[t].rects.len()
+    let lists: Vec<Gate> = g.tiles[t].inner.clone()
+    for k in 0..4u64 { for q in g.tiles[t].outer[k] { lists.push(q) } }
+    let count: Vec<u32> = Vec.filled(many + 1, 0)
+    for q in lists { count[(q.of & 4095).to_u64() + 1] += 1 }
+    for n in 0..many { g.tiles[t].rects[n].gates = count[n + 1]; count[n + 1] += count[n]; g.tiles[t].rects[n].first = count[n] }
+    let all: Vec<Gate> = Vec.filled(lists.len(), Gate { of: 0, to: 0, a: math.Vec3.ZERO, b: math.Vec3.ZERO })
+    for q in lists { let n = (q.of & 4095).to_u64(); all[count[n].to_u64()] = q; count[n] += 1 }
+    g.tiles[t].gates = move all
+}
+
+/// Which parts hang together, so that nobody looks for a way where there is none.
+fn Ground.islands(mut g: Ground) {
+    if !g.islands_old { return }
+    g.islands_old = false
+    let base: Vec<u32> = Vec.with_capacity(g.tiles.len())
+    let many: u32 = 0
+    for t in g.tiles { base.push(many); many += t.rects.len().to_u32() }
+    // Everybody points to somebody with a smaller number. A way in one direction is enough to belong together.
+    let head: Vec<u32> = Vec.with_capacity(many.to_u64())
+    for n in 0..many { head.push(n) }
+    for t in g.tiles { for q in t.gates {
+        let a = first_of(mut head, base[(q.of >> 12).to_u64()] + (q.of & 4095)); let b = first_of(mut head, base[(q.to >> 12).to_u64()] + (q.to & 4095))
+        if a < b { head[b.to_u64()] = a } else { head[a.to_u64()] = b }
+    } }
+    g.loose_ends = Vec.filled(many.to_u64(), false)
+    for t in 0..g.tiles.len() {
+        let (x, z) = (g.tiles[t].x, g.tiles[t].z)
+        let l = g.is_dark(x - 1, z); let r = g.is_dark(x + 1, z); let u = g.is_dark(x, z - 1); let d = g.is_dark(x, z + 1)
+        for n in 0..g.tiles[t].rects.len() {
+            let i = first_of(mut head, base[t] + n.to_u32())
+            g.tiles[t].rects[n].island = i
+            let c = g.tiles[t].rects[n]
+            if (l && c.x0 == 0) || (r && c.x1 == 63) || (u && c.z0 == 0) || (d && c.z1 == 63) { g.loose_ends[i.to_u64()] = true }
+        }
+    }
+}
+
+/// Whether there may be ground in a tile that nobody has looked at.
+fn Ground.is_dark(g: Ground, x: i64, z: i64) -> bool {
+    if !g.is_in(x, z) { return false }
+    let t = g.tile_at(x, z)
+    t == NONE || !g.tiles[t.to_u64()].built
+}
+
+fn first_of(mut head: Vec<u32>, n: u32) -> u32 {
+    let i = n
+    while head[i.to_u64()] != i { head[i.to_u64()] = head[head[i.to_u64()].to_u64()]; i = head[i.to_u64()] }
+    i
+}
+
+/// Whether an island may go on where nobody has looked yet.
+fn Ground.is_open(mut g: Ground, island: u32) -> bool { g.islands(); g.loose_ends[island.to_u64()] }
+
+/// Which island a rectangle is part of.
+pub fn Ground.island(mut g: Ground, rect: u32) -> u32 { g.islands(); g.tiles[(rect >> 12).to_u64()].rects[(rect & 4095).to_u64()].island }
+
+/// The level under a point, at most `up` above it and `down` below it. The nearest one counts.
+pub fn Ground.under(g: Ground, p: math.Vec3, up: f32, down: f32) -> Option<Spot> {
+    let x = down_to(p.x / CELL); let z = down_to(p.z / CELL)
+    let t = g.tile_at(x >> 6, z >> 6)
+    if t == NONE { return .None }
+    let one: view Tile = g.tiles[t.to_u64()]
+    if !one.built { return .None }
+    let at = ((z & 63) * 64 + (x & 63)).to_u64()
+    let best: Option<Spot> = .None
+    let least: f32 = 1.0e9
+    for n in one.first[at].to_u64()..one.first[at + 1].to_u64() {
+        let l = one.levels[n]
+        let d = l.y - p.y
+        if d > up || d < -down || d.abs() >= least || l.rect == LOOSE { continue }
+        least = d.abs()
+        best = .Some(Spot { rect: (t << 12) | l.rect.to_u32(), at: v(p.x, l.y, p.z) })
+    }
+    best
+}
+
+/// The nearest place on the map within `reach` metres, on the island `on` if that is not `NONE`. Up and down count double.
+pub fn Ground.near(mut g: Ground, p: math.Vec3, reach: f32, on: u32) -> Option<Spot> {
+    if on != NONE { g.islands() }
+    if g.under(p, 1.0, 1.0) is .Some(s) { if on == NONE || g.island(s.rect) == on { return .Some(s) } }
+    let best: Option<Spot> = .None
+    let least = reach * reach
+    let cx = down_to(p.x / CELL); let cz = down_to(p.z / CELL)
+    let rings = std.f32.ceil(reach / CELL).to_i64()
+    for ring in 0..rings + 1 {
+        let far = high((ring - 1).to_f32(), 0.0) * CELL
+        if far * far > least { break }
+        for k in -ring..ring + 1 {
+            for (i, j) in if ring == 0 { [(0i64, 0i64); 4] } else { [(k, -ring), (k, ring), (-ring, k), (ring, k)] } {
+                let q = v(((cx + i).to_f32() + 0.5) * CELL, p.y, ((cz + j).to_f32() + 0.5) * CELL)
+                let .Some(s) = g.under(q, reach, reach) else { continue }
+                if on != NONE && g.tiles[(s.rect >> 12).to_u64()].rects[(s.rect & 4095).to_u64()].island != on { continue }
+                let d = sub(s.at, p)
+                let l = d.x * d.x + d.z * d.z + d.y * d.y * 4.0
+                if l < least { least = l; best = .Some(s) }
+            }
+        }
+    }
+    best
+}
+
+/// A rectangle's sides in the world: from x, from z, to x, to z.
+fn Ground.sides(g: Ground, rect: u32) -> (f32, f32, f32, f32) {
+    let t: view Tile = g.tiles[(rect >> 12).to_u64()]
+    let r = t.rects[(rect & 4095).to_u64()]
+    let ox = t.x.to_f32() * TILE; let oz = t.z.to_f32() * TILE
+    (ox + r.x0.to_f32() * CELL, oz + r.z0.to_f32() * CELL, ox + (r.x1.to_f32() + 1.0) * CELL, oz + (r.z1.to_f32() + 1.0) * CELL)
+}
+
+/// Walks straight from one place towards another, as far as that goes. Where it ends, and whether that is the other place.
+pub fn Ground.line(g: Ground, from: math.Vec3, to: math.Vec3) -> (math.Vec3, bool) {
+    let .Some(s) = g.under(from, 0.7, 0.7) else { return (from, false) }
+    let at = s.at
+    let rect = s.rect
+    let dx = to.x - from.x; let dz = to.z - from.z
+    let far = std.f32.sqrt(dx * dx + dz * dz)
+    if far < 0.001 { return (at, (at.y - to.y).abs() < 1.0) }
+    let ux = dx / far; let uz = dz / far
+    let gone: f32 = 0.0
+    for _n in 0..400 {
+        let (x0, z0, x1, z1) = g.sides(rect)
+        // How far it is to the side one leaves by.
+        let tx = if ux > 1.0e-6 { (x1 - from.x) / ux } else if ux < -1.0e-6 { (x0 - from.x) / ux } else { 1.0e9 }
+        let tz = if uz > 1.0e-6 { (z1 - from.z) / uz } else if uz < -1.0e-6 { (z0 - from.z) / uz } else { 1.0e9 }
+        let t = high(low(tx, tz), gone)
+        if t >= far {
+            let .Some(e) = g.under(v(to.x, at.y, to.z), 30.0, 30.0) else { return (at, false) }
+            let end = g.level_in(rect, to.x, to.z) ?? e.at.y
+            return (v(to.x, end, to.z), (end - to.y).abs() < 1.0)
+        }
+        let edge = v(from.x + ux * (t - 0.004), at.y, from.z + uz * (t - 0.004))
+        let y = g.level_in(rect, edge.x, edge.z) ?? at.y
+        at = v(edge.x, y, edge.z)
+        let .Some(n) = g.under(v(from.x + ux * (t + 0.004), y, from.z + uz * (t + 0.004)), g.kind.step + 0.25, g.kind.step + 0.25) else { return (at, false) }
+        if n.rect == rect { gone = t + 0.004; continue }
+        rect = n.rect
+        at = n.at
+        gone = t
+    }
+    (at, false)
+}
+
+/// The height of a rectangle at a place in it.
+fn Ground.level_in(g: Ground, rect: u32, x: f32, z: f32) -> Option<f32> {
+    let i = down_to(x / CELL); let k = down_to(z / CELL)
+    let t: view Tile = g.tiles[(rect >> 12).to_u64()]
+    if i >> 6 != t.x || k >> 6 != t.z { return .None }
+    let n = level_of(t, ((k & 63) * 64 + (i & 63)).to_u64(), (rect & 4095).to_u16())
+    if n == 0xffff_ffff { .None } else { .Some(t.levels[n].y) }
+}
+
+/// The lines around everything that can be walked on, within `reach` metres of a place, for looking at the map. The third says that it is only a line between two parts.
+pub fn Ground.outline(g: Ground, near: math.Vec3, reach: f32, most: u64) -> Vec<(math.Vec3, math.Vec3, bool)> {
+    let out: Vec<(math.Vec3, math.Vec3, bool)> = []
+    for t in g.tiles {
+        if !t.built { continue }
+        let ox = t.x.to_f32() * TILE; let oz = t.z.to_f32() * TILE
+        let ax = high(high(ox - near.x, near.x - ox - TILE), 0.0); let az = high(high(oz - near.z, near.z - oz - TILE), 0.0)
+        if ax * ax + az * az > reach * reach { continue }
+        for n in 0..t.rects.len() {
+            let r = t.rects[n]
+            // Along each side, one line for each stretch at about the same slope.
+            for side in 0..4u64 {
+                let (lo, hi) = if side < 2 { (r.x0.to_u64(), r.x1.to_u64()) } else { (r.z0.to_u64(), r.z1.to_u64()) }
+                let from: Option<(math.Vec3, bool)> = .None
+                let last = math.Vec3.ZERO
+                for k in lo..hi + 1 {
+                    let (i, j) = match side { 0 => (k, r.z0.to_u64()), 1 => (k, r.z1.to_u64()), 2 => (r.x0.to_u64(), k), _ => (r.x1.to_u64(), k) }
+                    let m = level_of(t, j * SIDE + i, n.to_u16())
+                    if m == 0xffff_ffff { continue }
+                    let way: u32 = match side { 0 => 3, 1 => 2, 2 => 1, _ => 0 }
+                    let edge = (side < 2 && (j == 0 || j == SIDE - 1) && (if side == 0 { j == 0 } else { j == SIDE - 1 })) || (side >= 2 && (if side == 2 { i == 0 } else { i == SIDE - 1 }))
+                    let open = (t.levels[m].links >> (way * 4)) & 15 != 15 || (edge && g.goes_on(t, t.levels[m], i, j, side))
+                    let y = t.levels[m].y + 0.03
+                    let a = match side { 0 | 1 => v(ox + k.to_f32() * CELL, y, oz + (if side == 0 { j } else { j + 1 }).to_f32() * CELL), _ => v(ox + (if side == 2 { i } else { i + 1 }).to_f32() * CELL, y, oz + k.to_f32() * CELL) }
+                    let b = if side < 2 { v(a.x + CELL, y, a.z) } else { v(a.x, y, a.z + CELL) }
+                    if from is .Some((p, was)) {
+                        if was != open || (y - last.y).abs() > 0.02 || (k - lo) % 16 == 0 { out.push((p, last, was)); from = .Some((v(a.x, if (y - last.y).abs() < 0.3 { last.y } else { y }, a.z), open)) }
+                    } else { from = .Some((a, open)) }
+                    last = b
+                }
+                if from is .Some((p, was)) { out.push((p, last, was)) }
+                if out.len() >= most { return out }
+            }
+        }
+    }
+    out
+}
+
+/// Whether the map goes on in the next tile.
+fn Ground.goes_on(g: Ground, t: Tile, l: Level, i: u64, j: u64, side: u64) -> bool {
+    let dx: i64 = if side == 2 { -1 } else if side == 3 { 1 } else { 0 }
+    let dz: i64 = if side == 0 { -1 } else if side == 1 { 1 } else { 0 }
+    let o = g.tile_at(t.x + dx, t.z + dz)
+    if o == NONE || !g.tiles[o.to_u64()].built { return false }
+    let at = match side { 0 => (SIDE - 1) * SIDE + i, 1 => i, 2 => j * SIDE + SIDE - 1, _ => j * SIDE }
+    next_level(g.tiles[o.to_u64()], at, l.y, l.rise, g.kind.step) != 15
+}
+
+/// How many rectangles there are, for the numbers in docs/SPEED.md.
+pub fn Ground.rects(g: Ground) -> u64 {
+    let sum: u64 = 0
+    for t in g.tiles { sum += t.rects.len() }
+    sum
+}
+
+/// How high the ground is at a place that is on the map, smooth over the squares: stairs become a slope. `y` says which floor is meant.
+pub fn Ground.height(g: Ground, x: f32, y: f32, z: f32) -> f32 {
+    let fx = x / CELL - 0.5; let fz = z / CELL - 0.5
+    let i = std.f32.floor(fx); let k = std.f32.floor(fz)
+    let u = fx - i; let w = fz - k
+    let sum: f32 = 0.0; let all: f32 = 0.0
+    let most = g.kind.step + CELL
+    for (dx, dz, part) in [(0i64, 0i64, (1.0 - u) * (1.0 - w)), (1, 0, u * (1.0 - w)), (0, 1, (1.0 - u) * w), (1, 1, u * w)] {
+        let cx = i.to_i64() + dx; let cz = k.to_i64() + dz
+        let t = g.tile_at(cx >> 6, cz >> 6)
+        if t == NONE { continue }
+        let one: view Tile = g.tiles[t.to_u64()]
+        if !one.built { continue }
+        let at = ((cz & 63) * 64 + (cx & 63)).to_u64()
+        let least = most
+        let best: f32 = 0.0
+        for n in one.first[at].to_u64()..one.first[at + 1].to_u64() { let d = (one.levels[n].y - y).abs(); if d < least { least = d; best = one.levels[n].y } }
+        if least < most { sum += best * part; all += part }
+    }
+    if all > 0.001 { sum / all } else { y }
+}
+
+/// One small step over the map, from a place on it towards another at most a square away. Past an edge it slides along. Nothing when even that does not go.
+pub fn Ground.slide(g: Ground, from: math.Vec3, by: math.Vec3) -> Option<math.Vec3> {
+    let most = g.kind.step + 0.15
+    if g.under(v(from.x + by.x, from.y, from.z + by.z), most, most) is .Some(s) { return .Some(v(s.at.x, g.height(s.at.x, s.at.y, s.at.z), s.at.z)) }
+    let first = by.x.abs() > by.z.abs()
+    for along_x in [first, !first] {
+        let p = if along_x { v(from.x + by.x, from.y, from.z) } else { v(from.x, from.y, from.z + by.z) }
+        if (if along_x { by.x } else { by.z }).abs() < 0.0005 { continue }
+        if g.under(p, most, most) is .Some(s) { return .Some(v(s.at.x, g.height(s.at.x, s.at.y, s.at.z), s.at.z)) }
+    }
+    .None
+}
+
+/// For a saved game: which tiles there are, in the order in which they were asked for, x and z of each. Those from `made` on still wait.
+pub struct Laid { pub table: Vec<i64> = [], pub tiles: Vec<i64> = [], pub waiting: Vec<u32> = [] }
+
+pub fn Ground.laid(g: Ground) -> Laid {
+    let out = Laid { table: [g.x0, g.z0, g.wide, g.deep] }
+    for t in g.tiles { out.tiles.push(t.x); out.tiles.push(t.z) }
+    for t in g.queue { if !g.tiles[t.to_u64()].built { out.waiting.push(t) } }
+    out
+}
+
+/// An empty map with the same table, or nothing when the numbers cannot be right.
+pub fn Ground.new_like(kind: Kind, l: Laid) -> Option<Ground> {
+    if l.table.len() != 4 || l.table.any({ x => x.abs() > 4096 }) || l.table[2] < 1 || l.table[3] < 1 || l.table[2] * l.table[3] > 1_000_000 { return .None }
+    let g = Ground { kind, x0: l.table[0], z0: l.table[1], wide: l.table[2], deep: l.table[3] }
+    g.table = Vec.filled((g.wide * g.deep).to_u64(), NONE)
+    .Some(g)
+}
+
+/// The same tiles again, in the same order, so that everything has its number again.
+pub fn Ground.lay_again(mut g: Ground, w: physics.World, l: Laid) {
+    for n in 0..l.tiles.len() / 2 { let _ = g.want(l.tiles[n * 2], l.tiles[n * 2 + 1]) }
+    let later: Vec<u32> = []
+    for t in l.waiting { if t.to_u64() < g.tiles.len() && !later.contains(t) { later.push(t) } }
+    g.queue.retain { t => !later.contains(t) }
+    g.build(w, 0xffff_ffff_ffff)
+    g.queue = move later
+    g.renewed.clear()
+}
+
+/// A way as numbers, two for each gate that is still ahead, and back. Nothing when there is no such way on this map.
+pub fn Ground.numbers_of(g: Ground, w: Way) -> Vec<u32> {
+    let out: Vec<u32> = []
+    for n in w.at..w.gates.len() {
+        let q = w.gates[n]
+        let t: view Tile = g.tiles[(q.of >> 12).to_u64()]
+        let r = t.rects[(q.of & 4095).to_u64()]
+        for k in 0..r.gates { let o = t.gates[(r.first + k).to_u64()]; if o.to == q.to && o.a == q.a && o.b == q.b { out.push(q.of); out.push(k); break } }
+    }
+    out
+}
+
+pub fn Ground.way_from(g: Ground, numbers: Vec<u32>, end: math.Vec3) -> Option<Way> {
+    let out = Way { end }
+    for n in 0..numbers.len() / 2 {
+        let of = numbers[n * 2]
+        if (of >> 12).to_u64() >= g.tiles.len() { return .None }
+        let t: view Tile = g.tiles[(of >> 12).to_u64()]
+        if (of & 4095).to_u64() >= t.rects.len() { return .None }
+        let r = t.rects[(of & 4095).to_u64()]
+        if numbers[n * 2 + 1] >= r.gates { return .None }
+        out.gates.push(t.gates[(r.first + numbers[n * 2 + 1]).to_u64()])
+    }
+    .Some(out)
+}

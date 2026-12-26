@@ -1,0 +1,190 @@
+/// What is on the screen, as a list of simple things from back to front. It is made without a window, so that tests and agents see what a person sees.
+namespace face
+
+@derive(Copy, Eq, Show)
+pub enum Kind { Box, Words, Image, Heart, Bar, Coin, Cover, Arrow, Dim, Chart, Ring, Shade, Star, View, Sign, Veil }
+
+/// A rectangle on the picture, in pixels from the top left.
+@derive(Copy, Eq, Show)
+pub struct Area { pub x: f32 = 0.0, pub y: f32 = 0.0, pub w: f32 = 0.0, pub h: f32 = 0.0 }
+
+pub fn Area.holds(a: Area, x: f32, y: f32) -> bool { x >= a.x && y >= a.y && x < a.x + a.w && y < a.y + a.h }
+fn Area.meets(a: Area, b: Area) -> bool { a.x < b.x + b.w && b.x < a.x + a.w && a.y < b.y + b.h && b.y < a.y + a.h }
+fn Area.grown(a: Area, by: f32) -> Area { Area { x: a.x - by, y: a.y - by, w: a.w + by * 2.0, h: a.h + by * 2.0 } }
+
+/// One thing to draw. What `more` and `other` mean depends on the kind, see draw.metal.
+@derive(Copy)
+pub struct Piece {
+    pub kind: Kind
+    pub x: f32 = 0.0
+    pub y: f32 = 0.0
+    pub w: f32 = 0.0
+    pub h: f32 = 0.0
+    /// Red, green, blue and how solid, from 0 to 1, as a person writes them.
+    pub color: [f32; 4] = [1.0, 1.0, 1.0, 1.0]
+    more: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    other: [f32; 4] = [0.0, 0.0, 0.0, 0.0]
+    /// Turned by so many radians around a point.
+    turn: f32 = 0.0
+    about_x: f32 = 0.0
+    about_y: f32 = 0.0
+    /// The words, or the number of the image in `List.images`.
+    id: u32 = 0
+}
+
+/// Something that can be pressed.
+pub struct Spot {
+    pub area: Area
+    /// What is written on it. An agent presses it by these words.
+    pub words: str
+    /// The entity with the Button. None is one of the engine's own, as `Again`.
+    pub of: Option<u32> = .None
+    /// It is the one that Enter presses.
+    pub chosen: bool = false
+    key: u32
+    act: Act
+}
+
+/// A model on the small map.
+pub struct Chart { model: str, rows: Vec<f32> }
+
+/// A camera's picture under a map: how the camera stands now, and a place in the world that should be right. The picture itself may be a little older.
+pub struct Sight { name: str, now: stage.View, feet: math.Vec3 }
+
+pub struct List {
+    pub w: f32
+    pub h: f32
+    pub pieces: Vec<Piece> = []
+    /// Everything that can be read on it, from back to front.
+    pub words: Vec<str> = []
+    pub spots: Vec<Spot> = []
+    images: Vec<str> = []
+    chart: Vec<Chart> = []
+    sights: Vec<Sight> = []
+    veils: Vec<Veil> = []
+    /// Where the entities of the interface are, from back to front.
+    areas: Vec<(u32, Area)> = []
+}
+
+fn List.new(w: f32, h: f32) -> List { List { w, h } }
+/// Nothing on the screen.
+pub fn empty() -> List { List.new(0.0, 0.0) }
+
+/// Where an entity of the interface is on the picture. None when it is not to be seen.
+pub fn List.area(l: List, of: u32) -> Option<Area> {
+    for (n, a) in l.areas { if n == of { return .Some(a) } }
+    .None
+}
+
+/// The frontmost entity of the interface at a pixel, for picking it in the editor.
+pub fn List.at(l: List, x: f32, y: f32) -> Option<u32> {
+    let i = l.areas.len()
+    while i > 0 { i -= 1; if l.areas[i].1.holds(x, y) { return .Some(l.areas[i].0) } }
+    .None
+}
+
+/// Laid out words.
+@derive(Copy)
+struct Line { id: u32 = 0, w: f32 = 0.0, h: f32 = 0.0, lines: f32 = 0.0, letters: f32 = 0.0, cap: f32 = 0.0 }
+
+const REGULAR: u32 = 0
+const MEDIUM: u32 = 1
+const SEMIBOLD: u32 = 2
+const BOLD: u32 = 3
+/// Added to a weight: figures that are all equally wide, so that a running clock does not tremble.
+const FIGURES: u32 = 4
+
+/// `cap` is the height of a capital letter in pixels, `wide` where a line has to end, 0 nowhere. `align` is 0 left, 0.5 middle, 1 right.
+fn lay_words(text: str, cap: f32, style: u32, wide: f32, align: f32) -> Line needs { Native } {
+    let out: Vec<f32> = [0.0, 0.0, 0.0, 0.0]
+    let id = Native.words(std.bytes.of_str(text), cap, style, wide, align, mut out)
+    Line { id, w: out[0], h: out[1], lines: out[2], letters: out[3], cap }
+}
+
+const WHITE: core.Vec3 = core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+/// Not quite white: calmer on a dark ground, and just as clear on a picture.
+const PALE: core.Vec3 = core.Vec3 { x: 0.98, y: 0.98, z: 0.97 }
+const NIGHT: core.Vec3 = core.Vec3 { x: 0.045, y: 0.05, z: 0.065 }
+const GOLD: core.Vec3 = core.Vec3 { x: 1.0, y: 0.78, z: 0.24 }
+const RED: core.Vec3 = core.Vec3 { x: 0.96, y: 0.26, z: 0.28 }
+
+fn tint(c: core.Vec3, a: f32) -> [f32; 4] { [c.x, c.y, c.z, std.num.clamp(a, 0.0, 1.0)] }
+fn bright(c: core.Vec3) -> f32 { c.x * 0.3 + c.y * 0.59 + c.z * 0.11 }
+fn blend(a: core.Vec3, b: core.Vec3, t: f32) -> core.Vec3 { core.Vec3 { x: a.x + (b.x - a.x) * t, y: a.y + (b.y - a.y) * t, z: a.z + (b.z - a.z) * t } }
+
+/// How words are put on the screen.
+@derive(Copy)
+struct Ink {
+    color: core.Vec3 = PALE
+    alpha: f32 = 1.0
+    /// The shade behind the letters that keeps them readable on any picture, from 0 to 1.
+    shade: f32 = 0.6
+    scale: f32 = 1.0
+    /// So many letters are there already. Below 0 is all.
+    letters: f32 = -1.0
+}
+
+/// `x` and `y` are the left end and the top of the capital letters. Words that grow do so around their middle.
+fn List.put(mut l: List, t: Line, x: f32, y: f32, i: Ink) { l.put_about(t, x, y, i, x + t.w * 0.5, y + t.h * 0.5) }
+
+fn List.put_about(mut l: List, t: Line, x: f32, y: f32, i: Ink, about_x: f32, about_y: f32) {
+    if t.id == 0 || i.alpha <= 0.002 { return }
+    l.pieces.push(Piece { kind: .Words, x, y, w: i.scale, color: tint(i.color, i.alpha), more: [i.shade, i.letters, 0.0, 0.0], about_x, about_y, id: t.id })
+}
+
+/// Notes words down for who cannot see the picture.
+fn List.read(mut l: List, text: str) { if text.trim().len() > 0 { l.words.push(text.clone()) } }
+
+fn List.box(mut l: List, a: Area, c: core.Vec3, alpha: f32, round: f32, soft: f32) {
+    if alpha <= 0.002 || a.w <= 0.0 || a.h <= 0.0 { return }
+    l.pieces.push(Piece { kind: .Box, x: a.x, y: a.y, w: a.w, h: a.h, color: tint(c, alpha), more: [round, soft, 0.0, 0.0] })
+}
+
+/// The picture gets darker towards its lower edge, from `y` on, behind everything else.
+fn List.foot(mut l: List, y: f32, alpha: f32) {
+    if alpha <= 0.002 { return }
+    let rest = std.mem.take(mut l.pieces)
+    l.pieces.push(Piece { kind: .Shade, x: 0.0, y, w: l.w, h: l.h - y, color: tint(NIGHT, alpha) })
+    l.pieces.append_move(rest)
+}
+
+/// How many pixels up something of the engine's own has to go, so that it lies on no part of the game's interface. Large things are a ground, and
+/// nothing to go out of the way of.
+fn List.way(l: List, a: Area, gap: f32) -> f32 {
+    let up: f32 = 0.0
+    for _i in 0..5u64 {
+        let free = true
+        for (_, b) in l.areas {
+            if b.h < l.h * 0.35 && b.grown(gap).meets(Area { x: a.x, y: a.y - up, w: a.w, h: a.h }) { up = a.y + a.h + gap - b.y; free = false }
+        }
+        if free { break }
+    }
+    std.num.min(up, l.h * 0.4)
+}
+
+/// A soft shade under a thing that has the same form.
+fn List.under(mut l: List, of: Piece, soft: f32, alpha: f32) {
+    let more = of.more
+    more[3] = soft
+    l.pieces.push(Piece { kind: of.kind, x: of.x, y: of.y + soft * 0.25, w: of.w, h: of.h, color: tint(NIGHT, alpha), more })
+}
+
+/// Darkens the whole picture, its middle less.
+fn List.dim(mut l: List, alpha: f32, middle: f32) {
+    if alpha <= 0.002 { return }
+    l.pieces.push(Piece { kind: .Dim, w: l.w, h: l.h, color: tint(NIGHT, alpha), more: [middle, 0.0, 0.0, 0.0] })
+}
+
+/// `12`, or `2.5`.
+pub fn number(n: f32) -> str {
+    let r = std.f32.round(n * 10.0)
+    if (r - std.f32.round(n) * 10.0).abs() < 0.5 { return "${std.f32.round(n).to_i64()}" }
+    let whole = r.abs().to_u64()
+    "${if r < 0.0 { "-" } else { "" }}${whole / 10}.${whole % 10}"
+}
+
+/// `1:05`.
+pub fn clock(seconds: f32) -> str {
+    let s = std.num.max(seconds, 0.0).to_u64()
+    "${s / 60}:${if s % 60 < 10 { "0" } else { "" }}${s % 60}"
+}

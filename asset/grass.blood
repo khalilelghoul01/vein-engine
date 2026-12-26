@@ -1,0 +1,71 @@
+/// Grass, made of numbers: a tuft of blades, with fewer and wider ones for farther away. The renderer bends them in the wind.
+namespace asset
+
+/// Blades of a tuft and pieces per blade for each form, how many times wider they are, and from how far away one sees no difference: when a
+/// metre is `1 / error` pixels.
+const TUFTS: [(u32, u32, f32, f32); 5] = [(16, 4, 1.0, 0.0), (16, 2, 1.0, 0.004), (11, 1, 1.5, 0.011), (6, 1, 2.5, 0.028), (3, 1, 4.6, 0.06)]
+/// Between them short ones cover the ground, where one stands close enough to look down on it: how many, in how many pieces, how much wider.
+const SHORT: [(u32, u32, f32); 5] = [(30, 2, 1.0), (30, 1, 1.0), (14, 1, 1.7), (0, 1, 1.0), (0, 1, 1.0)]
+pub const GRASS_GREEN: [f32; 3] = [0.115, 0.21, 0.035]
+
+/// A tuft of 16 blades, about 30 cm high and 60 cm wide, to be drawn as it is.
+pub fn grass() -> Model {
+    let f = grass_forms()
+    let m = Model { materials: [Material { color: [GRASS_GREEN[0], GRASS_GREEN[1], GRASS_GREEN[2], 1.0], roughness: 0.8, two_sided: true }],
+        parts: [Part { first: 0, count: f.parts[1], material: 0 }] }
+    for i in f.indices.slice(0, f.parts[1].to_u64()) { m.indices.push(i) }
+    let most: u32 = 0
+    for i in m.indices { if i >= most { most = i + 1 } }
+    for q in f.vertices.slice(0, most.to_u64() * STRIDE) { m.vertices.push(q) }
+    measure(mut m)
+    m
+}
+
+/// All forms of it, for a crowd. In place of a picture's corner every vertex says how far it is from the middle of its blade, in metres, and
+/// how far up, from 0 to 1. Short ones end lower: down there it is darker, and the wind does not get so far.
+pub fn grass_forms() -> Forms {
+    let out = Forms { grass: true, area: [0.03, 0.014, 0.03], color: GRASS_GREEN }
+    for form in 0u64..5 {
+        let (blades, rows, wider, error) = TUFTS[form]
+        let (short, pieces, broader) = SHORT[form]
+        let s: u32 = 77
+        let first = out.indices.len().to_u32()
+        for n in 0..blades + short {
+            // The long ones first, so that they are the same in every form.
+            let low = n >= blades
+            if n == blades { s = 4711 }
+            let rows = if low { pieces } else { rows }
+            let wider = if low { broader } else { wider }
+            let c: [f32; 6] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+            for i in 0u64..6 { s = (s * 1103 + 12345) % 1000003; c[i] = (s % 10007).to_f32() / 10007.0 }
+            let a = c[0] * 6.2832
+            let r = (if low { 0.31 } else { 0.27 }) * std.f32.sqrt(c[1])
+            let root = math.Vec3.new(std.f32.cos(a) * r, 0.0, std.f32.sin(a) * r)
+            let b = c[2] * 6.2832
+            let side = math.Vec3.new(std.f32.cos(b), 0.0, std.f32.sin(b))
+            // It leans away from the middle more than towards it.
+            let lean = math.Vec3.new(-side.z, 0.0, side.x)
+            if lean.dot(root) < 0.0 && c[5] < 0.75 { lean = lean.scale(-1.0) }
+            let high = if low { 0.06 + 0.11 * c[3] } else { 0.19 + 0.17 * c[3] }
+            let far = if low { 0.03 + 0.09 * c[4] } else { 0.04 + 0.13 * c[4] }
+            let base = (out.vertices.len() / STRIDE).to_u32()
+            for k in 0..rows + 1 {
+                let h = k.to_f32() / rows.to_f32()
+                let at = root.add(lean.scale(far * h * h)).add(math.Vec3.Y.scale(high * h * (1.0 - 0.15 * h)))
+                let along = lean.scale(2.0 * far * h).add(math.Vec3.Y.scale(high * (1.0 - 0.3 * h)))
+                let up = along.cross(side).normalize_or_zero()
+                let half = 0.0052 * wider * (1.0 - h * h)
+                let two: Vec<f32> = if k == rows { [0.0] } else { [-half, half] }
+                for q in two {
+                    let p = at.add(side.scale(q))
+                    out.vertices.append_copy([p.x, p.y, p.z, up.x, up.y, up.z, q, if low { h * 0.6 } else { h }, side.x, side.y, side.z, 1.0])
+                }
+                if k + 1 < rows { let v = base + k * 2; out.indices.append_copy([v, v + 1, v + 2, v + 2, v + 1, v + 3]) }
+                if k + 1 == rows { let v = base + k * 2; out.indices.append_copy([v, v + 1, v + 2]) }
+            }
+        }
+        out.parts.append_copy([first, out.indices.len().to_u32() - first])
+        out.errors.push(error)
+    }
+    out
+}

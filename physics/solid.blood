@@ -1,0 +1,267 @@
+/// Single shapes where they are in the world, and how far things are from them.
+namespace physics
+
+@derive(Copy, Eq)
+priv enum Form { Ball, Capsule, Box, Cylinder, Triangle, Surface }
+
+/// One shape at its place. A triangle keeps its corners in `at`, `ax.x`, `ax.y`, and its normal in `ax.z`.
+@derive(Copy)
+priv struct Solid {
+    form: Form
+    at: math.Vec3
+    ax: Axes = Axes {}
+    /// Half the size of a box. For the upright ones, x is the radius and y half the straight part.
+    half: math.Vec3 = math.Vec3.ZERO
+    /// What balls and capsules have around their middle point or line, 0 for the others.
+    round: f32 = 0.0
+}
+
+priv fn triangle_of(a: math.Vec3, b: math.Vec3, c: math.Vec3, n: math.Vec3) -> Solid {
+    Solid { form: .Triangle, at: a, ax: Axes { x: b, y: c, z: n } }
+}
+
+/// How far a point or line is from a solid, below 0 when it is inside.
+@derive(Copy)
+priv struct Gap {
+    far: f32
+    /// Length 1, out of the solid towards the line.
+    way: math.Vec3
+    /// The nearest point of the solid's skin, and of the line.
+    on: math.Vec3
+    at: math.Vec3
+}
+
+priv fn span_of(s: Solid) -> Span {
+    let r = match s.form {
+        .Triangle | .Surface => return Span { lo: lows(lows(s.at, s.ax.x), s.ax.y), hi: highs(highs(s.at, s.ax.x), s.ax.y) }
+        .Ball => math.Vec3.splat(s.round)
+        .Capsule => plus(s.ax.y.abs().scale(s.half.y), math.Vec3.splat(s.round))
+        .Box => plus(plus(s.ax.x.abs().scale(s.half.x), s.ax.y.abs().scale(s.half.y)), s.ax.z.abs().scale(s.half.z))
+        .Cylinder => math.Vec3 { x: reach(s, math.Vec3.X), y: reach(s, math.Vec3.Y), z: reach(s, math.Vec3.Z) }
+    }
+    Span { lo: minus(s.at, r), hi: plus(s.at, r) }
+}
+
+/// How far a solid goes from its middle along `d`. Not for triangles.
+@inline(always)
+priv fn reach(s: Solid, d: math.Vec3) -> f32 {
+    if s.form == .Box {
+        return dot(d, s.ax.x).abs() * s.half.x + dot(d, s.ax.y).abs() * s.half.y + dot(d, s.ax.z).abs() * s.half.z
+    }
+    if s.form == .Ball { return s.round }
+    let u = dot(d, s.ax.y)
+    if s.form == .Capsule { return u.abs() * s.half.y + s.round }
+    u.abs() * s.half.y + s.half.x * std.f32.sqrt(high(0.0, 1.0 - u * u))
+}
+
+/// The nearest point of a triangle.
+priv fn near_triangle(a: math.Vec3, b: math.Vec3, c: math.Vec3, p: math.Vec3) -> math.Vec3 {
+    let ab = minus(b, a); let ac = minus(c, a); let ap = minus(p, a)
+    let d1 = dot(ab, ap); let d2 = dot(ac, ap)
+    if d1 <= 0.0 && d2 <= 0.0 { return a }
+    let bp = minus(p, b)
+    let d3 = dot(ab, bp); let d4 = dot(ac, bp)
+    if d3 >= 0.0 && d4 <= d3 { return b }
+    let vc = d1 * d4 - d3 * d2
+    if vc <= 0.0 && d1 >= 0.0 && d3 <= 0.0 { return along(a, ab, d1 / (d1 - d3)) }
+    let cp = minus(p, c)
+    let d5 = dot(ab, cp); let d6 = dot(ac, cp)
+    if d6 >= 0.0 && d5 <= d6 { return c }
+    let vb = d5 * d2 - d1 * d6
+    if vb <= 0.0 && d2 >= 0.0 && d6 <= 0.0 { return along(a, ac, d2 / (d2 - d6)) }
+    let va = d3 * d6 - d5 * d4
+    if va <= 0.0 && d4 - d3 >= 0.0 && d5 - d6 >= 0.0 { return along(b, minus(c, b), (d4 - d3) / ((d4 - d3) + (d5 - d6))) }
+    let k = 1.0 / (va + vb + vc)
+    along(along(a, ab, vb * k), ac, vc * k)
+}
+
+/// The nearest points of two lines from end to end.
+priv fn near_lines(p: math.Vec3, q: math.Vec3, a: math.Vec3, b: math.Vec3) -> (math.Vec3, math.Vec3) {
+    let d = minus(q, p); let e = minus(b, a); let r = minus(p, a)
+    let dd = dot(d, d); let ee = dot(e, e); let f = dot(e, r)
+    if dd < 1.0e-12 && ee < 1.0e-12 { return (p, a) }
+    if dd < 1.0e-12 { return (p, along(a, e, within(f / ee, 0.0, 1.0))) }
+    let c = dot(d, r)
+    if ee < 1.0e-12 { return (along(p, d, within(-c / dd, 0.0, 1.0)), a) }
+    let de = dot(d, e)
+    let k = dd * ee - de * de
+    // Side by side there are many nearest points. Take the middle of the part they share, which does not jump about.
+    if k < 1.0e-5 * dd * ee {
+        let t0 = -c / dd
+        let t1 = t0 + de / dd
+        let lo = within(low(t0, t1), 0.0, 1.0)
+        let hi = within(high(t0, t1), 0.0, 1.0)
+        let x = along(p, d, (lo + hi) * 0.5)
+        return (x, along(a, e, within(dot(e, minus(x, a)) / ee, 0.0, 1.0)))
+    }
+    let s = within((de * f - c * ee) / k, 0.0, 1.0)
+    let t = (de * s + f) / ee
+    if t < 0.0 { return (along(p, d, within(-c / dd, 0.0, 1.0)), a) }
+    if t > 1.0 { return (along(p, d, within((de - c) / dd, 0.0, 1.0)), b) }
+    (along(p, d, s), along(a, e, t))
+}
+
+/// The nearest point of a box or cylinder, `p` itself when it is inside.
+@inline
+priv fn near_block(s: Solid, p: math.Vec3) -> math.Vec3 {
+    let v = minus(p, s.at)
+    if s.form == .Box {
+        let x = within(dot(v, s.ax.x), -s.half.x, s.half.x)
+        let y = within(dot(v, s.ax.y), -s.half.y, s.half.y)
+        let z = within(dot(v, s.ax.z), -s.half.z, s.half.z)
+        return along(along(along(s.at, s.ax.x, x), s.ax.y, y), s.ax.z, z)
+    }
+    let u = dot(v, s.ax.y)
+    let side = along(v, s.ax.y, -u)
+    let r = size(side)
+    along(along(s.at, s.ax.y, within(u, -s.half.y, s.half.y)), side, if r > s.half.x { s.half.x / r } else { 1.0 })
+}
+
+/// A way out of something, the shortest one so far.
+@derive(Copy)
+priv struct Exit { deep: f32, way: math.Vec3, at: math.Vec3 }
+
+@inline
+priv fn exit_by(mut e: Exit, deep: f32, way: math.Vec3, at: math.Vec3) { if deep < e.deep { e = Exit { deep, way, at } } }
+
+/// The shortest way out for a line that is partly inside a box or cylinder.
+priv fn out_block(s: Solid, p: math.Vec3, q: math.Vec3) -> Gap {
+    let a = into(s.ax, minus(p, s.at)); let b = into(s.ax, minus(q, s.at))
+    let e = Exit { deep: s.half.y - low(a.y, b.y), way: s.ax.y, at: if a.y < b.y { p } else { q } }
+    exit_by(mut e, s.half.y + high(a.y, b.y), s.ax.y.neg(), if a.y > b.y { p } else { q })
+    if s.form == .Box {
+        exit_by(mut e, s.half.x - low(a.x, b.x), s.ax.x, if a.x < b.x { p } else { q })
+        exit_by(mut e, s.half.x + high(a.x, b.x), s.ax.x.neg(), if a.x > b.x { p } else { q })
+        exit_by(mut e, s.half.z - low(a.z, b.z), s.ax.z, if a.z < b.z { p } else { q })
+        exit_by(mut e, s.half.z + high(a.z, b.z), s.ax.z.neg(), if a.z > b.z { p } else { q })
+    } else {
+        let m = middle(a, b)
+        let side = unit(math.Vec3 { x: m.x, y: 0.0, z: m.z }, math.Vec3.X)
+        let da = dot(a, side); let db = dot(b, side)
+        exit_by(mut e, s.half.x - low(da, db), out_of(s.ax, side), if da < db { p } else { q })
+    }
+    Gap { far: -e.deep, way: e.way, on: along(e.at, e.way, e.deep), at: e.at }
+}
+
+/// How the distance from a box or cylinder grows along a line, at `t` of it.
+@inline
+priv fn slope(s: Solid, p: math.Vec3, d: math.Vec3, t: f32) -> f32 {
+    let x = along(p, d, t)
+    dot(minus(x, near_block(s, x)), d)
+}
+
+@inline
+priv fn closer(mut best: f32, mut at: math.Vec3, mut on: math.Vec3, x: math.Vec3, y: math.Vec3) {
+    let w = minus(x, y)
+    let l = dot(w, w)
+    if l < best - 1.0e-9 { best = l; at = x; on = y }
+}
+
+/// From the line `p` to `q`, which may be a point, to the solid.
+priv fn gap(s: Solid, p: math.Vec3, q: math.Vec3) -> Gap {
+    match s.form {
+        .Triangle => gap_triangle(s, p, q)
+        .Ball | .Capsule => {
+            let h = s.ax.y.scale(s.half.y)
+            let (at, on) = near_lines(p, q, minus(s.at, h), plus(s.at, h))
+            let v = minus(at, on)
+            let far = size(v)
+            let way = if far > 1.0e-6 { v.scale(1.0 / far) } else { math.Vec3.Y }
+            Gap { far: far - s.round, way, on: along(on, way, s.round), at }
+        }
+        _ => {
+            let d = minus(q, p)
+            let at = p
+            if dot(d, d) > 1.0e-12 {
+                // The distance along the line falls and then rises, so look for where its slope is 0.
+                let lo: f32 = 0.0
+                let hi: f32 = 1.0
+                let a = slope(s, p, d, 0.0); let b = slope(s, p, d, 1.0)
+                // A line that runs along a face: its middle, which does not jump from end to end.
+                let little = 1.0e-5 * dot(d, d)
+                if a >= -little && b <= little { at = along(p, d, 0.5) }
+                else if a >= 0.0 { at = p }
+                else if b <= 0.0 { at = q }
+                else {
+                    for i in 0..22 {
+                        let m = if i % 2 == 0 && b - a > 1.0e-9 { within(lo - a * (hi - lo) / (b - a), lo + (hi - lo) * 0.01, hi - (hi - lo) * 0.01) } else { (lo + hi) * 0.5 }
+                        let v = slope(s, p, d, m)
+                        if v < 0.0 { lo = m; a = v } else { hi = m; b = v }
+                        if hi - lo < 1.0e-6 || v.abs() < 1.0e-9 { break }
+                    }
+                    at = along(p, d, (lo + hi) * 0.5)
+                }
+            }
+            let on = near_block(s, at)
+            let v = minus(at, on)
+            let far = size(v)
+            if far < 1.0e-6 { return out_block(s, p, q) }
+            Gap { far, way: times(v, 1.0 / far), on, at }
+        }
+    }
+}
+
+priv fn gap_triangle(s: Solid, p: math.Vec3, q: math.Vec3) -> Gap {
+    let a = s.at; let b = s.ax.x; let c = s.ax.y; let n = s.ax.z
+    let hp = dot(n, minus(p, a)); let hq = dot(n, minus(q, a))
+    let at = p
+    let on = near_triangle(a, b, c, p)
+    let v = minus(at, on)
+    let best = dot(v, v)
+    let d = minus(q, p)
+    if dot(d, d) > 1.0e-12 {
+        if hp * hq < 0.0 {
+            let x = along(p, d, hp / (hp - hq))
+            let y = near_triangle(a, b, c, x)
+            if minus(y, x).length_sq() < 1.0e-10 {
+                // It goes through. Out to the side where its middle is.
+                let up = hp + hq >= 0.0
+                let way = if up { n } else { n.neg() }
+                let deep = if up { -low(hp, hq) } else { high(hp, hq) }
+                let end = if (hp < hq) == up { p } else { q }
+                return Gap { far: -deep, way, on: along(end, way, deep), at: end }
+            }
+        }
+        closer(mut best, mut at, mut on, q, near_triangle(a, b, c, q))
+        let (x1, y1) = near_lines(p, q, a, b)
+        closer(mut best, mut at, mut on, x1, y1)
+        let (x2, y2) = near_lines(p, q, b, c)
+        closer(mut best, mut at, mut on, x2, y2)
+        let (x3, y3) = near_lines(p, q, c, a)
+        closer(mut best, mut at, mut on, x3, y3)
+    }
+    let far = std.f32.sqrt(best)
+    if far < 1.0e-6 { return Gap { far: 0.0, way: if hp + hq >= 0.0 { n } else { n.neg() }, on, at } }
+    Gap { far, way: times(minus(at, on), 1.0 / far), on, at }
+}
+
+/// Near enough to count as touching for something that flies.
+priv const TOUCH: f32 = 0.0001
+
+/// Lets the line `p` to `q` with `radius` around it fly along `way`. The part of the way until it touches, 0 when it touches already
+/// and goes further in, `.None` when it does not or goes away.
+///
+/// All shapes are convex: whatever is nearest now, the solid stays behind the flat wall through that point, so the time until that wall
+/// is reached is always safe to skip. This ends after two or three rounds.
+priv fn fly(s: Solid, p: math.Vec3, q: math.Vec3, way: math.Vec3, radius: f32) -> Option<(f32, Gap)> { fly_to(s, p, q, way, radius, 1.0) }
+
+/// The same, but only up to the part `most` of the way.
+priv fn fly_to(s: Solid, p: math.Vec3, q: math.Vec3, way: math.Vec3, radius: f32, most: f32) -> Option<(f32, Gap)> {
+    let t: f32 = 0.0
+    let slow = 1.0e-5 * size(way)
+    let g = gap(s, p, q)
+    for i in 0..32 {
+        let left = g.far - radius
+        let speed = -dot(way, g.way)
+        if speed <= slow { return .None }
+        if left <= TOUCH { return .Some((t, g)) }
+        t += left / speed
+        if t > most { return .None }
+        let move_on = times(way, t)
+        let next = gap(s, plus(p, move_on), plus(q, move_on))
+        // Right on the skin there is no direction any more: keep the last one.
+        if radius < 0.001 && next.far < 0.001 { next.way = g.way; next.far = low(next.far, 0.0); return .Some((t, next)) }
+        g = next
+    }
+    .Some((t, g))
+}

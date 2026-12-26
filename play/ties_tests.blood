@@ -1,0 +1,100 @@
+/// A clock that ends a game too early, or a door that hangs differently after loading, is a fault nobody finds by looking at the code.
+namespace play
+
+test "a clock ends the game on time, and a signal gives it new time" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", ME), ("clock", r#"{"Transform":{},"Countdown":{"seconds":3}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 2.95, Input {})
+    let (left, whole) = g.time_left(true) ?? (0.0, 0.0)
+    assert g.state == .Playing && left < 0.06 && whole == 3.0
+    go(mut g, 0.1, Input {})
+    assert g.state == .Lost && g.reason == "Time is up" && g.time_left(true) is .None
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", ME)
+        ("clock", r#"{"Transform":{},"Countdown":{"seconds":2,"signal":"more","then":"signal","sends":"boom","shown":false}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 3.0, Input {})
+    assert count(g, "signal") == 0 && g.time_left(false) is .None
+    for _n in 0..3 { g.send("more"); go(mut g, 1.5, Input {}) }
+    assert g.time_left(false) is .Some && g.time_left(true) is .None && !(g.news.any({ x => x.word == "boom" }))
+    go(mut g, 3.0, Input {})
+    assert g.news.filter({ x => x.word == "boom" }).len() == 1 && g.state == .Playing
+}
+
+test "as many jumps in the air as the Player has, and again after landing" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{},"Player":{"extra_jumps":2,"jump":1}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 0.3, Input {})
+    for round in 1..3 {
+        for _n in 0..5 { go(mut g, 0.05, Input { jump: true }); go(mut g, 0.25, Input {}) }
+        assert count(g, "jumped") == round * 3 && g.walker.feet.y > 1.0
+        go(mut g, 3.0, Input {})
+        assert g.walker.on_ground && g.sprung == 0
+    }
+}
+
+priv const WING: str = r#"{"Transform":{"position":[0,1.05,-3],"scale":[1.2,2,0.1]},"Mesh":{},"Body":{"mass":15},"Joint":{"at":[-0.6,0,0],"from":-100,"until":100}}"#
+priv fn hinge_of(g: Game, id: str) -> math.Vec3 { g.now[g.copy.find(id) ?? 0].transform_point3(math.Vec3.new(-0.5, 0.0, 0.0)) }
+/// Degrees that the door is open.
+priv fn open_by(g: Game, id: str) -> f32 { let x = g.now[g.copy.find(id) ?? 0].transform_vector3(math.Vec3.X); std.f32.atan2(-x.z, x.x).abs() / TURN }
+
+test "a door turns at its edge, a lamp hangs from its rope, and what is too heavy tears it" {
+    let g = provide { std.sys.Host } { let s = scene([("floor", FLOOR), ("me", ME), ("door", WING)
+        ("beam", r#"{"Transform":{"position":[8,4,0],"scale":[3,0.2,0.2]},"Mesh":{}}"#)
+        ("lamp", r#"{"Transform":{"position":[8.5,2.5,0],"scale":[0.3,0.3,0.3]},"Mesh":{},"Body":{"mass":2},"Joint":{"kind":"rope","to":"beam","breaks":300}}"#)
+        ("safe", r#"{"Transform":{"position":[-8,2.5,0]},"Mesh":{},"Body":{"mass":200},"Joint":{"kind":"rope","length":1,"breaks":300}}"#)
+        // The last plank of a bridge is held by a hook in the world, which is nothing but a place.
+        ("plank", r#"{"Transform":{"position":[8,2,8],"scale":[1,0.1,1]},"Mesh":{},"Body":{"mass":9},"Joint":{"at":[0,0,0.5],"axis":[1,0,0]}}"#), ("hook", r#"{"Transform":{"position":[8,2,7.5]},"Joint":{"to":"plank","axis":[1,0,0]}}"#)
+        ("fan", r#"{"Transform":{"position":[-8,3,8],"scale":[2,0.1,0.3]},"Mesh":{},"Body":{"mass":3},"Joint":{"motor":180}}"#)]); Game.start(s, models_of(s)) }
+    go(mut g, 1.0, Input {})
+    assert open_by(g, "door") < 1.0 && count(g, "snapped") == 1 && at(g, g.copy, "safe").y < 1.0
+    go(mut g, 1.0, Input { forward: 1.0 })
+    assert open_by(g, "door") > 30.0 && open_by(g, "door") < 102.0
+    assert hinge_of(g, "door").distance(math.Vec3.new(-0.6, 1.05, -3.0)) < 0.02
+    assert at(g, g.copy, "plank").distance(math.Vec3.new(8.0, 2.0, 8.0)) < 0.02
+    let lamp = at(g, g.copy, "lamp")
+    assert (lamp.distance(math.Vec3.new(8.0, 4.0, 0.0)) - math.Vec3.new(0.5, 1.5, 0.0).length()).abs() < 0.05
+    assert at(g, g.copy, "fan").distance(math.Vec3.new(-8.0, 3.0, 8.0)) < 0.02
+    let (_, turning) = g.world.velocity(g.fallers[g.fallers.find_index({ f => f.of == (g.copy.find("fan") ?? 0) }) ?? 0].body)
+    assert (turning.y - 180.0 * TURN).abs() < 0.1
+    // Code changes a joint that is far from its beginning: it still counts from there, and does not jump.
+    let door = (g.copy.find("door") ?? 0).to_u32()
+    let before = open_by(g, "door")
+    g.ask([.Set { of: door, component: "Joint", field: "until", value: "120" }, .Set { of: door, component: "Joint", field: "from", value: "-120" }])
+    g.step(Input {})
+    assert (open_by(g, "door") - before).abs() < 5.0
+    g.ask([.Take { of: door, component: "Joint" }])
+    go(mut g, 1.0, Input {})
+    // Nothing holds it up any more, so it stands on the floor.
+    assert hinge_of(g, "door").y < 1.02
+}
+
+test "joints and clocks of a saved game go on, also in copies and those that code made" {
+    let s = scene([("floor", FLOOR), ("me", r#"{"Transform":{},"Player":{"extra_jumps":1}}"#), ("door", WING), ("clock", r#"{"Transform":{},"Countdown":{"seconds":50}}"#)
+        ("safe", r#"{"Transform":{"position":[-8,2.5,0]},"Mesh":{},"Body":{"mass":200},"Joint":{"kind":"rope","length":1,"breaks":300}}"#)
+        ("loose", r#"{"Transform":{"position":[5,3,0],"scale":[0.4,0.4,0.4]},"Mesh":{},"Body":{"velocity":[1,4,0]}}"#)
+        ("maker", r#"{"Transform":{"position":[0,1.5,9]},"Spawner":{"prefab":"prefabs/gate","total":1}}"#)])
+    s.kits.push(stage.Kit { name: "prefabs/gate", things: scene([("post", r#"{"Transform":{"position":[0,1,0],"scale":[0.2,2,0.2]},"Mesh":{}}"#)
+        ("post/wing", r#"{"Transform":{"position":[3.6,0,0],"scale":[5,1,0.5]},"Mesh":{},"Body":{"mass":8,"velocity":[0,0,1]},"Joint":{"to":"post","at":[-0.6,0,0]}}"#)]).things.clone() })
+    provide { std.sys.Host } {
+        let models = models_of(s)
+        let g = Game.start(s, models)
+        go(mut g, 0.4, Input {})
+        let loose = (s.find("loose") ?? 0).to_u32()
+        g.ask([.Give { of: loose, component: "Joint", values: r#"{"kind":"ball","at":[0,1,0]}"# }])
+        go(mut g, 1.2, Input { forward: 1.0 })
+        assert open_by(g, "door") > 10.0 && count(g, "snapped") == 1 && g.ties.len() == 4
+        let text = std.json.encode(g.kept())
+        let n = Game.start(s, models)
+        let lost = n.take_back(std.json.decode<Saved>(text)?, models)?
+        assert lost.len() == 0 && std.json.encode(n.kept()) == text
+        go(mut g, 1.0, Input {})
+        go(mut n, 1.0, Input {})
+        for i in 0..g.now.len() { if stage.origin(g.now[i]).distance(stage.origin(n.now[i])) > 0.03 { dbg("${g.id_of(i)}: ${stage.origin(g.now[i]).distance(stage.origin(n.now[i]))}") }; assert stage.origin(g.now[i]).distance(stage.origin(n.now[i])) <= 0.03 }
+        assert g.time_left(true) == n.time_left(true) && n.ties.filter({ t => t.broke }).len() == 1
+        // The scene is changed by somebody while it plays: nothing falls back to its beginning.
+        let new = s.clone()
+        new.things[s.find("floor") ?? 0].local = math.Mat4.from_scale_rotation_translation(math.Vec3.new(60.0, 1.0, 60.0), math.Quat.IDENTITY, math.Vec3.new(0.0, -0.5, 0.0))
+        let was = open_by(g, "door")
+        g.follow(new, models)
+        go(mut g, 0.1, Input {})
+        assert (open_by(g, "door") - was).abs() < 5.0 && hinge_of(g, "door").distance(math.Vec3.new(-0.6, 1.05, -3.0)) < 0.02
+        assert g.ties.filter({ t => t.broke }).len() == 1 && (g.time_left(true) ?? (0.0, 0.0)).0 < 48.0
+    }
+}

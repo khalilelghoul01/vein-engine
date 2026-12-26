@@ -1,0 +1,399 @@
+/// The component types that come with the engine, and the registry that also holds a game's own.
+namespace core
+
+/// Three numbers, written `[x, y, z]`.
+@derive(Copy, Eq, Show)
+pub struct Vec3 { pub x: f32 = 0.0, pub y: f32 = 0.0, pub z: f32 = 0.0 }
+
+impl std.Json for Vec3 {
+    fn to_json(v: Vec3, mut out: [u8], mut at: u64) { let xyz: Vec<f32> = [v.x, v.y, v.z]; std.Json.to_json(xyz, mut out, mut at) }
+    fn from_json(bytes: [u8], mut at: u64) -> Vec3 fails { std.json.Bad } { std.Json.from_json_at(bytes, mut at, 0)? }
+    fn from_json_at(bytes: [u8], mut at: u64, depth: u64) -> Vec3 fails { std.json.Bad } {
+        let start = at
+        let v: Vec<f32> = std.Json.from_json_at(bytes, mut at, depth)?
+        if v.len() != 3 { fail std.json.Bad { at: start, expected: "three numbers", found: .OpenList } }
+        Vec3 { x: v[0], y: v[1], z: v[2] }
+    }
+    fn absent() -> Vec3 fails { std.json.Bad } { fail std.json.Bad { at: 0, expected: "three numbers", found: .End } }
+}
+
+impl Shape for Vec3 {
+    fn shape() -> std.json.Value {
+        std.json.Value.parse(r#"{"type":"array","items":{"type":"number"},"minItems":3,"maxItems":3,"description":"three numbers, like [1, 2, 3]"}"#) ?? .Null
+    }
+}
+
+/// Where the entity is, relative to its parent.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Transform {
+    /// Metres. Y is up.
+    pub position: Vec3 = Vec3 {}
+    /// Degrees around x, y and z, applied in the order y, x, z.
+    pub rotation: Vec3 = Vec3 {}
+    pub scale: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum LightKind { Sun, Point, Spot }
+
+/// A light. A sun lights everything from one direction, so its position does not matter.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Light {
+    pub kind: LightKind = .Point
+    /// Red, green and blue from 0 to 1.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub intensity: f32 = 1.0
+    /// How far a point or spot light reaches, in metres.
+    pub range: f32 = 10.0
+    /// Full opening angle of a spot light, in degrees.
+    pub angle: f32 = 45.0
+    pub shadows: bool = false
+    /// How big the light itself is: a larger one makes softer shadows. For a lamp in m across, for the sun in ° of the sky, where the
+    /// real one has 0.53. 0 is a bulb, or the real sun.
+    pub size: f32 = 0.0
+    /// How much it flickers, from 0 to 1, as a flame does.
+    pub flicker: f32 = 0.0
+    /// How much it shows in the air where there is Fog: 1 is as usual, 0 lights things but not the fog, 3 makes a strong beam.
+    pub air: f32 = 1.0
+}
+
+/// How the edges of things get smooth.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum Edges { Best, Fast, None }
+
+/// A viewpoint. It looks along its own negative z axis.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Camera {
+    /// Vertical field of view in degrees.
+    pub fov: f32 = 60.0
+    pub near: f32 = 0.1
+    pub far: f32 = 1000.0
+    /// The game starts on the active camera.
+    pub active: bool = true
+    /// Metres of the scene from the lower to the upper edge of a picture without depth, for 2D games. 0 is a usual camera with depth.
+    pub flat: f32 = 0.0
+    /// Which part of the window it fills: x and y of its lower left corner, from 0 to 1. For two players, or a mirror in a corner.
+    pub corner: Vec3 = Vec3 {}
+    /// Its width and height in the window, from 0 to 1.
+    pub part: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 0.0 }
+    /// Among several active cameras, higher ones are drawn over lower ones. Of two that fill the same part only the higher one is seen, and
+    /// a change between them glides.
+    pub order: f32 = 0.0
+    /// A word: the camera then draws onto a picture instead of the window. A Mesh shows it with `picture` at `camera:WORD`, as a screen or a mirror.
+    pub onto: str = ""
+    /// How many pixels wide and high that picture is. 0 for the height is as high as wide.
+    pub wide: f32 = 512.0
+    pub tall: f32 = 0.0
+    /// How often a second that picture is drawn again. 0 is with every picture of the window. 10 is enough for a small map or a guard's screen
+    /// and costs little.
+    pub often: f32 = 0.0
+    /// Sees only things on these layers, up to eight words with spaces between. Light, fog and sky are there all the same. Empty sees all.
+    pub layers: str = ""
+    /// How edges get smooth. `best` puts many pictures together, so that wires, twigs and leaves stay whole. `fast` uses one picture only: nothing can leave a
+    /// trail, but thin things flicker. `none` leaves every pixel hard, for pixel games.
+    pub edges: Edges = .Best
+    /// How finely the picture is worked out while something moves, from 0.5, half as wide and high, to 1. 0 finds it by itself: as fine as there is time for
+    /// at 120 pictures a second.
+    pub detail: f32 = 0.0
+}
+
+/// A visible 3D model.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Mesh {
+    /// A model file such as `assets/robot.glb`, or a built-in shape: `cube`, `sphere`, `plane`, `cylinder`.
+    /// Built-in shapes are 1 metre in every direction, with their middle at the entity's position. A plane is flat, facing up.
+    /// `man` and `woman`, and hundreds of others by a number (`man-12`, `woman-7`), the doll `person`, `wolf`, `dog`, `deer` and `stag` have bones and stand on
+    /// the entity's position in their own size, looking along -z. Animated moves them.
+    pub model: str = "cube"
+    /// Red, green and blue from 0 to 1, multiplied with the model's own colour.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// 0 is plastic, wood or stone, 1 is bare metal.
+    pub metallic: f32 = 0.0
+    /// 0 is a mirror, 1 leaves the model as matt as it is.
+    pub roughness: f32 = 1.0
+    /// Light the surface gives off in its own colour. It does not light other things.
+    pub glow: f32 = 0.0
+    pub visible: bool = true
+    /// `camera:WORD` shows what the Camera with this word in `onto` sees, as a screen. `mirror` makes it a mirror, `portal` a window to where its
+    /// Portal leads. An image file such as `assets/bricks.png` (PNG, JPEG or WebP) lies on it instead of its own surface, and where the image is see-through
+    /// the model has holes. Empty keeps the model's own.
+    pub picture: str = ""
+    /// How often the image repeats. On built-in shapes and terrain that is along one metre, and its height follows the image, so nothing is stretched however
+    /// long a wall is: 0.5 makes it 2 metres wide. 0 lays it once over each side. On a model file it multiplies the model's own layout.
+    pub tiles: f32 = 1.0
+    /// 1 is solid, 0 cannot be seen. Below 1 it looks like thin glass in its colour: it mirrors, and its shadow is lighter. Things that show through are
+    /// drawn after one another, so keep it for windows, ghosts and what fades away. With a `shader`, the shader decides.
+    pub opacity: f32 = 1.0
+    /// A shader file such as `shaders/lava.shader`. Empty is the usual surface.
+    pub shader: str = ""
+    /// What is set differently from the shader's own values, such as `{"speed": 0.8}`. The shader file says what there is.
+    @std.Json(raw: true) pub settings: str = "{}"
+    /// A material file such as `materials/gold.material.json`, shared by many things. It replaces the fields from `color` to `shader`.
+    pub material: str = ""
+}
+
+/// The surroundings of a scene: what is behind everything, and the soft light that comes from it. Without a Sky,
+/// the surroundings follow the suns of the scene.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Sky {
+    /// Straight up. Red, green and blue from 0 to 1.
+    pub top: Vec3 = Vec3 { x: 0.2, y: 0.42, z: 0.75 }
+    /// Red, green and blue from 0 to 1.
+    pub horizon: Vec3 = Vec3 { x: 0.75, y: 0.84, z: 0.92 }
+    /// Below the horizon. Red, green and blue from 0 to 1.
+    pub ground: Vec3 = Vec3 { x: 0.32, y: 0.31, z: 0.3 }
+    /// How bright the surroundings are, and how much soft light they give.
+    pub strength: f32 = 1.0
+    /// A picture all around instead of the colours, such as `assets/sunset.hdr`: twice as wide as high, or six squares in a cross. It gives
+    /// the soft light too.
+    pub picture: str = ""
+    /// Turns the picture, in degrees to the left.
+    pub turn: f32 = 0.0
+    /// How many clouds there are, from 0 to 1, without a picture.
+    pub clouds: f32 = 0.35
+    /// Metres until things are half hidden in fog. 0 is no fog.
+    pub fog: f32 = 0.0
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum BodyKind { Falling, Still, Ghost }
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum BodyShape { Auto, Box, Ball, Capsule, Cylinder, Exact }
+
+/// How a thing behaves while the scene plays. Without a Body, everything visible is solid and stays where it is.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Body {
+    /// `falling` falls, rolls and can be pushed. `still` is solid and never moves by itself. `ghost` lets everything through.
+    pub kind: BodyKind = .Falling
+    /// What it bumps with. `auto` takes the best fit: the model's exact form when it is still, a box or ball when it falls.
+    pub shape: BodyShape = .Auto
+    /// Kilograms. 0 works it out from the size.
+    pub mass: f32 = 0.0
+    /// From 0, slippery as ice, to 1, rubber on stone.
+    pub friction: f32 = 0.6
+    /// From 0, stays down, to 1, bounces back as high as it fell.
+    pub bounce: f32 = 0.1
+    /// Stays the way it stands instead of tipping over.
+    pub upright: bool = false
+    /// 1 falls as usual, 0 floats.
+    pub gravity: f32 = 1.0
+    /// How quickly it loses its speed in the air, from 0 to 1.
+    pub drag: f32 = 0.02
+    /// Its speed in the beginning, in metres per second.
+    pub velocity: Vec3 = Vec3 {}
+    /// A word for things that belong together, such as `shot`. Empty bumps into everything.
+    pub group: str = ""
+    /// Words of groups it goes through, with spaces between.
+    pub ignores: str = ""
+    /// Stays in one plane, x and y, for games seen from the side.
+    pub flat: bool = false
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum PlayerView { First, Behind, Above, Side }
+
+/// The one the person plays. It walks with the keys, stands with its feet at the bottom of its own mesh, or at its position
+/// without one, and is seen as `view` says.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Player {
+    /// `first` looks through its eyes, `behind` follows it, `above` looks down on it, `side` watches it from the side.
+    pub view: PlayerView = .First
+    /// Walking, in metres per second.
+    pub speed: f32 = 4.0
+    /// How many times faster it runs than it walks.
+    pub run: f32 = 1.8
+    /// How high it jumps, in metres. 0 is not at all.
+    pub jump: f32 = 1.1
+    /// Its height in metres. It is a sixth of that to each side, or as wide as its Sprite when it has one.
+    pub height: f32 = 1.75
+    /// How often it may come to harm. After the last one the game is lost.
+    pub lives: f32 = 1.0
+    /// It can jump again in the air this many times.
+    pub extra_jumps: f32 = 0.0
+}
+
+/// Turns all the time while the scene plays.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Spin {
+    /// Degrees per second around the x, y and z of its parent, or of the world without one.
+    pub turn: Vec3 = Vec3 { x: 0.0, y: 90.0, z: 0.0 }
+}
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum MoverRepeat { Back, Again, Once }
+
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum MoverStart { Always, Near, Touch, Signal, Walks }
+
+/// Moves along a line while the scene plays, and carries what stands on it: platforms, lifts, doors.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Mover {
+    /// How far it goes from where it is, in metres, along the x, y and z of its parent, or of the world without one.
+    pub by: Vec3 = Vec3 { x: 0.0, y: 2.0, z: 0.0 }
+    /// Seconds for one way.
+    pub seconds: f32 = 2.0
+    /// Seconds it waits at each end.
+    pub pause: f32 = 0.5
+    /// `back` goes there and back, `again` starts over from the beginning, `once` stays at the end.
+    pub repeat: MoverRepeat = .Back
+    /// `always` runs from the start, `near` while a player is within 3 metres, as a door, `touch` once a player touched it, `signal` when
+    /// a Switch, a Countdown or enough points send its word. `walks` is for a Swing.
+    pub starts: MoverStart = .Always
+    /// The word that starts it, with `starts` at `signal`. Empty is the answer to a Prompt on the same thing or above it.
+    pub signal: str = ""
+}
+
+/// The player collects it by touching it. Without a Goal, collecting all of them wins.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Pickup {
+    pub points: f32 = 1.0
+    /// Points it gives back to the player's Health.
+    pub heals: f32 = 0.0
+    /// The word on this key. A Switch with the same word in `needs` then works.
+    pub key: str = ""
+}
+
+/// The player wins by touching it.
+@derive(Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Goal {
+    /// Points the player needs before it counts. More than there are in this scene means those of the whole game.
+    pub points: f32 = 0.0
+    /// A signal it sends as soon as the player has them, for a door or a light.
+    pub sends: str = ""
+    /// The scene that comes next, such as `scenes/level-2`. Empty ends the game.
+    pub next: str = ""
+}
+
+/// The player loses by touching it.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Hazard {
+    /// Seconds it takes to come to harm. 0 is at once.
+    pub patience: f32 = 0.0
+}
+
+/// Runs after the player on the ground when it is near enough.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(deny_unknown_fields)
+pub struct Chaser {
+    /// Metres per second.
+    pub speed: f32 = 2.5
+    /// How near the player has to be, in metres.
+    pub sees: f32 = 10.0
+}
+
+/// One kind of component, as the inspector, the checker and agents see it.
+pub struct ComponentType {
+    pub name: str
+    pub schema: std.json.Value
+    /// The default value of every field, as an object.
+    pub defaults: std.json.Value
+    /// Whether it came from the project's `schema.json`.
+    pub game: bool = false
+}
+
+pub struct Types { pub list: Vec<ComponentType> }
+
+fn built_in<T: std.Json + Shape>(name: str, value: T) -> ComponentType {
+    ComponentType { name: name.clone(), schema: Shape.shape<T>(), defaults: std.json.Value.parse(std.json.encode(value)) ?? .Null }
+}
+
+pub fn Types.engine() -> Types {
+    let list: Vec<ComponentType> = [
+        built_in("Transform", Transform {}),
+        built_in("Mesh", Mesh {}),
+        built_in("Light", Light {}),
+        built_in("Camera", Camera {}),
+        built_in("Sky", Sky {}),
+        built_in("Body", Body {}),
+        built_in("Player", Player {}),
+        built_in("Spin", Spin {}),
+        built_in("Mover", Mover {}),
+        built_in("Pickup", Pickup {}),
+        built_in("Goal", Goal {}),
+        built_in("Hazard", Hazard {}),
+        built_in("Chaser", Chaser {}),
+    ]
+    list.append_move(behaviours())
+    list.append_move(looks())
+    list.append_move(interface())
+    list.append_move(worlds())
+    Types { list }
+}
+
+/// Replaces the game's types with those in the text of `schema.json`:
+/// `{"components": {"Health": {"schema": {..}, "defaults": {..}}}}`.
+pub fn Types.load_game(mut t: Types, text: str) fails { Refused } {
+    let root = parse(text, "schema.json")?
+    let list: Option<Vec<(str, std.json.Value)>> = if root.get_view("components") is .Some(c) { members(c) } else { .None }
+    let .Some(list) = move list else { fail Refused.one("schema.json", "has no `components` object", "") }
+    let fresh = Types.engine()
+    for (name, v) in list {
+        if fresh.find(name) is .Some(_) { fail Refused.one("schema.json", "`${name}` is already a component of the engine", "Rename the struct") }
+        let schema = v.get_view("schema")
+        let defaults = v.get_view("defaults")
+        let .Some(schema) = schema else { fail Refused.one("schema.json", "`${name}` has no `schema`", "") }
+        let .Some(defaults) = defaults else { fail Refused.one("schema.json", "`${name}` has no `defaults`", "") }
+        fresh.list.push(ComponentType { name: name.clone(), schema: schema.to_owned(), defaults: defaults.to_owned(), game: true })
+    }
+    t = move fresh
+}
+
+pub fn Types.forget_game(mut t: Types) { t = Types.engine() }
+
+pub fn Types.find(t: Types, name: str) -> Option<view ComponentType> {
+    for i in 0..t.list.len() { if t.list[i].name == name { return .Some(t.list[i]) } }
+    .None
+}
+
+pub fn Types.names(t: Types) -> Vec<str> { t.list.map { c => c.name.clone() } }
+
+/// A colour above 1 is nearly always meant as more light, which other fields do.
+fn check_color(schema: std.json.Value, v: std.json.Value, at: str, mut out: Vec<Problem>) {
+    let note = if schema.get_view("description") is .Some(d) { d.as_str() ?? "" } else { "" }
+    if !std.text.contains(note, "Red, green and blue from 0 to 1") || !v.is_array() { return }
+    for i in 0..v.len() {
+        let n = if v.at_view(i) is .Some(one) { one.as_f64() ?? 0.0 } else { 0.0 }
+        if n < 0.0 || n > 1.0 { out.push(Problem { at: at.clone(), reason: "red, green and blue go from 0 to 1, this has ${n}", fix: "For more light use glow, intensity or strength" }); return }
+    }
+}
+
+/// Checks some fields of a component. Fields that are left out are fine: they keep their value.
+pub fn Types.check_fields(t: Types, component: str, fields: Vec<(str, std.json.Value)>, mut out: Vec<Problem>) {
+    let .Some(kind) = t.find(component) else {
+        out.push(Problem { at: component.clone(), reason: "no such component", fix: suggest(component, t.names()) })
+        return
+    }
+    let props = kind.schema.get_view("properties")
+    for (name, v) in fields {
+        let known: Option<view std.json.Value> = if props is .Some(p) { p.get_view(name) } else { .None }
+        match known {
+            .Some(s) => {
+                let before = out.len()
+                check(s, v, "${component}.${name}", mut out)
+                if out.len() == before { check_color(s, v, "${component}.${name}", mut out) }
+            }
+            .None => out.push(Problem { at: "${component}.${name}", reason: "no such field", fix: suggest(name, field_names(kind.schema)) })
+        }
+        if component == "Creature" && name == "rules" { check_rules(v, mut out) }
+    }
+}

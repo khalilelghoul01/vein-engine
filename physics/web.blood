@@ -1,0 +1,249 @@
+/// Everything that is held together by joints, solved in one go. Going from joint to joint again and again would pass a pull along a chain
+/// far too slowly: a heavy ball on a light chain would stretch it like rubber. So the joints of a web are written as one set of equations.
+/// Taken in the order in which they hang together, hardly any numbers of that set are not 0, and it costs about as much as the sweeps would.
+namespace physics
+
+/// A web with more numbers than this is cut into pieces that take turns.
+priv const MOST: u32 = 6000
+/// How much each equation gives in, as a part of itself. Two hinges on one door say the same thing twice, and that must not matter. It
+/// has to be this little, and the numbers this exact, for a weight that is a thousand times as heavy as the links of its chain.
+priv const YIELDS: f64 = 0.000001
+
+/// The equations of all webs. Each row is one direction in which a joint holds; row `r` has numbers from the column `first[r]` up to itself.
+priv struct Web {
+    rows: Vec<Push> = []
+    /// How far each is out of place, in metres or radians.
+    off: Vec<f32> = []
+    first: Vec<u32> = []
+    start: Vec<u32> = []
+    sums: Vec<f64> = []
+    /// One over the last number of each row, 0 when nothing can move that way.
+    ends: Vec<f64> = []
+    x: Vec<f64> = []
+    /// From which row to which each piece goes.
+    pieces: Vec<(u32, u32)> = []
+    /// The ties of each mover: `by` from `at[m]` to `at[m + 1]`.
+    at: Vec<u32> = []
+    by: Vec<u32> = []
+}
+
+priv fn rows_of(kind: JointKind) -> u32 { match kind { .Fixed => 6, .Hinge | .Slider => 5, .Ball => 3, _ => 0 } }
+
+priv fn list_ties(mut g: Web, ties: Vec<Tie>, movers: Vec<Mover>) {
+    g.at.clear()
+    for _ in 0..movers.len() + 1 { g.at.push(0) }
+    for t in ties { for m in [t.ma, t.mb] { if movers[m.to_u64()].falls > 0.0 { g.at[m.to_u64() + 1] += 1 } } }
+    for i in 1..g.at.len() { g.at[i] += g.at[i - 1] }
+    let next = g.at.clone()
+    g.by.clear()
+    for _ in 0..g.at[g.at.len() - 1] { g.by.push(0) }
+    for i in 0..ties.len() {
+        for m in [ties[i].ma, ties[i].mb] {
+            if movers[m.to_u64()].falls == 0.0 { continue }
+            g.by[next[m.to_u64()].to_u64()] = i.to_u32()
+            next[m.to_u64()] += 1
+        }
+    }
+}
+
+/// Adds all ties that hang together with `from` to `out`, the nearest first.
+priv fn flood(g: Web, ties: Vec<Tie>, from: u32, mark: u32, mut seen: Vec<u32>, mut out: Vec<u32>) {
+    let i = out.len()
+    out.push(from)
+    seen[from.to_u64()] = mark
+    while i < out.len() {
+        let t = ties[out[i].to_u64()]
+        i += 1
+        for m in [t.ma, t.mb] {
+            for k in g.at[m.to_u64()]..g.at[m.to_u64() + 1] {
+                let o = g.by[k.to_u64()]
+                if seen[o.to_u64()] != mark { seen[o.to_u64()] = mark; out.push(o) }
+            }
+        }
+    }
+}
+
+/// Puts the ties into the order in which they hang together, and works out where the equations have numbers. Once per step.
+priv fn weave(mut g: Web, mut ties: Vec<Tie>, links: Vec<Link>, movers: Vec<Mover>) {
+    g.first.clear()
+    g.start.clear()
+    g.pieces.clear()
+    if ties.len() == 0 { return }
+    list_ties(mut g, ties, movers)
+    let seen: Vec<u32> = Vec.filled(ties.len(), 0)
+    let order: Vec<u32> = []
+    let part: Vec<u32> = []
+    for i in 0..ties.len() {
+        if seen[i] != 0 { continue }
+        part.clear()
+        flood(g, ties, i.to_u32(), 1, mut seen, mut part)
+        // From an end on, where the fewest others are.
+        let best = i.to_u32()
+        let few: u32 = 0xffff_ffff
+        for k in part {
+            let t = ties[k.to_u64()]
+            let n = g.at[t.ma.to_u64() + 1] - g.at[t.ma.to_u64()] + g.at[t.mb.to_u64() + 1] - g.at[t.mb.to_u64()]
+            if n < few || (n == few && k < best) { few = n; best = k }
+        }
+        flood(g, ties, best, 2, mut seen, mut order)
+    }
+    let sorted: Vec<Tie> = Vec.with_capacity(ties.len())
+    for k in order { sorted.push(ties[k.to_u64()]) }
+    ties = move sorted
+    list_ties(mut g, ties, movers)
+
+    let rows: u32 = 0
+    let from: u32 = 0
+    let size: u32 = 0
+    for i in 0..ties.len() {
+        let n = rows_of(links[ties[i].link.to_u64()].kind)
+        ties[i].row = rows
+        ties[i].rows = n
+        if n == 0 { continue }
+        let low = nearest_row(g, ties, i, from)
+        let more = n * (rows - low) + n * (n + 1) / 2
+        if size > 0 && size + more > MOST {
+            g.pieces.push((from, rows))
+            from = rows
+            size = 0
+            low = rows
+            more = n * (n + 1) / 2
+        }
+        for k in 0..n { g.first.push(low); g.start.push(if g.start.len() == 0 { 0 } else { let p = g.start.len() - 1; g.start[p] + p.to_u32() - g.first[p] + 1 }); let _ = k }
+        size += more
+        rows += n
+    }
+    if rows > from { g.pieces.push((from, rows)) }
+}
+
+/// The first row of a tie before `i` that shares a body with it, but not before `from`.
+priv fn nearest_row(g: Web, ties: Vec<Tie>, i: u64, from: u32) -> u32 {
+    let low = ties[i].row
+    for m in [ties[i].ma, ties[i].mb] {
+        for k in g.at[m.to_u64()]..g.at[m.to_u64() + 1] {
+            let o = ties[g.by[k.to_u64()].to_u64()]
+            if g.by[k.to_u64()] < i && o.rows > 0 && o.row >= from && o.row < low { low = o.row }
+        }
+    }
+    low
+}
+
+priv fn turn_row(way: math.Vec3, t: Tie) -> Push { Push { way: math.Vec3.ZERO, ta: way, tb: way, ia: turned_by(t.fa, way), ib: turned_by(t.fb, way), mass: 0.0, sum: 0.0 } }
+
+/// Writes down the equations for where everything is in this cut, and solves them as far as that goes without knowing the speeds.
+priv fn spin_web(mut g: Web, ties: Vec<Tie>, links: Vec<Link>, movers: Vec<Mover>) {
+    g.rows.clear()
+    g.off.clear()
+    for t in ties {
+        let kind = links[t.link.to_u64()].kind
+        if t.rows == 0 { continue }
+        let x = across(t.axis)
+        let y = cross(t.axis, x)
+        let all = [math.Vec3.X, math.Vec3.Y, math.Vec3.Z]
+        if kind == .Slider { for e in [x, y] { g.rows.push(push_of(e, t.ra, t.rb, t.fa, t.fb)); g.off.push(dot(t.d, e)) } }
+        else { for e in all { g.rows.push(push_of(e, t.ra, t.rb, t.fa, t.fb)); g.off.push(dot(t.d, e)) } }
+        if kind == .Hinge { for e in [x, y] { g.rows.push(turn_row(e, t)); g.off.push(dot(t.err, e)) } }
+        else if kind != .Ball { for e in all { g.rows.push(turn_row(e, t)); g.off.push(dot(t.err, e)) } }
+    }
+    let n = g.rows.len()
+    if n == 0 { return }
+    let size = g.start[n - 1].to_u64() + n - g.first[n - 1].to_u64()
+    g.sums.clear()
+    for _ in 0..size { g.sums.push(0.0) }
+
+    // What a push of one row does to another one, through the body that both hold.
+    for i in 0..ties.len() {
+        let t = ties[i]
+        if t.rows == 0 { continue }
+        for m in [t.ma, t.mb] {
+            let light = movers[m.to_u64()].light
+            if light == 0.0 { continue }
+            for k in g.at[m.to_u64()]..g.at[m.to_u64() + 1] {
+                let j = g.by[k.to_u64()].to_u64()
+                if j > i { continue }
+                let o = ties[j]
+                if o.rows == 0 || o.row < g.first[t.row.to_u64()] { continue }
+                let same = (t.ma == m) == (o.ma == m)
+                for r in t.row.to_u64()..(t.row + t.rows).to_u64() {
+                    let p = g.rows[r]
+                    let turn = if t.ma == m { p.ta } else { p.tb }
+                    let row = g.start[r].to_u64() - g.first[r].to_u64()
+                    for c in o.row.to_u64()..(o.row + o.rows).to_u64() {
+                        if c > r { break }
+                        let q = g.rows[c]
+                        let k = light * dot(p.way, q.way) + dot(turn, if o.ma == m { q.ia } else { q.ib })
+                        g.sums[row + c] += (if same { k } else { -k }).to_f64()
+                    }
+                }
+            }
+        }
+    }
+
+    // Cholesky: the set as a triangle times its mirror image.
+    g.ends.clear()
+    for r in 0..n {
+        let low = g.first[r].to_u64()
+        let row = g.start[r].to_u64() - low
+        for c in low..r {
+            let from = if g.first[c].to_u64() > low { g.first[c].to_u64() } else { low }
+            let other = g.start[c].to_u64() - g.first[c].to_u64()
+            let s = g.sums[row + c]
+            for k in from..c { s -= g.sums[row + k] * g.sums[other + k] }
+            g.sums[row + c] = s * g.ends[c]
+        }
+        let own = g.sums[row + r]
+        let s = own * (1.0 + YIELDS)
+        for k in low..r { s -= g.sums[row + k] * g.sums[row + k] }
+        g.ends.push(if own > 1.0e-12 { 1.0 / std.f64.sqrt(if s > own * YIELDS { s } else { own * YIELDS }) } else { 0.0 })
+    }
+}
+
+/// Pushes so that no joint of a web moves against itself any more. `rate` of how far it is out of place comes back per second.
+priv fn solve_web(mut g: Web, ties: Vec<Tie>, mut links: Vec<Link>, mut movers: Vec<Mover>, rate: f32) {
+    let next: u64 = 0
+    for p in g.pieces.clone() {
+        let from = p.0.to_u64(); let to = p.1.to_u64()
+        while g.x.len() < to { g.x.push(0.0) }
+        while next < ties.len() && ties[next].rows == 0 { next += 1 }
+        let begin = next
+        let n = next
+        while n < ties.len() && (ties[n].rows == 0 || ties[n].row.to_u64() < to) {
+            let t = ties[n]
+            n += 1
+            if t.rows == 0 { continue }
+            let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+            for r in t.row.to_u64()..(t.row + t.rows).to_u64() { g.x[r] = (-speed_at(g.rows[r], a, b) - within(g.off[r] * rate, -BACK, BACK)).to_f64() }
+        }
+        next = n
+        for r in from..to {
+            let low = g.first[r].to_u64()
+            let row = g.start[r].to_u64() - low
+            let s = g.x[r]
+            for k in low..r { s -= g.sums[row + k] * g.x[k] }
+            g.x[r] = s * g.ends[r]
+        }
+        for back in 0..to - from {
+            let r = to - 1 - back
+            let low = g.first[r].to_u64()
+            let row = g.start[r].to_u64() - low
+            let s = g.x[r] * g.ends[r]
+            g.x[r] = s
+            for k in low..r { g.x[k] -= g.sums[row + k] * s }
+        }
+        for i in begin..n {
+            let t = ties[i]
+            if t.rows == 0 { continue }
+            let l = links[t.link.to_u64()]
+            let a = movers[t.ma.to_u64()]; let b = movers[t.mb.to_u64()]
+            for r in t.row.to_u64()..(t.row + t.rows).to_u64() {
+                let q = g.rows[r]
+                let by = g.x[r].to_f32()
+                give(q, by, mut a, mut b)
+                if q.way == math.Vec3.ZERO { l.twist = along(l.twist, q.ta, by) } else { l.pull = along(l.pull, q.way, by) }
+            }
+            links[t.link.to_u64()] = l
+            if t.ma != 0 { movers[t.ma.to_u64()] = a }
+            if t.mb != 0 { movers[t.mb.to_u64()] = b }
+        }
+    }
+}

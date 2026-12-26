@@ -1,0 +1,62 @@
+/// Nobody notices for a long time when things float a little too high, or a game goes another way the second time.
+namespace physics
+
+priv fn in_water(mut w: World, ids: Vec<BodyId>, height: f32, steps: u64) -> Vec<f32> {
+    let took: Vec<f32> = Vec.filled(ids.len(), 0.0)
+    let at: Vec<math.Vec3> = []
+    for _ in 0..steps {
+        for k in 0..ids.len() {
+            w.float_points(ids[k], mut at)
+            let wet: Vec<Wet> = []
+            for _p in at { wet.push(Wet { height }) }
+            took[k] = w.float(ids[k], wet, 1.0 / 60.0)
+        }
+        w.step(1.0 / 60.0)
+    }
+    took
+}
+priv fn adrift(density: f32, x: f32, y: f32) -> Body { Body { kind: .Falling, shape: .Box { half: math.Vec3.splat(0.5) }, mass: density, place: math.Vec3.new(x, y, 0.0), turn: math.Quat.from_rotation_z(0.2) } }
+
+test "things float as deep as they are heavy, come to rest, or sink" {
+    let w = earth()
+    let _ = w.add(Body { shape: .Box { half: math.Vec3.new(20.0, 0.5, 20.0) }, place: math.Vec3.new(0.0, -0.5, 0.0) })
+    let ids: Vec<BodyId> = [w.add(adrift(300.0, 0.0, 4.5)), w.add(adrift(2000.0, 4.0, 4.5)), w.add(Body { kind: .Falling, shape: .Ball { radius: 0.3 }, mass: 12.0, place: math.Vec3.new(-4.0, 6.0, 0.0) })
+        w.add(Body { kind: .Falling, shape: .Cylinder { radius: 0.3, half: 0.45 }, mass: 100.0, place: math.Vec3.new(8.0, 4.5, 0.0), turn: math.Quat.from_rotation_x(0.3) })
+        w.add(Body { kind: .Falling, shape: .Capsule { radius: 0.2, half: 0.5 }, mass: 80.0, place: math.Vec3.new(-8.0, 4.5, 0.0), turn: math.Quat.from_rotation_x(0.3) })]
+    let took = in_water(mut w, ids, 4.0, 1500)
+    assert close(took[0], 0.3, 0.004) && close(y(w, ids[0]), 4.2, 0.03)
+    assert close(took[1], 1.0, 0.001) && close(y(w, ids[1]), 0.5, 0.03)
+    assert close(took[2], 0.012, 0.0005)
+    assert (took[3] - 0.1).abs() < 0.004
+    assert (took[4] - 0.08).abs() < 0.004
+    // The stone sleeps on the ground, and the water does not wake it. What floats bobs no more.
+    assert w.asleep(ids[1])
+    // And what floats sleeps too, as if it lay on something.
+    for id in ids { assert w.asleep(id) }
+    let before: Vec<f32> = []
+    for id in ids { before.push(y(w, id)) }
+    let _ = in_water(mut w, ids, 4.0, 30)
+    for k in 0..ids.len() { assert (y(w, ids[k]) - before[k]).abs() < 0.001 }
+    // The water sinks, and what floats goes along.
+    let _ = in_water(mut w, ids, 3.0, 600)
+    assert close(y(w, ids[0]), 3.2, 0.03) && close(y(w, ids[1]), 0.5, 0.03)
+}
+
+test "sinking in never jumps, and twice is the same" {
+    let ends: Vec<math.Vec3> = []
+    for _n in 0..2 {
+        let w = earth()
+        let ids: Vec<BodyId> = [w.add(adrift(250.0, 0.0, 5.0))]
+        let (last, most): (f32, f32) = (0.0, 0.0)
+        for _ in 0..300 {
+            let now = in_water(mut w, ids, 4.0, 1)[0]
+            most = std.num.max(most, (now - last).abs())
+            last = now
+            // As fast as it falls, times its side of a square metre and a little more, as it is askew.
+            assert (w.place(ids[0]).0.y - 4.0).abs() < 1.6
+        }
+        assert most < 0.16
+        ends.push(w.place(ids[0]).0)
+    }
+    assert ends[0] == ends[1]
+}

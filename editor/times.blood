@@ -1,0 +1,664 @@
+/// The time line: what an Animation or a Cutscene does, second by second, and changing it by hand.
+///
+/// While the line in it moves, the scene stands as it would in the game at that moment, from the same functions. Nothing of that is written.
+/// As in a film cutting program, a value that has a track gets a key where the line stands whenever somebody changes it, and every other
+/// value stays what it is, unless recording is on: then everything that moves gets a track.
+namespace editor
+
+@derive(Copy, Eq, Show)
+pub enum LaneKind { Track, Cameras, Words }
+
+/// A key of a track, or a shot of a film.
+struct Mark { n: u64, at: f32, until: f32 = 0.0, word: str = "", glide: f32 = 0.0, rests: bool = false }
+
+/// One line of it. `of`: the thing with the Animation or the Cutscene, `n`: which of its tracks.
+struct Lane { kind: LaneKind, of: str, n: u64 = 0, name: str, note: str = "", begins: f32 = 0.0, marks: Vec<Mark> = [] }
+
+/// A key or a shot in the hand: where it was taken, and when it was then.
+@derive(Copy)
+struct Held { x: f32, was: f32, moved: bool = false }
+
+pub struct TimeLine {
+    /// The thing with the Animation or the Cutscene, and which of both it is about.
+    of: str = ""
+    film: bool = false
+    lanes: Vec<Lane> = []
+    /// Seconds in all, and where the line stands.
+    long: f32 = 0.0
+    at: f32 = 0.0
+    /// What shows: from which second, and how many. 0 shows everything.
+    from: f32 = 0.0
+    span: f32 = 0.0
+    plays: bool = false
+    records: bool = false
+    /// The scene stands as it does at this moment.
+    live: bool = false
+    /// The view is that of the film's camera.
+    through: bool = false
+    moment: Option<play.Moment> = .None
+    /// Which line and which mark in it.
+    chosen: Option<(u64, u64)> = .None
+    held: Option<Held> = .None
+    /// The line itself is in the hand.
+    line: bool = false
+    /// Changed here, and not in the project yet.
+    reel: Option<(str, core.Animation)> = .None
+    plot: Option<(str, core.Cutscene)> = .None
+    draft_ends: u64 = 0
+    due: bool = true
+    pose_due: bool = false
+    picked: str = ""
+    last: u64 = 0
+}
+
+pub enum TimeAct {
+    Play
+    Start
+    /// The line is taken, at a place on the ruler.
+    Grab { x: f32 }
+    Press { lane: u64, x: f32, clicks: u32 }
+    Pull { x: f32 }
+    Drop
+    Record
+    /// A key for every track, or for the chosen one, where the line stands.
+    KeyHere
+    Add { of: str, field: str }
+    /// A camera where the person looks from now, and a shot that shows it.
+    Shot
+    Through
+    Erase
+    /// An Animation for what is selected.
+    Begin
+    Zoom { x: f32, by: f32 }
+    Slide { by: f32 }
+}
+
+const NAMES_W: f32 = 190.0
+const LANE_H: f32 = 26.0
+const RULER_H: f32 = 24.0
+/// So near to a key, in points, counts as on it.
+const NEAR_KEY: f32 = 7.0
+
+fn Editor.tells_time(e: Editor) -> bool { e.dock is .Time && !e.sizes.folded && !e.bare && e.run is .None }
+
+/// The points between the names and the right edge.
+fn Editor.time_w(e: Editor) -> f32 { std.f32.max(80.0, e.view_w - NAMES_W - 18.0) }
+fn Editor.time_span(e: Editor) -> f32 { if e.time.span > 0.0 { e.time.span } else { std.f32.max(e.time.long * 1.06, 2.0) } }
+fn Editor.second_at(e: Editor, x: f32) -> f32 { std.f32.max(0.0, e.time.from + x * e.time_span() / e.time_w()) }
+fn Editor.point_of(e: Editor, t: f32) -> f32 { (t - e.time.from) * e.time_w() / e.time_span() }
+
+fn Editor.reel_of(e: Editor, id: str) -> core.Animation {
+    if e.time.reel is .Some((of, a)) { if of == id { return a.clone() } }
+    // What gets its first movement inside a film moves with the film.
+    if !e.copy.tree.has(e.scene, id, "Animation") { return core.Animation { repeat: .Once, signal: if e.time.film { e.plot_of(e.time.of).signal } else { "" } } }
+    std.json.decode<core.Animation>(std.json.Value.encode(e.copy.tree.full(e.copy.types, e.scene, id, "Animation"))) ?? core.Animation {}
+}
+fn Editor.plot_of(e: Editor, id: str) -> core.Cutscene {
+    if e.time.plot is .Some((of, c)) { if of == id { return c.clone() } }
+    std.json.decode<core.Cutscene>(std.json.Value.encode(e.copy.tree.full(e.copy.types, e.scene, id, "Cutscene"))) ?? core.Cutscene {}
+}
+
+/// What the time line is about: what is selected, or what that belongs to. A film stays while somebody works in it on other things.
+fn Editor.subject(e: Editor) -> (str, bool) {
+    let one = e.last_picked()
+    let tree: view doc.Tree = e.copy.tree
+    let d = e.scene.clone()
+    if one.len() > 0 && tree.has(d, one, "Cutscene") { return (one, true) }
+    let there = e.time.of.len() > 0 && tree.exists(d, e.time.of) && tree.has(d, e.time.of, if e.time.film { "Cutscene" } else { "Animation" })
+    if there && ((e.time.film && (e.time.live || e.time.records)) || one.len() == 0) { return (e.time.of.clone(), e.time.film) }
+    let at = one
+    for _step in 0..64 {
+        if at.len() == 0 { break }
+        if tree.has(d, at, "Animation") { return (at, false) }
+        if tree.has(d, at, "Cutscene") { return (at, true) }
+        at = tree.parent(d, at) ?? ""
+    }
+    ("", false)
+}
+
+/// The words for a field: `Position`, or `Light intensity`.
+fn track_note(field: str) -> str {
+    let p = std.text.split(field, ".")
+    if p.len() != 2 { return field.clone() }
+    if p[0] == "Transform" { field_label(p[0], p[1]) } else { "${spaced(p[0])} ${std.text.lower(field_label(p[0], p[1]))}" }
+}
+
+fn in_time(mut all: Vec<Mark>) { all.sort_by { (a: Mark, b: Mark) -> Ordering => if a.at < b.at { .Less } else if a.at > b.at { .Greater } else { a.n.cmp(b.n) } } }
+
+fn Editor.track_lanes(e: Editor, id: str, begins: f32, mut out: Vec<Lane>) {
+    let a = e.reel_of(id)
+    for n in 0..a.tracks.len() {
+        let t: view core.Track = a.tracks[n]
+        let l = Lane { kind: .Track, of: id.clone(), n, name: if t.of.len() > 0 { t.of.clone() } else { e.copy.tree.name(e.scene, id) }, note: track_note(t.field), begins }
+        for k in 0..t.keys.len() { l.marks.push(Mark { n: k, at: t.keys[k].at + begins, rests: k + 1 < t.keys.len() && t.keys[k + 1].value == t.keys[k].value }) }
+        in_time(mut l.marks)
+        out.push(move l)
+    }
+}
+
+/// Reads what is shown from the project, or from what is in the hand.
+fn Editor.read_lanes(mut e: Editor) {
+    e.time.due = false
+    let (of, film) = e.subject()
+    if of != e.time.of || film != e.time.film {
+        e.time_rests()
+        e.time = TimeLine { of: of.clone(), film, records: e.time.records && of.len() > 0, through: e.time.through, last: e.time.last }
+        e.time.due = false
+        e.time.live = of.len() > 0
+        e.time.pose_due = true
+    }
+    e.time.picked = e.last_picked()
+    let lanes: Vec<Lane> = []
+    if of.len() == 0 { e.time.lanes = move lanes; return }
+    let at = e.scenery.find(of)
+    if at is .Some(i) {
+        if e.time.reel is .Some((id, a)) { if e.scenery.find(id) is .Some(n) { e.scenery.things[n].parts.animation = .Some(a.clone()); e.previewed = true } }
+        if e.time.plot is .Some((_, c)) { e.scenery.things[i].parts.cutscene = .Some(c.clone()); e.previewed = true }
+    }
+    if film {
+        let c = e.plot_of(of)
+        let long = if at is .Some(i) { play.long_film(e.scenery, i) } else { 0.0 }
+        let (shots, words) = (Lane { kind: .Cameras, of: of.clone(), name: "Cameras" }, Lane { kind: .Words, of: of.clone(), name: "Words" })
+        for n in 0..c.shots.len() {
+            let x: view core.Shot = c.shots[n]
+            let until = long
+            for y in c.shots { if y.at > x.at { until = std.f32.min(until, y.at) } }
+            shots.marks.push(Mark { n, at: x.at, until, glide: x.glide, word: if x.camera.len() > 0 { x.camera.clone() } else { "As before" } })
+            if x.says.len() > 0 { words.marks.push(Mark { n, at: x.at, until, word: if x.who.len() > 0 { "${x.who}: ${x.says}" } else { x.says.clone() } }) }
+        }
+        in_time(mut shots.marks)
+        in_time(mut words.marks)
+        lanes.push(move shots)
+        lanes.push(move words)
+        e.time.long = long
+        if at is .Some(i) { for (n, begins) in play.with_film(e.scenery, i) { e.track_lanes(e.scenery.things[n].id, begins, mut lanes) } }
+    } else {
+        e.track_lanes(of, 0.0, mut lanes)
+        let long: f32 = 0.0
+        for l in lanes { for m in l.marks { long = std.f32.max(long, m.at) } }
+        e.time.long = long
+    }
+    e.time.lanes = move lanes
+    if e.time.chosen is .Some((l, n)) { if l >= e.time.lanes.len() || !(e.time.lanes[l].marks.any({ m => m.n == n })) { e.time.chosen = .None } }
+}
+
+/// The project has news.
+fn Editor.time_news(mut e: Editor) {
+    if e.time.held is .None && !e.sliding { e.time.reel = .None; e.time.plot = .None }
+    e.time.due = true
+    e.time.pose_due = true
+}
+
+/// Everything stands again where the project has it.
+fn Editor.time_rests(mut e: Editor) {
+    if e.time.live || e.time.reel is .Some || e.time.plot is .Some { e.unveil(); e.scenery = stage.Scene.of(e.copy, e.scene); e.veil(); e.previewed = false; e.stale = true }
+    e.time.live = false
+    e.time.due = true
+    e.time.plays = false
+    e.time.line = false
+    e.time.moment = .None
+    e.time.held = .None
+    e.time.reel = .None
+    e.time.plot = .None
+}
+
+/// Once per picture.
+fn Editor.time_on(mut e: Editor) {
+    let dt = std.f32.min(0.1, (e.now - e.time.last).to_f32() / 1.0e9)
+    e.time.last = e.now
+    if !e.tells_time() { if e.time.live || e.time.records { e.time_rests(); e.time.records = false; e.time.due = true; e.reread_sections() }; return }
+    // A change that the project did not take is not one.
+    if (e.time.reel is .Some || e.time.plot is .Some) && e.time.held is .None && !e.sliding && !e.is_asking() && e.now > e.time.draft_ends { e.time_news() }
+    if e.time.due || e.time.picked != e.last_picked() { let was = e.time.chosen is .Some; e.read_lanes(); if was { e.reread_sections() } }
+    if e.time.of.len() == 0 { return }
+    if !e.time.live { e.time.live = true; e.time.pose_due = true }
+    if e.time.plays {
+        let speed = if e.time.film { 1.0 } else { std.f32.clamp(e.reel_of(e.time.of).speed, 0.05, 20.0) }
+        e.time.at += dt * speed
+        if e.time.at >= e.time.long {
+            let again = !e.time.film && e.reel_of(e.time.of).repeat != .Once && e.time.long > 0.0
+            e.time.at = if again { 0.0 } else { e.time.long }
+            e.time.plays = again
+        }
+        e.time.live = true
+        e.time.pose_due = true
+    }
+    if !e.time.live || !e.time.pose_due || e.grab is .Gizmo { return }
+    e.time.pose_due = false
+    let Option.Some(i) = e.scenery.find(e.time.of) else { return }
+    let people = play.has_figures(e.scenery)
+    let early = if people { e.scenery.clone() } else { stage.Scene.new("") }
+    if e.time.film { e.time.moment = play.film_at(mut e.scenery, e.forms, i, e.time.at) } else { play.pose(mut e.scenery, i, e.time.at) }
+    if people {
+        let just = std.num.max(e.time.at - play.DT, 0.0)
+        if e.time.film { let _ = play.film_at(mut early, e.forms, i, just) } else { play.pose(mut early, i, just) }
+        play.pose_figures(early, mut e.scenery, e.forms, e.time.at)
+    }
+    e.previewed = true
+    e.stale = true
+}
+
+fn Editor.looks_through(e: Editor) -> bool { e.time.film && e.time.live && e.time.through && e.time.moment is .Some && e.tells_time() }
+
+/// Somebody turns the view themself.
+fn Editor.look_away(mut e: Editor) { if e.time.through { e.time.through = false; e.stale = true } }
+
+/// What the film's camera sees, while somebody looks through it.
+fn Editor.film_view(e: Editor, w: f32, h: f32) -> Option<stage.View> {
+    if !e.looks_through() { return .None }
+    let m = e.time.moment.clone()?
+    .Some(stage.camera_view(m.place, m.kind, w, h))
+}
+
+fn Editor.move_line(mut e: Editor, t: f32) { e.time.at = std.f32.max(0.0, t); e.time.live = true; e.time.pose_due = true; e.time.plays = false }
+
+/// Times are kept to the hundredth, and stick to other keys, to the line and to tenths.
+fn Editor.sticks(e: Editor, t: f32, but: Option<(u64, u64)>, line: bool) -> f32 {
+    let near = NEAR_KEY * e.time_span() / e.time_w() * 0.8
+    let (best, far) = ((t * 100.0).round() / 100.0, near)
+    let tenth = (t * 10.0).round() / 10.0
+    if (tenth - t).abs() < std.f32.min(near, 0.03) { best = tenth }
+    for l in 0..e.time.lanes.len() { for m in e.time.lanes[l].marks { if but != Option.Some((l, m.n)) && (m.at - t).abs() < far { far = (m.at - t).abs(); best = m.at } } }
+    if line && (e.time.at - t).abs() < far { best = e.time.at }
+    std.f32.max(0.0, best)
+}
+
+fn Editor.mark_under(e: Editor, lane: u64, x: f32) -> Option<Mark> {
+    let l: view Lane = e.time.lanes[lane]
+    if l.kind is .Track {
+        let best: Option<Mark> = .None
+        let far = NEAR_KEY
+        for m in l.marks { let d = (e.point_of(m.at) - x).abs(); if d <= far { far = d; best = .Some(m.clone()) } }
+        return move best
+    }
+    let t = e.second_at(x)
+    for m in l.marks { if m.at <= t && t < m.until { return .Some(m.clone()) } }
+    .None
+}
+
+fn Editor.on_time(mut e: Editor, move act: TimeAct) {
+    match move act {
+        .Play => { e.time.plays = !e.time.plays && e.time.long > 0.0; if e.time.plays && e.time.at >= e.time.long - 0.01 { e.time.at = 0.0 }; if e.time.plays { e.time.through = true } }
+        .Start => { e.move_line(0.0); e.time.from = 0.0 }
+        .Grab { x } => { e.time.line = true; e.time.through = true; e.move_line(e.sticks(e.second_at(x), .None, false)) }
+        .Press { lane, x, clicks } => e.press_lane(lane, x, clicks)
+        .Pull { x } => if e.time.line { e.move_line(e.sticks(e.second_at(x), .None, false)) } else { e.pull_mark(x) }
+        .Drop => {
+            e.time.line = false
+            let moved = if e.time.held is .Some(h) { h.moved } else { false }
+            e.time.held = .None
+            if moved { e.keep_time("") }
+        }
+        .Record => { e.time.records = !e.time.records; if e.time.records { e.time.live = true; e.time.pose_due = true } }
+        .KeyHere => e.key_here()
+        .Add { of, field } => { e.menu = .None; e.add_track(of, field) }
+        .Shot => { e.menu = .None; e.add_shot() }
+        .Through => { e.time.through = !e.time.through; e.stale = true }
+        .Erase => e.erase_mark()
+        .Begin => e.begin_time()
+        .Zoom { x, by } => {
+            let (t, old) = (e.second_at(x), e.time_span())
+            e.time.span = std.f32.clamp(old * std.f32.exp(by * 0.02), 0.2, std.f32.max(e.time.long * 4.0, 20.0))
+            e.time.from = std.f32.max(0.0, t - x * e.time.span / e.time_w())
+        }
+        .Slide { by } => { if e.time.span == 0.0 { e.time.span = e.time_span() }; e.time.from = std.f32.max(0.0, e.time.from + by * e.time_span() / e.time_w()) }
+    }
+}
+
+fn Editor.press_lane(mut e: Editor, lane: u64, x: f32, clicks: u32) {
+    if lane >= e.time.lanes.len() { return }
+    let kind = e.time.lanes[lane].kind
+    let Option.Some(m) = e.mark_under(lane, x) else {
+        e.time.chosen = .None
+        let t = e.sticks(e.second_at(x), .None, true)
+        if clicks == 2 && kind is .Track { e.time.chosen = .Some((lane, 0)); e.move_line(t); e.time.pose_due = true; e.time_on(); e.key_here() }
+        e.reread_sections()
+        return
+    }
+    e.time.chosen = .Some((lane, m.n))
+    e.time.held = .Some(Held { x, was: m.at })
+    // Somebody who presses a key wants to see it.
+    if kind is .Track { e.move_line(m.at) } else { e.time.through = true; e.move_line(if e.time.at < m.at || e.time.at >= m.until { m.at + m.glide } else { e.time.at }) }
+    if e.picked.len() == 0 { let of = e.time.of.clone(); e.pick(of, false) }
+    e.reread_sections()
+}
+
+fn Editor.pull_mark(mut e: Editor, x: f32) {
+    let Option.Some(h) = e.time.held else { return }
+    let Option.Some((lane, n)) = e.time.chosen else { return }
+    if !h.moved && (x - h.x).abs() < 3.0 { return }
+    let t = e.sticks(h.was + (x - h.x) * e.time_span() / e.time_w(), .Some((lane, n)), false)
+    let (id, k, begins, kind) = (e.time.lanes[lane].of.clone(), e.time.lanes[lane].n, e.time.lanes[lane].begins, e.time.lanes[lane].kind)
+    if kind is .Track {
+        let a = e.reel_of(id)
+        a.tracks[k].keys[n].at = std.f32.max(0.0, t - begins)
+        e.time.reel = .Some((id, a))
+        e.move_line(std.f32.max(begins, t))
+    } else {
+        let c = e.plot_of(id)
+        c.shots[n].at = t
+        e.time.plot = .Some((id, c))
+        e.move_line(t)
+    }
+    e.time.held = .Some(Held { x: h.x, was: h.was, moved: true })
+    e.read_lanes()
+    e.reread_sections()
+}
+
+/// Sends what was changed here to the project, in the order of time.
+fn Editor.keep_time(mut e: Editor, label: str) {
+    let list: Vec<str> = []
+    if e.time.reel.clone() is .Some((id, a)) {
+        for t in 0..a.tracks.len() {
+            let chosen: Option<core.KeyFrame> = .None
+            let lane: u64 = 0
+            if e.time.chosen is .Some((l, n)) { if l < e.time.lanes.len() { if e.time.lanes[l].of == id && e.time.lanes[l].kind is .Track && e.time.lanes[l].n == t && n < a.tracks[t].keys.len() { chosen = .Some(a.tracks[t].keys[n].clone()); lane = l } } }
+            a.tracks[t].keys.sort_by { (x: core.KeyFrame, y: core.KeyFrame) -> Ordering => if x.at < y.at { .Less } else if x.at > y.at { .Greater } else { .Equal } }
+            if chosen is .Some(k) { if a.tracks[t].keys.find_index({ x => x == k }) is .Some(n) { e.time.chosen = .Some((lane, n)) } }
+        }
+        let has = e.copy.tree.has(e.scene, id, "Animation")
+        let rest = if has { "" } else { ",\"repeat\":${std.json.encode(a.repeat)},\"signal\":${core.quoted(a.signal)}" }
+        list.push("{\"do\":\"component.${if has { "set" } else { "add" }}\",\"entity\":${core.quoted(e.full(id))},\"type\":\"Animation\",\"set\":{\"tracks\":${std.json.encode(a.tracks)}${rest}}}")
+        e.time.reel = .Some((id, a))
+    }
+    if e.time.plot.clone() is .Some((id, c)) { list.push("{\"do\":\"component.set\",\"entity\":${core.quoted(e.full(id))},\"type\":\"Cutscene\",\"set\":{\"shots\":${std.json.encode(c.shots)}}}") }
+    if list.len() == 0 { return }
+    e.time.draft_ends = e.now + 600_000_000
+    e.asks.push(.Apply { commands: "[${std.text.join(list, ",")}]", label: label.clone(), picks: false, form: false })
+    e.read_lanes()
+    e.time.pose_due = true
+    e.reread_sections()
+}
+
+/// What a field of a thing is now, as the numbers of a key. A word or a list has none.
+fn key_of_value(v: std.json.Value) -> Option<Vec<f32>> {
+    if v.as_bool() is .Some(b) { return .Some([if b { 1.0f32 } else { 0.0 }]) }
+    let all = numbers(v)
+    if all.len() == 0 || all.len() > 3 || (v.is_array() && all.len() != v.len()) { return .None }
+    .Some(all.map { n => n.to_f32() })
+}
+
+/// The thing of a track.
+fn Editor.thing_of(e: Editor, id: str, name: str) -> str {
+    if name.len() == 0 { return id.clone() }
+    for one in e.copy.tree.named(e.scene, name) { if e.is_under(one, id) { return one.clone() } }
+    id.clone()
+}
+
+fn Editor.is_under(e: Editor, one: str, up: str) -> bool {
+    let at = one.clone()
+    for _step in 0..64 { if at == up { return true }; at = e.copy.tree.parent(e.scene, at) ?? return false }
+    false
+}
+
+/// The value of a field as the scene shows it now, which is that of the moment.
+fn Editor.seen_value(e: Editor, id: str, field: str) -> Option<Vec<f32>> {
+    let p = std.text.split(field, ".")
+    if p.len() != 2 { return .None }
+    let i = e.scenery.find(id)?
+    for (kind, text) in e.scenery.things[i].parts.list() { if kind == p[0] { return key_of_value((std.json.Value.parse(text) ?? .Null).get_view(p[1])?.clone()) } }
+    .None
+}
+
+/// Puts a value into a track at a moment: over a key that is there, or as a new one. Gives back which one.
+fn put_key(mut t: core.Track, at: f32, value: Vec<f32>) -> u64 {
+    for n in 0..t.keys.len() { if (t.keys[n].at - at).abs() < 0.006 { t.keys[n].value = value.clone(); return n } }
+    // It goes on from there as it did before.
+    let ease = core.Ease.Smooth
+    for k in t.keys { if k.at < at { ease = k.ease } }
+    let n = t.keys.count { k => k.at < at }
+    let _ = try t.keys.insert(n, core.KeyFrame { at, value: value.clone(), ease })
+    n
+}
+
+fn alike(a: Vec<f32>, b: Vec<f32>) -> bool { if a.len() != b.len() { return false }; for i in 0..a.len() { if (a[i] - b[i]).abs() > 0.0005 { return false } }; true }
+
+fn Editor.key_here(mut e: Editor) {
+    let only: Option<u64> = if e.time.chosen is .Some((l, _)) { .Some(l) } else { .None }
+    if only is .Some(l) { if !(e.time.lanes[l].kind is .Track) { return } }
+    let last = ""
+    let a = core.Animation {}
+    for l in 0..e.time.lanes.len() {
+        let one: view Lane = e.time.lanes[l]
+        if !(one.kind is .Track) || (only is .Some(k) && k != l) || e.time.at < one.begins { continue }
+        // One Animation at a time goes to the project.
+        if last.len() > 0 && one.of != last { continue }
+        if last.len() == 0 { last = one.of.clone(); a = e.reel_of(last) }
+        let (n, at) = (one.n, ((e.time.at - one.begins) * 1000.0).round() / 1000.0)
+        let id = e.thing_of(last, a.tracks[n].of)
+        let field = a.tracks[n].field.clone()
+        if e.seen_value(id, field) is .Some(v) { let k = put_key(mut a.tracks[n], at, v); if only is .Some { e.time.chosen = .Some((l, k)) } }
+    }
+    if last.len() == 0 { return }
+    e.time.reel = .Some((last, a))
+    e.keep_time("Set a key")
+}
+
+fn Editor.add_track(mut e: Editor, id: str, field: str) {
+    let of = e.reel_for(id)
+    if of.len() == 0 { return }
+    let a = e.reel_of(of)
+    let name = if id == of { "" } else { e.copy.tree.name(e.scene, id) }
+    if e.seen_value(id, field) is .Some(v) {
+        a.tracks.push(core.Track { of: name, field: field.clone(), keys: [core.KeyFrame { at: (std.f32.max(0.0, e.time.at - (e.begin_of(of) ?? 0.0)) * 1000.0).round() / 1000.0, value: v }] })
+        e.time.reel = .Some((of, a))
+        e.keep_time("Add a track")
+    }
+}
+
+/// The thing whose Animation moves this one: it, or the nearest above it that has one.
+fn Editor.reel_owner(e: Editor, id: str) -> str {
+    let at = id.clone()
+    for _step in 0..64 { if e.copy.tree.has(e.scene, at, "Animation") { return at }; at = e.copy.tree.parent(e.scene, at) ?? return "" }
+    ""
+}
+
+/// The Animation that a new track of this thing goes to. In a film a thing without any gets its own.
+fn Editor.reel_for(e: Editor, id: str) -> str {
+    let of = e.reel_owner(id)
+    if e.time.film { if of.len() > 0 && e.begin_of(of) is .Some { of } else if of == id { "" } else { id.clone() } } else if e.is_under(id, e.time.of) { e.time.of.clone() } else { "" }
+}
+
+/// When the Animation of this thing begins, on this time line. None when it does not run with it.
+fn Editor.begin_of(e: Editor, of: str) -> Option<f32> {
+    if !e.time.film { return if of == e.time.of { .Some(0.0) } else { .None } }
+    if !e.copy.tree.has(e.scene, of, "Animation") { return .Some(0.0) }
+    let i = e.scenery.find(e.time.of)?
+    for (n, t) in play.with_film(e.scenery, i) { if e.scenery.things[n].id == of { return .Some(t) } }
+    .None
+}
+
+fn Editor.begin_time(mut e: Editor) {
+    let one = e.last_picked()
+    if one.len() == 0 { return }
+    let t = if e.scenery.find(one) is .Some(i) { e.scenery.things[i].parts.transform ?? core.Transform {} } else { core.Transform {} }
+    let key = "{\"field\":\"Transform.position\",\"keys\":[{\"at\":0,\"value\":${vector([t.position.x.to_f64(), t.position.y.to_f64(), t.position.z.to_f64()])}}]}"
+    e.asks.push(.Apply { commands: "[{\"do\":\"component.add\",\"entity\":${core.quoted(e.full(one))},\"type\":\"Animation\",\"set\":{\"tracks\":[${key}]}}]", label: "Animate ${e.copy.tree.name(e.scene, one)}", picks: false, form: false })
+    e.time.records = true
+    e.time.at = 1.0
+}
+
+/// A camera where the person looks from, and a shot of it where the line stands.
+fn Editor.add_shot(mut e: Editor) {
+    if !e.time.film { return }
+    let c = e.plot_of(e.time.of)
+    let name = e.free_name("Camera")
+    let t = e.eye.transform()
+    let at = (e.time.at * 100.0).round() / 100.0
+    // A film without a set length would end three seconds after this one begins, and that is as good as any.
+    c.shots.push(core.Shot { at, camera: name.clone() })
+    let place = "\"position\":${vector([mm(t.position.x), mm(t.position.y), mm(t.position.z)])},\"rotation\":${vector([mm(t.rotation.x), mm(t.rotation.y), mm(t.rotation.z)])}"
+    e.asks.push(.Apply {
+        commands: "[{\"do\":\"entity.create\",\"scene\":${core.quoted(e.scene)},\"name\":${core.quoted(name)},\"components\":{\"Transform\":{${place}},\"Camera\":{\"active\":false,\"fov\":${number(e.eye.fov.to_f64())}}}},{\"do\":\"component.set\",\"entity\":${core.quoted(e.full(e.time.of))},\"type\":\"Cutscene\",\"set\":{\"shots\":${std.json.encode(c.shots)}}}]"
+        label: "Add a shot from here", picks: false, form: false
+    })
+    e.time.through = true
+    e.move_line(at)
+    e.time.chosen = .Some((0, c.shots.len() - 1))
+    e.time.plot = .Some((e.time.of.clone(), c))
+    e.time.draft_ends = e.now + 600_000_000
+}
+
+fn Editor.erase_mark(mut e: Editor) {
+    let Option.Some((lane, n)) = e.time.chosen else { return }
+    e.time.chosen = .None
+    let (id, k, kind) = (e.time.lanes[lane].of.clone(), e.time.lanes[lane].n, e.time.lanes[lane].kind)
+    if kind is .Track {
+        let a = e.reel_of(id)
+        let _ = try a.tracks[k].keys.remove(n)
+        // The last key takes its track with it.
+        if a.tracks[k].keys.len() == 0 { let _ = try a.tracks.remove(k) }
+        e.time.reel = .Some((id, a))
+    } else {
+        let c = e.plot_of(id)
+        if kind is .Words { c.shots[n].says = ""; c.shots[n].who = "" } else { let _ = try c.shots.remove(n) }
+        e.time.plot = .Some((id, c))
+    }
+    e.keep_time(if kind is .Track { "Delete a key" } else if kind is .Words { "Delete words" } else { "Delete a shot" })
+}
+
+/// Commands on their way to the project: what has a track becomes a key where the line stands. Everything else goes on as it was.
+fn Editor.into_keys(mut e: Editor, commands: str) -> str {
+    let all = std.json.Value.parse(commands) ?? .Null
+    if !all.is_array() { return commands.clone() }
+    let rest: Vec<str> = []
+    let took = false
+    for i in 0..all.len() {
+        let Option.Some(c) = all.at_view(i) else { continue }
+        let (what, who, kind) = (text_in(c, "do"), text_in(c, "entity"), text_in(c, "type"))
+        let before = e.full("")
+        let set: Option<view std.json.Value> = c.get_view("set")
+        if what != "component.set" || kind == "Animation" || kind == "Cutscene" || set is .None || !std.text.starts_with(who, before) { rest.push(std.json.Value.encode(c)); continue }
+        let id = who[before.len()..who.len()].clone()
+        let left: Vec<str> = []
+        if set is .Some(s) { for (field, value) in core.members(s) ?? [] { if e.take_key(id, "${kind}.${field}", value) { took = true } else { left.push(member(field, std.json.Value.encode(value))) } } }
+        if left.len() > 0 { rest.push("{\"do\":\"component.set\",\"entity\":${core.quoted(who)},\"type\":${core.quoted(kind)},\"set\":{${std.text.join(left, ",")}}}") }
+    }
+    if !took { return commands.clone() }
+    e.over = []
+    e.keep_time("Set a key")
+    if rest.len() == 0 { "" } else { "[${std.text.join(rest, ",")}]" }
+}
+
+/// Whether this value became a key of what the time line shows.
+fn Editor.take_key(mut e: Editor, id: str, field: str, value: std.json.Value) -> bool {
+    let Option.Some(v) = key_of_value(value) else { return false }
+    let of = if e.time.records { e.reel_for(id) } else { e.reel_owner(id) }
+    if of.len() == 0 { return false }
+    let Option.Some(from) = e.begin_of(of) else { return false }
+    // Only one Animation at a time.
+    if e.time.reel is .Some((other, _)) { if other != of { return false } }
+    let a = e.reel_of(of)
+    let at = (std.f32.max(0.0, e.time.at - from) * 1000.0).round() / 1000.0
+    let there = a.tracks.find_index { t => t.field == field && e.thing_of(of, t.of) == id }
+    if there is .Some(t) {
+        // Something else of the thing was changed, and this came along.
+        if e.seen_value(id, field) is .Some(now) { if alike(now, v) { return true } }
+        let _ = put_key(mut a.tracks[t], at, v)
+    } else {
+        if !e.time.records { return false }
+        let name = if id == of { "" } else { e.copy.tree.name(e.scene, id) }
+        if name.len() > 0 && e.thing_of(of, name) != id { e.say("Two things here are called ${name}. Give one of them another name to animate it", true); return false }
+        let one = core.Track { of: name, field: field.clone() }
+        // It stays as it is until the line gets there.
+        let p = std.text.split(field, ".")
+        if at > 0.0 { if key_of_value((std.json.Value.parse(e.value(id, p[0], p[1])) ?? .Null)) is .Some(old) { if old == v { return false }; one.keys.push(core.KeyFrame { at: 0.0, value: old }) } }
+        one.keys.push(core.KeyFrame { at, value: v })
+        a.tracks.push(one)
+    }
+    e.time.reel = .Some((of, a))
+    e.time.live = true
+    true
+}
+
+/// The first box on the right, about the key or the shot in the hand.
+const KEY: str = "Key"
+const SHOT: str = "Shot"
+
+/// What a key or a shot can be set to, like the fields of a component.
+fn Editor.mark_section(e: Editor) -> Option<Section> {
+    if !e.tells_time() { return .None }
+    let (l, n) = e.time.chosen?
+    if l >= e.time.lanes.len() { return .None }
+    let lane: view Lane = e.time.lanes[l]
+    let fields: Vec<Field> = []
+    if lane.kind is .Track {
+        let a = e.reel_of(lane.of)
+        if lane.n >= a.tracks.len() || n >= a.tracks[lane.n].keys.len() { return .None }
+        let k = a.tracks[lane.n].keys[n].clone()
+        fields.push(plain_field("at", "At", number((k.at + lane.begins).to_f64()), .Number, "Seconds after the start", "s", 0.0, 0.0))
+        let p = std.text.split(a.tracks[lane.n].field, ".")
+        if p.len() == 2 {
+            let schema: Option<view core.ComponentType> = e.copy.types.find(p[0])
+            let props: Option<view std.json.Value> = if schema is .Some(s) { s.schema.get_view("properties") } else { .None }
+            let about: Option<view std.json.Value> = if props is .Some(q) { q.get_view(p[1]) } else { .None }
+            let note = if about is .Some(b) { text_in(b, "description") } else { "" }
+            let is = std.json.Value.parse(e.value(e.thing_of(lane.of, a.tracks[lane.n].of), p[0], p[1])) ?? .Null
+            let text = if is.is_bool() { if k.value[0] >= 0.5 { "true" } else { "false" } } else if k.value.len() == 1 { number(k.value[0].to_f64()) } else { vector(k.value.map { x => x.to_f64() }) }
+            let (low, high) = limits(p[0], p[1], note, about)
+            fields.push(plain_field("value", field_label(p[0], p[1]), text, control(p[0], p[1], note, .None, std.json.Value.parse(text) ?? .Null), note, unit_of(note), low, high))
+        }
+        fields.push(plain_field("ease", "Then", std.json.encode(k.ease), .Choice { of: ["smooth", "even", "jump", "bounce", "elastic"] }, "How it gets from here to the next key", "", 0.0, 0.0))
+        return .Some(Section { kind: KEY, note: "One value at one moment", fields, from_prefab: false, shut: e.shut_sections.contains(KEY) })
+    }
+    let c = e.plot_of(lane.of)
+    if n >= c.shots.len() { return .None }
+    let x = c.shots[n].clone()
+    let cameras: Vec<str> = [""]
+    for t in e.scenery.things { if t.parts.camera is .Some(_) { let name = e.copy.tree.name(e.scene, t.id); if !cameras.contains(name) { cameras.push(name) } } }
+    fields.push(plain_field("at", "At", number(x.at.to_f64()), .Number, "Seconds after the start of the film", "s", 0.0, 0.0))
+    fields.push(plain_field("camera", "Camera", core.quoted(x.camera), .Choice { of: cameras }, "What it is seen through. None goes on with the one before", "", 0.0, 0.0))
+    fields.push(plain_field("glide", "Glide", number(x.glide.to_f64()), .Number, "Seconds it glides there from the camera before. 0 cuts", "s", 0.0, 0.0))
+    fields.push(plain_field("looks", "Follows", core.quoted(x.looks), .Text, "The name of what it keeps in the picture. Empty looks where the camera looks", "", 0.0, 0.0))
+    fields.push(plain_field("shakes", "Shakes", number(x.shakes.to_f64()), .Number, "From 0, steady, to 1, held by hand", "", 0.0, 1.0))
+    fields.push(plain_field("says", "Words", core.quoted(x.says), .Text, "What is said", "", 0.0, 0.0))
+    fields.push(plain_field("who", "Who", core.quoted(x.who), .Text, "Who says it", "", 0.0, 0.0))
+    fields.push(plain_field("sound", "Sound", core.quoted(x.sound), .Text, "A sound file or a built-in sound", "", 0.0, 0.0))
+    fields.push(plain_field("sends", "Sends", core.quoted(x.sends), .Text, "A signal for doors, lights and movements", "", 0.0, 0.0))
+    .Some(Section { kind: SHOT, note: "One camera of the film, and what is said meanwhile", fields, from_prefab: false, shut: e.shut_sections.contains(SHOT) })
+}
+
+fn plain_field(name: str, label: str, value: str, move control: Control, note: str, unit: str, low: f64, high: f64) -> Field {
+    Field { name: name.clone(), label: label.clone(), control, value: value.clone(), numbers: numbers(std.json.Value.parse(value) ?? .Null), note: note.clone(), unit: unit.clone(), low, high, own: false }
+}
+
+/// A field of the box about a key or a shot. `keeps`: it goes to the project, otherwise somebody still drags it.
+fn Editor.set_mark(mut e: Editor, field: str, value: str, keeps: bool) {
+    let Option.Some((l, n)) = e.time.chosen else { return }
+    if l >= e.time.lanes.len() { return }
+    let (id, k, begins, kind) = (e.time.lanes[l].of.clone(), e.time.lanes[l].n, e.time.lanes[l].begins, e.time.lanes[l].kind)
+    let v = std.json.Value.parse(value) ?? .Null
+    let number = (v.as_f64() ?? 0.0).to_f32()
+    let text = v.as_str() ?? ""
+    let moved = false
+    if kind is .Track {
+        let a = e.reel_of(id)
+        if k >= a.tracks.len() || n >= a.tracks[k].keys.len() { return }
+        match field {
+            "at" => { a.tracks[k].keys[n].at = std.f32.max(0.0, number - begins); moved = true }
+            "value" => if key_of_value(v) is .Some(all) { a.tracks[k].keys[n].value = all }
+            "ease" => a.tracks[k].keys[n].ease = std.json.decode<core.Ease>(value) ?? core.Ease.Smooth
+            _ => ()
+        }
+        e.time.reel = .Some((id, a))
+    } else {
+        let c = e.plot_of(id)
+        if n >= c.shots.len() { return }
+        match field {
+            "at" => { c.shots[n].at = std.f32.max(0.0, number); moved = true }
+            "camera" => c.shots[n].camera = text
+            "glide" => c.shots[n].glide = std.f32.max(0.0, number)
+            "looks" => c.shots[n].looks = text
+            "shakes" => c.shots[n].shakes = number
+            "says" => c.shots[n].says = text
+            "who" => c.shots[n].who = text
+            "sound" => c.shots[n].sound = text
+            "sends" => c.shots[n].sends = text
+            _ => ()
+        }
+        e.time.plot = .Some((id, c))
+    }
+    if moved { e.move_line(number) }
+    e.time.pose_due = true
+    if keeps { e.keep_time("") } else { e.read_lanes(); e.time.pose_due = true }
+}

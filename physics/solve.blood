@@ -1,0 +1,111 @@
+/// Keeps things out of each other. Each step is cut into small ones; in each, the spots where things touch push like stiff springs and are then
+/// solved once more without the push, so that nothing gains speed from being pushed out. What a spot pushed is kept for the next step, which
+/// is what makes a pile stand still. After Erin Catto's "soft step". Touches are worked out four at a time, see `Quad`.
+namespace physics
+
+priv const CUTS: u64 = 4
+/// How far things may sink into each other before they are pushed out. Without it, resting things would lose and find each other all the time.
+priv const SLOP: f32 = 0.0
+
+/// A body while a step is worked out. Number 0 is everything that does not move.
+@derive(Copy)
+priv struct Mover {
+    linear: math.Vec3 = math.Vec3.ZERO
+    turning: math.Vec3 = math.Vec3.ZERO
+    /// How far it went and turned in this step.
+    gone: math.Vec3 = math.Vec3.ZERO
+    turned: math.Vec3 = math.Vec3.ZERO
+    /// One over its mass, 0 when nothing can push it.
+    light: f32 = 0.0
+    falls: f32 = 0.0
+}
+
+/// One direction in which a spot pushes.
+@derive(Copy)
+priv struct Push {
+    way: math.Vec3
+    /// How the push turns both, and how much turning it gives them.
+    ta: math.Vec3
+    tb: math.Vec3
+    ia: math.Vec3
+    ib: math.Vec3
+    /// One over how easily both give way.
+    mass: f32
+    /// What it pushed so far.
+    sum: f32
+}
+
+/// One spot of a touch: what it starts a step with, and what came of it.
+@derive(Copy)
+priv struct Dot {
+    /// From the middle of each of the two.
+    ra: math.Vec3 = math.Vec3.ZERO
+    rb: math.Vec3 = math.Vec3.ZERO
+    far: f32 = 1000.0
+    /// How hard it pushes them apart, and along the skin.
+    up: f32 = 0.0
+    side: math.Vec3 = math.Vec3.ZERO
+    /// How fast they came together, for bouncing.
+    speed: f32 = 0.0
+    /// The most it pushed in this step at once, and all of it.
+    most: f32 = 0.0
+    all: f32 = 0.0
+    /// Where it is on the first body, for finding it again.
+    mark: math.Vec3 = math.Vec3.ZERO
+}
+
+@derive(Copy)
+priv struct Contact {
+    /// The things, and their numbers among the movers.
+    a: u32 = 0
+    b: u32 = 0
+    ma: u32 = 0
+    mb: u32 = 0
+    way: math.Vec3 = math.Vec3.Y
+    first: u32 = 0
+    n: u32 = 0
+    friction: f32 = 0.0
+    bounce: f32 = 0.0
+    /// Braking of what rolls or spins: how much, per push.
+    roll: f32 = 0.0
+}
+
+@inline(always)
+priv fn push_of(way: math.Vec3, ra: math.Vec3, rb: math.Vec3, fa: Heft, fb: Heft) -> Push {
+    let ta = ra.cross(way); let tb = rb.cross(way)
+    let ia = turned_by(fa, ta); let ib = turned_by(fb, tb)
+    let k = fa.light + fb.light + dot(ia, ta) + dot(ib, tb)
+    Push { way, ta, tb, ia, ib, mass: if k > 0.0 { 1.0 / k } else { 0.0 }, sum: 0.0 }
+}
+
+/// How easily a body moves and turns, in the world's directions.
+@derive(Copy)
+priv struct Heft { light: f32 = 0.0, x: math.Vec3 = math.Vec3.ZERO, y: math.Vec3 = math.Vec3.ZERO, z: math.Vec3 = math.Vec3.ZERO }
+@inline(always)
+priv fn turned_by(h: Heft, v: math.Vec3) -> math.Vec3 { math.Vec3 { x: dot(h.x, v), y: dot(h.y, v), z: dot(h.z, v) } }
+
+@inline(always)
+priv fn give(p: Push, by: f32, mut a: Mover, mut b: Mover) {
+    a.linear = along(a.linear, p.way, by * a.light)
+    a.turning = along(a.turning, p.ia, by)
+    b.linear = along(b.linear, p.way, -by * b.light)
+    b.turning = along(b.turning, p.ib, -by)
+}
+/// How fast the first goes along the push, seen from the second.
+@inline(always)
+priv fn speed_at(p: Push, a: Mover, b: Mover) -> f32 {
+    dot(p.way, minus(a.linear, b.linear)) + dot(p.ta, a.turning) - dot(p.tb, b.turning)
+}
+
+/// How stiff a touch is: `rate` of the overlap goes per second, `hard` and `soft` share the push between this round and the ones before.
+@derive(Copy)
+priv struct Spring { rate: f32, hard: f32, soft: f32 }
+
+priv fn spring(hertz: f32, damping: f32, h: f32) -> Spring {
+    let w = 6.2831853 * hertz
+    let a = 2.0 * damping + h * w
+    let b = h * w * a
+    let c = 1.0 / (1.0 + b)
+    Spring { rate: w / a, hard: b * c, soft: c }
+}
+

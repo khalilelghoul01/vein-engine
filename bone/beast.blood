@@ -1,0 +1,303 @@
+/// Bodies on four legs. As in `body.blood` one looks along negative z, y is up and x is its right hand, and every turn is one of a whole part.
+namespace bone
+
+pub const BEAST_PARTS: u64 = 27
+const BEAST_NAMES: [str; 27] = ["hips", "belly", "chest", "neck", "nape", "head", "tail", "tail middle", "tail tip", "left shoulder blade", "left shoulder", "left elbow", "left wrist", "left front paw",
+    "right shoulder blade", "right shoulder", "right elbow", "right wrist", "right front paw", "left thigh", "left knee", "left hock", "left hind paw", "right thigh", "right knee", "right hock", "right hind paw"]
+const BELLY: u64 = 1
+const BREAST: u64 = 2
+const NAPE: u64 = 4
+const SKULL: u64 = 5
+const TAIL: u64 = 6
+/// The parts of the left front leg: blade, shoulder, elbow, wrist, paw. Those of the right one are 5 on.
+const FRONT: u64 = 9
+/// The parts of the left hind leg: thigh, knee, hock, paw. Those of the right one are 4 on.
+const HIND: u64 = 19
+
+/// One paw: where it is, and how what is over it stands.
+@derive(Copy)
+pub struct Paw {
+    /// From where it is when it stands, in lengths of the leg.
+    pub step: math.Vec3 = math.Vec3.ZERO
+    /// The bone from wrist or hock to the paw, with its lower end ahead, in radians.
+    pub tilt: f32 = 0.0
+    pub toes: f32 = 0.0
+}
+
+/// How such a body stands at one moment.
+@derive(Copy)
+pub struct Posture {
+    /// From where the hips are when it stands, in lengths of the leg.
+    pub shift: math.Vec3 = math.Vec3.ZERO
+    pub hips: math.Quat = math.Quat.IDENTITY
+    pub belly: math.Quat = math.Quat.IDENTITY
+    pub chest: math.Quat = math.Quat.IDENTITY
+    pub neck: math.Quat = math.Quat.IDENTITY
+    pub nape: math.Quat = math.Quat.IDENTITY
+    pub head: math.Quat = math.Quat.IDENTITY
+    pub tail: math.Quat = math.Quat.IDENTITY
+    pub tail_middle: math.Quat = math.Quat.IDENTITY
+    pub tail_tip: math.Quat = math.Quat.IDENTITY
+    /// Left front, right front, left hind, right hind.
+    pub paws: [Paw; 4] = [Paw {}, Paw {}, Paw {}, Paw {}]
+}
+
+/// A figure on four legs whose parts are known.
+pub struct Beast {
+    pub joints: Vec<u32>
+    /// Metres from the hip straight down to the paw, in the model.
+    pub leg: f32
+    /// How far the neck has to go down until the mouth is in the grass, in radians.
+    pub graze: f32
+    /// How low it holds its head when it runs, from 0, a deer, to 1, a wolf.
+    pub low: f32
+    places: Vec<math.Vec3>
+    turns: Vec<math.Quat>
+}
+
+/// Finds the parts by the names that ours have. `None` for what has not all of them.
+pub fn Figure.beast(f: Figure) -> Option<Beast> {
+    let joints = Vec.filled<u32>(BEAST_PARTS, NONE)
+    for j in 0..f.joints.len() {
+        for p in 0..BEAST_PARTS { if joints[p] == NONE && f.joints[j].name == BEAST_NAMES[p] { joints[p] = j.to_u32() } }
+    }
+    if joints.any({ j => j == NONE }) { return .None }
+    let worlds = f.worlds(f.rest())
+    let places: Vec<math.Vec3> = Vec.from_fn(worlds.len(), { j => origin(worlds[j]) })
+    let turns: Vec<math.Quat> = Vec.from_fn(worlds.len(), { j => turn_of(worlds[j]) })
+    let leg = places[joints[HIND].to_u64()].y - places[joints[HIND + 3].to_u64()].y
+    if !(leg > 1.0e-6) { return .None }
+    let high = places[joints[SKULL].to_u64()].y - places[joints[BREAST].to_u64()].y
+    let b = Beast { joints: move joints, leg, graze: 0.0, low: std.num.clamp(1.25 - high / leg * 1.6, 0.0, 1.0), places: move places, turns: move turns }
+    // The mouth is a little lower the more the neck goes down.
+    let (from, to): (f32, f32) = (0.0, 2.6)
+    for _ in 0..16 { let a = (from + to) * 0.5; if b.mouth(a) > leg * 0.03 { from = a } else { to = a } }
+    b.graze = to
+    .Some(b)
+}
+
+priv fn Beast.at(b: Beast, part: u64) -> math.Vec3 { b.places[b.joints[part].to_u64()] }
+
+/// Three turns for neck, nape and head when the neck goes down by `a`.
+priv fn lowered(a: f32) -> [math.Quat; 3] { [turned(-a * 0.80, 0.0, 0.0), turned(-a, 0.0, 0.0), turned(-a * 0.52, 0.0, 0.0)] }
+
+/// How far the chest goes down with the neck.
+priv const STOOP: f32 = 0.24
+
+/// How high the mouth is then. It is as far from the joint of the head as that is from the nape, and a little more.
+priv fn Beast.mouth(b: Beast, a: f32) -> f32 {
+    let q = lowered(a)
+    let ahead = math.Vec3.new(0.0, -0.25, -0.97).scale(b.leg * 0.36)
+    let neck = b.at(BELLY).add(turned(-STOOP * 0.6, 0.0, 0.0).mul_vec3(b.at(BREAST).sub(b.at(BELLY)))).add(turned(-STOOP, 0.0, 0.0).mul_vec3(b.at(NECK).sub(b.at(BREAST))))
+    neck.add(q[0].mul_vec3(b.at(NAPE).sub(b.at(NECK)))).add(q[1].mul_vec3(b.at(SKULL).sub(b.at(NAPE)))).add(q[2].mul_vec3(ahead)).y
+}
+
+/// The joints of `f` when its body stands like this.
+pub fn Beast.pose(b: Beast, f: Figure, s: Posture) -> Vec<Local> {
+    let k = b.bearing(f, s)
+    f.locals(math.Quat.IDENTITY, b.turns, k.turned, b.joints[HIPS].to_u64(), k.hips)
+}
+
+/// The same as whole parts that turn, see `Swift`.
+pub fn Beast.bearing(b: Beast, f: Figure, s: Posture) -> Bearing {
+    let new = Vec.filled<Option<math.Quat>>(f.joints.len(), .None)
+    for (p, q) in [(HIPS, s.hips), (BELLY, s.belly), (BREAST, s.chest), (NECK, s.neck), (NAPE, s.nape), (SKULL, s.head), (TAIL, s.tail), (TAIL + 1, s.tail_middle), (TAIL + 2, s.tail_tip)] { new[b.joints[p].to_u64()] = .Some(q) }
+    let hips = b.at(HIPS).add(s.shift.scale(b.leg))
+    let chest = hips.add(s.hips.mul_vec3(b.at(BELLY).sub(b.at(HIPS)))).add(s.belly.mul_vec3(b.at(BREAST).sub(b.at(BELLY))))
+    for n in 0..4u64 {
+        let paw = s.paws[n]
+        let front = n < 2
+        let first = if front { FRONT + n * 5 + 1 } else { HIND + (n - 2) * 4 }
+        let (upper, lower, cannon) = (b.at(first + 1).sub(b.at(first)), b.at(first + 2).sub(b.at(first + 1)), b.at(first + 3).sub(b.at(first + 2)))
+        let tilt = math.Quat.from_rotation_x(paw.tilt)
+        let aim = b.at(first + 3).add(paw.step.scale(b.leg)).sub(tilt.mul_vec3(cannon))
+        let from = if front {
+            // The shoulder blade slides along the ribs with its leg.
+            let blade = s.chest.mul(math.Quat.from_rotation_x(std.num.clamp(-paw.step.z * 0.42 + paw.step.y * 0.35, -0.42, 0.42)))
+            new[b.joints[first - 1].to_u64()] = .Some(blade)
+            chest.add(s.chest.mul_vec3(b.at(first - 1).sub(b.at(BREAST)))).add(blade.mul_vec3(b.at(first).sub(b.at(first - 1))))
+        } else { hips.add(s.hips.mul_vec3(b.at(first).sub(b.at(HIPS)))) }
+        // An elbow looks back, a knee ahead.
+        let was = if front { math.Vec3.Z } else { math.Vec3.NEG_Z }
+        let pole = (if front { s.chest } else { s.hips }).mul_vec3(was)
+        let (u, l) = reach(from, aim, upper.length(), lower.length(), pole)
+        new[b.joints[first].to_u64()] = .Some(swung(upper, u, was, pole))
+        new[b.joints[first + 1].to_u64()] = .Some(swung(lower, l, was, pole))
+        new[b.joints[first + 2].to_u64()] = .Some(tilt)
+        new[b.joints[first + 3].to_u64()] = .Some(math.Quat.from_rotation_x(paw.toes))
+    }
+    Bearing { turned: move new, hips }
+}
+
+/// How long two steps are in lengths of the leg, how much of that time a paw is on the ground, and how much it trots and gallops.
+priv fn four(speed: f32, leg: f32) -> (f32, f32, f32, f32) {
+    let f = std.num.max(speed * speed / (FALL * leg), 0.0)
+    let (trot, race) = (smooth((f - 0.40) / 0.30), smooth((f - 2.3) / 0.9))
+    (std.num.max(2.3 * std.f32.pow(f, 0.3), 0.3), blend(blend(0.66, 0.46, trot), std.num.max(0.31 - f * 0.006, 0.21), race), trot, race)
+}
+
+/// How much further `Doing.step` goes in a second.
+pub fn Beast.pace(b: Beast, speed: f32) -> f32 {
+    let (long, _, _, _) = four(speed, b.leg)
+    speed / (long * b.leg)
+}
+
+/// Standing, walking, trotting and galloping, all by speed.
+pub fn Beast.going(b: Beast, d: Doing) -> Posture {
+    let still = b.standing(d)
+    let speed = std.num.max(d.speed, 0.0)
+    let k = smooth(speed / std.f32.sqrt(FALL * b.leg) / 0.12)
+    if k <= 0.0 { return still }
+    let s = b.stepping(d, speed)
+    if k >= 1.0 { s } else { still.toward(s, k) }
+}
+
+priv fn Beast.standing(b: Beast, d: Doing) -> Posture {
+    let t = d.time * ROUND
+    let breath = std.f32.sin(t / 3.1)
+    let sway = std.f32.sin(t / 8.3) + 0.4 * std.f32.sin(t / 5.1 + 1.0)
+    // It looks somewhere, stays there for a while, and looks elsewhere.
+    let look = held_wave(d.time, 0.21) * 0.75
+    let high = held_wave(d.time + 40.0, 0.13) * 0.10
+    let flick = std.num.max(std.f32.sin(t / 6.7 + 2.0) - 0.75, 0.0) * 4.0
+    let s = Posture { shift: math.Vec3.new(sway * 0.012, -0.006 + breath * 0.002, 0.0), hips: turned(0.0, 0.0, sway * 0.02), belly: turned(breath * 0.006, 0.0, 0.0), chest: turned(breath * 0.008, 0.0, -sway * 0.015) }
+    s.neck = turned(high + breath * 0.01, look * 0.30, 0.0)
+    s.nape = turned(high * 1.5, look * 0.65, 0.0)
+    s.head = turned(high * 0.4 - 0.02, look, sway * 0.03)
+    let wag = std.f32.sin(t * 0.9) * 0.10 + flick * std.f32.sin(t * 2.6) * 0.45
+    s.tail = turned(0.0, wag * 0.6, 0.0); s.tail_middle = turned(-0.05, wag, 0.0); s.tail_tip = turned(-0.05, wag * 1.4, 0.0)
+    // Nobody stands with all four legs side by side.
+    s.paws = [Paw { step: math.Vec3.new(0.0, 0.0, 0.05), tilt: -0.05 }, Paw { step: math.Vec3.new(0.0, 0.0, -0.04), tilt: 0.04 }, Paw { step: math.Vec3.new(0.0, 0.0, -0.05), tilt: 0.02 }, Paw { step: math.Vec3.new(0.0, 0.0, 0.07), tilt: -0.03 }]
+    s
+}
+
+/// From -1 to 1: it rests at one value, then goes on to the next one, `often` times a second.
+priv fn held_wave(time: f32, often: f32) -> f32 {
+    let t = time * often
+    let n = t.floor()
+    blend(chance(n), chance(n + 1.0), smooth((t - n - 0.82) / 0.18))
+}
+
+/// Some number from -1 to 1 for each whole one.
+fn chance(k: f32) -> f32 { let x = std.f32.sin(k * 127.1 + 3.7) * 43758.547; (x - x.floor()) * 2.0 - 1.0 }
+
+/// `often` waves in one round of steps, highest at `top`.
+priv fn wave(p: f32, often: f32, top: f32) -> f32 { std.f32.cos((p - top) * often * ROUND) }
+
+/// With its mouth in the grass. It lifts the head now and then.
+pub fn Beast.grazing(b: Beast, d: Doing) -> Posture {
+    let s = b.standing(d)
+    let up = smooth((std.f32.sin(d.time * ROUND / 17.0) - 0.72) / 0.12)
+    let k = 1.0 - up
+    let side = held_wave(d.time, 0.35) * 0.22
+    let pull = std.f32.sin(d.time * ROUND * 0.9) * 0.035
+    let q = lowered(b.graze + pull)
+    let turn = math.Quat.from_rotation_y(side)
+    s.neck = s.neck.nlerp(turn.mul(q[0]), k); s.nape = s.nape.nlerp(turn.mul(q[1]), k); s.head = s.head.nlerp(turn.mul(q[2]), k)
+    s.belly = turned(-STOOP * 0.6 * k, 0.0, 0.0).mul(s.belly)
+    s.chest = turned(-STOOP * k, 0.0, 0.0).mul(s.chest)
+    s.paws[1] = Paw { step: math.Vec3.new(0.0, 0.0, -0.17), tilt: 0.12 }
+    s
+}
+
+priv fn Beast.stepping(b: Beast, d: Doing, speed: f32) -> Posture {
+    let f = speed * speed / (FALL * b.leg)
+    let (long, duty, trot, race) = four(speed, b.leg)
+    let p = d.step - d.step.floor()
+    let small = std.num.min(1.0, 0.35 + f * 3.0)
+    // Highest when no paw is down: twice in a trot, once in a gallop, and then with a round back.
+    let bob = blend(wave(p, 2.0, 0.08) * 0.008 * small, wave(p, 2.0, duty * 0.5 + 0.25) * 0.034, trot)
+    let s = Posture { shift: math.Vec3.new(wave(p, 1.0, duty * 0.5) * -blend(0.022, 0.004, trot) * small, -blend(blend(0.022, 0.050, trot), 0.105, race) + blend(bob, wave(p, 1.0, 0.95) * 0.050, race), 0.0) }
+    let bend = wave(p, 1.0, 0.93) * race
+    let rock = wave(p, 1.0, 0.08) * race
+    let (hind, fore) = (wave(p, 1.0, 0.0) * small * (1.0 - race), wave(p, 1.0, blend(0.25, 0.5, trot)) * small * (1.0 - race))
+    let roll = std.f32.sin((p - duty * 0.5 + 0.25) * ROUND) * 0.030 * small * (1.0 - race)
+    let side = d.lean
+    s.hips = turned(0.075 * rock + 0.26 * bend, -hind * 0.055 + side * -0.25, -roll + side * 0.6)
+    s.belly = turned(0.075 * rock + 0.02 * bend, side * 0.10, side * 0.6)
+    s.chest = turned(0.075 * rock - 0.22 * bend, -fore * 0.045 + side * 0.35, roll + side * 0.6)
+    // The head stays level, whatever the back does, and goes down a little with each front paw.
+    let nod = wave(p, 2.0, blend(0.33, 0.5, trot)) * blend(0.035, 0.018, trot) * small * (1.0 - race) + rock * 0.06
+    let down = b.low * blend(blend(0.16, 0.30, trot), 0.42, race) + race * 0.14
+    s.neck = turned(-down + nod, side * 0.8, side * 0.3)
+    s.nape = turned(-down * 1.15 + nod * 0.7, side * 1.2, side * 0.2)
+    s.head = turned(-0.04 + b.low * 0.06 + nod * 0.3, side * 1.6, 0.0)
+    let out = blend(blend(-0.08, -0.35, trot), -0.80, race)
+    let wag = wave(p, 1.0, 0.3) * blend(0.10, 0.05, race)
+    s.tail = turned(out * 0.7 + bend * 0.12, wag * 0.6, 0.0); s.tail_middle = turned(out + bend * 0.18, wag, 0.0); s.tail_tip = turned(out * 1.15 + bend * 0.25, wag * 1.5, 0.0)
+    let after: [f32; 4] = [blend(blend(0.25, 0.50, trot), 0.50, race), blend(blend(0.75, 1.0, trot), 0.63, race), 0.0, blend(0.50, 0.11, race)]
+    for n in 0..4u64 {
+        let q = d.step - after[n] + 2.0
+        s.paws[n] = b.paw_at(q - q.floor(), long, duty, trot, race, n < 2)
+        // The faster, the closer to the middle.
+        s.paws[n].step.x = (if n % 2 == 0 { 1.0f32 } else { -1.0 }) * blend(0.03, 0.065, trot)
+    }
+    s
+}
+
+/// One paw, `p` is 0 when it comes down.
+priv fn Beast.paw_at(b: Beast, p: f32, long: f32, duty: f32, trot: f32, race: f32, front: bool) -> Paw {
+    let stay = long * duty
+    // Hind legs step farther ahead under the body than they push back.
+    let ahead = stay * blend(0.5, if front { 0.42 } else { 0.56 }, race)
+    let (strike, push) = if front { (blend(0.16, 0.30, race), blend(0.42, 0.62, race)) } else { (blend(0.18, 0.34, race), blend(0.40, 0.66, race)) }
+    if p < duty {
+        let q = p / duty
+        let tilt = blend(strike, -push, q * q * (2.0 - q))
+        return Paw { step: math.Vec3.new(0.0, 0.0, -(ahead - stay * q)), tilt, toes: if q > 0.8 { -(q - 0.8) * 2.0 } else { 0.0 } }
+    }
+    let q = (p - duty) / (1.0 - duty)
+    let slope = long * (1.0 - duty)
+    let z = hermite(stay - ahead, -ahead, slope * 0.8, slope * 0.8, q)
+    let lift = if front { blend(blend(0.10, 0.17, trot), 0.36, race) } else { blend(blend(0.08, 0.14, trot), 0.26, race) }
+    let y = lift * std.f32.sin(std.f32.PI * std.f32.pow(q, 0.72))
+    // First it folds, then it stretches out to the place where it comes down.
+    let fold = if front { blend(blend(0.85, 1.15, trot), 1.75, race) } else { blend(blend(0.62, 0.85, trot), 1.20, race) }
+    let k = std.f32.sin(std.f32.PI * std.f32.pow(q, 0.66))
+    let tilt = blend(-push, strike, smooth(q * 1.15 - 0.10)) - fold * k * (1.0 - q * 0.45)
+    Paw { step: math.Vec3.new(0.0, y, z), tilt, toes: tilt * 0.9 - 0.35 * k }
+}
+
+/// In the air: `up` is how fast it rises, in metres per second.
+pub fn Beast.flying(b: Beast, d: Doing, up: f32) -> Posture {
+    let v = up / std.f32.sqrt(FALL * b.leg)
+    let (rise, fall) = (smooth(v / 0.9), smooth(-v / 1.4))
+    let s = b.going(d)
+    let o = Posture { shift: math.Vec3.new(0.0, 0.03, 0.0), hips: turned(0.22 * rise - 0.18 * fall, 0.0, 0.0), belly: turned(0.18 * rise - 0.20 * fall, 0.0, 0.0), chest: turned(0.16 * rise - 0.24 * fall, 0.0, 0.0) }
+    o.neck = turned(0.05 * rise - 0.10 * fall, 0.0, 0.0); o.nape = turned(-0.05 - 0.05 * fall, 0.0, 0.0); o.head = turned(-0.05 - 0.10 * fall, 0.0, 0.0)
+    o.tail = turned(-0.6, 0.0, 0.0); o.tail_middle = turned(-0.8, 0.0, 0.0); o.tail_tip = turned(-0.9, 0.0, 0.0)
+    // Front paws folded under the chest while it rises, stretched out to the ground when it falls. Hind legs trail behind.
+    let fore = Paw { step: math.Vec3.new(0.0, blend(0.42, 0.10, fall), blend(-0.10, -0.34, fall)), tilt: blend(-1.75, 0.20, fall), toes: blend(-1.9, -0.2, fall) }
+    let aft = Paw { step: math.Vec3.new(0.0, blend(0.10, 0.34, fall), blend(0.62, 0.20, fall)), tilt: blend(-1.10, -0.70, fall), toes: -1.2 }
+    o.paws = [fore, fore, aft, aft]
+    o.paws[1].step.z += 0.06; o.paws[3].step.z -= 0.07
+    s.toward(o, 0.88)
+}
+
+/// After a landing: `k` from 1, just now, to 0, over.
+pub fn Posture.landed(move s: Posture, k: f32) -> Posture {
+    s.shift.y -= k * 0.16
+    s.chest = turned(-0.10 * k, 0.0, 0.0).mul(s.chest)
+    s.neck = turned(-0.18 * k, 0.0, 0.0).mul(s.neck)
+    s
+}
+
+/// Sitting like a dog: down at the back, up at the front.
+pub fn Beast.sitting(b: Beast, d: Doing) -> Posture {
+    let s = b.standing(d)
+    s.shift = math.Vec3.new(0.0, -0.66, -0.10)
+    s.hips = turned(0.78, 0.0, 0.0); s.belly = turned(0.80, 0.0, 0.0); s.chest = turned(0.55, 0.0, 0.0)
+    s.tail = turned(-0.9, 0.0, 0.0); s.tail_middle = turned(-0.75, s.tail.y, 0.0); s.tail_tip = turned(-1.35, 0.0, 0.0)
+    s.paws[2] = Paw { step: math.Vec3.new(-0.05, 0.0, -0.34), tilt: 1.35 }
+    s.paws[3] = Paw { step: math.Vec3.new(0.05, 0.0, -0.34), tilt: 1.35 }
+    s.paws[0] = Paw { step: math.Vec3.new(0.0, 0.0, 0.16) }; s.paws[1] = Paw { step: math.Vec3.new(0.0, 0.0, 0.12) }
+    s
+}
+
+/// From one way to stand to another, `k` from 0 to 1.
+pub fn Posture.toward(a: Posture, b: Posture, k: f32) -> Posture {
+    let s = Posture { shift: a.shift.lerp(b.shift, k), hips: a.hips.nlerp(b.hips, k), belly: a.belly.nlerp(b.belly, k), chest: a.chest.nlerp(b.chest, k), neck: a.neck.nlerp(b.neck, k), nape: a.nape.nlerp(b.nape, k), head: a.head.nlerp(b.head, k)
+        tail: a.tail.nlerp(b.tail, k), tail_middle: a.tail_middle.nlerp(b.tail_middle, k), tail_tip: a.tail_tip.nlerp(b.tail_tip, k) }
+    for n in 0..4u64 { s.paws[n] = Paw { step: a.paws[n].step.lerp(b.paws[n].step, k), tilt: blend(a.paws[n].tilt, b.paws[n].tilt, k), toes: blend(a.paws[n].toes, b.paws[n].toes, k) } }
+    s
+}

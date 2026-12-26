@@ -1,0 +1,63 @@
+/// Material files, `materials/NAME.material.json`: the fields of a surface, shared by everything whose `Mesh.material` names the file.
+namespace shade
+
+/// The same fields as in a Mesh, from `color` to `settings`, with the same meaning. What is left out has its usual value.
+@derive(Eq, Show, std.Json)
+@std.Json(deny_unknown_fields)
+pub struct Material {
+    @std.Json(omit_empty: true) pub about: str = ""
+    pub color: core.Vec3 = core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    pub metallic: f32 = 0.0
+    pub roughness: f32 = 1.0
+    pub glow: f32 = 0.0
+    @std.Json(omit_empty: true) pub picture: str = ""
+    pub tiles: f32 = 1.0
+    pub opacity: f32 = 1.0
+    @std.Json(omit_empty: true) pub shader: str = ""
+    @std.Json(raw: true) pub settings: str = "{}"
+}
+
+/// Its fields as JSON.
+pub fn Material.value(m: Material) -> std.json.Value { std.json.Value.parse(std.json.encode(m)) ?? .Null }
+
+/// The file: only what differs from the usual, one field on each line.
+pub fn Material.text(m: Material) -> str {
+    let usual = (Material {}).value()
+    let lines: Vec<str> = []
+    for (k, v) in core.members(m.value()) ?? [] {
+        if usual.get_view(k) is .Some(u) { if std.json.Value.encode(u) == std.json.Value.encode(v) && k != "color" { continue } }
+        lines.push("  ${core.quoted(k)}: ${std.json.Value.encode(v)}")
+    }
+    "{\n${std.text.join(lines, ",\n")}\n}\n"
+}
+
+/// The same with another value for a field, or for a setting of its shader such as `settings.speed`. `null` is how it usually is.
+pub fn Material.with(m: Material, field: str, v: std.json.Value) -> Material fails { core.Refused } {
+    let all = core.members(m.value()) ?? []
+    if field.starts_with("settings.") {
+        let name = field[9..field.len()].clone()
+        let set = (core.members(std.json.Value.parse(m.settings) ?? .Null) ?? []).filter { x => x.0 != name }
+        if !v.is_null() { set.push((name, v.clone())) }
+        all = all.filter { x => x.0 != "settings" }
+        all.push(("settings", core.object(move set)))
+    } else {
+        // The settings are those of the old shader.
+        all = all.filter { x => x.0 != field && (field != "shader" || x.0 != "settings") }
+        if !v.is_null() { all.push((field.clone(), v.clone())) }
+    }
+    read_material("the material", std.json.Value.encode(core.object(move all)))?
+}
+
+const FIELDS: Vec<str> = ["about", "color", "metallic", "roughness", "glow", "picture", "tiles", "opacity", "shader", "settings"]
+
+pub fn is_material(name: str) -> bool { name.starts_with("materials/") && name.ends_with(".material.json") && !name.contains("..") }
+
+pub fn read_material(name: str, text: str) -> Material fails { core.Refused } {
+    let v = core.parse(text, name)?
+    let problems: Vec<core.Problem> = []
+    for (k, _) in core.members(v) ?? [] { if !FIELDS.contains(k) { problems.push(core.Problem { at: "${name}: ${k}", reason: "is not a field of a material", fix: core.suggest(k, FIELDS) }) } }
+    if problems.len() > 0 { fail core.Refused { problems } }
+    let m = std.json.decode<Material>(text) catch { std.json.Bad { field, expected, .. } => fail core.Refused.one(if field is .Some(f) { "${name}: ${f}" } else { name.clone() }, "should be ${expected}", "") }
+    if core.members(std.json.Value.parse(m.settings) ?? .Null) is .None { fail core.Refused.one("${name}: settings", "should be an object, such as {\"speed\": 2}", "") }
+    m
+}

@@ -1,0 +1,121 @@
+/// What nobody sees in the finished game, as lines, for whoever looks for a mistake in it.
+namespace play
+
+/// Which of them are wanted.
+@derive(Copy, Eq)
+pub struct Look { pub shapes: bool = false, pub rays: bool = false, pub ways: bool = false, pub speeds: bool = false, pub minds: bool = false }
+
+/// What a line stands for. `Free` is the part of a ray up to what it meets, `Met` the rest of its reach.
+@derive(Copy, Eq, Show)
+pub enum LineKind { Shape, Moving, Asleep, Ghost, Bump, Free, Met, Way, Speed, Drawn }
+
+@derive(Copy)
+pub struct Line {
+    pub a: math.Vec3
+    pub b: math.Vec3
+    pub kind: LineKind
+    /// Only for `Drawn`.
+    pub color: core.Vec3 = core.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+}
+
+/// How far from the player shapes are shown, in metres, and how many lines at most.
+const SEEN: f32 = 60.0
+const MOST_EDGES: u64 = 12000
+
+/// Everything that is wanted, where it is after the latest step. What code draws is always among it, except for its texts, which are in
+/// `drawn`. Nothing of this is worked out unless somebody asks.
+pub fn Game.lines(g: Game, what: Look) -> Vec<Line> {
+    let out: Vec<Line> = []
+    let s: view stage.Scene = g.copy
+    if what.shapes {
+        let edges: Vec<physics.Edge> = []
+        g.world.outline(g.walker.feet, SEEN, MOST_EDGES, mut edges)
+        for e in edges {
+            let kind: LineKind = match e.kind { .Still => .Shape, .Carried | .Awake | .Walker => .Moving, .Asleep => .Asleep, .Ghost => .Ghost, .Joint => .Way, .Bump => .Bump }
+            out.push(Line { a: e.a, b: e.b, kind })
+        }
+    }
+    if what.rays {
+        for b in g.eyes {
+            if !b.on || g.gone[b.of] || b.way.len() < 2 { continue }
+            for k in 1..b.way.len() { out.push(Line { a: b.way[k - 1], b: b.way[k], kind: .Free }) }
+            let end = b.way[b.way.len() - 1]
+            if b.left.length() > 0.01 { out.push(Line { a: end, b: end.add(b.left), kind: .Met }) }
+        }
+    }
+    if what.ways {
+        for d in g.drivers {
+            if g.gone[d.of] { continue }
+            if s.things[d.of].parts.path is .Some(p) { g.trail_lines(s, d, p, mut out) }
+            if s.things[d.of].parts.mover is .None { continue }
+            let by = g.way_of(s, d)
+            let middle = g.top_of(d.of).center().sub(g.now_by(s, d))
+            arrow(mut out, middle, middle.add(by), .Way, core.Vec3 {})
+        }
+    }
+    if what.speeds {
+        for f in g.fallers {
+            if f.lost || g.world.asleep(f.body) { continue }
+            let (v, _) = g.world.velocity(f.body)
+            // As far as it gets in a quarter of a second.
+            if v.length() > 0.2 { arrow(mut out, f.pose.place, f.pose.place.add(v.scale(0.25)), .Speed, core.Vec3 {}) }
+        }
+        let v = g.walker.velocity
+        let middle = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.5))
+        if v.length() > 0.2 { arrow(mut out, middle, middle.add(v.scale(0.25)), .Speed, core.Vec3 {}) }
+    }
+    if what.minds { g.mind_lines(mut out) }
+    for d in g.drawn {
+        match d.shape {
+            .Line => { out.push(Line { a: d.a, b: d.b, kind: .Drawn, color: d.color }) }
+            .Arrow => { arrow(mut out, d.a, d.b, .Drawn, d.color) }
+            .Ball => { ball(mut out, d.a, d.radius, d.color) }
+            .Text => ()
+        }
+    }
+    out
+}
+
+/// From point to point, around as it goes.
+priv fn Game.trail_lines(g: Game, s: stage.Scene, d: Driver, p: core.Path, mut out: Vec<Line>) {
+    let turn = if s.parent(d.of) is .Some(u) { pose_of(g.now[u]).turn } else { math.Quat.IDENTITY }
+    let start = stage.origin(g.now[d.of]).sub(turn.mul_vec3(d.trail.place(p).0))
+    let from = start
+    let first = start
+    for n in 0..p.points.len() {
+        let to = start.add(turn.mul_vec3(math.Vec3.new(p.points[n].x, p.points[n].y, p.points[n].z)))
+        if n == 0 { first = to }
+        arrow(mut out, from, to, .Way, core.Vec3 {})
+        from = to
+    }
+    if p.repeat == .Again && p.points.len() > 1 { arrow(mut out, from, first, .Way, core.Vec3 {}) }
+}
+
+/// How far a Mover has come.
+priv fn Game.now_by(g: Game, s: stage.Scene, d: Driver) -> math.Vec3 {
+    if s.things[d.of].parts.mover is .Some(m) { g.way_of(s, d).scale(d.go.part(m.repeat)) } else { math.Vec3.ZERO }
+}
+
+fn arrow(mut out: Vec<Line>, a: math.Vec3, b: math.Vec3, kind: LineKind, color: core.Vec3) {
+    out.push(Line { a, b, kind, color })
+    let d = b.sub(a)
+    let long = d.length()
+    if long < 0.01 { return }
+    let way = d.scale(1.0 / long)
+    let side = way.cross(if way.y.abs() > 0.9 { math.Vec3.X } else { math.Vec3.Y }).normalize_or_zero()
+    let head = std.num.min(long * 0.25, 0.25)
+    for turn in [1.0f32, -1.0] { out.push(Line { a: b, b: b.sub(way.scale(head)).add(side.scale(head * 0.5 * turn)), kind, color }) }
+}
+
+/// Three circles.
+fn ball(mut out: Vec<Line>, at: math.Vec3, radius: f32, color: core.Vec3) {
+    for (x, y) in [(math.Vec3.X, math.Vec3.Y), (math.Vec3.Y, math.Vec3.Z), (math.Vec3.Z, math.Vec3.X)] {
+        let old = at.add(x.scale(radius))
+        for n in 1..25 {
+            let t = n.to_f32() * 15.0 * TURN
+            let new = at.add(x.scale(std.f32.cos(t) * radius)).add(y.scale(std.f32.sin(t) * radius))
+            out.push(Line { a: old, b: new, kind: .Drawn, color })
+            old = new
+        }
+    }
+}

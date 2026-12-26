@@ -1,0 +1,161 @@
+/// What a Creature does and when, in plain words: `sees player: chase`. A character is nothing but such a list, and so is what a person or an agent writes.
+///
+/// A rule is `when: what it does`. The first rule that is true counts. Several conditions are joined with `and`, `not` turns one round, and `else` is always
+/// true. `call` and `send WORD` are done once and leave the rest to what comes after them: `sees foe: call, chase`.
+namespace core
+
+@derive(Copy, Eq, Show)
+pub enum Sense { Always, Sees, Hears, Remembers, Hurt, Called, Near, Far, Signal, Under, Over, Alone }
+
+/// One condition. `who` is empty for any of its foes, else `player`, `home`, a name, or the word of a side or a signal.
+@derive(Eq, Show)
+pub struct When { pub sense: Sense, pub who: str = "", pub number: f32 = 0.0, pub not: bool = false }
+
+@derive(Copy, Eq, Show)
+pub enum Deed { Chase, Flee, Hide, Look, Search, Patrol, Guard, Stroll, Graze, Follow, Stand, Home }
+
+@derive(Eq, Show)
+pub struct Rule {
+    /// As it was written.
+    pub text: str
+    pub when: Vec<When> = []
+    /// Calls the others of its side, and the signals it sends, once when it begins.
+    pub calls: bool = false
+    pub sends: Vec<str> = []
+    /// What it does. Nothing when the rules after this one say it.
+    pub does: Option<Deed> = .None
+    pub whom: str = ""
+}
+
+const SENSES: Vec<str> = ["sees", "hears noise", "remembers", "hurt", "called", "near", "far from", "signal", "health under", "health over", "alone", "else"]
+const DEEDS: Vec<(str, Deed)> = [
+    ("chase", .Chase), ("flee", .Flee), ("hide", .Hide), ("look there", .Look), ("search", .Search), ("patrol", .Patrol), ("guard", .Guard), ("stroll", .Stroll)
+    ("graze", .Graze), ("follow", .Follow), ("stand", .Stand), ("go home", .Home),
+]
+
+/// The rules of a character, for whoever writes none.
+pub fn Mind.rules(m: Mind) -> Vec<str> {
+    match m {
+        .Hunter => ["sees foe: chase", "remembers foe: search", "hears noise: look there", "else: stroll"]
+        .Guard => ["sees foe: call, chase", "remembers foe: search", "called: look there", "hears noise: look there", "else: patrol"]
+        .Shy => ["sees foe: flee", "hurt: flee", "remembers foe: hide", "hears noise: flee", "else: graze"]
+        .Calm => ["hurt: flee", "else: graze"]
+        .Herd => ["sees foe: call, flee", "hurt: call, flee", "called: flee", "else: graze"]
+        .Friend => ["sees foe and health under 0.3: flee", "far from player 18: follow player", "sees foe: chase", "else: follow player"]
+    }
+}
+
+/// Reads one rule. A mistake says what is wrong and what may have been meant.
+pub fn read_rule(text: str) -> Rule fails { Refused } {
+    let low = std.text.lower(std.text.trim(text))
+    let halves = std.text.split(low, ":")
+    if halves.len() != 2 { fail wrong(text, if halves.len() < 2 { "has no colon" } else { "has more than one colon" }, "Write when, a colon, and what it does: `sees player: chase`") }
+    let out = Rule { text: std.text.trim(text) }
+    for part in std.text.split(halves[0], " and ") { out.when.push(read_when(text, std.text.trim(part))?) }
+    for part in std.text.split(halves[1], ",") {
+        let p = std.text.trim(part)
+        if p.len() == 0 { fail wrong(text, "does not say what it does", "Known: ${deeds()}") }
+        if out.does is .Some { fail wrong(text, "`${p}` never gets its turn", "Only `call` and `send WORD` can stand before something else") }
+        if p == "call" { out.calls = true; continue }
+        if p.starts_with("send ") { out.sends.push(std.text.trim(p[5..p.len()])); continue }
+        let found = false
+        for (name, deed) in DEEDS {
+            if p != name && !p.starts_with("${name} ") { continue }
+            let whom = std.text.trim(p[name.len()..p.len()])
+            if whom.len() > 0 && !(deed is .Chase | .Flee | .Follow) { fail wrong(text, "`${name}` stands alone", "Leave out `${whom}`") }
+            out.does = .Some(deed)
+            out.whom = if whom == "foe" { "" } else if deed == .Follow && whom.len() == 0 { "player" } else { whom }
+            found = true
+            break
+        }
+        if !found { fail wrong(text, "nobody knows how to `${p}`", suggest_first(p, names_of_deeds())) }
+    }
+    out
+}
+
+fn read_when(rule: str, text: str) -> When fails { Refused } {
+    let t = text
+    if t.starts_with("not ") { let w = read_when(rule, std.text.trim(t[4..t.len()]))?; w.not = !w.not; return w }
+    if t == "else" || t == "always" { return When { sense: .Always } }
+    if t == "hurt" { return When { sense: .Hurt } }
+    if t == "called" { return When { sense: .Called } }
+    if t == "alone" { return When { sense: .Alone } }
+    if t == "hears noise" || t == "hears" { return When { sense: .Hears } }
+    if after(t, "sees") is .Some(who) { return When { sense: .Sees, who } }
+    if after(t, "remembers") is .Some(who) { return When { sense: .Remembers, who } }
+    if t.starts_with("signal ") { return When { sense: .Signal, who: std.text.trim(t[7..t.len()]) } }
+    for (word, sense) in [("health under", Sense.Under), ("health over", Sense.Over)] {
+        if !t.starts_with(word) { continue }
+        let rest = std.text.trim(t[word.len()..t.len()])
+        let share = std.text.ends_with(rest, "%")
+        let n = number_in(if share { std.text.trim(rest[0..rest.len() - 1]) } else { rest })
+        let .Some(n) = n else { fail wrong(rule, "`${t}` needs a number", "Such as `${word} 0.3`, which is 30 percent of what it had") }
+        let n = if share { n / 100.0 } else { n }
+        if n < 0.0 || n > 1.0 { fail wrong(rule, "`${t}` needs a number from 0 to 1", "1 is all of its health, and 0.3 is 30 percent") }
+        return When { sense, number: n.to_f32() }
+    }
+    for (word, sense) in [("near", Sense.Near), ("far from", Sense.Far)] {
+        if t != word && !t.starts_with("${word} ") { continue }
+        let rest = std.text.trim(t[word.len()..t.len()])
+        let words = std.text.split(rest, " ")
+        let number = number_in(words[words.len() - 1])
+        if number is .None {
+            if sense == .Far && rest == "home" { return When { sense, who: rest, number: 0.0 } }
+            fail wrong(rule, "`${t}` does not say how many metres", "Write `${word} ${if rest.len() > 0 { rest.clone() } else { "player" }} 5`")
+        }
+        let who = std.text.trim(rest[0..rest.len() - words[words.len() - 1].len()])
+        return When { sense, who: if who == "foe" { "" } else { who }, number: (number ?? 0.0).to_f32() }
+    }
+    fail wrong(rule, "nobody knows the condition `${t}`", suggest_first(t, SENSES))
+}
+
+fn number_in(t: str) -> Option<f64> { try { .Some(std.num.parse_f64(t)?) } catch { std.Malformed { .. } => .None } }
+
+/// What follows a word, `foe` as nothing. Nothing at all when it is another word.
+fn after(t: str, word: str) -> Option<str> {
+    if t == word { return .Some("") }
+    if !t.starts_with("${word} ") { return .None }
+    let rest = std.text.trim(t[word.len()..t.len()])
+    .Some(if rest == "foe" { "" } else { rest })
+}
+
+fn wrong(rule: str, reason: str, fix: str) -> Refused { Refused.one("Creature.rules", "the rule `${std.text.trim(rule)}` ${reason}", fix) }
+
+fn names_of_deeds() -> Vec<str> { let out: Vec<str> = ["call", "send WORD"]; for (name, _) in DEEDS { out.push(name.clone()) }; out }
+fn deeds() -> str { std.text.join(names_of_deeds(), ", ") }
+
+/// By the first word, since the rest is a name.
+fn suggest_first(t: str, known: Vec<str>) -> str {
+    let all = suggest(t, known)
+    if all.starts_with("Did") { return all }
+    let first = std.text.split(t, " ")[0].clone()
+    for k in known { if std.text.split(k, " ")[0] == first { return "Did you mean `${k}`?" } }
+    let words: Vec<str> = known.map { k => std.text.split(k, " ")[0].clone() }
+    let near = suggest(first, words)
+    if near.starts_with("Did") { for n in 0..words.len() { if near == "Did you mean `${words[n]}`?" { return "Did you mean `${known[n]}`?" } } }
+    all
+}
+
+/// Reads all rules of a Creature, or those of its character when it has none. What cannot be read is left out here, and named by `check_rules`.
+pub fn Creature.read(c: Creature) -> Vec<Rule> {
+    let out: Vec<Rule> = []
+    for r in if c.rules.len() > 0 { c.rules.clone() } else { c.mind.rules() } {
+        if std.text.trim(r).len() == 0 { continue }
+        try { out.push(read_rule(r)?) } catch { Refused { .. } => () }
+    }
+    out
+}
+
+/// What is wrong with the rules in a field, for the checker.
+fn check_rules(v: std.json.Value, mut out: Vec<Problem>) {
+    if !v.is_array() { return }
+    let ended = false
+    for i in 0..v.len() {
+        let .Some(one) = v.at_view(i) else { continue }
+        let text = one.as_str() ?? ""
+        if std.text.trim(text).len() == 0 { continue }
+        if ended { out.push(Problem { at: "Creature.rules", reason: "the rule `${text}` never gets its turn", fix: "Put it before the one with `else`, since the first true rule counts" }); return }
+        try { let r = read_rule(text)?; if r.does is .Some && r.when.len() == 1 && r.when[0].sense == .Always && !r.when[0].not { ended = true } }
+        catch { Refused { problems } => { for p in problems { out.push(Problem { at: p.at.clone(), reason: p.reason.clone(), fix: p.fix.clone() }) } } }
+    }
+}

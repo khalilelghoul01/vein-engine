@@ -1,0 +1,616 @@
+/// The things of the open scene as the list on the left knows them: what each one is at a glance, in which order they stand,
+/// what is folded into one line, what is found, and what this person has hidden or locked for themselves.
+///
+/// `take_things` follows the project, `relist` works out the lines. Both run when something changed. A picture only looks at
+/// the few lines that can be seen, so a list of 10,000 scrolls like one of ten.
+namespace editor
+
+/// How the list is ordered, for this person.
+@derive(Copy, Eq, Show, std.Json)
+pub enum Order { First, Name, Kind }
+
+const NOTHING: u32 = 0xffff_ffff
+
+/// One thing of the scene, numbered as in `stage.Scene.things`.
+pub struct Item {
+    pub id: str
+    pub name: str
+    /// The name in small letters. Without the number at its end it is `low[0..stem]`, so that `Lamp 2` comes before `Lamp 10`, and
+    /// `Lamp 2 copy` is one of the lamps.
+    low: str
+    stem: u64 = 0
+    number: u64 = 0
+    pub symbol: str = ""
+    family: u8 = 0
+    /// What matters in a game first: the player, the cameras, the light, the rest.
+    rank: u8 = 0
+    /// One bit per component of the engine, as in `NAMES`.
+    kinds: Kinds = Kinds {}
+    /// The components of the game itself.
+    own: Vec<str> = []
+    /// The prefab it is a copy of.
+    from: str = ""
+    /// The model it shows.
+    model: str = ""
+    /// The game does not show it.
+    unseen: bool = false
+    up: u32 = NOTHING
+    end: u32 = 0
+    /// The same for things that are equal. See `compare_things`.
+    like: u64 = 0
+}
+
+/// A line of the list: a thing, many equal ones, a heading, or what the running game made (life.blood).
+@derive(Copy, Eq, Show)
+pub enum Line { Thing, Many, Head, Made }
+
+@derive(Copy)
+pub struct Row {
+    pub line: Line
+    /// The thing, or the first of many. For a heading its family, or the one after all families. Of the game, its place in `life.made`.
+    pub item: u32
+    /// Of many: how many, and from where in the order of what they are under.
+    pub count: u32 = 1
+    from: u32 = 0
+    up: u32 = NOTHING
+    pub depth: u32 = 0
+    pub kids: bool = false
+    pub open: bool = false
+    /// Where it stands in the list, in points from its top.
+    pub y: f32 = 0.0
+    /// Selected: 2. Some of it, or something inside it: 1.
+    pub on: u8 = 0
+    /// Of many, in the running game: how many are still there, and what last happened to one of them.
+    left: u32 = 1
+    last: Stamp = Stamp {}
+}
+
+/// What this person hides or locks for themselves. The project does not know about it.
+pub struct Own {
+    set: std.Set<str>
+    /// While this is not empty, only these are shown, or can be picked in the view.
+    only: Vec<str> = []
+    /// For every thing, with what it takes from what it is under.
+    now: Vec<bool> = []
+}
+
+fn Own.new() -> Own { Own { set: std.Set.new() } }
+
+/// Which components something has: one bit for each, in the order of `NAMES`.
+@derive(Copy, Eq)
+struct Kinds { a: u64 = 0, b: u64 = 0 }
+
+fn Kinds.add(mut k: Kinds, i: u64) { if i < 64 { k.a |= 1u64 << i } else { k.b |= 1u64 << (i - 64) } }
+fn Kinds.has(k: Kinds, i: u64) -> bool { if i < 64 { (k.a >> i) & 1 == 1 } else { (k.b >> (i - 64)) & 1 == 1 } }
+/// The first that both have.
+fn Kinds.meets(k: Kinds, o: Kinds) -> Option<u64> {
+    if k.a & o.a != 0 { return .Some((k.a & o.a).trailing_zeros()) }
+    if k.b & o.b != 0 { .Some(64 + (k.b & o.b).trailing_zeros()) } else { .None }
+}
+
+/// The components of the engine, in the order of the bits in `Item.kinds`.
+const NAMES: Vec<str> = ["Transform", "Mesh", "Light", "Camera", "Sky", "Body", "Player", "Spin", "Mover", "Pickup", "Goal", "Hazard", "Chaser", "Path", "Swing", "Follow", "LookAt", "Health", "Harm", "Switch", "Launcher", "Portal", "Checkpoint", "Shooter", "Spawner", "Countdown", "Zone", "Ladder", "Sign", "Holdable", "Joint", "Swarm", "Text", "Sprite", "Particles", "Water", "Terrain", "Scatter", "Animated", "Finish", "Sound", "Panel", "Button", "Bar", "Map", "Passage", "Minimap", "Liquid", "Layer", "Soft", "Animation", "Voxels", "Breakable", "Blast", "World", "City", "Vehicle", "Crowd", "Daytime", "Parallax", "Cutscene", "Rig", "Ray", "Plant", "Marker", "Save", "Fog", "Creature", "Prompt", "Worn"]
+
+fn bits(p: stage.Parts) -> Kinds {
+    let b = Kinds {}
+    let has = [
+        p.transform is .Some(_), p.mesh is .Some(_), p.light is .Some(_), p.camera is .Some(_), p.sky is .Some(_), p.body is .Some(_),
+        p.player is .Some(_), p.spin is .Some(_), p.mover is .Some(_), p.pickup is .Some(_), p.goal is .Some(_), p.hazard is .Some(_),
+        p.chaser is .Some(_), p.path is .Some(_), p.swing is .Some(_), p.follow is .Some(_), p.look_at is .Some(_), p.health is .Some(_),
+        p.harm is .Some(_), p.switch is .Some(_), p.launcher is .Some(_), p.portal is .Some(_), p.checkpoint is .Some(_), p.shooter is .Some(_),
+        p.spawner is .Some(_), p.countdown is .Some(_), p.zone is .Some(_), p.ladder is .Some(_), p.sign is .Some(_), p.holdable is .Some(_),
+        p.joint is .Some(_), p.swarm is .Some(_), p.text is .Some(_), p.sprite is .Some(_), p.particles is .Some(_), p.water is .Some(_),
+        p.terrain is .Some(_), p.scatter is .Some(_), p.animated is .Some(_), p.finish is .Some(_), p.sound is .Some(_), p.panel is .Some(_),
+        p.button is .Some(_), p.bar is .Some(_), p.map is .Some(_), p.passage is .Some(_), p.minimap is .Some(_), p.liquid is .Some(_),
+        p.layer is .Some(_), p.soft is .Some(_), p.animation is .Some(_), p.voxels is .Some(_), p.breakable is .Some(_), p.blast is .Some(_),
+        p.world is .Some(_), p.city is .Some(_), p.vehicle is .Some(_), p.crowd is .Some(_), p.daytime is .Some(_), p.parallax is .Some(_),
+        p.cutscene is .Some(_), p.rig is .Some(_), p.ray is .Some(_), p.plant is .Some(_), p.marker is .Some(_), p.save is .Some(_), p.fog is .Some(_),
+        p.creature is .Some(_), p.prompt is .Some(_), p.worn is .Some(_),
+    ]
+    for i in 0..has.len() { if has[i] { b.add(i) } }
+    b
+}
+
+test "the list knows every component of the engine" {
+    for t in core.Types.engine().list { if !NAMES.contains(t.name) { dbg(t.name); assert false } }
+    let p = stage.Parts {}
+    p.light = .Some(core.Light {})
+    p.save = .Some(core.Save {})
+    let k = bits(p)
+    for i in 0..NAMES.len() { assert k.has(i) == (NAMES[i] == "Light" || NAMES[i] == "Save") }
+}
+
+/// What things are, in the order of the list by kind, and the colour of their symbols. All colours are equally strong, and weaker than the
+/// orange of what is selected and the violet of somebody else.
+const FAMILIES: Vec<(str, u32)> = [
+    ("Play", 0x86C592), ("Cameras", 0x8AB1E6), ("Light and sky", 0xDFC682), ("Danger", 0xE58C82), ("Moving", 0x74C2BE)
+    ("Cause and effect", 0xD79ABF), ("Worlds and nature", 0xA9BE78), ("Sound and screen", 0x9BA6CF), ("Things", 0xA3A7AF), ("Groups", 0x868A93)
+]
+const PLAYS: u8 = 0
+const CAMERAS: u8 = 1
+const LIGHTS: u8 = 2
+const THINGS: u8 = 8
+const GROUPS: u8 = 9
+
+fn family_of(kind: str) -> u8 {
+    match kind {
+        "Player" | "Pickup" | "Goal" | "Checkpoint" | "Passage" | "Portal" | "Holdable" | "Sign" => PLAYS
+        "Camera" | "Cutscene" => CAMERAS
+        "Light" | "Sky" | "Daytime" | "Finish" | "Fog" => LIGHTS
+        "Creature" | "Chaser" | "Shooter" | "Hazard" | "Harm" | "Blast" => 3
+        "Launcher" | "Ladder" | "Path" | "Swing" | "Follow" | "Mover" | "Vehicle" | "Joint" => 4
+        "Switch" | "Prompt" | "Ray" | "Countdown" | "Spawner" => 5
+        "Swarm" | "Zone" | "Water" | "Liquid" | "Terrain" | "Map" | "Scatter" | "Particles" | "Voxels" | "City" | "Crowd" | "World" | "Parallax" => 6
+        "Sound" | "Button" | "Bar" | "Minimap" | "Panel" | "Text" | "Sprite" => 7
+        _ => THINGS
+    }
+}
+
+/// Where the first of `TELLING` stands that these components have, by the bits of `NAMES`.
+fn telling_order() -> Vec<u64> { NAMES.map { n => TELLING.find_index({ t => t == n }) ?? 999 } }
+
+/// What thing `i` of the scene is.
+fn Editor.item(e: Editor, i: u64, telling: Vec<u64>, copies: bool, of_game: Vec<str>) -> Item {
+    let t: view stage.Thing = e.scenery.things[i]
+    let kinds = bits(t.parts)
+    let first: u64 = 999
+    for b in 0..NAMES.len() { if kinds.has(b) && telling[b] < first { first = telling[b] } }
+    let own: Vec<str> = []
+    for name in of_game { if e.copy.tree.has(e.scene, t.id, name) { own.push(name.clone()) } }
+    let (symbol, family) = look_of(t.parts, if first < TELLING.len() { TELLING[first].clone() } else { "" }, own.len() > 0, e.scenery.end(i) > i + 1)
+    let from = if copies { e.copy.tree.own_text(e.scene, t.id, "prefab") ?? "" } else { "" }
+    if from.len() > 0 && family >= THINGS { symbol = PREFAB }
+    let low = std.text.lower(t.name)
+    let (stem, number) = doc.tail(low)
+    let rank: u8 = if t.parts.player is .Some(_) { 0 } else if family == CAMERAS { 1 } else if family != LIGHTS { 5 } else if t.parts.light is .None { 2 } else if symbol == "sun.max" { 3 } else { 4 }
+    Item {
+        id: t.id.clone(), name: t.name.clone(), low, stem, number, symbol, family, rank, kinds, own, from
+        model: if t.parts.mesh is .Some(m) { m.model.clone() } else { "" }
+        unseen: if t.parts.mesh is .Some(m) { !m.visible } else { false }
+        up: if e.scenery.parent(i) is .Some(p) { p.to_u32() } else { NOTHING }, end: e.scenery.end(i).to_u32()
+    }
+}
+
+/// The symbol and the family of a thing. `kind` is the component that says most about it, `own` that the game has components of its own on it.
+fn look_of(p: stage.Parts, kind: str, own: bool, kids: bool) -> (str, u8) {
+    let falls = if p.body is .Some(b) { b.kind == core.BodyKind.Falling } else { false }
+    let round = if p.mesh is .Some(m) { m.model == "sphere" } else { false }
+    if kind.len() > 0 { (kind_symbol(kind), family_of(kind)) }
+    else if own { ("puzzlepiece", THINGS) }
+    else if p.camera is .Some(_) { ("video", CAMERAS) }
+    else if p.light is .Some(l) { (if l.kind == core.LightKind.Sun { "sun.max" } else { "lightbulb" }, LIGHTS) }
+    else if p.sky is .Some(_) { ("cloud", LIGHTS) }
+    else if p.finish is .Some(_) { (kind_symbol("Finish"), LIGHTS) }
+    else if falls { (if round { "soccerball" } else { "shippingbox" }, THINGS) }
+    else if p.mesh is .Some(_) { ("cube", THINGS) }
+    else if kids { (GROUP, GROUPS) } else { ("circle.dotted", GROUPS) }
+}
+
+/// The name that many share. Small letters can be of another length than the large ones, in some languages.
+fn Item.short(i: Item) -> str { if i.low.len() == i.name.len() { i.name[0..i.stem].clone() } else { i.name.clone() } }
+
+test "a copy is one of many, and a name that is a number stays" {
+    assert doc.tail("coin 12") == (4, 12) && doc.tail("coin") == (4, 0) && doc.tail("coin 1 copy") == (4, 1) && doc.tail("coin 1 copy 2") == (4, 1)
+    assert doc.tail("coin copy copy") == (4, 0) && doc.tail("photocopy") == (9, 0) && doc.tail("2048") == (4, 0) && doc.tail("lamp2") == (4, 2)
+}
+
+/// Takes in what changed, after `scenery` did. `all` when the scene is another one.
+fn Editor.take_things(mut e: Editor, changed: Vec<str>, all: bool) {
+    let telling = telling_order()
+    let copies = e.copy.prefabs().len() > 0
+    let of_game: Vec<str> = []
+    for t in e.copy.types.list { if t.game { of_game.push(t.name.clone()) } }
+    e.list_due = true
+    if !all && e.items.len() == e.scenery.things.len() && e.few(changed) is .Some(ids) {
+        for id in ids {
+            let .Some(i) = e.scenery.find(id) else { continue }
+            let new = e.item(i, telling, copies, of_game)
+            let old: view Item = e.items[i]
+            if new.low != old.low || new.symbol != old.symbol || new.rank != old.rank || new.from != old.from { e.orders = std.Map.new() }
+            e.items[i] = move new
+        }
+        e.compare_things()
+        return
+    }
+    let out: Vec<Item> = Vec.with_capacity(e.scenery.things.len())
+    for i in 0..e.scenery.things.len() { out.push(e.item(i, telling, copies, of_game)) }
+    e.items = move out
+    e.orders = std.Map.new()
+    e.compare_things()
+}
+
+/// The things whose own values changed, when nothing came, went or moved to another parent.
+fn Editor.few(e: Editor, changed: Vec<str>) -> Option<Vec<str>> {
+    let ids: Vec<str> = []
+    for text in changed {
+        let k = doc.Key.parse(text)
+        if k.doc != e.scene || (k.attr != "name" && k.component.len() == 0) { return .None }
+        if ids.len() == 0 || ids[ids.len() - 1] != k.id { ids.push(k.id.clone()) }
+    }
+    if ids.len() > 200 { .None } else { .Some(ids) }
+}
+
+/// The number of a thing in `items`.
+pub fn Editor.place_of(e: Editor, id: str) -> Option<u64> {
+    let i = e.scenery.find(id)?
+    if i < e.items.len() && e.items[i].id == id { .Some(i) } else { .None }
+}
+
+pub fn Editor.symbol(e: Editor, id: str) -> str { if e.place_of(id) is .Some(i) { e.items[i].symbol.clone() } else { "circle.dotted" } }
+
+fn comes_first(a: Item, b: Item, how: Order) -> std.Ordering {
+    let (x, y) = match how { .First => (a.rank, b.rank), .Kind => (a.family, b.family), .Name => (0u8, 0u8) }
+    if x != y { return if x < y { .Less } else { .Greater } }
+    let words_of = std.Ord.cmp(a.low[0..a.stem], b.low[0..b.stem])
+    if !(words_of is .Equal) { return words_of }
+    // Equal names stand together when they are the same kind of thing.
+    if a.family != b.family { return if a.family < b.family { .Less } else { .Greater } }
+    if a.number != b.number { return if a.number < b.number { .Less } else { .Greater } }
+    let whole = std.Ord.cmp(a.low, b.low)
+    if !(whole is .Equal) { return whole }
+    std.Ord.cmp(a.id, b.id)
+}
+
+/// All things of the scene, for the search.
+const EVERY: u32 = 0xffff_fffe
+
+/// What is under a thing, or at the top, in the chosen order. Sorted once, until a name or a kind changes.
+fn Editor.order_of(mut e: Editor, up: u32) -> Vec<u32> {
+    if e.orders.get_cloned(up) is .Some(known) { return known }
+    let list: Vec<u32> = []
+    if up == EVERY { for i in 0..e.items.len() { list.push(i.to_u32()) } } else {
+        let i: u64 = if up == NOTHING { 0 } else { up.to_u64() + 1 }
+        let end = if up == NOTHING { e.items.len() } else { e.items[up.to_u64()].end.to_u64() }
+        while i < end { list.push(i.to_u32()); i = e.items[i].end.to_u64() }
+    }
+    let how = e.sizes.order
+    list.sort_by { a, b => comes_first(e.items[a.to_u64()], e.items[b.to_u64()], how) }
+    e.orders.insert(up, list.clone())
+    list
+}
+
+/// Notes for every thing what it is like: its name without the number, its kind, and the same of all that is under it. Two things with the
+/// same `like` are equal for the list, as Coin 1 and Coin 2, or two houses with the same rooms.
+fn Editor.compare_things(mut e: Editor) {
+    let n = e.items.len()
+    for k in 0..n {
+        let i = n - 1 - k
+        let it: view Item = e.items[i]
+        let h: u64 = 14695981039346656037
+        for b in 0..it.stem { h = (h ^ it.low.byte(b).to_u64()).wrapping_mul(1099511628211) }
+        for b in 0..it.symbol.len() { h = (h ^ it.symbol.byte(b).to_u64()).wrapping_mul(1099511628211) }
+        for b in 0..it.from.len() { h = (h ^ it.from.byte(b).to_u64()).wrapping_mul(1099511628211) }
+        let j = i + 1
+        while j < it.end.to_u64() { h = h.wrapping_add(e.items[j].like.wrapping_mul(0x9E37_79B9_7F4A_7C15)); j = e.items[j].end.to_u64() }
+        e.items[i].like = h
+    }
+}
+
+/// Fewer than this many equal ones each keep their line.
+const MANY: u64 = 3
+/// The room between the parts of the list, and for a heading.
+const PART_GAP: f32 = 10.0
+
+/// What the open state of a folded line is remembered by.
+fn Editor.fold_key(e: Editor, r: Row) -> str {
+    let i: view Item = e.items[r.item.to_u64()]
+    "~${if r.up == NOTHING { "" } else { e.items[r.up.to_u64()].id }}|${i.low[0..i.stem]}|${i.symbol}"
+}
+
+/// What a line is called: the id of its thing, or the key of the fold.
+fn Editor.key_of_row(e: Editor, r: Row) -> str { match r.line { .Thing => e.items[r.item.to_u64()].id.clone(), .Many => e.fold_key(r), .Head | .Made => "" } }
+
+/// Works out the lines of the list.
+fn Editor.relist(mut e: Editor) {
+    e.list_due = false
+    e.eyes.now = spread(e, e.eyes, true)
+    e.locks.now = spread(e, e.locks, false)
+    e.lay_out()
+    // What is selected shows, also when it was folded away with its equals.
+    if e.reveal && e.picked.len() > 0 && e.row_with(e.last_picked()) is .None {
+        let picked = set_of(e.picked)
+        for r in e.rows {
+            if !(r.line is .Many) || r.open { continue }
+            let all = e.members(r)
+            if !all.contains(e.last_picked()) || !all.any({ id => !picked.contains(id) }) { continue }
+            e.open.insert(e.fold_key(r))
+            e.own_changed = true
+            break
+        }
+        e.lay_out()
+    }
+    e.mark_rows()
+}
+
+fn Editor.lay_out(mut e: Editor) {
+    let out: Vec<Row> = []
+    let y: f32 = 0.0
+    e.chips_there = []
+    if e.is_filtered() || e.seeking {
+        let s = e.seek_of()
+        let every = e.order_of(EVERY)
+        let there: Vec<bool> = Vec.filled(STATES.len() + FAMILIES.len(), false)
+        for i in every {
+            if !e.has_words(s, i.to_u64()) { continue }
+            for n in 0..STATES.len() { if !there[n] && e.is_state(n, i.to_u64()) { there[n] = true } }
+            there[STATES.len() + e.items[i.to_u64()].family.to_u64()] = true
+            if !e.is_filtered() || !e.passes(i.to_u64()) { continue }
+            out.push(Row { line: .Thing, item: i, y })
+            y += ROW
+        }
+        // One kind alone would leave everything as it is.
+        let kinds: u64 = 0
+        for n in STATES.len()..there.len() { if there[n] { kinds += 1 } }
+        for n in 0..there.len() { if (there[n] && (n < STATES.len() || kinds > 1)) || e.chips.contains(chip_name(n)) { e.chips_there.push(chip_name(n)) } }
+    }
+    if !e.is_filtered() { e.lay(NOTHING, 0, mut y, mut out) }
+    e.rows = move out
+    e.rows_own = e.rows.len()
+    e.rows_own_all = y
+    e.count_folds()
+    e.lay_made()
+}
+
+fn Editor.lay(mut e: Editor, up: u32, depth: u32, mut y: f32, mut out: Vec<Row>) {
+    if depth > 60 { return }
+    let list = e.order_of(up)
+    let i: u64 = 0
+    let part: u8 = 255
+    while i < list.len() {
+        let n = list[i]
+        if depth == 0 {
+            let it: view Item = e.items[n.to_u64()]
+            match e.sizes.order {
+                .First => { let now: u8 = if it.rank < 2 { 0 } else if it.rank < 5 { 1 } else { 2 }; if part != 255 && part != now { y += PART_GAP }; part = now }
+                .Kind => if part != it.family {
+                    if part != 255 { y += PART_GAP }
+                    part = it.family
+                    out.push(Row { line: .Head, item: it.family.to_u32(), y })
+                    y += ROW
+                }
+                .Name => ()
+            }
+        }
+        let run: u64 = 1
+        while e.sizes.fold && i + run < list.len() && e.items[n.to_u64()].like == e.items[list[i + run].to_u64()].like { run += 1 }
+        if run < MANY { e.lay_thing(n, depth, mut y, mut out); i += 1; continue }
+        let r = Row { line: .Many, item: n, count: run.to_u32(), from: i.to_u32(), up, depth, kids: true, y }
+        r.open = e.open.contains(e.fold_key(r))
+        out.push(r)
+        y += ROW
+        if r.open { for k in i..i + run { e.lay_thing(list[k], depth + 1, mut y, mut out) } }
+        i += run
+    }
+}
+
+fn Editor.lay_thing(mut e: Editor, n: u32, depth: u32, mut y: f32, mut out: Vec<Row>) {
+    let kids = e.items[n.to_u64()].end > n + 1
+    let open = kids && e.open.contains(e.items[n.to_u64()].id)
+    out.push(Row { line: .Thing, item: n, up: e.items[n.to_u64()].up, depth, kids, open, y })
+    y += ROW
+    if open { e.lay(n, depth + 1, mut y, mut out) }
+}
+
+/// The things a line stands for.
+fn Editor.members(e: Editor, r: Row) -> Vec<str> {
+    if r.line is .Head || r.line is .Made { return [] }
+    if r.line is .Thing { return [e.items[r.item.to_u64()].id.clone()] }
+    let .Some(list) = e.orders.get_view(r.up) else { return [] }
+    let out: Vec<str> = []
+    for k in r.from.to_u64()..(r.from + r.count).to_u64() { out.push(e.items[list[k].to_u64()].id.clone()) }
+    out
+}
+
+/// The line of a thing, if it has one of its own.
+fn Editor.row_with(e: Editor, id: str) -> Option<u64> {
+    let i = e.place_of(id)?.to_u32()
+    e.rows.find_index { r => r.line is .Thing && r.item == i }
+}
+
+/// The line at a height of the list.
+fn Editor.row_at(e: Editor, y: f32) -> Option<u64> {
+    if e.rows.len() == 0 || y < 0.0 { return .None }
+    let i = e.first_row(y)
+    if y >= e.rows[i].y && y < e.rows[i].y + ROW { .Some(i) } else { .None }
+}
+
+/// The last line that begins above a height, or the first.
+fn Editor.first_row(e: Editor, y: f32) -> u64 {
+    let (low, high): (u64, u64) = (0, e.rows.len())
+    while high - low > 1 { let m = (low + high) / 2; if e.rows[m].y <= y { low = m } else { high = m } }
+    low
+}
+
+/// Notes on the lines what is selected.
+fn Editor.mark_rows(mut e: Editor) {
+    e.marked = e.picked.clone()
+    let on: Vec<u8> = Vec.filled(e.items.len(), 0)
+    for id in e.picked {
+        let .Some(i) = e.place_of(id) else { continue }
+        on[i] = 2
+        let up = e.items[i].up
+        while up != NOTHING && on[up.to_u64()] == 0 { on[up.to_u64()] = 1; up = e.items[up.to_u64()].up }
+    }
+    for n in 0..e.rows.len() {
+        let r = e.rows[n]
+        e.rows[n].on = match r.line {
+            .Head | .Made => 0
+            .Thing => { let o = on[r.item.to_u64()]; if o == 2 { 2 } else if o == 1 && !r.open { 1 } else { 0 } }
+            .Many => {
+                let (some, all) = (false, true)
+                if e.picked.len() == 0 { all = false } else if e.orders.get_view(r.up) is .Some(list) {
+                    for k in r.from.to_u64()..(r.from + r.count).to_u64() { if on[list[k].to_u64()] == 2 { some = true } else { all = false } }
+                }
+                if all { 2 } else if some && !r.open { 1 } else { 0 }
+            }
+        }
+    }
+}
+
+// Hiding and locking.
+
+/// For every thing whether it is off, with everything under it.
+fn spread(e: Editor, o: Own, light_stays: bool) -> Vec<bool> {
+    let n = e.items.len()
+    let keep: Vec<bool> = []
+    for id in o.only { if e.place_of(id) is .Some(i) { if keep.len() == 0 { keep = Vec.filled(n, false) }; for k in i..e.items[i].end.to_u64() { keep[k] = true } } }
+    let out: Vec<bool> = Vec.filled(n, false)
+    if keep.len() == 0 && o.set.is_empty() { return out }
+    for i in 0..n {
+        let it: view Item = e.items[i]
+        out[i] = if keep.len() > 0 { !keep[i] && !(light_stays && (it.family == LIGHTS || it.family == CAMERAS)) }
+            else { o.set.contains(it.id) || (it.up != NOTHING && out[it.up.to_u64()]) }
+    }
+    out
+}
+
+fn Own.off(o: Own, i: u64) -> bool { i < o.now.len() && o.now[i] }
+
+pub fn Editor.is_off(e: Editor, id: str) -> bool { if e.place_of(id) is .Some(i) { e.eyes.off(i) } else { false } }
+pub fn Editor.is_locked(e: Editor, id: str) -> bool { if e.place_of(id) is .Some(i) { e.locks.off(i) } else { false } }
+
+/// Sets these things off or on. While only some are shown, that is about those.
+fn Editor.turn(mut e: Editor, ids: Vec<str>, locks: bool, off: bool) {
+    let o = if locks { std.mem.replace(mut e.locks, Own.new()) } else { std.mem.replace(mut e.eyes, Own.new()) }
+    for id in ids {
+        if o.only.len() > 0 { o.only = o.only.filter { x => x != id }; if !off { o.only.push(id.clone()) }; continue }
+        if off { o.set.insert(id.clone()); continue }
+        o.set.remove(id)
+        // It was off with something it is under: that comes back.
+        let up = if e.place_of(id) is .Some(i) { e.items[i].up } else { NOTHING }
+        while up != NOTHING { o.set.remove(e.items[up.to_u64()].id); up = e.items[up.to_u64()].up }
+    }
+    if locks { e.locks = move o } else { e.eyes = move o }
+    e.own_moved()
+}
+
+/// Only these are shown, or can be picked. The same again brings the others back.
+fn Editor.turn_only(mut e: Editor, ids: Vec<str>, locks: bool) {
+    let o = if locks { std.mem.replace(mut e.locks, Own.new()) } else { std.mem.replace(mut e.eyes, Own.new()) }
+    o.only = if o.only == ids { [] } else { ids.clone() }
+    if locks { e.locks = move o } else { e.eyes = move o }
+    e.own_moved()
+}
+
+fn Editor.turn_all_on(mut e: Editor, locks: bool) { if locks { e.locks = Own.new() } else { e.eyes = Own.new() }; e.own_moved() }
+
+fn Editor.own_moved(mut e: Editor) {
+    e.own_changed = true
+    e.list_due = true
+    e.veil_due = true
+    e.stale = true
+}
+
+/// Leaves what is hidden out of the picture. A game sees everything, so `unveil` puts it back before one starts.
+fn Editor.veil(mut e: Editor) {
+    e.veil_due = false
+    if e.run is .Some(_) { return }
+    for i in 0..e.items.len() {
+        if !e.eyes.now[i] { continue }
+        e.veils.push((i, std.mem.replace(mut e.scenery.things[i].parts, stage.Parts { transform: e.scenery.things[i].parts.transform })))
+    }
+    if e.veils.len() > 0 { e.stale = true }
+}
+
+fn Editor.unveil(mut e: Editor) {
+    e.veil_due = true
+    for one in std.mem.take(mut e.veils) { let (i, parts) = move one; if i < e.scenery.things.len() { e.scenery.things[i].parts = move parts } }
+}
+
+// The search.
+
+/// The small filters under the search that are about a state, and then the families.
+const STATES: Vec<str> = ["Hidden", "Locked", "With a problem", "Prefabs"]
+
+fn chip_name(n: u64) -> str { if n < STATES.len() { STATES[n].clone() } else { FAMILIES[n - STATES.len()].0.clone() } }
+
+/// What the text in the search box asks for: per word itself and the components it may mean.
+struct Seek { words: Vec<str> = [], kinds: Vec<Kinds> = [], families: Vec<u64> = [] }
+
+/// Other words for components.
+const ALSO: Vec<(str, str)> = [("lamp", "Light"), ("coin", "Pickup"), ("enemy", "Chaser"), ("enemies", "Chaser"), ("enemy", "Creature"), ("enemies", "Creature"), ("animal", "Creature"), ("ai", "Creature"), ("physics", "Body"), ("trigger", "Switch"), ("interact", "Prompt"), ("chest", "Prompt"), ("door", "Passage"), ("laser", "Ray"), ("music", "Sound"), ("grass", "Scatter"), ("tree", "Plant"), ("map", "Minimap"), ("rope", "Joint"), ("hinge", "Joint"), ("lava", "Hazard")]
+
+fn Editor.is_filtered(e: Editor) -> bool { e.filter.trim().len() > 0 || e.chips.len() > 0 }
+
+fn Editor.seek_of(e: Editor) -> Seek {
+    let s = Seek {}
+    for w in std.text.split(std.text.lower(e.filter.trim()), " ") {
+        if w.len() == 0 { continue }
+        let mask = Kinds {}
+        let group: u64 = 0
+        if w.len() >= 3 {
+            for i in 0..FAMILIES.len() { let name = std.text.lower(FAMILIES[i].0); if name.starts_with(w) || std.text.contains(name, " ${w}") { group |= 1u64 << i } }
+            for i in 0..NAMES.len() { let name = std.text.lower(spaced(NAMES[i])); if name.starts_with(w) || std.text.contains(name, " ${w}") { mask.add(i) } }
+            for (word, kind) in ALSO { if word.starts_with(w) { if NAMES.find_index({ n => n == kind }) is .Some(i) { mask.add(i) } } }
+        }
+        s.words.push(w.clone())
+        s.kinds.push(mask)
+        s.families.push(group)
+    }
+    s
+}
+
+/// Every word is in the name, or names a component, a kind or a state of the thing.
+fn Editor.has_words(e: Editor, s: Seek, i: u64) -> bool {
+    let it: view Item = e.items[i]
+    for n in 0..s.words.len() {
+        if std.text.contains(it.low, s.words[n]) || it.kinds.meets(s.kinds[n]) is .Some || (s.families[n] >> it.family.to_u64()) & 1 == 1 { continue }
+        if e.word_of_state(s.words[n], i) || it.own.any({ k => std.text.lower(spaced(k)).starts_with(s.words[n]) }) { continue }
+        return false
+    }
+    true
+}
+
+fn Editor.word_of_state(e: Editor, w: str, i: u64) -> bool {
+    match w { "hidden" => e.is_state(0, i), "locked" => e.is_state(1, i), "problem" | "problems" | "broken" => e.is_state(2, i), "prefab" | "prefabs" => e.is_state(3, i), _ => false }
+}
+
+fn Editor.is_state(e: Editor, n: u64, i: u64) -> bool {
+    match n { 0 => e.eyes.off(i) || e.items[i].unseen, 1 => e.locks.off(i), 2 => e.trouble(i) is .Some, _ => e.items[i].from.len() > 0 }
+}
+
+/// The chosen filters: of the families any, of the states all.
+fn Editor.passes(e: Editor, i: u64) -> bool {
+    let (family, any) = (false, false)
+    for c in e.chips {
+        if STATES.find_index({ s => s == c }) is .Some(n) { if !e.is_state(n, i) { return false }; continue }
+        any = true
+        if FAMILIES[e.items[i].family.to_u64()].0 == c { family = true }
+    }
+    family || !any
+}
+
+/// Why it was found, when its name does not say so.
+fn Editor.found_by(e: Editor, s: Seek, i: u64) -> str {
+    let it: view Item = e.items[i]
+    for n in 0..s.words.len() {
+        if std.text.contains(it.low, s.words[n]) { continue }
+        if it.kinds.meets(s.kinds[n]) is .Some(hit) { return spaced(NAMES[hit]) }
+        for k in it.own { if std.text.lower(spaced(k)).starts_with(s.words[n]) { return spaced(k) } }
+        if (s.families[n] >> it.family.to_u64()) & 1 == 1 { return FAMILIES[it.family.to_u64()].0.clone() }
+    }
+    ""
+}
+
+/// The parts of a name that were searched for, in order and without overlaps.
+fn found_in(low: str, words: Vec<str>) -> Vec<(u64, u64)> {
+    let hit: Vec<bool> = Vec.filled(low.len(), false)
+    for w in words { for at in 0..low.len() { if at + w.len() <= low.len() && std.text.starts_with(low[at..low.len()], w) { for k in at..at + w.len() { hit[k] = true } } } }
+    let out: Vec<(u64, u64)> = []
+    let i: u64 = 0
+    while i < hit.len() { if !hit[i] { i += 1; continue }; let from = i; while i < hit.len() && hit[i] { i += 1 }; out.push((from, i)) }
+    out
+}
+
+/// What is wrong with a thing.
+fn Editor.trouble(e: Editor, i: u64) -> Option<str> {
+    if e.problems.len() == 0 { return .None }
+    let it: view Item = e.items[i]
+    for p in e.problems {
+        if p.at.len() == 0 { continue }
+        if p.at == it.model { return .Some(p.reason.clone()) }
+        let k = doc.Key.parse(p.at)
+        if k.doc == e.scene && k.id == it.id { return .Some(p.reason.clone()) }
+    }
+    .None
+}

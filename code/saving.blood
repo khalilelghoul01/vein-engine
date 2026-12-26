@@ -1,0 +1,135 @@
+/// What a saved game keeps of the code: the values of the game's own components, by the id of each entity and the names of the fields. So it
+/// also fits a scene and code that were changed since: what is new begins as usual, and what is no longer there is left out.
+///
+/// The bytes go in as they are, because JSON would round numbers and could not tell an entity from a number.
+namespace code
+
+@derive(std.Json)
+struct StateRow { of: u32 = 0, bytes: str = "" }
+
+@derive(std.Json)
+struct StateOwn { name: str = "", fields: Vec<str> = [], rows: Vec<StateRow> = [], dropped: Vec<u32> = [] }
+
+@derive(std.Json)
+struct State {
+    /// Changes when it can no longer be read as before.
+    form: u32 = 1
+    scene: str = ""
+    /// Where the row of chance numbers is.
+    chance: u32 = 1
+    /// All numbers in here are places in this list.
+    ids: Vec<str> = []
+    homes: Vec<core.Vec3> = []
+    own: Vec<StateOwn> = []
+    /// Copies: the id of the first thing of each, and its prefab.
+    made: Vec<StateMade> = []
+}
+
+@derive(std.Json)
+struct StateMade { id: str = "", prefab: str = "" }
+
+/// The state of the game's own components, for a saved game. Empty when no code has run. The code first ends the step it is in, so that it knows
+/// all that the game knows, and what it wishes for lies ready in `g`.
+pub fn Runner.state(mut r: Runner, mut g: play.Game) -> str needs { std.sys.Host } {
+    while r.awaited() && !r.answer(mut g, PATIENCE_NS) {}
+    if r.back is .Some(s) { return if s.form == 1 { std.json.encode(s) } else { "" } }
+    // Before its first step a new game has nothing to do with what the code knows of the last one.
+    if !r.begun || g.steps == 0 { return "" }
+    let out = State { scene: r.doc.clone(), chance: r.chance }
+    // The place of each number in `ids`.
+    let places: Vec<u32> = []
+    for _ in 0..r.ids.len() { places.push(NONE) }
+    let s = g.scene()
+    // Whoever is still where it came needs no word about that.
+    for i in 0..r.ids.len() {
+        let same = i < s.things.len() && s.things[i].id == r.ids[i] && r.homes[i] == stage.origin(g.place(i.to_u32()))
+        if !same && r.ids[i].len() > 0 { let _ = place_in(r, i.to_u32(), mut places, mut out) }
+    }
+    for o in r.own {
+        let one = StateOwn { name: o.name.clone(), fields: o.fields.clone() }
+        for (of, bytes) in o.rows.entries() {
+            let of_place = place_in(r, of, mut places, mut out)
+            if of_place == NONE { continue }
+            let mine = bytes.clone()
+            game.renumber(mut mine) { k => place_in(r, k, mut places, mut out) }
+            one.rows.push(StateRow { of: of_place, bytes: as_text(mine) })
+        }
+        for of in o.dropped { let p = place_in(r, of, mut places, mut out); if p != NONE { one.dropped.push(p) } }
+        out.own.push(one)
+    }
+    for (id, prefab) in r.made.entries() { out.made.push(StateMade { id: id.clone(), prefab: prefab.clone() }) }
+    std.json.encode(out)
+}
+
+fn as_text(bytes: Vec<u8>) -> str {
+    let out: Vec<u8> = Vec.filled(std.enc.base64_encoded_len(bytes.len(), .Standard), 0)
+    let n = std.enc.base64_encode_into(bytes[0..bytes.len()], .Standard, mut out[0..out.len()])
+    std.bytes.to_str(out[0..n]) catch { std.Malformed => "" }
+}
+
+fn place_in(r: Runner, of: u32, mut places: Vec<u32>, mut out: State) -> u32 {
+    let i = of.to_u64()
+    if i >= places.len() { return NONE }
+    if places[i] == NONE {
+        places[i] = out.ids.len().to_u32()
+        let h = r.homes[i]
+        out.ids.push(r.ids[i].clone())
+        out.homes.push(core.Vec3 { x: h.x, y: h.y, z: h.z })
+    }
+    places[i]
+}
+
+/// The game went back to a saved one: `text` is what `state` gave when it was saved. What cannot be read is left out, and the code begins anew.
+pub fn Runner.restore(mut r: Runner, mut g: play.Game, text: str) needs { std.sys.Host } {
+    // The program may still work on a step of the game that is no more. Nobody wants to hear about that.
+    if r.awaited() { r.seat[0].deaf = true; while r.awaited() && !r.answer(mut g, PATIENCE_NS) {} }
+    let s = std.json.decode<State>(text) catch { _ => State { form: 0 } }
+    r.back = .Some(if s.form == 1 && s.homes.len() == s.ids.len() { s } else { State { form: 0 } })
+}
+
+/// Puts what was saved in the place of what is known. The numbers are then places in the list of ids, as after a change of the scene.
+fn Runner.take_back(mut r: Runner) {
+    let .Some(s) = std.mem.replace(mut r.back, .None) else { return }
+    r.own = []
+    r.made = std.Map.new()
+    r.ids = s.ids.clone()
+    r.homes = []
+    for h in s.homes { r.homes.push(math.Vec3.new(h.x, h.y, h.z)) }
+    r.begun = s.form == 1
+    r.chance = s.chance
+    if s.form == 1 { r.doc = s.scene.clone() }
+    for m in s.made { r.made.insert(m.id.clone(), m.prefab.clone()) }
+    for o in s.own {
+        let own = Own { name: o.name.clone(), fields: o.fields.clone(), rows: std.Map.new(), dropped: o.dropped.clone() }
+        for x in o.rows {
+            let bytes: Vec<u8> = std.enc.base64_decode_vec(std.bytes.of_str(x.bytes), .Standard) catch { std.Malformed => [] }
+            if game.spans(bytes).len() == o.fields.len() { own.rows.insert(x.of, bytes) }
+        }
+        r.own.push(own)
+    }
+}
+
+/// The saved games there are, for `s.saved_games()`.
+pub fn Runner.shelf(mut r: Runner, all: Vec<keep.Card>) {
+    if all == r.cards { return }
+    r.cards = all.clone()
+    r.cards_new = true
+}
+
+fn Runner.shelf_line(mut r: Runner, mut to: Vec<u8>) {
+    r.cards_new = false
+    game.put_word(mut to, r.cards.len().to_u32())
+    for c in r.cards { game.put_text(mut to, c.slot); game.put_text(mut to, c.title); game.put_long(mut to, c.at); game.put_number(mut to, c.played.to_f32()) }
+}
+
+/// What the game keeps for the next time.
+fn memory_line(g: play.Game, mut to: Vec<u8>) {
+    game.put_word(mut to, g.memory.len().to_u32())
+    for m in g.memory {
+        game.put_text(mut to, m.name)
+        let v = std.json.Value.parse(m.value) catch { std.json.Bad { .. } => std.json.Value.Null }
+        let bytes: Vec<u8> = []
+        game.plain(v, mut bytes)
+        game.put_some(mut to, bytes)
+    }
+}

@@ -1,0 +1,241 @@
+/// The socket: many connections, one thread, one request at a time.
+namespace host
+
+pub struct Conn {
+    /// Never used twice, so a late event cannot reach the wrong connection.
+    id: u64
+    fd: i32
+    inbox: std.bytes.Bytes
+    /// How far `inbox` was searched for the end of a line.
+    searched: u64 = 0
+    /// Throwing away the rest of a line that was too long.
+    skipping: bool = false
+    outbox: std.bytes.Bytes
+    sent: u64 = 0
+    writable_watched: bool = false
+    readable_watched: bool = true
+    /// The other side sends no more.
+    ended: bool = false
+    gone: bool = false
+    session: Session = Session {}
+    listening: bool = false
+}
+
+const LISTENER: u64 = 0
+const SIGNALS: u64 = 1
+const FIRST_CONN: u64 = 2
+/// macOS gives a program 256 open files by default, and the project's files need some. More connections wait.
+const MOST_CONNS: u64 = 200
+const LONGEST_LINE: u64 = 16_777_216
+/// Beyond this many unread bytes a connection has to read before it can ask more.
+const ENOUGH: u64 = 1_048_576
+const TOO_MUCH: u64 = 67_108_864
+const LOOK_EVERY: u64 = 500_000_000
+
+fn close_socket(fd: i32) needs { std.sys.Net } { std.sys.Net.close_quiet(std.os.from_raw(fd)) }
+
+fn Conn.waiting(c: Conn) -> u64 { c.outbox.len() - c.sent }
+
+fn Conn.push(mut c: Conn, line: str) {
+    c.outbox.push_str(line)
+    c.outbox.push_byte('\n')
+}
+
+/// Sends a line to every connection that listens. One that has not read for too long is dropped.
+pub fn Host.broadcast(mut h: Host, line: str) {
+    for i in 0..h.conns.len() {
+        if !h.conns[i].listening || h.conns[i].gone { continue }
+        h.conns[i].push(line)
+        if h.conns[i].waiting() > TOO_MUCH { h.conns[i].gone = true }
+    }
+}
+
+fn Host.serve(mut h: Host, listener: i32, idle_ms: u64) needs { std.sys.Fs, std.sys.Clock, std.sys.Net, std.sys.Poll, std.sys.Process, std.sys.Signals } fails { std.sys.IoError } {
+    let poll = std.sys.Poll.open()?
+    let l = std.os.from_raw(listener)
+    let ready_to_listen = try std.sys.Net.set_nonblocking(l, true)
+    let _ = std.os.into_raw(move l)
+    ready_to_listen?
+    std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable))?
+    let signals = std.sys.Signals.open([.Term, .Int, .Hup])?
+    if std.sys.Signals.poll_fd(signals) is .Some(fd) { let _ = try std.sys.Poll.register_fd(mut poll, fd, std.sys.Token { raw: SIGNALS }, std.sys.Interest.of(.Readable)) }
+    let events: Vec<std.sys.PollEvent> = []
+    let next_id = FIRST_CONN
+    let at_door = true
+    let look_at = std.sys.Clock.now() + LOOK_EVERY
+    let alone_since = std.sys.Clock.now()
+    let idle = if idle_ms > 86_400_000 { 86_400_000_000_000 } else { idle_ms * 1_000_000 }
+    while !h.stopping {
+        let now = std.sys.Clock.now()
+        let until = look_at
+        if h.flush_at > 0 { until = std.num.min(until, h.flush_at) }
+        if h.conns.len() == 0 { until = std.num.min(until, alone_since + idle) }
+        let wait = if h.has_line() || until <= now { 0 } else { until - now }
+        let waited = try std.sys.Poll.wait(mut poll, mut events, .Some(wait))
+        if waited is .Err(_) { std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 }) }
+        for e in events {
+            if e.token.raw == LISTENER { h.accept_all(mut poll, listener, mut next_id); continue }
+            if e.token.raw == SIGNALS { if (std.sys.Signals.try_recv(signals) ?? .None) is .Some(_) { h.stopping = true }; continue }
+            let .Some(i) = h.conns.find_index { c => c.id == e.token.raw } else { continue }
+            if e.readable || e.hangup { h.conns[i].receive() }
+        }
+        // One request per connection and round, so that nobody waits for somebody else's long list.
+        for i in 0..h.conns.len() {
+            if h.stopping { break }
+            if h.conns[i].gone || h.conns[i].waiting() > ENOUGH { continue }
+            if h.conns[i].next_line() is .Some(line) {
+                h.answer_line(i, line)
+                // macOS turns connections away once 128 wait, so do not let them wait for the whole round.
+                h.accept_all(mut poll, listener, mut next_id)
+            }
+        }
+        for i in 0..h.conns.len() { h.conns[i].send(); h.conns[i].watch(mut poll) }
+        let had = h.conns.len()
+        h.sweep(mut poll)
+        // A listener that is not accepted from would wake the loop again and again.
+        if at_door != (h.conns.len() < MOST_CONNS) {
+            at_door = !at_door
+            let _ = if at_door { try std.sys.Poll.register(mut poll, listener, std.sys.Token { raw: LISTENER }, std.sys.Interest.of(.Readable)) } else { try std.sys.Poll.deregister(mut poll, listener) }
+        }
+        // So that a repaired project opens at the next try.
+        if h.failed.len() > 0 && had > 0 && h.conns.len() == 0 { h.stopping = true }
+        if h.conns.len() > 0 || had > 0 { alone_since = std.sys.Clock.now() }
+        if h.journal.gone { h.stopping = true }
+        let then = std.sys.Clock.now()
+        if h.failed.len() == 0 {
+            let due = h.flush_at > 0 && then >= h.flush_at
+            if due || then >= look_at { h.look() }
+            if due { h.flush() }
+        }
+        if then >= look_at { look_at = std.sys.Clock.now() + LOOK_EVERY }
+        if h.conns.len() == 0 && then >= alone_since + idle { h.stopping = true }
+    }
+    let _ = try std.sys.Signals.close(move signals)
+    let _ = try std.sys.Poll.close(mut poll)
+}
+
+fn Host.has_line(h: Host) -> bool {
+    for c in h.conns { if !c.gone && c.waiting() <= ENOUGH && c.has_line() { return true } }
+    false
+}
+
+fn Conn.has_line(c: Conn) -> bool { c.searched < c.inbox.len() }
+
+fn Host.accept_all(mut h: Host, mut poll: std.sys.Poller, listener: i32, mut next_id: u64) needs { std.sys.Net, std.sys.Poll } {
+    while h.conns.len() < MOST_CONNS {
+        let l = std.os.from_raw(listener)
+        let got = try std.sys.Net.accept_nonblocking(l)
+        let _ = std.os.into_raw(move l)
+        match move got {
+            .Err(_) => return
+            .Ok(fd) => {
+                let raw = std.os.into_raw(move fd)
+                let id = next_id
+                next_id += 1
+                if (try std.sys.Poll.register(mut poll, raw, std.sys.Token { raw: id }, std.sys.Interest.of(.Readable))) is .Err(_) { close_socket(raw); continue }
+                h.conns.push(Conn { id, fd: raw, inbox: std.bytes.Bytes.new(), outbox: std.bytes.Bytes.new() })
+            }
+        }
+    }
+}
+
+fn Conn.receive(mut c: Conn) needs { std.sys.Net } {
+    if c.gone || c.ended { return }
+    // A few reads at most, so that one busy connection does not hold up the others.
+    for _i in 0..16 {
+        if c.inbox.len() > LONGEST_LINE + ENOUGH { return }
+        let fd = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.recv_upto(fd, mut c.inbox, 65_536)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => { if n == 0 { c.ended = true; return } }
+            .Err(e) => { if e.kind is .WouldBlock { return }; c.gone = true; return }
+        }
+    }
+}
+
+/// What came in on a connection.
+pub enum Line { Whole { text: str }, Unusable { reason: str } }
+
+/// The next line, if all of it is here.
+fn Conn.next_line(mut c: Conn) -> Option<Line> {
+    loop {
+        let n = c.inbox.len()
+        let stop = std.bytes.find_byte(c.inbox, c.searched, n, '\n')
+        if stop == n {
+            c.searched = n
+            if n > LONGEST_LINE {
+                let first = !c.skipping
+                c.inbox.clear()
+                c.searched = 0
+                c.skipping = true
+                if first { return .Some(.Unusable("the line is longer than 16 MB")) }
+            }
+            return .None
+        }
+        let text = try c.inbox.to_str_range(0, stop)
+        c.inbox.consume(stop + 1)
+        c.searched = 0
+        if c.skipping { c.skipping = false; continue }
+        if stop > LONGEST_LINE { return .Some(.Unusable("the line is longer than 16 MB")) }
+        match text {
+            .Ok(t) => { if t.trim().len() == 0 { continue }; return .Some(.Whole(t)) }
+            .Err(_) => return .Some(.Unusable("the line is not UTF-8 text"))
+        }
+    }
+}
+
+fn Conn.send(mut c: Conn) needs { std.sys.Net } {
+    while !c.gone && c.waiting() > 0 {
+        let fd = std.os.from_raw(c.fd)
+        let got = try std.sys.Net.send_from(fd, c.outbox, c.sent)
+        let _ = std.os.into_raw(move fd)
+        match got {
+            .Ok(n) => { c.sent += n }
+            .Err(e) => { if e.kind is .WouldBlock { break }; c.gone = true }
+        }
+    }
+    if c.sent == c.outbox.len() { c.outbox.clear(); c.sent = 0 }
+    else if c.sent > ENOUGH && c.sent > c.outbox.len() / 2 { c.outbox.consume(c.sent); c.sent = 0 }
+    if c.ended && c.waiting() == 0 && !c.has_line() { c.gone = true }
+}
+
+/// Asks only for the events this connection can use now.
+fn Conn.watch(mut c: Conn, mut poll: std.sys.Poller) needs { std.sys.Poll } {
+    if c.gone { return }
+    let read = !c.ended && c.waiting() <= ENOUGH && c.inbox.len() <= LONGEST_LINE + ENOUGH
+    let write = c.waiting() > 0
+    if read == c.readable_watched && write == c.writable_watched { return }
+    let want = std.sys.Interest.empty()
+    if read { want = want.with(.Readable) }
+    if write { want = want.with(.Writable) }
+    if want.is_empty() { let _ = try std.sys.Poll.deregister(mut poll, c.fd) }
+    else if !c.readable_watched && !c.writable_watched {
+        if (try std.sys.Poll.register(mut poll, c.fd, std.sys.Token { raw: c.id }, want)) is .Err(_) { c.gone = true }
+    }
+    else if (try std.sys.Poll.modify(mut poll, c.fd, std.sys.Token { raw: c.id }, want)) is .Err(_) { c.gone = true }
+    c.readable_watched = read
+    c.writable_watched = write
+}
+
+fn Host.sweep(mut h: Host, mut poll: std.sys.Poller) needs { std.sys.Net, std.sys.Poll } {
+    if (h.conns.find_index { c => c.gone }) is .None { return }
+    let old = std.mem.take(mut h.conns)
+    for c in move old {
+        if !c.gone { h.conns.push(move c); continue }
+        let _ = try std.sys.Poll.deregister(mut poll, c.fd)
+        close_socket(c.fd)
+    }
+}
+
+/// Gives the last answers a moment to leave, then closes everything.
+fn Host.hang_up_all(mut h: Host) needs { std.sys.Net, std.sys.Clock } {
+    for _i in 0..200 {
+        let left = false
+        for i in 0..h.conns.len() { h.conns[i].send(); if !h.conns[i].gone && h.conns[i].waiting() > 0 { left = true } }
+        if !left { break }
+        std.sys.Clock.sleep(std.time.Duration { ns: 5_000_000 })
+    }
+    for c in h.conns { close_socket(c.fd) }
+    h.conns.clear()
+}

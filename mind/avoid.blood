@@ -1,0 +1,213 @@
+/// Getting past each other without a bump and without trembling: everybody picks the speed nearest to the wanted one that nobody runs into for a while,
+/// when the others do the same. The method is known as optimal reciprocal collision avoidance.
+namespace mind
+
+/// Somebody near, as seen from who wants to get past.
+@derive(Copy)
+pub struct Other {
+    pub x: f32
+    pub z: f32
+    /// Its speed.
+    pub vx: f32
+    pub vz: f32
+    pub radius: f32
+    /// How much of getting out of the way is up to us: 0.5 when the other one does the same, 1 when it does not care.
+    pub ours: f32 = 0.5
+}
+
+/// Speeds on the left of a line through `px`, `pz` along `dx`, `dz` are allowed.
+@derive(Copy)
+struct Limit { px: f32, pz: f32, dx: f32, dz: f32 }
+
+/// Seconds that are looked ahead, and in which who overlaps gets apart.
+const AHEAD: f32 = 1.2
+const APART: f32 = 0.25
+
+@inline(always)
+fn cross(ax: f32, az: f32, bx: f32, bz: f32) -> f32 { ax * bz - az * bx }
+
+/// The speed to take, for somebody at `x`, `z` who goes at `vx`, `vz`, wants `wx`, `wz` and never goes faster than `most`.
+pub fn avoid(x: f32, z: f32, radius: f32, vx: f32, vz: f32, wx: f32, wz: f32, most: f32, others: Vec<Other>) -> (f32, f32) {
+    if others.len() == 0 { return (wx, wz) }
+    // A little to the right of whoever comes towards us or stands there, as people do. Otherwise a crowd that wants to get through itself gets stuck.
+    let (tx, tz) = bend(x, z, radius, vx, vz, wx, wz, others)
+    let limits: [Limit; 12] = [Limit { px: 0.0, pz: 0.0, dx: 0.0, dz: 0.0 }; 12]
+    let many: u64 = 0
+    for o in others {
+        if many == 12 { break }
+        let px = o.x - x; let pz = o.z - z
+        let rx = vx - o.vx; let rz = vz - o.vz
+        let d2 = px * px + pz * pz
+        let r = radius + o.radius
+        let dx: f32 = 0.0; let dz: f32 = 0.0; let ux: f32 = 0.0; let uz: f32 = 0.0
+        if d2 > r * r {
+            // From the middle of the small circle that cuts off what is too far ahead to matter.
+            let cx = rx - px / AHEAD; let cz = rz - pz / AHEAD
+            let c2 = cx * cx + cz * cz
+            let dot1 = cx * px + cz * pz
+            if dot1 < 0.0 && dot1 * dot1 > r * r * c2 {
+                let c = std.f32.sqrt(c2)
+                if c < 0.00001 { continue }
+                let nx = cx / c; let nz = cz / c
+                dx = nz; dz = -nx
+                let k = r / AHEAD - c
+                ux = nx * k; uz = nz * k
+            } else {
+                let leg = std.f32.sqrt(d2 - r * r)
+                if cross(px, pz, cx, cz) > 0.0 { dx = (px * leg - pz * r) / d2; dz = (px * r + pz * leg) / d2 }
+                else { dx = -(px * leg + pz * r) / d2; dz = -(-px * r + pz * leg) / d2 }
+                let k = rx * dx + rz * dz
+                ux = dx * k - rx; uz = dz * k - rz
+            }
+        } else {
+            let cx = rx - px / APART; let cz = rz - pz / APART
+            let c = std.f32.sqrt(cx * cx + cz * cz)
+            // In exactly the same place: each to a side of its own.
+            let (nx, nz) = if c < 0.00001 { (1.0f32, 0.0f32) } else { (cx / c, cz / c) }
+            dx = nz; dz = -nx
+            let k = r / APART - c
+            ux = nx * k; uz = nz * k
+        }
+        limits[many] = Limit { px: vx + ux * o.ours, pz: vz + uz * o.ours, dx, dz }
+        many += 1
+    }
+    let (rx, rz, stop) = fit(limits, many, most, tx, tz, false)
+    if stop == many { return (rx, rz) }
+    // There is no such speed. The one that breaks the limits least.
+    let bx = rx; let bz = rz
+    let worst: f32 = 0.0
+    for i in stop..many {
+        let a = limits[i]
+        if cross(a.dx, a.dz, a.px - bx, a.pz - bz) <= worst { continue }
+        let less: [Limit; 12] = [Limit { px: 0.0, pz: 0.0, dx: 0.0, dz: 0.0 }; 12]
+        let n: u64 = 0
+        for j in 0..i {
+            let b = limits[j]
+            let d = cross(a.dx, a.dz, b.dx, b.dz)
+            let l = Limit { px: 0.0, pz: 0.0, dx: 0.0, dz: 0.0 }
+            if d.abs() < 0.00001 {
+                if a.dx * b.dx + a.dz * b.dz > 0.0 { continue }
+                l.px = (a.px + b.px) * 0.5; l.pz = (a.pz + b.pz) * 0.5
+            } else {
+                let t = cross(b.dx, b.dz, a.px - b.px, a.pz - b.pz) / d
+                l.px = a.px + a.dx * t; l.pz = a.pz + a.dz * t
+            }
+            let ex = b.dx - a.dx; let ez = b.dz - a.dz
+            let e = std.f32.sqrt(ex * ex + ez * ez)
+            if e < 0.00001 { continue }
+            l.dx = ex / e; l.dz = ez / e
+            less[n] = l
+            n += 1
+        }
+        let (qx, qz, end) = fit(less, n, most, -a.dz, a.dx, true)
+        if end == n { bx = qx; bz = qz }
+        worst = cross(a.dx, a.dz, a.px - bx, a.pz - bz)
+    }
+    (bx, bz)
+}
+
+fn bend(x: f32, z: f32, radius: f32, vx: f32, vz: f32, wx: f32, wz: f32, others: Vec<Other>) -> (f32, f32) {
+    let w = std.f32.sqrt(wx * wx + wz * wz)
+    if w < 0.1 { return (wx, wz) }
+    let much: f32 = 0.0
+    let close = false
+    for o in others {
+        let px = o.x - x; let pz = o.z - z
+        let d = std.f32.sqrt(px * px + pz * pz)
+        if d < radius + o.radius + 0.4 { close = true }
+        let ahead = (px * wx + pz * wz) / (w * high(d, 0.01))
+        // Who goes the same way is no reason.
+        if ahead < 0.5 || o.vx * wx + o.vz * wz > w * w * 0.5 { continue }
+        much += (ahead - 0.5) * high(1.0 - d / PLOT, 0.0)
+    }
+    // Held up in a crowd, everybody goes further round, and the crowd begins to turn until it opens.
+    let held = if close { low(high(1.0 - (vx * wx + vz * wz) / (w * w), 0.0), 1.0) } else { 0.0 }
+    let turn = low(much * 0.9 + held, 1.2)
+    if turn < 0.01 { return (wx, wz) }
+    let (s, c) = std.f32.sin_cos(turn)
+    (wx * c - wz * s, wx * s + wz * c)
+}
+
+/// The speed nearest to the wanted one within all limits, and the number of the first limit that does not go. `far`: as far as possible that way instead.
+fn fit(limits: [Limit; 12], many: u64, most: f32, wx: f32, wz: f32, far: bool) -> (f32, f32, u64) {
+    let w2 = wx * wx + wz * wz
+    let k = if far { most } else if w2 > most * most { most / std.f32.sqrt(w2) } else { 1.0 }
+    let rx = wx * k; let rz = wz * k
+    for i in 0..many {
+        let a = limits[i]
+        if cross(a.dx, a.dz, a.px - rx, a.pz - rz) <= 0.0 { continue }
+        // Along this limit, between the others and not too fast.
+        let d = a.px * a.dx + a.pz * a.dz
+        let q = d * d + most * most - (a.px * a.px + a.pz * a.pz)
+        if q < 0.0 { return (rx, rz, i) }
+        let s = std.f32.sqrt(q)
+        let lo = -d - s; let hi = -d + s
+        for j in 0..i {
+            let b = limits[j]
+            let e = cross(a.dx, a.dz, b.dx, b.dz)
+            let f = cross(b.dx, b.dz, a.px - b.px, a.pz - b.pz)
+            if e.abs() <= 0.00001 { if f < 0.0 { return (rx, rz, i) }; continue }
+            let t = f / e
+            if e >= 0.0 { hi = low(hi, t) } else { lo = high(lo, t) }
+            if lo > hi { return (rx, rz, i) }
+        }
+        let t = if far { if wx * a.dx + wz * a.dz > 0.0 { hi } else { lo } } else { low(high(a.dx * (wx - a.px) + a.dz * (wz - a.pz), lo), hi) }
+        rx = a.px + a.dx * t; rz = a.pz + a.dz * t
+    }
+    (rx, rz, many)
+}
+
+/// Who is near whom, made anew in every step.
+pub struct Crowd {
+    /// Place, speed and radius of everybody, and how much of getting out of the way is theirs: 0 for somebody who does not care, else 0.5.
+    pub all: Vec<Other> = []
+    first: Vec<u32> = []
+    next: Vec<u32> = []
+}
+
+const PLOTS: u64 = 1024
+/// The side of a plot, in metres.
+const PLOT: f32 = 3.0
+
+@inline(always)
+fn plot_of(x: i64, z: i64) -> u64 { ((x * 73856093) ^ (z * 19349663)).abs().to_u64() % PLOTS }
+
+pub fn Crowd.sort(mut c: Crowd) {
+    if c.first.len() != PLOTS { c.first = Vec.filled(PLOTS, NONE) } else { for n in 0..PLOTS { c.first[n] = NONE } }
+    c.next.clear()
+    for n in 0..c.all.len() {
+        let p = plot_of(down_to(c.all[n].x / PLOT), down_to(c.all[n].z / PLOT))
+        c.next.push(c.first[p])
+        c.first[p] = n.to_u32()
+    }
+}
+
+/// The nearest ones to number `me` within 3 metres, at most 8 of them. `with` says who counts, besides those who are far above or below.
+pub fn Crowd.near(c: Crowd, me: u64, heights: Vec<(f32, f32)>, mut out: Vec<Other>) {
+    out.clear()
+    let a = c.all[me]
+    let (y0, y1) = heights[me]
+    let far: [f32; 8] = [0.0; 8]
+    let cx = down_to(a.x / PLOT); let cz = down_to(a.z / PLOT)
+    for dz in -1i64..2 { for dx in -1i64..2 {
+        let n = c.first[plot_of(cx + dx, cz + dz)]
+        while n != NONE {
+            let i = n.to_u64()
+            n = c.next[i]
+            if i == me { continue }
+            let o = c.all[i]
+            // Two plots may share a place in the list.
+            if down_to(o.x / PLOT) != cx + dx || down_to(o.z / PLOT) != cz + dz { continue }
+            let ex = o.x - a.x; let ez = o.z - a.z
+            let d = ex * ex + ez * ez
+            if d > PLOT * PLOT || heights[i].0 > y1 || heights[i].1 < y0 { continue }
+            if out.len() == 8 && far[7] <= d { continue }
+            if out.len() < 8 { out.push(o) }
+            let k = out.len() - 1
+            while k > 0 && far[k - 1] > d { far[k] = far[k - 1]; out[k] = out[k - 1]; k -= 1 }
+            far[k] = d
+            // Somebody has to go first, or a ring of them stands still for ever.
+            out[k] = Other { ours: if o.ours == 0.0 { 1.0 } else if i < me { 0.8 } else { 0.2 }, ..o }
+        }
+    } }
+}

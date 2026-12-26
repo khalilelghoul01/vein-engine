@@ -1,0 +1,202 @@
+/// Lists that open over the window, and the palette that reaches every command.
+namespace editor
+
+struct Entry { name: str, symbol: str, msg: Msg, note: str = "", apart: bool = false }
+
+fn menus(e: Editor, mut v: ui.View<Msg>) {
+    let list: Vec<Entry> = []
+    let x: f32 = 0.0
+    let y: f32 = 0.0
+    let w: f32 = 216.0
+    match e.menu {
+        .None => return
+        .Color { at } => { picker(e, mut v, at); return }
+        .Add => { chooser(e, mut v); return }
+        .Components => { chooser(e, mut v); return }
+        .Console => { console_menu(e, mut v); return }
+        .Debug => { debug_menu(e, mut v); return }
+        .Model { .. } => { chooser(e, mut v); return }
+        .Scenes => {
+            x = BUTTONS_W + 70.0
+            y = TOP_H - 6.0
+            for s in e.copy.scenes() { list.push(Entry { name: plain(s), symbol: if s == e.scene { "checkmark" } else { "mountain.2" }, msg: .OpenScene { scene: s.clone() } }) }
+            list.push(Entry { name: "New scene", symbol: "plus", msg: .PaletteOpenOn { command: "scene.create" } })
+        }
+        .Object { x: px, y: py } => { x = px; y = py; list = e.for_picked() }
+        .Track => { x = e.menu_x - 100.0; y = e.py_menu; list = e.for_track() }
+        .List { x: px, y: py } => { x = px; y = py; list = e.for_list() }
+        .Order => {
+            x = 10.0
+            y = TOP_H + 42.0
+            for (name, order) in [("What matters first", Order.First), ("By name", Order.Name), ("By kind", Order.Kind)] { list.push(Entry { name: name.clone(), symbol: if e.sizes.order == order { "checkmark" } else { "" }, msg: .OrderBy { order } }) }
+            list.push(Entry { name: "Equal things in one line", symbol: if e.sizes.fold { "checkmark" } else { "" }, msg: .FoldEqual, apart: true })
+            list.push(Entry { name: "Open everything", symbol: "", msg: .OpenAll { open: true }, apart: true })
+            list.push(Entry { name: "Close everything", symbol: "", msg: .OpenAll { open: false } })
+        }
+        .Choice { at } => {
+            x = e.win_w - e.right_w + 14.0 + LABEL_W
+            y = e.py_menu
+            w = e.right_w - LABEL_W - 28.0
+            let parts = std.text.split(at, "|")
+            for s in e.sections {
+                if s.kind != parts[0] { continue }
+                for f in s.fields {
+                    if f.name != parts[1] { continue }
+                    match f.control {
+                        .Choice { of } => for o in of { list.push(Entry { name: plain(o), symbol: if core.quoted(o) == f.value { "checkmark" } else { "" }, msg: .Set { at: at.clone(), value: core.quoted(o) } }) }
+                        .File { folder } => { for o in e.surface_files(folder) { list.push(Entry { name: surface_name(o), symbol: if core.quoted(o) == f.value { "checkmark" } else { "" }, msg: .Set { at: at.clone(), value: core.quoted(o) } }) } }
+                        _ => ()
+                    }
+                }
+            }
+        }
+    }
+    popup(e, mut v, x, y, w, list)
+}
+
+fn popup(e: Editor, mut v: ui.View<Msg>, x: f32, y: f32, w: f32, list: Vec<Entry>) {
+    let k = e.ink()
+    let tall = std.f32.min(list.len().to_f32() * 28.0 + 12.0 + (list.filter { l => l.apart }).len().to_f32() * 9.0, e.win_h - 12.0)
+    let left = std.f32.clamp(x, 6.0, e.win_w - w - 6.0)
+    let high = std.f32.clamp(y, 6.0, e.win_h - tall - 6.0)
+    // Pressing anywhere else closes it.
+    let cover = v.style(ui.Style { overlay: true })
+    v.col("cover", ui.Box { w: .Fill, h: .Fill, style: cover, pad: ui.Insets { left, top: high, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Open { menu: .None })
+        // A cover keeps the window's own keys away, so it needs this one itself.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        let st = v.style(ui.Style { radius: 11.0, bg: .Some(k.top), pad: ui.Insets.all(6.0), shadow_blur: 30.0, shadow_dy: 10.0, shadow_alpha: 0.45, clip_children: true })
+        v.col("list", ui.Box { w: .Fixed(w), h: .Fixed(tall), style: st }) { mut v =>
+            v.scroll("s", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+                for i in 0..list.len() {
+                    if list[i].apart { gap(mut v, "apart${i}", 9.0) }
+                    let line = v.style(ui.Style { radius: 7.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(ui.Color.over_srgb(k.top, k.text, 0.09)) })
+                    v.row_ix(i, ui.Box { h: .Fixed(28.0), align: .Center, gap: 9.0, style: line, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                        v.on_click(list[i].msg.clone())
+                        if list[i].symbol.len() > 0 { mark(mut v, "i", list[i].symbol, 12.0, k.soft) } else { gap(mut v, "i", 17.0) }
+                        let t = words(mut v, 12.5, ui.FACE_REGULAR, k.text)
+                        v.text_box("t", list[i].name, .Fill, .Fixed(17.0), t)
+                        if list[i].note.len() > 0 {
+                            let n = words(mut v, 11.5, ui.FACE_REGULAR, k.faint)
+                            v.text("n", list[i].note, n)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The right click menu of what is selected, in the list and in the view.
+fn Editor.for_picked(e: Editor) -> Vec<Entry> {
+    let one = e.picked.len() == 1
+    let i = e.place_of(e.last_picked()) ?? 0
+    if i >= e.items.len() { return [] }
+    let it: view Item = e.items[i]
+    let (hidden, locked) = (e.is_off(it.id), e.is_locked(it.id))
+    let out: Vec<Entry> = []
+    if one { out.push(Entry { name: "Rename", symbol: "pencil", msg: .Rename { id: "" }, note: "Enter" }) }
+    out.push(Entry { name: "Look at it", symbol: "viewfinder", msg: .Look { how: "picked" }, note: "F" })
+    out.push(Entry { name: "Select all like it", symbol: "square.on.square.dashed", msg: .PickAlike })
+    out.push(Entry { name: "Duplicate", symbol: "plus.square.on.square", msg: .Duplicate, note: "Cmd D", apart: true })
+    out.push(Entry { name: "Copy", symbol: "doc.on.doc", msg: .Copy, note: "Cmd C" })
+    if e.clip.len() > 0 { out.push(Entry { name: "Paste", symbol: "clipboard", msg: .Paste, note: "Cmd V" }) }
+    out.push(Entry { name: "Group", symbol: GROUP, msg: .Group, note: "Cmd G" })
+    if it.family == GROUPS && it.end.to_u64() > i + 1 { out.push(Entry { name: "Ungroup", symbol: "square.stack.3d.up.slash", msg: .Ungroup, note: "Shift Cmd G" }) }
+    out.push(Entry { name: if hidden { "Show it again" } else { "Hide, only for you" }, symbol: if hidden { "eye" } else { "eye.slash" }, msg: .SwitchPicked { locks: false, only: false }, note: "H", apart: true })
+    out.push(if e.eyes.only.len() > 0 { Entry { name: "Show everything", symbol: "eye", msg: .AllOn { locks: false } } } else { Entry { name: "Show only this", symbol: "eye.circle", msg: .SwitchPicked { locks: false, only: true }, note: "Shift H" } })
+    out.push(Entry { name: if locked { "Unlock" } else { "Lock" }, symbol: if locked { "lock.open" } else { "lock" }, msg: .SwitchPicked { locks: true, only: false }, note: "Cmd L" })
+    if one && doc.split_id(it.id) is .None {
+        if it.from.len() > 0 {
+            out.push(Entry { name: "Change all copies too", symbol: PREFAB, msg: .PrefabDo { command: "prefab.apply" }, apart: true })
+            out.push(Entry { name: "Let go of the prefab", symbol: "link.badge.plus", msg: .PrefabDo { command: "prefab.detach" } })
+        } else { out.push(Entry { name: "Make a prefab", symbol: PREFAB, msg: .PrefabDo { command: "prefab.create" }, apart: true }) }
+        if e.copy.tree.has(e.scene, it.id, "Mesh") && e.material_of(it.id).len() == 0 { out.push(Entry { name: "Make a material", symbol: "paintpalette", msg: .MakeMaterial }) }
+    }
+    out.push(Entry { name: if one { "Delete" } else { "Delete ${e.picked.len()} things" }, symbol: "trash", msg: .Delete, note: "Backspace", apart: true })
+    out
+}
+
+/// The right click menu where the list is empty.
+fn Editor.for_list(e: Editor) -> Vec<Entry> {
+    let out = [Entry { name: "Add an object", symbol: "plus", msg: .Open { menu: .Add }, note: "Shift A" }]
+    if e.clip.len() > 0 { out.push(Entry { name: "Paste", symbol: "clipboard", msg: .Paste, note: "Cmd V" }) }
+    out.push(Entry { name: if e.is_filtered() { "Select all that were found" } else { "Select everything" }, symbol: "checklist", msg: .PickAll, note: "Cmd A" })
+    if e.eyes.now.any({ off => off }) { out.push(Entry { name: "Show everything", symbol: "eye", msg: .AllOn { locks: false }, apart: true }) }
+    if e.locks.now.any({ off => off }) { out.push(Entry { name: "Unlock everything", symbol: "lock.open", msg: .AllOn { locks: true } }) }
+    out.push(Entry { name: "Open everything", symbol: "chevron.down", msg: .OpenAll { open: true }, apart: true })
+    out.push(Entry { name: "Close everything", symbol: "chevron.right", msg: .OpenAll { open: false } })
+    out
+}
+
+/// One thing the palette can do.
+pub struct Deed { pub name: str, pub note: str, pub msg: Msg, pub symbol: str = "command", pub key: str = "" }
+
+fn palette(e: Editor, mut v: ui.View<Msg>) {
+    if !e.palette.open { return }
+    let k = e.ink()
+    let cover = v.style(ui.Style { overlay: true, bg: .Some(rgb(0x000000).with_alpha(0.35)) })
+    v.col("dim", ui.Box { w: .Fill, h: .Fill, align: .Center, style: cover, pad: ui.Insets { left: 0.0, top: 120.0, right: 0.0, bottom: 0.0 } }) { mut v =>
+        v.on_click(.Palette { open: false })
+        // A cover keeps the window's own keys away, so it needs this one itself.
+        v.key(ui.KeyIn.Escape, ui.Mods {}, .Cancel)
+        let st = v.style(ui.Style { radius: 14.0, bg: .Some(k.panel), pad: ui.Insets.all(8.0), shadow_blur: 50.0, shadow_dy: 18.0, shadow_alpha: 0.5 })
+        v.col("box", ui.Box { w: .Fixed(560.0), h: .Hug, gap: 4.0, style: st }) { mut v =>
+            v.on_click(.Nothing)
+            match e.palette.form {
+                .Some(f) => form(f, mut v)
+                .None => {
+                    let box = v.style(ui.Style { radius: 9.0, bg: .Some(k.well), color: .Some(if e.palette.text.len() > 0 { k.text } else { k.faint }), caret_ink: .Some(k.text), font: size(15.0, ui.FACE_REGULAR), pad: ui.Insets.xy(12.0, 0.0) })
+                    v.field("find", "What do you want to do?", e.palette.text, ui.FieldSpec { h: .Fixed(42.0), style: box }, |move text| Msg.PaletteType { text })
+                    v.on_key(ui.KeyIn.Down, ui.Mods {}, .PaletteMove { by: 1 })
+                    v.on_key(ui.KeyIn.Up, ui.Mods {}, .PaletteMove { by: -1 })
+                    v.on_key(ui.KeyIn.Enter, ui.Mods {}, .PaletteTake { at: e.palette.at })
+                    let deeds = e.deeds()
+                    let from = if e.palette.at > 8 { e.palette.at - 8 } else { 0 }
+                    if deeds.len() == 0 { let t = words(mut v, 13.0, ui.FACE_REGULAR, k.soft); v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(12.0, 0.0) }) { mut v => v.text("t", "Nothing is called ${e.palette.text.trim()}", t) } }
+                    for i in from..std.num.min(from + 10, deeds.len()) {
+                        let on = i == e.palette.at
+                        let line = v.style(ui.Style { radius: 8.0, bg: .Some(if on { k.raised } else { ui.Color.clear() }), hover_bg: .Some(k.raised) })
+                        v.row_ix(i, ui.Box { h: .Fixed(34.0), align: .Center, gap: 12.0, style: line, pad: ui.Insets.xy(12.0, 0.0) }) { mut v =>
+                            v.on_click(.PaletteTake { at: i })
+                            mark(mut v, "i", deeds[i].symbol, 13.0, if on { k.text } else { k.soft })
+                            let a = words(mut v, 13.0, ui.FACE_MEDIUM, k.text)
+                            let b = words(mut v, 12.0, ui.FACE_REGULAR, k.faint)
+                            v.text("a", deeds[i].name, a)
+                            v.text_box("b", deeds[i].note, .Fill, .Fixed(17.0), b)
+                            if deeds[i].key.len() > 0 { keycap(k, mut v, "k", deeds[i].key) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn form(f: Form, mut v: ui.View<Msg>) {
+    let k = ink()
+    v.col("form", ui.Box { h: .Hug, gap: 10.0, pad: ui.Insets.all(12.0) }) { mut v =>
+        let a = words(mut v, 15.0, ui.FACE_SEMIBOLD, k.text)
+        let b = words(mut v, 12.0, ui.FACE_REGULAR, k.soft)
+        v.text("a", deed_name(f.command), a)
+        v.text("b", f.about, b)
+        for i in 0..f.fields.len() {
+            v.row_ix(i, ui.Box { h: .Hug, gap: 10.0, align: .Center }) { mut v =>
+                let l = words(mut v, 12.5, ui.FACE_MEDIUM, if f.fields[i].needed { k.text } else { k.soft })
+                v.text_box("l", plain(f.fields[i].name), .Fixed(110.0), .Fixed(18.0), l)
+                let st = v.style(ui.Style { radius: 8.0, bg: .Some(k.well), color: .Some(k.text), font: size(13.0, ui.FACE_REGULAR), pad: ui.Insets.xy(10.0, 0.0) })
+                v.field("f", if f.fields[i].note.len() > 0 { f.fields[i].note } else if f.fields[i].needed { "Needed" } else { "Optional" }, f.fields[i].text, ui.FieldSpec { h: .Fixed(32.0), style: st }, |move text| Msg.FormType { at: i, text })
+                v.on_key(ui.KeyIn.Enter, ui.Mods {}, .FormSend)
+            }
+        }
+        v.row("go", ui.Box { h: .Hug, gap: 8.0, align: .Center }) { mut v =>
+            v.space()
+            let st = v.style(ui.Style { radius: 8.0, bg: .Some(k.mine), hover_bg: .Some(rgb(0xFFAC5E)), pad: ui.Insets.xy(16.0, 0.0) })
+            v.row("send", ui.Box { w: .Hug, h: .Fixed(32.0), align: .Center, style: st }) { mut v =>
+                v.on_click(.FormSend)
+                let t = words(mut v, 13.0, ui.FACE_SEMIBOLD, rgb(0x241507))
+                v.text("t", deed_name(f.command), t)
+            }
+        }
+    }
+}

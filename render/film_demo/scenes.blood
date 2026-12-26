@@ -1,0 +1,181 @@
+namespace film_demo
+
+/// What is hard for smooth edges, for a trail and for a lens: wires, bars, leaves, spokes, small bright lamps far away.
+struct Kit {
+    cube: render.ModelId, sphere: render.ModelId, plane: render.ModelId, cylinder: render.ModelId
+    crate: render.ModelId, sheet: render.ModelId, glass: render.ModelId, oak: render.ModelId, birch: render.ModelId
+}
+
+fn Kit.load(mut r: render.Renderer) -> Kit needs { render.Native } fails { render.Error } {
+    Kit {
+        cube: r.put(shape("cube"))?, sphere: r.put(shape("sphere"))?, plane: r.put(shape("plane"))?, cylinder: r.put(shape("cylinder"))?
+        crate: r.put(crate())?, sheet: r.put(sheet())?, glass: r.put(glass())?
+        oak: r.put(grow.plant(core.Plant { kind: .Oak, seed: 3.0, height: 6.0 }))?
+        birch: r.put(grow.plant(core.Plant { kind: .Birch, seed: 5.0, height: 7.0, leaves: 0.35 }))?
+    }
+}
+
+fn shape(name: str) -> asset.Model { asset.shape(name) ?? asset.Model {} }
+
+/// Boards of two colours with dark joints and fine lines.
+fn crate() -> asset.Model {
+    let m = shape("cube")
+    let color: Vec<u8> = []
+    for y in 0u32..256 {
+        for x in 0u32..256 {
+            let joint = x % 64 < 3 || y % 128 < 3
+            let light = (x / 64 + y / 128) % 2 == 0
+            let fine = if y % 8 == 0 { 24u8 } else { 0u8 }
+            if joint { color.append_copy([60, 52, 46, 255]) } else if light { color.append_copy([206 - fine, 150 - fine, 96 - fine, 255]) } else { color.append_copy([168 - fine, 112 - fine, 70 - fine, 255]) }
+        }
+    }
+    m.pictures = [asset.Picture { w: 256, h: 256, rgba: color }]
+    m.materials = [asset.Material { color_map: .Some(0), roughness: 0.6 }]
+    m
+}
+
+/// A sheet with round holes, seen from both sides.
+fn sheet() -> asset.Model {
+    let m = shape("plane")
+    let color: Vec<u8> = []
+    for y in 0u32..256 {
+        for x in 0u32..256 {
+            let fx = (x % 32).to_f32() - 15.5
+            let fy = (y % 32).to_f32() - 15.5
+            let r = std.f32.sqrt(fx * fx + fy * fy)
+            color.append_copy([200, 205, 210, std.f32.clamp((r - 13.0) * 60.0 + 128.0, 0.0, 255.0).to_u8()])
+        }
+    }
+    m.pictures = [asset.Picture { w: 256, h: 256, rgba: color }]
+    m.materials = [asset.Material { color_map: .Some(0), cutoff: 0.5, two_sided: true, metallic: 0.0, roughness: 0.5 }]
+    m
+}
+
+fn glass() -> asset.Model {
+    let m = shape("cube")
+    m.materials = [asset.Material { color: [0.25, 0.6, 0.75, 0.35], roughness: 0.05, see_through: true }]
+    m
+}
+
+fn v3(x: f32, y: f32, z: f32) -> math.Vec3 { math.Vec3.new(x, y, z) }
+fn at(x: f32, y: f32, z: f32) -> math.Mat4 { math.Mat4.from_translation(v3(x, y, z)) }
+fn box_at(x: f32, y: f32, z: f32, w: f32, h: f32, d: f32) -> math.Mat4 { at(x, y, z).mul(math.Mat4.from_scale(v3(w, h, d))) }
+/// A colour as a person picks it, 0 to 255, made linear.
+fn rgb(r: f32, g: f32, b: f32) -> [f32; 3] { [std.f32.pow(r / 255.0, 2.2), std.f32.pow(g / 255.0, 2.2), std.f32.pow(b / 255.0, 2.2)] }
+
+/// Where the camera is, and where it looks.
+@derive(Copy)
+struct Eye { from: math.Vec3, to: math.Vec3, fov: f32 = 1.0 }
+
+/// `t`: seconds. `move_`: `still`, `pan` turns, `walk` goes, `things` keeps the camera and moves the things.
+fn eye_of(scene: str, move_: str, t: f32, speed: f32) -> Eye {
+    let e = match scene {
+        "portrait" | "lights" => Eye { from: v3(0.0, 1.5, 3.0), to: v3(0.0, 1.35, 0.0), fov: 0.6 }
+        _ => Eye { from: v3(0.4, 1.7, 9.0), to: v3(0.0, 2.0, 0.0) }
+    }
+    match move_ {
+        "pan" => {
+            let a = std.f32.sin(t * 1.1) * 0.35 * speed
+            let d = e.to.sub(e.from)
+            e.to = e.from.add(v3(d.x * std.f32.cos(a) - d.z * std.f32.sin(a), d.y, d.x * std.f32.sin(a) + d.z * std.f32.cos(a)))
+        }
+        "walk" => {
+            let by = v3(std.f32.sin(t * 0.9) * 1.2 * speed, std.f32.abs(std.f32.sin(t * 5.0)) * 0.04, -t * 1.4 * speed)
+            e.from = e.from.add(by)
+            e.to = e.to.add(by)
+        }
+        _ => ()
+    }
+    e
+}
+
+fn sun(x: f32, y: f32, z: f32, k: f32) -> render.Lamp {
+    render.Lamp { kind: .Sun, direction: v3(x, y, z).normalize_or_zero(), color: [1.0 * k, 0.95 * k, 0.86 * k], shadows: true }
+}
+
+/// `t`: seconds, as far as the things have moved.
+fn build(scene: str, k: Kit, e: Eye, t: f32, aspect: f32) -> render.Frame {
+    let f = render.Frame { view_from: math.Mat4.look_at_rh(e.from, e.to, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(e.fov, aspect, 0.05, 1000.0), eye: e.from }
+    match scene { "portrait" => portrait(mut f, k, t), "lights" => lights(mut f, k, t), "door" => door(mut f, k), _ => wires(mut f, k, t) }
+    f
+}
+
+fn wires(mut f: render.Frame, k: Kit, t: f32) {
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 200.0, 1.0, 200.0), color: rgb(126.0, 134.0, 104.0), tag: 1 })
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.01, 0.0, 2.4, 1.0, 60.0), color: rgb(176.0, 168.0, 152.0), tag: 2 })
+    for n in 0u32..5 { f.items.push(render.Item { model: k.crate, world: box_at(3.4 + n.to_f32() * 0.1, 0.5 + n.to_f32() * 0.72, -2.0, 0.9, 0.7, 0.9).mul(math.Mat4.from_rotation_y(n.to_f32() * 0.5)), tag: 10 + n }) }
+    // Three posts, and between them wires of 8 millimetres.
+    for n in 0u32..3 { f.items.push(render.Item { model: k.cylinder, world: box_at(-9.0 + n.to_f32() * 9.0, 2.6, -8.0, 0.14, 5.2, 0.14), color: rgb(92.0, 84.0, 78.0), tag: 20 + n }) }
+    for n in 0u32..5 {
+        let q = at(0.0, 3.2 + n.to_f32() * 0.42, -8.0).mul(math.Mat4.from_rotation_z(1.5708 + n.to_f32() * 0.012)).mul(math.Mat4.from_scale(v3(0.008, 26.0, 0.008)))
+        f.items.push(render.Item { model: k.cylinder, world: q, color: rgb(40.0, 40.0, 44.0), tag: 30 + n })
+    }
+    // A fence of bars of 1 centimetre in front of a light wall.
+    f.items.push(render.Item { model: k.cube, world: box_at(-3.6, 1.2, -5.0, 5.0, 2.4, 0.2), color: rgb(232.0, 226.0, 214.0), tag: 40 })
+    for n in 0u32..42 { f.items.push(render.Item { model: k.cylinder, world: box_at(-5.8 + n.to_f32() * 0.11, 0.6, -3.0, 0.01, 1.2, 0.01), color: rgb(30.0, 32.0, 36.0), roughness: 0.4, tag: 50 + n }) }
+    f.items.push(render.Item { model: k.sheet, world: at(1.6, 1.2, 1.0).mul(math.Mat4.from_rotation_x(1.5708)), tag: 100 })
+    f.items.push(render.Item { model: k.birch, world: at(-1.2, 0.0, -1.5), tag: 101 })
+    f.items.push(render.Item { model: k.oak, world: at(6.5, 0.0, -9.0), tag: 102 })
+    // A wheel with twelve spokes that turns once in a second, and a ball that crosses the fence with 6 metres a second.
+    let turn = at(0.9, 1.0, 3.0).mul(math.Mat4.from_rotation_z(-t * 6.2832))
+    for n in 0u32..6 {
+        let q = turn.mul(math.Mat4.from_rotation_z(n.to_f32() * 0.5236)).mul(math.Mat4.from_scale(v3(0.02, 1.1, 0.02)))
+        f.items.push(render.Item { model: k.cube, world: q, color: rgb(190.0, 60.0, 40.0), tag: 110 + n })
+    }
+    for n in 0u32..24 {
+        let q = turn.mul(math.Mat4.from_rotation_z(n.to_f32() * 0.2618)).mul(box_at(0.55, 0.0, 0.0, 0.04, 0.15, 0.05))
+        f.items.push(render.Item { model: k.cube, world: q, color: rgb(40.0, 40.0, 44.0), tag: 120 + n })
+    }
+    f.items.push(render.Item { model: k.sphere, world: box_at(-6.0 + (t * 6.0) % 9.0, 0.9, -2.0, 0.5, 0.5, 0.5), color: rgb(240.0, 180.0, 40.0), roughness: 0.3, tag: 150 })
+    f.lamps = [sun(-0.45, -0.7, -0.55, 3.0)]
+    f.around.fog = 400.0
+}
+
+/// A head with hair at 3 metres, twigs next to it, something near by at the edge, and a street far behind.
+fn portrait(mut f: render.Frame, k: Kit, t: f32) {
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 200.0, 1.0, 200.0), color: rgb(126.0, 134.0, 104.0), tag: 1 })
+    f.items.push(render.Item { model: k.crate, world: box_at(0.0, 0.6, 0.0, 0.7, 1.2, 0.5).mul(math.Mat4.from_rotation_y(0.5)), tag: 2 })
+    f.items.push(render.Item { model: k.sphere, world: box_at(0.0, 1.45, 0.0, 0.42, 0.5, 0.42), color: rgb(214.0, 160.0, 130.0), roughness: 0.5, tag: 3 })
+    for n in 0u32..60 {
+        let a = n.to_f32() * 2.39996
+        let q = at(0.0, 1.5, 0.0).mul(math.Mat4.from_rotation_y(a)).mul(math.Mat4.from_rotation_z(0.25 + (n % 7).to_f32() * 0.17)).mul(box_at(0.0, 0.3, 0.0, 0.004, 0.3, 0.004))
+        f.items.push(render.Item { model: k.cylinder, world: q, color: rgb(60.0, 40.0, 30.0), tag: 160 + n })
+    }
+    f.items.push(render.Item { model: k.sheet, world: at(-0.85, 1.35, 0.0).mul(math.Mat4.from_rotation_x(1.5708)).mul(math.Mat4.from_scale(v3(0.7, 1.0, 0.7))), tag: 5 })
+    // Near by, out of focus.
+    f.items.push(render.Item { model: k.cylinder, world: box_at(0.42, 1.0, 2.0, 0.05, 3.0, 0.05), color: rgb(150.0, 40.0, 36.0), tag: 6 })
+    f.items.push(render.Item { model: k.birch, world: at(-2.6, 0.0, -5.0), tag: 7 })
+    f.items.push(render.Item { model: k.oak, world: at(3.5, 0.0, -12.0), tag: 8 })
+    for n in 0u32..14 {
+        let side: f32 = if n % 2 == 0 { -1.0 } else { 1.0 }
+        f.items.push(render.Item { model: k.crate, world: box_at(side * (4.0 + (n % 3).to_f32()), 1.5, -6.0 - n.to_f32() * 3.0, 3.0, 3.0, 3.0), tag: 20 + n })
+    }
+    f.lamps = [sun(-0.55, -0.6, -0.5, 3.0)]
+    f.around.fog = 300.0
+}
+
+/// A dark room with a door that stands open to a bright day.
+fn door(mut f: render.Frame, k: Kit) {
+    f.items.push(render.Item { model: k.plane, world: box_at(0.0, 0.0, 0.0, 200.0, 1.0, 200.0), color: rgb(126.0, 134.0, 104.0), tag: 1 })
+    let wall = rgb(150.0, 140.0, 126.0)
+    let parts: [[f32; 6]; 7] = [[0.0, 0.05, 0.0, 6.2, 0.1, 6.2], [0.0, 3.0, 0.0, 6.2, 0.2, 6.2], [0.0, 1.5, -3.0, 6.2, 3.0, 0.2], [-3.0, 1.5, 0.0, 0.2, 3.0, 6.2], [3.0, 1.5, 0.0, 0.2, 3.0, 6.2], [-1.8, 1.5, 3.0, 2.5, 3.0, 0.2], [1.8, 1.5, 3.0, 2.5, 3.0, 0.2]]
+    for n in 0u32..7 { let p = parts[n.to_u64()]; f.items.push(render.Item { model: k.cube, world: box_at(p[0], p[1], p[2], p[3], p[4], p[5]), color: wall, tag: 2 + n }) }
+    for n in 0u32..5 { f.items.push(render.Item { model: k.crate, world: box_at(-2.0 + n.to_f32(), 0.5, -2.0, 0.8, 0.8, 0.8), tag: 10 + n }) }
+    for n in 0u32..6 { f.items.push(render.Item { model: k.crate, world: box_at(-6.0 + n.to_f32() * 2.4, 0.5, 12.0 + (n % 2).to_f32() * 3.0, 1.0, 1.0, 1.0), tag: 20 + n }) }
+    f.lamps = [sun(-0.45, -0.7, -0.55, 3.0)]
+}
+
+/// The same at night, with small strong lamps behind and before it.
+fn lights(mut f: render.Frame, k: Kit, t: f32) {
+    portrait(mut f, k, t)
+    f.around = render.Surroundings { top: [0.004, 0.006, 0.016], horizon: [0.015, 0.017, 0.03], ground: [0.004, 0.004, 0.005], strength: 1.0 }
+    f.lamps = [render.Lamp { kind: .Spot, position: v3(1.6, 3.0, 2.6), direction: v3(-0.45, -0.5, -0.74).normalize_or_zero(), color: [16.0, 13.0, 10.0], range: 12.0, angle: 0.9, shadows: true }]
+    let colors: [[f32; 3]; 4] = [rgb(255.0, 190.0, 110.0), rgb(255.0, 120.0, 90.0), rgb(150.0, 200.0, 255.0), rgb(255.0, 225.0, 170.0)]
+    for n in 0u32..46 {
+        let x = ((n * 37 % 46).to_f32() / 46.0 - 0.5) * 22.0
+        let y = 0.6 + (n * 17 % 23).to_f32() / 23.0 * 5.5
+        let z = -14.0 - (n * 29 % 31).to_f32()
+        f.items.push(render.Item { model: k.sphere, world: box_at(x, y, z, 0.07, 0.07, 0.07), color: colors[(n % 4).to_u64()], glow: 60.0, tag: 230 + n })
+    }
+    f.items.push(render.Item { model: k.sphere, world: box_at(-0.32, 1.12, 2.15, 0.008, 0.008, 0.008), color: colors[2], glow: 60.0, tag: 290 })
+}

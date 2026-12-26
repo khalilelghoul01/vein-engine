@@ -1,0 +1,296 @@
+/// From the way of the pointer to new values for the entities' own Transforms.
+namespace stage
+
+const STEP_MOVE: f32 = 0.25
+const STEP_TURN: f32 = 15.0
+const STEP_SCALE: f32 = 0.1
+
+/// A handle being held. Everything is measured from the beginning, so nothing adds up on the way.
+pub struct Drag {
+    g: Gizmo
+    grip: Grip
+    x: f32
+    y: f32
+    axis: math.Vec3
+    level: math.Vec3
+    /// Where the arm or the ring was taken: metres from the middle, or an angle.
+    from: f32 = 0.0
+    /// The point of a square or the middle that was taken.
+    point: math.Vec3
+    /// Turning follows the pointer around the middle. Without it, it follows the ring's edge.
+    around: bool = false
+    raw: f32 = 0.0
+    last: f32 = 0.0
+    // What it came to, one of them by tool.
+    offset: math.Vec3 = math.Vec3 { x: 0.0, y: 0.0, z: 0.0 }
+    angle: f32 = 0.0
+    factors: math.Vec3 = math.Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    now: Vec<core.Transform>
+}
+
+/// Takes hold of a handle that `hit` answered.
+pub fn Gizmo.grab(g: Gizmo, handle: u32, v: View, x: f32, y: f32) -> Drag {
+    let grip = grip_of(handle) ?? .Middle
+    let axis = g.axis(grip)
+    let (level, _) = front(axis, v.toward(g.at))
+    let d = Drag { g: g.clone(), grip, x, y, axis, level, point: g.at, now: g.held.map { h => h.local } }
+    if g.tool == .Turn {
+        d.around = axis.dot(v.toward(g.at)).abs() > 0.35
+        d.from = ring_apart(v, math.Vec2.new(x, y), g.at, axis, level, d.radius(), std.f32.PI).1
+        if d.around { d.last = d.pointer_angle(v, x, y) ?? 0.0 }
+        return d
+    }
+    match grip {
+        .X | .Y | .Z => { d.from = slide(v, g.at, axis, x, y) ?? 0.0 }
+        _ => { d.point = v.on_plane(x, y, g.at, axis) ?? g.at }
+    }
+    // A scale is the ratio to where the arm was taken, which must not be the middle.
+    if g.tool == .Scale { d.from = std.num.max(d.from, g.size * 0.1) }
+    d
+}
+
+fn Drag.radius(d: Drag) -> f32 { if d.grip == .Screen { d.g.size * OUTER } else { d.g.size } }
+
+/// How far along `axis` from `at`, in metres, the pointer is: the point of the line that shows closest to the pointer,
+/// measured along the line on the picture. It stays calm where the closest point in space would not, when the line almost
+/// points at the camera and near its end on the horizon.
+fn slide(v: View, at: math.Vec3, axis: math.Vec3, x: f32, y: f32) -> Option<f32> {
+    let c = v.clip.mul_vec4(at.extend(1.0))
+    let d = v.clip.mul_vec4(axis.extend(0.0))
+    if c.w <= 0.000001 { return .None }
+    let (hw, hh) = (v.w * 0.5, v.h * 0.5)
+    let (cx, cy, dx, dy) = (c.x * hw, -c.y * hh, d.x * hw, -d.y * hh)
+    // Pixels per metre at `at`, along the line and in full.
+    let (sx, sy) = ((dx - cx / c.w * d.w) / c.w, (dy - cy / c.w * d.w) / c.w)
+    let speed = std.f32.sqrt(sx * sx + sy * sy)
+    let full = 1.0 / v.metres(at)
+    if speed < full * 0.001 { return .None }
+    let (ux, uy) = (sx / speed, sy / speed)
+    let (px, py) = (x - hw, y - hh)
+    let above = (px * c.w - cx) * ux + (py * c.w - cy) * uy
+    let below = (dx - px * d.w) * ux + (dy - py * d.w) * uy
+    .Some(above / std.num.max(below, std.num.max(speed * 0.05, full * 0.08) * c.w))
+}
+
+fn Drag.pointer_angle(d: Drag, v: View, x: f32, y: f32) -> Option<f32> {
+    let .Some(hit) = v.on_plane(x, y, d.g.at, d.axis) else { return .None }
+    let way = hit.sub(d.g.at)
+    .Some(std.f32.atan2(way.dot(d.axis.cross(d.level)), way.dot(d.level)))
+}
+
+/// The pointer is at a pixel now. `snap` jumps in steps: 0.25 metres, 15 degrees, 0.1 of scale.
+pub fn Drag.to(mut d: Drag, v: View, x: f32, y: f32, snap: bool) {
+    match d.g.tool {
+        .Turn => { d.follow_turn(v, x, y, snap); d.now = d.g.held.map { h => d.turned(h) } }
+        .Scale => { d.follow_scale(v, x, y); d.now = d.g.held.map { h => d.scaled(h, snap) } }
+        _ => { d.follow_move(v, x, y, snap); d.now = d.g.held.map { h => core.Transform { position: position_for(h, origin(h.place).add(d.offset)), ..h.local } } }
+    }
+}
+
+/// Where the held entities are in the world now, for the `over` of `build`.
+pub fn Drag.over(d: Drag) -> Vec<(str, math.Mat4)> {
+    let out: Vec<(str, math.Mat4)> = []
+    for i in 0..d.now.len() { out.push((d.g.held[i].id.clone(), d.g.held[i].above.mul(matrix(d.now[i])))) }
+    out
+}
+
+/// The new Transforms, relative to their parents, of the entities that changed. The places are exactly those of `over`.
+pub fn Drag.result(d: Drag) -> Vec<(str, core.Transform)> {
+    let out: Vec<(str, core.Transform)> = []
+    for i in 0..d.now.len() { if d.now[i] != d.g.held[i].local { out.push((d.g.held[i].id.clone(), d.now[i])) } }
+    out
+}
+
+/// What to show next to the pointer: `X 1.25 m`, `Y 30°`, `1.5 x`.
+pub fn Drag.note(d: Drag) -> str {
+    let names = ["X", "Y", "Z"]
+    match d.g.tool {
+        .Turn => {
+            let what = match d.grip { .X => "X ", .Y => "Y ", .Z => "Z ", _ => "" }
+            "${what}${short(d.angle / TURN, 1)}°"
+        }
+        .Scale => match d.grip {
+            .X => "X ${short(d.factors.x, 2)} x"
+            .Y => "Y ${short(d.factors.y, 2)} x"
+            .Z => "Z ${short(d.factors.z, 2)} x"
+            _ => "${short(d.factors.x, 2)} x"
+        }
+        _ => {
+            let out: Vec<str> = []
+            let free = free_axes(d.grip)
+            for i in 0..3 { if free[i] { out.push("${names[i]} ${short(d.offset.dot(d.g.axes[i]), 2)}") } }
+            "${std.text.join(out, "  ")} m"
+        }
+    }
+}
+
+fn short(v: f32, digits: u32) -> str {
+    let per: f64 = if digits == 1 { 10.0 } else if digits == 2 { 100.0 } else { 1000.0 }
+    let r = std.f64.round(v.to_f64() * per) / per
+    let s = "${if r == 0.0 { 0.0 } else { r }}"
+    if s.ends_with(".0") { s[0..s.len() - 2].clone() } else { s }
+}
+
+/// Draws the held handle where it is now, with a line along its way. Use this in place of `Gizmo.draw` during a drag.
+pub fn Drag.draw(d: Drag, v: View, mut shown: Shown) {
+    let g = Gizmo { at: d.g.at.add(d.offset), v, ..d.g.clone() }
+    g.size = v.metres(g.at) * ARM * v.unit
+    g.draw_some(mut shown, tag_of(d.grip), true)
+    let color: [f32; 4] = [LIT[0], LIT[1], LIT[2], 0.5]
+    if g.tool == .Turn {
+        for a in [d.from, d.from + d.angle] {
+            shown.frame.lines.push(render.Line { a: g.at, b: on_ring(g.at, d.axis, d.level, d.radius(), a), color, width: 1.5 * v.unit, on_top: true })
+        }
+        return
+    }
+    if d.grip is .X | .Y | .Z {
+        let way = d.axis.scale(g.size * 12.0)
+        shown.frame.lines.push(render.Line { a: g.at.sub(way), b: g.at.add(way), color, width: v.unit, on_top: true })
+    }
+}
+
+fn free_axes(g: Grip) -> [bool; 3] {
+    match g { .X => [true, false, false], .Y => [false, true, false], .Z => [false, false, true], .YZ => [false, true, true], .ZX => [true, false, true], .XY => [true, true, false], _ => [true, true, true] }
+}
+
+fn Drag.follow_move(mut d: Drag, v: View, x: f32, y: f32, snap: bool) {
+    let way = math.Vec3.ZERO
+    if d.grip is .X | .Y | .Z {
+        let .Some(t) = slide(v, d.g.at, d.axis, x, y) else { return }
+        way = d.axis.scale(t - d.from)
+    } else {
+        let .Some(hit) = v.on_plane(x, y, d.g.at, d.axis) else { return }
+        // Close to the horizon one pixel is a kilometre. The last good place is better than that.
+        if !v.flat && hit.distance(v.eye) > 60.0 * std.num.max(d.g.at.distance(v.eye), d.g.size) { return }
+        way = hit.sub(d.point)
+    }
+    if snap {
+        let free = free_axes(d.grip)
+        let sum = math.Vec3.ZERO
+        for i in 0..3 {
+            if !free[i] { continue }
+            // Along the world's axes things land on the grid, along their own they go in steps from where they were.
+            let axis = d.g.axes[i]
+            let zero = if d.g.world { d.g.at.dot(axis) } else { 0.0 }
+            sum = sum.add(axis.scale(std.f32.round((zero + way.dot(axis)) / STEP_MOVE) * STEP_MOVE - zero))
+        }
+        way = sum
+    }
+    d.offset = way
+}
+
+fn Drag.follow_turn(mut d: Drag, v: View, x: f32, y: f32, snap: bool) {
+    if d.around {
+        let .Some(now) = d.pointer_angle(v, x, y) else { return }
+        d.raw += std.f32.atan2(std.f32.sin(now - d.last), std.f32.cos(now - d.last))
+        d.last = now
+    } else {
+        let r = d.radius()
+        let point = on_ring(d.g.at, d.axis, d.level, r, d.from)
+        let along = d.axis.cross(point.sub(d.g.at)).normalize_or_zero()
+        let .Some(a) = slide(v, point, along, d.x, d.y) else { return }
+        let .Some(b) = slide(v, point, along, x, y) else { return }
+        d.raw = (b - a) / r
+    }
+    let one = STEP_TURN * TURN
+    d.angle = if snap { std.f32.round(d.raw / one) * one } else { d.raw }
+}
+
+fn Drag.follow_scale(mut d: Drag, v: View, x: f32, y: f32) {
+    let f: f32 = 1.0
+    if d.grip is .X | .Y | .Z {
+        let .Some(t) = slide(v, d.g.at, d.axis, x, y) else { return }
+        f = t / d.from
+    } else {
+        // To the right and up is larger. The length of an arm doubles it.
+        f = std.f32.exp2((x - d.x - (y - d.y)) / (ARM * v.unit))
+    }
+    f = std.num.max(f, 0.001)
+    d.factors = match d.grip { .X => math.Vec3.new(f, 1.0, 1.0), .Y => math.Vec3.new(1.0, f, 1.0), .Z => math.Vec3.new(1.0, 1.0, f), _ => math.Vec3.splat(f) }
+}
+
+/// The position that puts an entity at `to` in the world.
+fn position_for(h: Held, to: math.Vec3) -> core.Vec3 {
+    let .Some(back) = h.above.try_inverse() else { return h.local.position }
+    // Rounded to a millimetre in the world. Inside a large parent that takes more digits.
+    let grain: f32 = 0.001
+    let wide = std.num.max(h.above.transform_vector3(math.Vec3.X).length(), std.num.max(h.above.transform_vector3(math.Vec3.Y).length(), h.above.transform_vector3(math.Vec3.Z).length()))
+    while wide > 1.5 && grain > 0.000002 { grain *= 0.1; wide *= 0.1 }
+    neat(back.transform_point3(to), h.local.position, grain)
+}
+
+/// Rounded, and exactly the old number where nothing really changed.
+fn neat(v: math.Vec3, old: core.Vec3, grain: f32) -> core.Vec3 { core.Vec3 { x: neat_one(v.x, old.x, grain), y: neat_one(v.y, old.y, grain), z: neat_one(v.z, old.z, grain) } }
+
+fn neat_one(v: f32, old: f32, grain: f32) -> f32 {
+    if (v - old).abs() < grain * 0.5 { return old }
+    let per = std.f64.round(1.0 / grain.to_f64())
+    let r = std.f64.round(v.to_f64() * per) / per
+    // No minus zero in the files.
+    if r == 0.0 { 0.0 } else { r.to_f32() }
+}
+
+const DEGREE_GRAIN: f32 = 0.01
+
+fn Drag.turned(d: Drag, h: Held) -> core.Transform {
+    if d.angle == 0.0 { return h.local }
+    let to = d.g.at.add(math.Quat.from_axis_angle(d.axis, d.angle).mul_vec3(origin(h.place).sub(d.g.at)))
+    // The same turn as the parent sees it. In a mirrored parent it goes the other way round.
+    let axis = h.frame.transpose().mul_vec3(d.axis).scale(side_of(h.frame.determinant()))
+    let q = math.Quat.from_axis_angle(axis.normalize_or_zero(), d.angle).mul(spin(h.local.rotation))
+    core.Transform { position: if d.g.held.len() == 1 { h.local.position } else { position_for(h, to) }, rotation: degrees(q.normalize_or_identity().to_mat3(), h.local.rotation), scale: h.local.scale }
+}
+
+/// The angles for a rotation. Many mean the same, and these are the ones closest to `near`.
+fn degrees(m: math.Mat3, near: core.Vec3) -> core.Vec3 {
+    let level = std.f32.sqrt(m.x_axis.y * m.x_axis.y + m.y_axis.y * m.y_axis.y)
+    let x = std.f32.atan2(-m.z_axis.y, level) / TURN
+    if level < 0.0005 {
+        // Straight up or down, y and z do the same. Leave z alone.
+        let both = std.f32.atan2(if x > 0.0 { m.y_axis.x } else { -m.y_axis.x }, m.x_axis.x) / TURN
+        return neat(math.Vec3.new(closest(x, near.x), closest(if x > 0.0 { both + near.z } else { both - near.z }, near.y), near.z), near, DEGREE_GRAIN)
+    }
+    let y = std.f32.atan2(m.z_axis.x, m.z_axis.z) / TURN
+    let z = std.f32.atan2(m.x_axis.y, m.y_axis.y) / TURN
+    let a = math.Vec3.new(closest(x, near.x), closest(y, near.y), closest(z, near.z))
+    let b = math.Vec3.new(closest(180.0 - x, near.x), closest(y + 180.0, near.y), closest(z + 180.0, near.z))
+    neat(if far_from(b, vec(near)) + 0.01 < far_from(a, vec(near)) { b } else { a }, near, DEGREE_GRAIN)
+}
+
+fn far_from(a: math.Vec3, b: math.Vec3) -> f32 { let d = a.sub(b).abs(); d.x + d.y + d.z }
+fn closest(d: f32, near: f32) -> f32 { d + std.f32.round((near - d) / 360.0) * 360.0 }
+
+fn Drag.scaled(d: Drag, h: Held, snap: bool) -> core.Transform {
+    let f = d.factors
+    let old = h.local.scale
+    let scale = core.Vec3 { x: scale_one(old.x, f.x, snap), y: scale_one(old.y, f.y, snap), z: scale_one(old.z, f.z, snap) }
+    if d.g.held.len() == 1 { return core.Transform { scale, ..h.local } }
+    let g = d.g
+    let way = origin(h.place).sub(g.at)
+    let to = g.at.add(g.axes[0].scale(way.dot(g.axes[0]) * f.x)).add(g.axes[1].scale(way.dot(g.axes[1]) * f.y)).add(g.axes[2].scale(way.dot(g.axes[2]) * f.z))
+    core.Transform { position: position_for(h, to), rotation: h.local.rotation, scale }
+}
+
+fn scale_one(old: f32, f: f32, snap: bool) -> f32 {
+    if f == 1.0 { return old }
+    let v = old * f
+    if snap {
+        let n = std.f32.round(v / STEP_SCALE) * STEP_SCALE
+        // Nothing is ever scaled away.
+        return neat_one(if n.abs() < STEP_SCALE * 0.5 { STEP_SCALE * side_of(old) } else { n }, old, 0.001)
+    }
+    if v.abs() < 0.001 { return 0.001 * side_of(old) }
+    neat_one(v, old, if v.abs() < 0.1 { 0.00001 } else { 0.001 })
+}
+
+/// The opposite of `matrix`, with rounded numbers. A skewed matrix, as an unevenly scaled parent makes it, has no Transform
+/// that is quite the same, and loses its skew. Positions keep a tenth of a millimetre, because the parent may be a large one.
+pub fn transform(m: math.Mat4) -> core.Transform {
+    let (x, y, z) = (m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Y), m.transform_vector3(math.Vec3.Z))
+    let mirrored = x.cross(y).dot(z) < 0.0
+    let size = math.Vec3.new(if mirrored { -x.length() } else { x.length() }, y.length(), z.length())
+    let fx = x.scale(side_of(size.x)).try_normalize() ?? math.Vec3.X
+    let fy = y.sub(fx.scale(y.dot(fx))).try_normalize() ?? beside(fx).0
+    let none = core.Vec3 {}
+    core.Transform { position: neat(origin(m), none, 0.0001), rotation: degrees(math.Mat3.from_cols(fx, fy, fx.cross(fy)), none), scale: neat(size, none, 0.0001) }
+}

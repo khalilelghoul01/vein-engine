@@ -1,0 +1,78 @@
+/// Turf does not end in a line where the ground gets steep. Over the rock there it lies once more with holes, the more of them the steeper it is, so rock
+/// comes through in patches. That only shows: what one walks on is the rock below.
+namespace stage
+
+/// From where on there are holes and where nothing is left of it, in metres up for a metre along.
+const HOLES_FROM: f32 = 0.68
+const HOLES_TO: f32 = 1.02
+const HOLE_STEPS: u64 = 5
+/// So high above the rock it lies, in metres.
+const TURF_ABOVE: f32 = 0.02
+
+/// How steep a square counts there. Not the same everywhere, or the edge would follow the squares.
+fn steep_at(slope: f32, x: f32, z: f32) -> f32 { slope + 0.10 * waves(x / 5.3, z / 5.3, 0x3c91).0 + 0.05 * waves(x / 1.9, z / 1.9, 0x77e5).0 }
+
+/// The turf over a square, or `None` where there is none left.
+fn hole_step(steep: f32) -> Option<u64> {
+    if steep >= HOLES_TO { return .None }
+    .Some(std.num.min((std.num.max(steep - HOLES_FROM, 0.0) / (HOLES_TO - HOLES_FROM) * HOLE_STEPS.to_f32()).to_u64(), HOLE_STEPS - 1))
+}
+
+/// `thin`: for each step the corners of its triangles, which the rock below has too.
+fn lay_thin_turf(mut m: asset.Model, thin: Vec<Vec<u32>>) {
+    if thin.all({ t => t.len() == 0 }) { return }
+    let ground = m.materials[0].clone()
+    let k = (ground.color_map ?? 0).to_u64()
+    m.pictures[k] = with_patches(m.pictures[k])
+    let raised: Map<u32, u32> = Map.new()
+    for step in 0..thin.len() {
+        if thin[step].len() == 0 { continue }
+        let first = m.indices.len().to_u32()
+        for i in thin[step] {
+            if raised.get_view(i) is .Some(n) { m.indices.push(n.to_owned()); continue }
+            let n = (m.vertices.len() / asset.STRIDE).to_u32()
+            let at = i.to_u64() * asset.STRIDE
+            for q in 0..asset.STRIDE { m.vertices.push(m.vertices[at + q] + if q < 3 { m.vertices[at + 3 + q] * TURF_ABOVE } else { 0.0 }) }
+            raised.insert(i, n)
+            m.indices.push(n)
+        }
+        m.parts.push(asset.Part { first, count: thin[step].len().to_u32(), material: m.materials.len().to_u32() })
+        let some = ground.clone()
+        some.name = "thin turf ${step + 1}"
+        some.cutoff = (step.to_f32() + 0.5) / HOLE_STEPS.to_f32()
+        m.materials.push(some)
+    }
+}
+
+/// The same picture, and in its fourth number where holes come first: patches of a few hands, and their edge follows the blades. As many pixels have
+/// each number as every other, so that a tenth more is a tenth more holes. The patches fit together where the picture repeats.
+fn with_patches(p: asset.Picture) -> asset.Picture {
+    let (w, h) = (p.w.to_u64(), p.h.to_u64())
+    let out = p.clone()
+    let level: Vec<f32> = Vec.with_capacity(w * h)
+    let many: Vec<u32> = Vec.filled(1024, 0)
+    for y in 0..h { for x in 0..w {
+        let at = (y * w + x) * 4
+        let light = (p.rgba[at].to_f32() + p.rgba[at + 1].to_f32() * 2.0) / 765.0
+        let (u, v) = (x.to_f32() / w.to_f32(), y.to_f32() / h.to_f32())
+        let q = std.num.clamp(0.5 + 0.30 * tiled(u, v, 4, 11) + 0.16 * tiled(u, v, 11, 23) + 0.45 * (light - 0.4), 0.0, 0.999)
+        level.push(q)
+        many[(q * 1024.0).to_u64()] = many[(q * 1024.0).to_u64()] + 1
+    } }
+    let below: Vec<f32> = Vec.with_capacity(1024)
+    let sum: u32 = 0
+    for n in many { below.push((sum.to_f32() + n.to_f32() * 0.5) / (w * h).to_f32()); sum += n }
+    for k in 0..level.len() { out.rgba[k * 4 + 3] = std.num.clamp(below[(level[k] * 1024.0).to_u64()] * 255.0, 1.0, 255.0).to_u8() }
+    out
+}
+
+/// Smooth numbers from -1 to 1, `n` of them side by side in a picture that repeats.
+fn tiled(u: f32, v: f32, n: u32, seed: u32) -> f32 {
+    let (x, y) = (u * n.to_f32(), v * n.to_f32())
+    let (a, b) = (x.to_u32(), y.to_u32())
+    let (s, t) = (x - a.to_f32(), y - b.to_f32())
+    let (e, f) = (s * s * (3.0 - 2.0 * s), t * t * (3.0 - 2.0 * t))
+    let (p, q, r, o) = (dot_at(a % n, b % n, seed), dot_at((a + 1) % n, b % n, seed), dot_at(a % n, (b + 1) % n, seed), dot_at((a + 1) % n, (b + 1) % n, seed))
+    (p + (q - p) * e) * (1.0 - f) + (r + (o - r) * e) * f
+}
+fn dot_at(a: u32, b: u32, seed: u32) -> f32 { (mixed(a.wrapping_mul(0x9e3779b1) ^ b.wrapping_mul(0x85ebca77) ^ mixed(seed)) >> 8).to_f32() / 8388608.0 - 1.0 }

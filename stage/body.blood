@@ -1,0 +1,178 @@
+/// People and animals that are built in, and lands. A window does not wait for them: they are made beside the picture as plants are, and stand there as soon as
+/// they are. Whoever makes a single picture waits for all of them.
+namespace stage
+
+/// Making one takes longer than a picture may.
+fn is_slow(model: str) -> bool { asset.is_body(model) || is_terrain(model) }
+
+/// Everything that a window lets be made beside its picture. Whoever is done with it says `close`, which waits for what is being made at that moment.
+pub linear struct Beside {
+    plants: grow.Nursery
+    lands: Vec<std.sys.Thread<Option<asset.Body>>> = []
+}
+
+/// `most` cores at once for plants.
+pub fn Beside.new(most: u64) -> Beside { Beside { plants: grow.Nursery.new(most) } }
+
+/// How much is being made or waits for it.
+pub fn Beside.open(b: Beside) -> u64 { b.plants.open() + b.lands.len() }
+
+pub fn Beside.close(move b: Beside) {
+    let Beside { plants, lands } = move b
+    for t in move lands { let _ = std.sys.Thread.join(move t) }
+    grow.Nursery.close(move plants)
+}
+
+/// Until it is there, only about how large it is.
+fn Models.want_body(mut m: Models, name: str) {
+    m.known.insert(name.clone(), Form { box: asset.body_box(name) })
+    if m.beside { m.bodies.push(name.clone()) } else if asset.body(name) is .Some(b) { m.has_body(move b) }
+}
+
+fn Models.has_body(mut m: Models, move b: asset.Body) {
+    if m.is_there(b.name) { return }
+    let asset.Body { name, model, points, corners, thin } = move b
+    m.whole.insert(name.clone(), Skin {
+        vertices: model.vertices.clone(), corners: model.indices.clone(), parts: model.parts.map { p => (p.first, p.count) }, hair: asset.hair_of(model)
+        bumps: model.materials.any { x => x.normal_map is .Some }, figure: model.figure.clone(), thin: .Some(thin), bends: false
+    })
+    m.known.insert(name, Form { box: math.Aabb.new(model.low, model.high), points, corners, waiting: .Some(move model) })
+}
+
+/// Whether a body was made. The renderer may not have it yet.
+fn Models.is_there(m: Models, name: str) -> bool { if m.known.get_view(name) is .Some(f) { f.points.len() > 0 } else { false } }
+
+/// For who cannot wait until `tend` brings them: a game that begins gives its figures their bones once. `true` when `prepare` has something new to do.
+pub fn Models.need_bodies(mut m: Models, s: Scene) -> bool {
+    let some = false
+    for name in slow_in(s) {
+        if m.is_there(name) { continue }
+        if (if is_terrain(name) { made_land(name) } else { asset.body(name) }) is .Some(b) { if is_terrain(name) { m.fill_land(move b) } else { m.has_body(move b) }; some = true }
+    }
+    if some { for t in s.things { m.bend_body(t) }; for k in s.kits { for t in k.things { m.bend_body(t) } } }
+    some
+}
+fn Models.bend_body(mut m: Models, t: Thing) {
+    if t.parts.mesh is .Some(mesh) { if asset.is_body(mesh.model) && (t.parts.soft is .Some || t.parts.breakable is .Some || t.parts.animated is .Some) { m.body_skin(mesh.model, skin_name(t)) } }
+}
+
+fn slow_in(s: Scene) -> Vec<str> {
+    let out: Vec<str> = []
+    for t in s.things { if t.parts.mesh is .Some(x) { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } } }
+    for k in s.kits { for t in k.things { if t.parts.mesh is .Some(x) { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } } } }
+    out
+}
+
+/// The skin of something with a body that bends. Its bones are known, so a Rig changes only the name that it goes by.
+fn Models.body_skin(mut m: Models, body: str, name: str) {
+    // Not made yet: the look after it has come does this.
+    let .Some(i) = m.whole.index_of_str_opt(body) else { return }
+    if name == body { let all = m.whole.values_view_mut(); all[i].bends = true; return }
+    let k = if m.whole.get_view(body) is .Some(k) { Skin { vertices: k.vertices.clone(), corners: k.corners.clone(), parts: k.parts.clone(), hair: k.hair.clone(), bumps: k.bumps, figure: k.figure.clone(), thin: k.thin.clone() } } else { return }
+    m.whole.insert(name.clone(), k)
+}
+
+/// Whether something that this scene shows is still being made: a body, a land or a plant.
+pub fn Models.lacks(m: Models, s: Scene) -> bool {
+    for t in s.things {
+        if t.parts.mesh is .Some(x) { if is_slow(x.model) && !m.is_there(x.model) { return true } }
+        if t.parts.plant is .Some(p) { if !m.has_plant(name_of(p)) { return true } }
+    }
+    for x in m.sown.values_view() {
+        if x.scene != s.doc { continue }
+        for row in x.rows { if m.seedlings.get_view(row.model) is .Some(q) { if q.of is .Plant(_) && !m.has_plant(row.model) { return true } } }
+    }
+    false
+}
+
+/// Whether there is anything to draw for a model yet.
+fn Models.shows(m: Models, name: str) -> bool { if is_slow(name) { m.shown_as(name).len() > 0 } else { true } }
+
+/// Which model stands there now: itself, for a land also the one before it, or empty when there is none yet.
+fn Models.shown_as(m: Models, name: str) -> str {
+    let .Some(f) = m.known.get_view(name) else { return "" }
+    if f.points.len() > 0 { name.clone() } else { f.like.clone() }
+}
+
+// ---- lands. Every other number is another land. While somebody drags one, the land before stays, and one after the other is made, each time for the newest number.
+
+/// Asks for the lands of a scene.
+fn Models.settle_lands(mut m: Models, s: Scene) {
+    let names: Vec<str> = []
+    for t in s.things { if t.parts.mesh is .Some(x) { if is_terrain(x.model) { names.push(x.model.clone()) } } }
+    for k in s.kits { for t in k.things { if t.parts.mesh is .Some(x) { if is_terrain(x.model) { names.push(x.model.clone()) } } } }
+    let had = m.grounds.get_cloned(s.doc) ?? []
+    if names == had { return }
+    for i in 0..names.len() {
+        if m.known.contains(names[i]) { continue }
+        let .Some(t) = terrain_named(names[i]) else { continue }
+        let half = std.num.clamp(t.size, 1.0, 100000.0) * 0.5
+        let like = if had.len() == names.len() { m.shown_as(had[i]) } else { "" }
+        m.known.insert(names[i].clone(), Form { box: math.Aabb.new(math.Vec3.new(-half, 0.0 - t.height, -half), math.Vec3.new(half, t.height, half)), like, whose: "${s.doc} ${i}" })
+        if !m.beside { if made_land(names[i]) is .Some(b) { m.fill_land(move b) } }
+    }
+    m.grounds.insert(s.doc.clone(), names)
+    m.forget_lands()
+}
+
+/// Takes the land that is ready, and lets the next one begin.
+fn Models.tend_lands(mut m: Models, mut n: Beside) needs { std.sys.Threads } {
+    let made: Option<asset.Body> = .None
+    if n.lands.len() > 0 {
+        if !n.lands[0].is_finished() { return }
+        let t = try { n.lands.swap_remove(0)? } catch { std.NotFound => return }
+        made = std.sys.Thread.join(move t)
+        // It is over, whatever came of it.
+        if made is .None { m.land = .None }
+    }
+    if move made is .Some(b) { m.has_land(move b); m.unsent = true }
+    let .Some(name) = m.next_land() else { return }
+    match std.sys.Thread.spawn(name, std.sys.Thread.Options { name: .Some("land") }, { move name => made_land(name) }) {
+        .Ok(t) => n.lands.push(move t)
+        .Err(e) => { if made_land(e.arg) is .Some(b) { m.has_land(move b); m.unsent = true } }
+    }
+}
+
+/// The land that is to be made next, if none is being made.
+fn Models.next_land(mut m: Models) -> Option<str> {
+    if m.land is .Some(_) { return .None }
+    for name in m.known.keys_view() {
+        if !is_terrain(name) || m.is_there(name) { continue }
+        if m.known.get_view(name) is .Some(f) { m.land = .Some((name.clone(), f.whose.clone())); return .Some(name.clone()) }
+    }
+    .None
+}
+
+fn Models.has_land(mut m: Models, move b: asset.Body) {
+    let whose = if m.land is .Some((_, w)) { w.clone() } else { "" }
+    m.land = .None
+    let name = b.name.clone()
+    // While it was made somebody asked for another one. It is still nearer to that than the one before.
+    if !m.known.contains(name) {
+        let all = m.known.values_view_mut()
+        let wanted = false
+        for i in 0..all.len() { if all[i].whose == whose && all[i].points.len() == 0 { all[i].like = name.clone(); wanted = true } }
+        if !wanted { return }
+    }
+    m.fill_land(move b)
+    m.forget_lands()
+}
+
+fn Models.fill_land(mut m: Models, move b: asset.Body) {
+    if m.is_there(b.name) { return }
+    let asset.Body { name, model, points, corners, .. } = move b
+    let whose = if m.known.get_view(name) is .Some(f) { f.whose.clone() } else { "" }
+    m.known.insert(name, Form { box: math.Aabb.new(model.low, model.high), points, corners, waiting: .Some(move model), whose })
+}
+
+/// Each has some megabytes, so those that no scene uses any more go.
+fn Models.forget_lands(mut m: Models) {
+    let used: Map<str, bool> = Map.new()
+    for names in m.grounds.values_view() { for name in names { used.insert(name.clone(), true); used.insert(m.shown_as(name), true) } }
+    let idle: Vec<str> = []
+    for name in m.known.keys_view() { if is_terrain(name) && !used.contains(name) { idle.push(name.clone()) } }
+    for name in idle {
+        if m.known.get_view(name) is .Some(f) { if f.id.n != 0 { m.old.push(f.id) } }
+        let _ = m.known.remove(name)
+    }
+}

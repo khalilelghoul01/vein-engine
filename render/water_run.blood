@@ -1,0 +1,338 @@
+/// How the water of a river runs: around stones, over edges, fast where it is shallow and slowly behind what stands in its way. It is worked out once from
+/// the ground, by letting water run in at the upper end until it has settled, and then the picture and the game both use what came out: the same numbers, so
+/// that things drift exactly where the water is seen to go.
+///
+/// Heights are metres above or below the surface at rest in the middle of the river. It flows along its own negative z: rows begin at its lower end.
+namespace render
+
+/// Pictures of a river have so many points across and along it, whatever size it has.
+pub const RUN_ACROSS: u64 = 96
+pub const RUN_ALONG: u64 = 256
+
+/// So many rivers can run at once.
+pub const MOST_RUNS: u64 = 8
+
+/// The pictures of a river that the renderer has. 0 is none.
+@derive(Copy, Eq)
+pub struct RunId { pub n: u32 = 0 }
+
+/// What lies under a river.
+pub struct Bed {
+    pub across: u64
+    pub along: u64
+    /// Metres.
+    pub width: f32
+    pub length: f32
+    /// In the middle of each square, in rows.
+    pub ground: Vec<f32>
+    /// Metres that the surface at rest rises for one metre along z.
+    pub rise: f32 = 0.0
+    /// Metres per second where it runs in.
+    pub flow: f32 = 1.0
+}
+
+/// So many squares a river needs, for its size in metres.
+pub fn run_squares(width: f32, length: f32) -> (u64, u64) {
+    let side = std.num.max(std.num.max(width / 72.0, length / 224.0), 0.12)
+    (std.num.clamp((width / side).ceil(), 8.0, 72.0).to_u64(), std.num.clamp((length / side).ceil(), 8.0, 224.0).to_u64())
+}
+
+/// Water that has settled.
+pub struct Run {
+    pub across: u64
+    pub along: u64
+    pub width: f32
+    pub length: f32
+    /// Where its surface is. Beside the water it goes on under the bank, so that the shore is where the two meet.
+    pub level: Vec<f32>
+    pub deep: Vec<f32>
+    /// Metres per second along its own x and z.
+    pub over: Vec<f32>
+    pub down: Vec<f32>
+    /// How white it is, from 0 to 1.
+    pub white: Vec<f32>
+    /// The lowest and the highest that its surface gets.
+    pub low: f32
+    pub high: f32
+    /// How fast it ran in.
+    pub flow: f32
+}
+
+/// Water at one place of a river.
+@derive(Copy)
+pub struct RunAt { pub level: f32, pub deep: f32, pub over: f32, pub down: f32, pub white: f32 }
+
+/// How high the waves are that stay where the ground makes them, against those of the breeze on a pool. As in water_runs in water.metal.
+pub fn RunAt.stands(q: RunAt) -> f32 {
+    std.num.clamp(q.deep / 0.25, 0.0, 1.0) * (0.3 + 1.9 * std.f32.smoothstep(0.5, 3.0, std.f32.sqrt(q.over * q.over + q.down * q.down)) + 1.6 * q.white)
+}
+
+/// Shallower than this is dry.
+const DAMP: f32 = 0.004
+const PULL: f32 = 9.81
+/// How much the ground holds water back. As a bed of gravel does.
+const DRAG: f32 = 0.014
+
+/// Water on its way. `u` is how fast it goes through the sides of the squares along x, `v` through those along z.
+priv struct Stream {
+    nx: u64, nz: u64, dx: f32, dz: f32
+    g: Vec<f32>, h: Vec<f32>, u: Vec<f32>, v: Vec<f32>
+    fu: Vec<f32>, fv: Vec<f32>, nu: Vec<f32>, nv: Vec<f32>
+    white: Vec<f32>, foams: Vec<f32>
+    /// How much runs in through each square of the upper end in a second, and how deep it is there on the whole.
+    inflow: Vec<f32>
+    usual: f32
+    flow: f32
+    most: f32
+    /// Seconds of one step.
+    dt: f32
+}
+
+priv fn Stream.of(b: Bed, nx: u64, nz: u64) -> Stream {
+    let (dx, dz) = (b.width / nx.to_f32(), b.length / nz.to_f32())
+    let g: Vec<f32> = Vec.with_capacity(nx * nz)
+    for j in 0..nz { for i in 0..nx {
+        // The middle of all squares of the bed that lie in this one.
+        let (i0, i1, j0, j1) = (i * b.across / nx, std.num.max((i + 1) * b.across / nx, i * b.across / nx + 1), j * b.along / nz, std.num.max((j + 1) * b.along / nz, j * b.along / nz + 1))
+        let sum: f32 = 0.0
+        for q in j0..j1 { for p in i0..i1 { sum += b.ground[q * b.across + p] } }
+        g.push(sum / ((i1 - i0) * (j1 - j0)).to_f32())
+    } }
+    let flow = std.num.clamp(b.flow, 0.05, 12.0)
+    let top = b.rise * b.length * 0.5
+    let inflow: Vec<f32> = Vec.with_capacity(nx)
+    let (usual, wet): (f32, f32) = (0.0, 0.0)
+    for i in 0..nx {
+        let deep = std.num.max(top - g[(nz - 1) * nx + i], 0.0)
+        inflow.push(deep * flow)
+        if deep > DAMP { usual += deep; wet += 1.0 }
+    }
+    usual = if wet > 0.0 { usual / wet } else { 0.0 }
+    let h: Vec<f32> = Vec.with_capacity(nx * nz)
+    let lowest: f32 = 0.0
+    for j in 0..nz { for i in 0..nx {
+        let rest = b.rise * ((j.to_f32() + 0.5) * dz - b.length * 0.5)
+        h.push(std.num.clamp(rest - g[j * nx + i], 0.0, usual))
+        lowest = std.num.min(lowest, g[j * nx + i])
+    } }
+    // As fast as water gets that falls half of the way down, and a wave on it.
+    let most = std.f32.sqrt(PULL * std.num.max(usual, 0.05)) + flow + std.f32.sqrt(PULL * std.num.max(top - usual - lowest, 0.0))
+    let v: Vec<f32> = Vec.with_capacity(nx * (nz + 1))
+    for j in 0..nz + 1 { for i in 0..nx { v.push(if h[std.num.min(j, nz - 1) * nx + i] > DAMP { -flow } else { 0.0 }) } }
+    let zero: Vec<f32> = Vec.filled((nx + 1) * nz, 0.0)
+    let none: Vec<f32> = Vec.filled(nx * (nz + 1), 0.0)
+    Stream { nx, nz, dx, dz, g, h, u: zero.clone(), v, fu: zero.clone(), fv: none.clone(), nu: zero, nv: none, white: Vec.filled(nx * nz, 0.0), foams: Vec.filled(nx * nz, 0.0)
+        inflow, usual, flow, most, dt: 0.42 * std.num.min(dx, dz) / most }
+}
+
+/// One step. Where the ground steps down, only the water above the edge pushes: that is how water runs over a weir, and why none climbs a bank.
+priv fn Stream.step(mut s: Stream, foamy: bool) {
+    let (nx, nz, dt) = (s.nx, s.nz, s.dt)
+    let row = nx + 1
+    let (px, pz) = (dt / s.dx, dt / s.dz)
+    let (limit_x, limit_z) = (0.5 / px, 0.5 / pz)
+    for j in 0..nz { for i in 1..nx {
+        let (k, b) = (j * row + i, j * nx + i)
+        let a = b - 1
+        let edge = std.num.max(s.g[a], s.g[b])
+        let (ra, rb) = (std.num.max(s.g[a] + s.h[a] - edge, 0.0), std.num.max(s.g[b] + s.h[b] - edge, 0.0))
+        if ra + rb < DAMP { s.nu[k] = 0.0; s.fu[k] = 0.0; continue }
+        let (c, w) = (s.u[k], (s.v[a] + s.v[b] + s.v[a + nx] + s.v[b + nx]) * 0.25)
+        let along = if c > 0.0 { c - s.u[k - 1] } else { s.u[k + 1] - c }
+        let aside = if w > 0.0 { if j > 0 { c - s.u[k - row] } else { 0.0 } } else { if j + 1 < nz { s.u[k + row] - c } else { 0.0 } }
+        let deep = std.num.max((s.h[a] + s.h[b]) * 0.5, 0.02)
+        let n = (c - px * c * along - pz * w * aside - PULL * px * (rb - ra)) / (1.0 + dt * DRAG * std.f32.sqrt(c * c + w * w) / deep)
+        let n = std.num.clamp(n, -limit_x, limit_x)
+        s.nu[k] = n
+        s.fu[k] = n * if n > 0.0 { ra } else { rb }
+    } }
+    for j in 1..nz { for i in 0..nx {
+        let k = j * nx + i
+        let a = k - nx
+        let edge = std.num.max(s.g[a], s.g[k])
+        let (ra, rb) = (std.num.max(s.g[a] + s.h[a] - edge, 0.0), std.num.max(s.g[k] + s.h[k] - edge, 0.0))
+        if ra + rb < DAMP { s.nv[k] = 0.0; s.fv[k] = 0.0; continue }
+        let (at_a, at_b) = ((j - 1) * row + i, j * row + i)
+        let (c, w) = (s.v[k], (s.u[at_a] + s.u[at_a + 1] + s.u[at_b] + s.u[at_b + 1]) * 0.25)
+        let along = if c > 0.0 { c - s.v[k - nx] } else { s.v[k + nx] - c }
+        let aside = if w > 0.0 { if i > 0 { c - s.v[k - 1] } else { 0.0 } } else { if i + 1 < nx { s.v[k + 1] - c } else { 0.0 } }
+        let deep = std.num.max((s.h[a] + s.h[k]) * 0.5, 0.02)
+        let n = (c - pz * c * along - px * w * aside - PULL * pz * (rb - ra)) / (1.0 + dt * DRAG * std.f32.sqrt(c * c + w * w) / deep)
+        let n = std.num.clamp(n, -limit_z, limit_z)
+        s.nv[k] = n
+        s.fv[k] = n * if n > 0.0 { ra } else { rb }
+    } }
+    for i in 0..nx {
+        // It runs out as if the river went on like that, a little faster when it stands high.
+        let h = s.h[i]
+        let out = if h > DAMP && s.usual > 0.0 { std.num.min(s.flow * std.f32.sqrt(std.num.min(h / s.usual, 4.0)), limit_z) } else { 0.0 }
+        s.nv[i] = -out
+        s.fv[i] = -out * h
+        let top = nz * nx + i
+        s.nv[top] = if s.inflow[i] > 0.0 { -s.flow } else { 0.0 }
+        s.fv[top] = -s.inflow[i]
+    }
+    for j in 0..nz { for i in 0..nx {
+        let (k, a) = (j * nx + i, j * row + i)
+        s.h[k] = std.num.max(s.h[k] - px * (s.fu[a + 1] - s.fu[a]) - pz * (s.fv[k + nx] - s.fv[k]), 0.0)
+    } }
+    std.mem.swap(mut s.u, mut s.nu)
+    std.mem.swap(mut s.v, mut s.nv)
+    if foamy { s.foam() }
+}
+
+/// Water turns white where it falls and where fast water runs into slow water. The white drifts on and goes out in a few seconds.
+priv fn Stream.foam(mut s: Stream) {
+    let (nx, nz, dt) = (s.nx, s.nz, s.dt)
+    let row = nx + 1
+    for j in 0..nz { for i in 0..nx {
+        let (k, a) = (j * nx + i, j * row + i)
+        if s.h[k] < DAMP { s.foams[k] = 0.0; continue }
+        let (l, r, d, t) = (s.u[a], s.u[a + 1], s.v[k], s.v[k + nx])
+        let (x, z) = ((l + r) * 0.5, (d + t) * 0.5)
+        let speed = std.f32.sqrt(x * x + z * z)
+        let f = s.white[k]
+        let ax = if x > 0.0 { if i > 0 { f - s.white[k - 1] } else { f } } else { if i + 1 < nx { s.white[k + 1] - f } else { -f } }
+        let az = if z > 0.0 { if j > 0 { f - s.white[k - nx] } else { f } } else { if j + 1 < nz { s.white[k + nx] - f } else { -f } }
+        let squeezed = std.num.max(-((r - l) / s.dx + (t - d) / s.dz), 0.0) * std.num.clamp(speed - 0.5, 0.0, 2.0)
+        // What comes down from the square above, times how far it falls.
+        let here = s.g[k] + s.h[k]
+        let fall = if j + 1 < nz { std.num.max(s.g[k + nx] + s.h[k + nx] - here - s.dz * 0.12, 0.0) * std.num.max(-s.fv[k + nx], 0.0) } else { 0.0 }
+        let more = squeezed * 0.9 + fall * 6.0 / std.num.max(s.h[k], 0.2)
+        s.foams[k] = std.num.clamp((f - dt * (x * ax / s.dx + z * az / s.dz) + dt * more) / (1.0 + dt * (more + 0.45)), 0.0, 1.0)
+    } }
+    std.mem.swap(mut s.white, mut s.foams)
+}
+
+/// The same water on another grid.
+priv fn Stream.onto(s: Stream, mut b: Stream) {
+    for j in 0..b.nz { for i in 0..b.nx {
+        let (p, q) = (std.num.min(i * s.nx / b.nx, s.nx - 1), std.num.min(j * s.nz / b.nz, s.nz - 1))
+        let k = q * s.nx + p
+        let deep = s.h[k] > DAMP
+        b.h[j * b.nx + i] = if deep { std.num.max(s.g[k] + s.h[k] - b.g[j * b.nx + i], 0.0) } else { 0.0 }
+        b.v[j * b.nx + i] = s.v[k]
+        if i > 0 { b.u[j * (b.nx + 1) + i] = s.u[q * (s.nx + 1) + p] }
+    } }
+}
+
+/// Lets the water run until it has settled, first on a coarse grid, and takes the middle of its last seconds.
+pub fn Run.of(b: Bed) -> Run {
+    let (nx, nz) = (b.across, b.along)
+    let count = nx * nz
+    let s = Stream.of(b, nx, nz)
+    if s.usual > 0.0 {
+        // Once from end to end, and as long again for what comes back from edges and stones.
+        let long = std.num.clamp(b.length / s.flow * 2.0, 20.0, 160.0)
+        let c = Stream.of(b, std.num.max(nx / 2, 8), std.num.max(nz / 2, 8))
+        let n = std.num.min(long / c.dt, 6000.0).to_u64()
+        for _k in 0..n { c.step(false) }
+        c.onto(mut s)
+        let n = std.num.min(std.num.clamp(long * 0.12, 5.0, 12.0) / s.dt, 1200.0).to_u64()
+        for _k in 0..n { s.step(true) }
+    }
+    let (level, deep, over, down, white): (Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>, Vec<f32>) = (Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0), Vec.filled(count, 0.0))
+    if s.usual > 0.0 {
+        let n = std.num.min(6.0 / s.dt, 700.0).to_u64()
+        for _k in 0..n {
+            s.step(true)
+            for j in 0..nz { for i in 0..nx {
+                let (k, a) = (j * nx + i, j * (nx + 1) + i)
+                deep[k] += s.h[k]
+                over[k] += (s.fu[a] + s.fu[a + 1]) * 0.5
+                down[k] += (s.fv[k] + s.fv[k + nx]) * 0.5
+                white[k] += s.white[k]
+            } }
+        }
+        let each = 1.0 / n.to_f32()
+        for k in 0..count {
+            deep[k] *= each
+            let thick = std.num.max(deep[k], 0.01)
+            over[k] = over[k] * each / thick
+            down[k] = down[k] * each / thick
+            white[k] *= each
+        }
+    }
+    let r = Run { across: nx, along: nz, width: b.width, length: b.length, level, deep, over, down, white, low: 0.0, high: 0.0, flow: s.flow }
+    r.reach_under(b.ground)
+    r
+}
+
+/// Gives the surface a height beside the water too: that of the nearest water as long as the bank is higher. Where the land behind the bank is lower no water gets
+/// there, and the surface sinks deep into the ground, or that land would look wet.
+priv fn Run.reach_under(mut r: Run, ground: Vec<f32>) {
+    let (nx, nz) = (r.across, r.along)
+    let known: Vec<bool> = Vec.with_capacity(nx * nz)
+    let sunk: Vec<bool> = Vec.filled(nx * nz, false)
+    let (low, high): (f32, f32) = (1.0e9, -1.0e9)
+    let (dx, dz) = (r.width / nx.to_f32(), r.length / nz.to_f32())
+    for k in 0..nx * nz {
+        // A thin film that runs down the side of a stone is not a surface: drawn as one it hangs over the stone like a cloth.
+        let (i, j) = (k % nx, k / nx)
+        let (x0, x1, z0, z1) = (if i > 0 { k - 1 } else { k }, if i + 1 < nx { k + 1 } else { k }, if j > 0 { k - nx } else { k }, if j + 1 < nz { k + nx } else { k })
+        let steep = std.num.max((ground[x1] - ground[x0]).abs() / dx, (ground[z1] - ground[z0]).abs() / dz) * 0.5
+        let wet = r.deep[k] > DAMP * 3.0 && !(r.deep[k] < 0.08 && steep > 0.55)
+        known.push(wet)
+        if !wet { r.deep[k] = 0.0; r.over[k] = 0.0; r.down[k] = 0.0; r.white[k] = 0.0; r.level[k] = ground[k] - 0.3; continue }
+        r.level[k] = ground[k] + r.deep[k]
+        low = std.num.min(low, r.level[k])
+        high = std.num.max(high, r.level[k])
+    }
+    if high < low { low = 0.0; high = 0.0 }
+    r.low = low
+    r.high = high
+    for _round in 0..6 {
+        let next = known.clone()
+        for j in 0..nz { for i in 0..nx {
+            let k = j * nx + i
+            if known[k] { continue }
+            let (sum, n): (f32, f32) = (0.0, 0.0)
+            for (dx, dz) in [(-1i64, 0i64), (1, 0), (0, -1), (0, 1), (-1, -1), (1, -1), (-1, 1), (1, 1)] {
+                let (x, z) = (i.to_i64() + dx, j.to_i64() + dz)
+                if x < 0 || z < 0 || x >= nx.to_i64() || z >= nz.to_i64() { continue }
+                let q = z.to_u64() * nx + x.to_u64()
+                if known[q] && !sunk[q] { sum += r.level[q]; n += 1.0 }
+            }
+            if n > 0.0 {
+                next[k] = true
+                // Behind the top of the bank it ends too.
+                if sum / n < ground[k] - 0.02 { r.level[k] = sum / n; if sum / n < ground[k] - 0.25 { sunk[k] = true } } else { sunk[k] = true }
+            }
+        } }
+        known = next
+    }
+}
+
+/// The water at a place, in metres from the middle along its own x and z. Read between the squares, as the picture does.
+pub fn Run.at(r: Run, x: f32, z: f32) -> RunAt {
+    let a = std.num.clamp((x / r.width + 0.5) * r.across.to_f32() - 0.5, 0.0, (r.across - 1).to_f32())
+    let b = std.num.clamp((z / r.length + 0.5) * r.along.to_f32() - 0.5, 0.0, (r.along - 1).to_f32())
+    let (i, j) = (std.num.min(a.to_u64(), r.across - 2), std.num.min(b.to_u64(), r.along - 2))
+    let (p, q) = (a - i.to_f32(), b - j.to_f32())
+    let k = j * r.across + i
+    let (w0, w1, w2, w3) = ((1.0 - p) * (1.0 - q), p * (1.0 - q), (1.0 - p) * q, p * q)
+    let (k1, k2, k3) = (k + 1, k + r.across, k + r.across + 1)
+    RunAt {
+        level: r.level[k] * w0 + r.level[k1] * w1 + r.level[k2] * w2 + r.level[k3] * w3
+        deep: r.deep[k] * w0 + r.deep[k1] * w1 + r.deep[k2] * w2 + r.deep[k3] * w3
+        over: r.over[k] * w0 + r.over[k1] * w1 + r.over[k2] * w2 + r.over[k3] * w3
+        down: r.down[k] * w0 + r.down[k1] * w1 + r.down[k2] * w2 + r.down[k3] * w3
+        white: r.white[k] * w0 + r.white[k1] * w1 + r.white[k2] * w2 + r.white[k3] * w3
+    }
+}
+
+/// Eight numbers for each point of its two pictures: how high, how fast along x and z, how white, and after all of those how steep along x and z, how deep, 0.
+fn Run.pictures(r: Run) -> Vec<f32> {
+    let first: Vec<f32> = Vec.with_capacity(RUN_ACROSS * RUN_ALONG * 8)
+    let second: Vec<f32> = Vec.with_capacity(RUN_ACROSS * RUN_ALONG * 4)
+    let (dx, dz) = (r.width / RUN_ACROSS.to_f32(), r.length / RUN_ALONG.to_f32())
+    let (ex, ez) = (std.num.max(dx, r.width / r.across.to_f32()), std.num.max(dz, r.length / r.along.to_f32()))
+    for j in 0..RUN_ALONG { for i in 0..RUN_ACROSS {
+        let (x, z) = ((i.to_f32() + 0.5) * dx - r.width * 0.5, (j.to_f32() + 0.5) * dz - r.length * 0.5)
+        let q = r.at(x, z)
+        first.append_copy([q.level, q.over, q.down, q.white])
+        second.append_copy([(r.at(x + ex, z).level - r.at(x - ex, z).level) / (ex * 2.0), (r.at(x, z + ez).level - r.at(x, z - ez).level) / (ez * 2.0), q.deep, 0.0])
+    } }
+    first.append_copy(second)
+    first
+}

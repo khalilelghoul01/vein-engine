@@ -1,0 +1,81 @@
+/// `engine code`: the game code of a project.
+namespace terminal
+
+const HELP_CODE: str = """
+    engine code                 builds the code in src, and says what is wrong with it and with shaders and materials. The same as: engine code check
+    engine code new NAME        writes src/NAME.blood, a component to begin with. `game` holds the rules of the whole game
+    engine code test            runs the tests in the code
+    engine code agree           lets the code of this project run on this Mac. Needed once, when somebody else wrote it
+    engine code guide           how to write code: all there is, with three whole examples
+
+    Code is written in Blood, in files under src. Its components stand beside the engine's own in the window, in
+    `engine describe` and for agents. While the game plays, a change is in it within a second or two, and the game goes on from where it is.
+
+      engine code new sliding_door
+      engine do component.add entity=Door type=SlidingDoor
+      engine play seconds=3 watch=Door
+    """
+
+/// The code, and the shaders and materials with it.
+fn check_all(root: str) -> code.Checked needs { std.sys.Host, render.Native } {
+    let (odd, count) = stage.surface_problems(root)
+    let c = if code.has_code(root) || count == 0 { code.check(root) } else { code.Checked { ok: true, problems: [], note: "There is no code, only shaders, materials and effects." } }
+    if odd.len() > 0 { c.ok = false; c.problems.append_move(odd) }
+    c
+}
+
+fn code_of(line: Line, rest: Vec<str>) -> u8 needs { std.sys.Host, render.Native } fails { words.Misuse, Quiet } {
+    let what = if rest.len() > 0 { rest[0].clone() } else { "check" }
+    let page = words.Page { color: wants_color(1) }
+    if what == "guide" { print(code.guide())?; return 0 }
+    words.need(rest, 0, if what == "new" { 2 } else { 1 }, "engine code [check | new NAME | test | agree | guide]")?
+    let known: Vec<str> = ["check", "new", "test", "agree", "guide"]
+    if !known.contains(what) { fail words.Misuse { text: "There is no `engine code ${what}`. ${core.suggest(what, known)}" } }
+    let root = find(line)?
+    try {
+        match what {
+            "new" => {
+                let path = code.begin(root, if rest.len() > 1 { rest[1] } else { "" })?
+                if line.json { print("${std.json.Value.encode(core.object([("created", core.text(path))]))}\n")?; return 0 }
+                page.line("Created ${page.bold(path)}")
+                say_checked(mut page, code.check(root))
+            }
+            "test" => {
+                let all = code.run_tests(root)?
+                let bad = all.filter({ t => !t.good }).len()
+                if line.json { print("${std.json.encode(all)}\n")?; return if bad > 0 { 1 } else { 0 } }
+                for t in all {
+                    page.line("  ${if t.good { page.paint("32", "ok  ") } else { page.paint("1;31", "FAIL") }}  ${t.name}")
+                    if !t.good { page.line("        ${page.dim("${t.at}: ${t.why}")}") }
+                }
+                page.line(if bad == 0 { "All ${all.len()} pass." } else { "${bad} of ${all.len()} fail." })
+                print(page.text)?
+                return if bad > 0 { 1 } else { 0 }
+            }
+            "agree" => {
+                code.agree(root)?
+                page.line("The code of this project runs on this Mac from now on.")
+                if code.has_code(root) { say_checked(mut page, code.check(root)) }
+            }
+            _ => {
+                let c = check_all(root)
+                if line.json { print("${std.json.encode(c)}\n")?; return if c.ok { 0 } else { 1 } }
+                if !c.ok { return refused(line, c.problems, [])? }
+                say_checked(mut page, c)
+            }
+        }
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code: n } => fail Quiet { code: n }
+    }
+}
+
+fn say_checked(mut p: words.Page, c: code.Checked) {
+    if !c.ok { p.problems(c.problems, []); return }
+    let has = if c.components.len() > 0 { " Components: ${std.text.join(c.components, ", ")}." } else { "" }
+    let tests = if c.tests > 0 { " ${c.tests} test${if c.tests > 1 { "s" } else { "" }}: engine code test" } else { "" }
+    p.line("${if c.components.len() == 0 && c.note.len() > 0 { "All" } else { "The code" }} is in order.${has}${tests}")
+    if c.note.len() > 0 { p.line(p.dim(c.note)) }
+}

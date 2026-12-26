@@ -1,0 +1,218 @@
+/// What the `engine` command does. Exit code 0 is success, 1 a refusal, 2 wrong use.
+namespace terminal
+
+pub fn start() -> u8 needs { keep.Native, std.sys.Host, std.sys.Threads, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, render.Native, face.Native, pad.Native, sound.Native, asset.Cook } {
+    // A reader that leaves, as in `engine watch | head`, is an ordinary end.
+    std.sys.Process.ignore_sigpipe()
+    try { run(read_line(std.os.args())?)? } catch {
+        words.Misuse { text } => { std.sys.Stdio.eprintln("${text}\nengine help shows how it is used."); 2 }
+        Quiet { code } => code
+    }
+}
+
+/// Everything is said, only the exit code is left.
+struct Quiet { code: u8 }
+
+fn run(line: Line) -> u8 needs { keep.Native, std.sys.Host, std.sys.Threads, ui.WindowHost, ui.MacUnsafeHost, ui.desktop.Host, render.Native, face.Native, pad.Native, sound.Native, asset.Cook } fails { words.Misuse, Quiet } {
+    if from_icon(line) { return welcome(line) }
+    let verb = if line.words.len() > 0 { line.words[0].clone() } else { "help" }
+    let rest = if line.words.len() > 0 { line.words.slice(1, line.words.len()) } else { [] }
+    if !verbs().contains(verb) { fail words.Misuse { text: "There is no command `engine ${verb}`. ${core.suggest(verb, verbs())}" } }
+    let page = words.Page { color: wants_color(1) }
+    if line.help || verb == "help" {
+        let topic = if verb != "help" { verb.clone() } else if rest.len() > 0 { rest[0].clone() } else { "" }
+        if !help(topic, mut page) { fail words.Misuse { text: "There is no help about `${topic}`." } }
+        print(page.text)?
+        return 0
+    }
+    match verb {
+        "new" => {
+            words.need(rest, 1, 2, "engine new NAME [FOLDER]")?
+            if rest.len() == 1 && (rest[0].contains("/") || rest[0].starts_with(".")) { fail words.Misuse { text: "A name without slashes, please, or give the folder too: engine new NAME FOLDER" } }
+            match try client.create_project(rest[rest.len() - 1], rest[0]) {
+                .Ok(root) => {
+                    if line.json { print("${std.json.Value.encode(core.object([("created", core.text(root))]))}\n")?; return 0 }
+                    page.line("Created ${page.bold(rest[0])} in ${root}")
+                    page.line("Next: go into that folder, then: engine do scene.create scene=scenes/level-1")
+                    print(page.text)?
+                    0
+                }
+                .Err(core.Refused { problems }) => refused(line, problems, [])?
+            }
+        }
+        "host" => {
+            words.need(rest, 0, 0, "engine host --project DIR")?
+            host.run(find(line)?)
+        }
+        "open" => {
+            words.need(rest, 0, 0, "engine open [--project DIR]")?
+            editor.run(find(line)?, author(line))
+        }
+        "mcp" => {
+            words.need(rest, 0, 0, "engine mcp [--project DIR] [--as NAME]")?
+            agent.run(line.project, line.author)
+        }
+        "import" => import_model(line, rest)?
+        "look" => look(line, rest)?
+        "ray" => ray(line, rest)?
+        "play" => play_scene(line, rest)?
+        "code" => code_of(line, rest)?
+        "stop" => {
+            words.need(rest, 0, 0, "engine stop")?
+            stop(line)?
+        }
+        "watch" => {
+            words.need(rest, 0, 0, "engine watch")?
+            watch(line)?
+        }
+        "apply" => {
+            words.need(rest, 1, 1, "engine apply FILE, or engine apply - to read from the input")?
+            apply_file(line, rest[0])?
+        }
+        _ => {
+            let (method, params, commands) = words.request(verb, rest, line.label, line.dry_run)?
+            let root = find(line)?
+            let c = client.Connection.new(root, author(line), "human")
+            let reply = c.ask(method, params)
+            c.close()
+            answer(line, verb, reply, commands)?
+        }
+    }
+}
+
+fn answer(line: Line, verb: str, reply: wire.Reply, commands: Vec<str>) -> u8 needs { std.sys.Host } fails { Quiet } {
+    if !reply.ok { return refused(line, reply.problems, commands)? }
+    if line.json { print("${reply.result}\n")?; return 0 }
+    print(words.told(verb, reply.result, line.dry_run, wants_color(1)))?
+    0
+}
+
+/// Says what is wrong and how to put it right.
+fn refused(line: Line, problems: Vec<core.Problem>, commands: Vec<str>) -> u8 needs { std.sys.Host } fails { Quiet } {
+    if line.json { print("${std.json.encode(problems)}\n")?; return 1 }
+    let page = words.Page { color: wants_color(2) }
+    page.line(page.paint("1;31", "This did not work:"))
+    page.problems(problems, commands)
+    let _ = try std.sys.Stdio.write_err_bytes(std.bytes.of_str(page.text))
+    1
+}
+
+/// The file's text, a list of commands or {"commands": [..], "label": ".."}, may begin with `project.create`.
+fn apply_file(line: Line, path: str) -> u8 needs { std.sys.Host } fails { words.Misuse, Quiet } {
+    let text = if path == "-" { read_input()? } else {
+        try { std.sys.Fs.read_text(path)? } catch {
+            std.sys.IoError { kind, .. } => fail words.Misuse { text: "Cannot read ${path}: ${kind.message()}." }
+            std.Malformed { .. } => fail words.Misuse { text: "${path} is not a text file." }
+        }
+    }
+    try {
+        let v = core.parse(text, if path == "-" { "the input" } else { path })?
+        let args = command.ApplyArgs { commands: "[]" }
+        if v.is_object() && v.get_view("do") is .None {
+            args = std.json.decode<command.ApplyArgs>(text) catch {
+                std.json.Bad { field, expected, .. } => fail core.Refused.one(field ?? "commands", "should be ${expected}", "The file should hold a list of commands, or {\"commands\": [..]}")
+            }
+        } else {
+            args.commands = std.json.Value.encode(if v.is_object() { core.list([v.clone()]) } else { v })
+        }
+        if line.label.len() > 0 { args.label = line.label.clone() }
+        if line.dry_run { args.dry_run = true }
+        let names = words.items_of(core.parse(args.commands, "commands")?).map { c => words.text_in(c, "do") }
+        let made = client.creation(args)?
+        let c = client.Connection.new("", author(line), "human")
+        defer c.close()
+        if move made is .Some(creation) {
+            let reply = c.create(client.new_place(line.project)?, creation, args)?
+            return answer(line, "apply", reply, names)?
+        }
+        c.root = find(line)?
+        let reply = c.ask("apply", std.json.encode(args))
+        answer(Line { dry_run: args.dry_run, ..line.clone() }, "apply", reply, names)?
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}
+
+fn read_input() -> str needs { std.sys.Host } fails { words.Misuse } {
+    let b = std.bytes.Bytes.new()
+    loop {
+        let n = std.sys.Stdio.read_in(mut b) catch { std.sys.IoError { kind, .. } => fail words.Misuse { text: "Cannot read the input: ${kind.message()}." } }
+        if n == 0 { break }
+    }
+    b.to_str() catch { std.Malformed { .. } => fail words.Misuse { text: "The input is not text." } }
+}
+
+fn stop(line: Line) -> u8 needs { std.sys.Host } fails { Quiet } {
+    let c = client.Connection.new(find(line)?, author(line), "human")
+    defer c.close()
+    let was_there = c.stop() catch { core.Refused { problems } => return refused(line, problems, [])? }
+    print(if line.json { "{}\n" } else if was_there { "Stopped. The next command starts it again.\n" } else { "It was not running.\n" })?
+    0
+}
+
+/// Shows changes as they come. When the host stops, waits for somebody else to start it again.
+fn watch(line: Line) -> u8 needs { std.sys.Host } fails { Quiet } {
+    let c = client.Connection.new(find(line)?, author(line), "human")
+    defer c.close()
+    // The last change shown, once there is one to go on from.
+    let last: Option<u64> = .None
+    loop {
+        if last is .Some {
+            while !(c.reach() ?? false) { std.sys.Clock.sleep(std.time.millis(300)) }
+            if !line.json { print("The project is open again.\n")? }
+        }
+        let reply = c.ask("subscribe", "{}")
+        if !reply.ok { return refused(line, reply.problems, [])? }
+        if last is .None && !line.json { print("Watching ${c.root}. Press Ctrl-C to stop.\n")? }
+        let from = last ?? reply.revision
+        if reply.revision > from + MOST_MISSED {
+            if !line.json { print("${reply.revision - from - MOST_MISSED} changes were made meanwhile. engine history shows them. The latest:\n")? }
+            from = reply.revision - MOST_MISSED
+        }
+        for n in from..reply.revision {
+            let old = c.ask("history", std.json.encode(command.HistoryArgs { action: "show", revision: .Some(n + 1) }))
+            if old.ok { tell(line, "{\"event\":\"change\",\"change\":${old.result}}")? }
+        }
+        last = .Some(reply.revision)
+        while c.next_event() is .Some(text) {
+            let v = std.json.Value.parse(text) ?? .Null
+            if v.get_view("change") is .Some(change) { last = .Some(std.num.max(last ?? 0, words.count_in(change, "revision"))) }
+            tell(line, text)?
+        }
+        if !line.json { print("The project was closed. Waiting for it to be opened again.\n")? }
+    }
+}
+
+const MOST_MISSED: u64 = 20
+
+fn tell(line: Line, text: str) needs { std.sys.Host } fails { Quiet } { print(if line.json { "${text}\n" } else { event(text) })? }
+
+fn event(text: str) -> str needs { std.sys.Host } {
+    let page = words.Page { color: wants_color(1) }
+    let v = std.json.Value.parse(text) ?? .Null
+    if v.get_view("change") is .Some(c) { page.change(c, false, 6) }
+    if words.text_in(v, "event") == "problem" {
+        let problems = words.problems_in(v, "problems")
+        if problems.len() == 0 { page.line("All files can be read again.") }
+        else { page.line(page.paint("1;31", "A file cannot be read:")); page.problems(problems, []) }
+    }
+    page.text
+}
+
+fn find(line: Line) -> str needs { std.sys.Host } fails { Quiet } {
+    client.find(line.project) catch { core.Refused { problems } => fail Quiet { code: refused(line, problems, [])? } }
+}
+
+fn author(line: Line) -> str needs { std.sys.Host } {
+    if line.author.len() > 0 { return line.author.clone() }
+    std.sys.Env.var_non_empty("USER") ?? (std.sys.Env.var_non_empty("LOGNAME") ?? "someone")
+}
+
+fn wants_color(fd: i32) -> bool needs { std.sys.Host } {
+    std.sys.Env.var_non_empty("NO_COLOR") is .None && (std.sys.Env.var("TERM") ?? "") != "dumb" && std.sys.Stdio.is_tty(fd)
+}
+
+fn print(text: str) needs { std.sys.Host } fails { Quiet } {
+    std.sys.Stdio.write_out(std.bytes.of_str(text)) catch { std.sys.IoError { .. } => fail Quiet { code: 1 } }
+}

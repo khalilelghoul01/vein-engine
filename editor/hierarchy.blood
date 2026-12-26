@@ -1,0 +1,327 @@
+/// The scene as a list, on the left. Only the lines that can be seen are built. What they are is worked out in outline.blood, what the
+/// pointer does with them is in rows.blood.
+namespace editor
+
+const ROW: f32 = 26.0
+/// Room to both sides of a line.
+const ROW_SIDE: f32 = 6.0
+/// How far one level is moved in.
+const DEEPER: f32 = 14.0
+
+fn hierarchy(e: Editor, mut v: ui.View<Msg>) {
+    let k = e.ink()
+    let side = v.style(ui.Style { bg: .Some(k.panel) })
+    v.stack("left", ui.Box { w: .Fixed(e.left_w), h: .Fill }) { mut v =>
+        v.col("pane", ui.Box { w: .Fill, h: .Fill, style: side }) { mut v =>
+            list_head(e, k, mut v)
+            if e.seeking && e.chips_there.len() > 0 { chips(e, k, mut v) }
+            v.col("list", ui.Box { w: .Fill, h: .Fill }) { mut v => list(e, k, mut v) }
+            v.on_input(|move i| match i.kind {
+                .Down { button, clicks } => .Send(Msg.ListDown { x: i.x + i.rect.x, y: i.y + i.rect.y, clicks, right: button is .Right, mods: i.mods })
+                .Move => if e.carried.len() > 0 { .Send(Msg.ListMove { x: i.x + i.rect.x, y: i.y + i.rect.y }) } else { .Pass }
+                .Up { .. } => .Send(Msg.ListUp)
+                .Cancel => .Send(Msg.ListCancel)
+                _ => .Pass
+            })
+            // Under the list, so that its lines stay where they are.
+            if e.eyes.only.len() > 0 { only_line(e, k, mut v, "shown", false) }
+            if e.locks.only.len() > 0 { only_line(e, k, mut v, "free", true) }
+        }
+        v.row("edge", ui.Box { w: .Fill, h: .Fill, justify: .End }) { mut v => grip(e, mut v, .Left) }
+    }
+}
+
+fn list_head(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    v.row("head", ui.Box { h: .Fixed(46.0), align: .Center, gap: 2.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 6.0, bottom: 0.0 } }) { mut v =>
+        v.stack("find", ui.Box { w: .Fill, h: .Fixed(28.0) }) { mut v =>
+            seek_box(k, mut v, "filter", if e.left_w < 226.0 { "Find" } else { "Find an object" }, e.filter, 28.0, k.well, |move text| Msg.Filter { text })
+            v.on_key(ui.KeyIn.Down, ui.Mods {}, .SeekStep { by: 1 })
+            v.on_key(ui.KeyIn.Up, ui.Mods {}, .SeekStep { by: -1 })
+            v.on_key(ui.KeyIn.Enter, ui.Mods {}, .SeekStep { by: 1 })
+            v.on_key(ui.KeyIn.Escape, ui.Mods {}, .ClearSearch)
+            if e.is_filtered() {
+                v.row("end", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .End, pad: ui.Insets.xy(4.0, 0.0) }) { mut v => quick(k, mut v, "clear", "xmark", "Everything again (Esc)", .ClearSearch) }
+            }
+        }
+        gap(mut v, "g", 2.0)
+        tap(k, mut v, "order", "line.3.horizontal.decrease", "What comes first in the list", e.menu is .Order, .Open { menu: .Order })
+        tap(k, mut v, "add", "plus", "Add an object (Shift A)", e.menu is .Add, .Open { menu: .Add })
+    }
+}
+
+/// A small icon to press at the end of a line.
+fn quick(k: Ink, mut v: ui.View<Msg>, key: str, symbol: str, label: str, move msg: Msg) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.12)) })
+    v.row(key, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v =>
+        v.on_click(msg)
+        mark(mut v, "i", symbol, 9.5, k.soft)
+    }
+    v.describe(0, label)
+}
+
+const CHIP_H: f32 = 22.0
+
+/// What the search can be narrowed down to. Only what is there.
+fn chips(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let font = size(11.5, ui.FACE_MEDIUM)
+    let room = e.left_w - 20.0
+    let lines: Vec<Vec<str>> = [[]]
+    let used: f32 = 0.0
+    for name in e.chips_there {
+        let w = v.measure_text(name, font).ceil() + 17.0
+        // Never more than two lines: the list is what matters.
+        if used > 0.0 && used + w > room { if lines.len() == 2 { if e.chips.contains(name) { lines.push([]) } else { continue } } else { lines.push([]) }; used = 0.0 }
+        lines[lines.len() - 1].push(name.clone())
+        used += w + 4.0
+    }
+    v.col("chips", ui.Box { h: .Hug, gap: 4.0, pad: ui.Insets { left: 10.0, top: 0.0, right: 10.0, bottom: 10.0 } }) { mut v =>
+        for n in 0..lines.len() {
+            v.row_ix(n, ui.Box { h: .Fixed(CHIP_H), gap: 4.0, align: .Center }) { mut v =>
+                for name in lines[n] {
+                    let on = e.chips.contains(name)
+                    let st = v.style(ui.Style { corners: .Capsule, bg: .Some(if on { k.mine_back } else { k.raised.with_alpha(0.75) }), hover_bg: .Some(if on { k.mine_back } else { ui.Color.over_srgb(k.raised, k.text, 0.08) }) })
+                    v.row(name, ui.Box { w: .Fixed(v.measure_text(name, font).ceil() + 17.0), h: .Fill, align: .Center, justify: .Center, style: st }) { mut v =>
+                        v.on_click(.Chip { name: name.clone() })
+                        let t = words(mut v, 11.5, ui.FACE_MEDIUM, if on { k.mine } else { k.soft })
+                        v.text("t", name, t)
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// While only some things are shown, or can be picked, that is said, with the way back.
+fn only_line(e: Editor, k: Ink, mut v: ui.View<Msg>, key: str, locks: bool) {
+    let ids = if locks { e.locks.only } else { e.eyes.only }
+    let back = if locks { "Unlock" } else { "Show all" }
+    let st = v.style(ui.Style { radius: 7.0, bg: .Some(k.mine_back), hover_bg: .Some(k.mine_back) })
+    v.row(key, ui.Box { h: .Hug, pad: ui.Insets { left: ROW_SIDE, top: 6.0, right: ROW_SIDE, bottom: 6.0 } }) { mut v =>
+        v.row("l", ui.Box { h: .Fixed(28.0), align: .Center, gap: 7.0, style: st, pad: ui.Insets.xy(9.0, 0.0) }) { mut v =>
+            v.on_click(.AllOn { locks })
+            mark(mut v, "i", if locks { "lock.fill" } else { "eye" }, 10.5, k.mine)
+            let t = words(mut v, 12.0, ui.FACE_REGULAR, k.text)
+            let b = words(mut v, 12.0, ui.FACE_SEMIBOLD, k.mine)
+            let room = e.left_w - 60.0 - v.measure_text(back, size(12.0, ui.FACE_SEMIBOLD))
+            v.text_box("t", cut(mut v, "Only ${e.called(ids)}", size(12.0, ui.FACE_REGULAR), room), .Fill, .Fixed(17.0), t)
+            v.text("b", back, b)
+        }
+    }
+}
+
+/// What a line of the list needs to know about all of them.
+struct Seen { deep: bool, words: Seek, over: Option<u64>, room: f32 }
+
+fn list(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    v.scroll("rows", ui.Box { w: .Fill, h: .Fill, pad: ui.Insets { left: ROW_SIDE, top: 0.0, right: ROW_SIDE, bottom: ROWS_END } }) { mut v =>
+        let n = e.rows.len()
+        if n == 0 { nothing_listed(e, k, mut v); return }
+        let first = e.first_row(e.rows_from)
+        first = if first > 4 { first - 4 } else { 0 }
+        // Some more below: while the window grows by its edge, nothing is built anew.
+        let end = std.num.min(n, e.first_row(e.rows_from + e.rows_box.h) + 13)
+        let inside = e.pointer_x > e.rows_box.x && e.pointer_x < e.rows_box.x + e.left_w - GRIP && e.pointer_y >= e.rows_box.y && e.pointer_y < e.rows_box.y + e.rows_box.h
+        let busy = e.dragging_row || !(e.menu is .None) || e.palette.open || !(e.edge is .None) || !(e.grab is .None) || e.tile.len() > 0
+        // Without a parent anywhere, the room for the arrows would only be wasted.
+        let deep = !e.is_filtered() && e.rows.find_index({ r => r.kids || r.depth > 0 }) is .Some(_)
+        let seen = Seen { deep, words: if e.is_filtered() { e.seek_of() } else { Seek {} }, over: if inside && !busy { e.row_at(e.in_list(e.pointer_y)) } else { .None }, room: e.left_w - ROW_SIDE * 2.0 }
+        let y: f32 = 0.0
+        for i in first..end {
+            if e.rows[i].y > y { v.spacer("g${i}", .Fill, .Fixed(e.rows[i].y - y)) }
+            row(e, k, i, seen, mut v)
+            y = e.rows[i].y + ROW
+        }
+        if e.rows_all > y { v.spacer("rest", .Fill, .Fixed(e.rows_all - y)) }
+    }
+}
+
+fn row(e: Editor, k: Ink, i: u64, seen: Seen, mut v: ui.View<Msg>) {
+    let r = e.rows[i]
+    if r.line is .Head {
+        let t = words(mut v, 11.5, ui.FACE_MEDIUM, k.faint)
+        v.row("h${r.item}", ui.Box { h: .Fixed(ROW), align: .Center, pad: ui.Insets.xy(8.0, 0.0) }) { mut v => v.text("t", if r.item.to_u64() < FAMILIES.len() { FAMILIES[r.item.to_u64()].0.clone() } else { "Made by the game" }, t) }
+        return
+    }
+    if r.line is .Made { made_row(e, k, r, seen.deep, seen.over == .Some(i), mut v); return }
+    let it: view Item = e.items[r.item.to_u64()]
+    let many = r.line is .Many
+    // In the running game: how strongly the word of what just happened shows, and how far it has faded because it is gone.
+    let now = e.now_of(r)
+    let shows = now.stamp.level(e.now)
+    let fades = if now.left > 0 { 0.0f32 } else if shows > 0.0 { std.f32.min(1.0, (e.now - now.stamp.from).to_f32() / FADES_NS.to_f32()) } else { 1.0 }
+    let key = e.key_of_row(r)
+    let over = seen.over == .Some(i)
+    let (off, locked) = (e.is_row_off(r, false), e.is_row_off(r, true))
+    // Where dragged lines land: the thing itself strongly, what is under it softly.
+    let (into, near) = if e.lands is .Some(l) { (l.up != NOTHING && i == l.from, i >= l.from && i < l.to) } else { (false, false) }
+    let back = if into { k.mine.with_alpha(0.38) } else if near { k.mine.with_alpha(0.09) } else if r.on == 2 { k.mine_back } else if r.on == 1 { k.mine_back.with_alpha(0.4) } else if over { k.hover } else { ui.Color.clear() }
+    // Selected lines that touch become one shape.
+    let (above, below) = if near && !into { (i > 0, if e.lands is .Some(l) { i + 1 < l.to } else { false }) } else if r.on == 2 && !into { (e.joins(i, i - (if i > 0 { 1u64 } else { 0 })), e.joins(i, i + 1)) } else { (false, false) }
+    let (a, b): (f32, f32) = (if above { 0.0 } else { 6.0 }, if below { 0.0 } else { 6.0 })
+    let st = v.style(ui.Style { radii: .Some(ui.CornerRadii { tl: a, tr: a, br: b, bl: b }), bg: .Some(back) })
+    let left = (if seen.deep { 2.0f32 } else { 8.0 }) + r.depth.to_f32() * DEEPER
+    v.row(key, ui.Box { h: .Fixed(ROW), align: .Center, gap: 6.0, style: st, pad: ui.Insets { left, top: 0.0, right: 4.0, bottom: 0.0 } }) { mut v =>
+        let room = seen.room - left - 4.0 - 17.0 - 6.0
+        if seen.deep {
+            room -= 22.0
+            if r.kids { arrow(k, mut v, key, r.open) } else { gap(mut v, "none", 16.0) }
+        }
+        let tone = if r.on == 2 { k.mine } else if off { k.faint.with_alpha(0.6) } else { rgb(FAMILIES[it.family.to_u64()].1) }
+        mark(mut v, "s", it.symbol, 12.0, if fades > 0.0 { ui.Color.mix_srgb(tone, k.faint.with_alpha(0.6), fades) } else { tone })
+        if !many && e.renaming == it.id { typing_box(e, mut v, "name|${it.id}", it.name, .Fill, 22.0); return }
+        let eye = off || over || e.is_swept(r, false)
+        let lock = locked || over || e.is_swept(r, true)
+        if eye || lock { room -= 26.0 }
+        if eye { room -= 26.0 }
+        // Off because of what it is under: that is said more quietly.
+        let up = if many || it.up == NOTHING { NOTHING } else { it.up }
+        let by = if many { "" } else { e.who_touched(it.id) }
+        let wrong = if many { Option<str>.None } else { e.trouble(r.item.to_u64()) }
+        if wrong is .Some { room -= 23.0 }
+        let faint_words = size(11.0, ui.FACE_REGULAR)
+        // Why it was found, or what it is in.
+        let word = if shows > 0.0 { WORDS[now.stamp.word.to_u64()].0.clone() } else { "" }
+        // Half a word says nothing.
+        if word.len() > 0 && v.measure_text(word, faint_words) > room * 0.45 { word = "" }
+        let aside = if word.len() > 0 { word } else if by.len() > 0 { by } else if !e.is_filtered() || over { "" } else {
+            let why = e.found_by(seen.words, r.item.to_u64())
+            if why.len() > 0 { why } else if it.up != NOTHING { "in ${e.items[it.up.to_u64()].name}" } else { "" }
+        }
+        if aside.len() > 0 { aside = cut(mut v, aside, faint_words, std.f32.max(0.0, room * 0.45)); room -= v.measure_text(aside, faint_words).ceil() + 7.0 }
+        let pale = off || it.unseen
+        let color = if pale { k.faint } else if r.on == 2 || it.up == NOTHING || !(doc.split_id(it.id) is .Some) { k.text } else { k.soft }
+        if fades > 0.0 { color = ui.Color.mix_srgb(color, k.faint, fades) }
+        if many { many_name(k, mut v, it, if now.left < r.count { "${now.left} of ${r.count}" } else { "${r.count}" }, room, color, r.on == 2) } else if seen.words.words.len() > 0 { found_name(k, mut v, it, seen.words.words, room, pale) }
+        else {
+            let font = size(12.5, if r.on == 2 { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+            let t = v.style(ui.Style { font, color: .Some(color) })
+            v.text_box("n", cut(mut v, it.name, font, room), .Fill, .Fixed(17.0), t)
+        }
+        if aside.len() > 0 { let t = words(mut v, 11.0, ui.FACE_REGULAR, if word.len() > 0 { word_color(k, now.stamp, shows) } else if by.len() > 0 { k.other } else { k.faint }); v.text("by", aside, t) }
+        if wrong is .Some(why) { v.row("wrong", ui.Box { w: .Fixed(17.0), h: .Fixed(20.0), align: .Center, justify: .Center }) { mut v => mark(mut v, "i", "exclamationmark.circle.fill", 11.0, k.bad) }; v.describe(0, why) }
+        if eye { switch_off(k, mut v, key, false, off, up != NOTHING && e.eyes.off(up.to_u64()), if off { "Show it again (H)" } else { "Hide it, only for you. The game still shows it (H)" }) }
+        // Its place stays, so that the eye does not jump when the pointer comes.
+        if eye && !lock { gap(mut v, "free", 20.0) }
+        if lock { switch_off(k, mut v, key, true, locked, up != NOTHING && e.locks.off(up.to_u64()), if locked { "Unlock (Cmd L)" } else { "Lock it, so that a click in the view goes past it (Cmd L)" }) }
+    }
+}
+
+/// Whether two lines are both selected and touch.
+fn Editor.joins(e: Editor, i: u64, other: u64) -> bool {
+    if other == i || other >= e.rows.len() { return false }
+    e.rows[other].on == 2 && (e.rows[other].y - e.rows[i].y).abs() < ROW + 1.0
+}
+
+/// An eye or a lock is being dragged over the lines, and this one got it.
+fn Editor.is_swept(e: Editor, r: Row, locks: bool) -> bool { if e.sweep is .Some((l, off)) { l == locks && e.is_row_off(r, locks) == off && e.in_list(e.pointer_y) >= r.y && e.in_list(e.pointer_y) < r.y + ROW } else { false } }
+
+fn arrow(k: Ink, mut v: ui.View<Msg>, key: str, open: bool) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.1)) })
+    v.row("open", ui.Box { w: .Fixed(16.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v => mark(mut v, "c", if open { "chevron.down" } else { "chevron.right" }, 8.0, k.faint) }
+    v.on_input(|move i| match i.kind { .Down { button, .. } => if button is .Left { .Send(Msg.Toggle { id: key.clone(), all: i.mods.opt }) } else { .Pass }, _ => .Pass })
+}
+
+/// The eye or the lock at the end of a line. Dragged on, it does the same to the others.
+fn switch_off(k: Ink, mut v: ui.View<Msg>, row: str, locks: bool, off: bool, above: bool, label: str) {
+    let st = v.style(ui.Style { radius: 5.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.text.with_alpha(0.12)) })
+    let symbol = if locks { if off { "lock.fill" } else { "lock.open" } } else if off { "eye.slash" } else { "eye" }
+    v.row(if locks { "lock" } else { "eye" }, ui.Box { w: .Fixed(20.0), h: .Fixed(20.0), align: .Center, justify: .Center, style: st }) { mut v => mark(mut v, "i", symbol, 10.5, if off && above { k.faint.with_alpha(0.55) } else if off { k.soft } else { k.faint }) }
+    v.on_input(|move i| match i.kind {
+        .Down { button, .. } => if button is .Left { .Send(Msg.Switch { row: row.clone(), locks, only: i.mods.opt }) } else { .Pass }
+        .Move => .Send(Msg.ListMove { x: i.x + i.rect.x, y: i.y + i.rect.y })
+        .Up { .. } => .Send(Msg.ListUp)
+        .Cancel => .Send(Msg.ListCancel)
+        _ => .Pass
+    })
+    v.describe(0, label)
+}
+
+/// `Coin` and how many there are.
+fn many_name(k: Ink, mut v: ui.View<Msg>, it: Item, number: str, room: f32, color: ui.Color, on: bool) {
+    let font = size(12.5, if on { ui.FACE_MEDIUM } else { ui.FACE_REGULAR })
+    let t = v.style(ui.Style { font, color: .Some(color) })
+    let n = words(mut v, 11.5, ui.FACE_MEDIUM, k.faint)
+    v.row("m", ui.Box { w: .Fill, h: .Hug, gap: 7.0, align: .Center }) { mut v =>
+        v.text("n", cut(mut v, it.short(), font, room - v.measure_text(number, font) - 8.0), t)
+        v.text("c", number, n)
+    }
+}
+
+/// A name with the letters that were searched for standing out.
+fn found_name(k: Ink, mut v: ui.View<Msg>, it: Item, wanted: Vec<str>, room: f32, pale: bool) {
+    let name = cut(mut v, it.name, size(12.5, ui.FACE_REGULAR), room - 4.0)
+    // Small letters can be of another length than the large ones, in some languages.
+    let hits: Vec<(u64, u64)> = if it.low.len() == it.name.len() { found_in(it.low, wanted) } else { [] }
+    let t = words(mut v, 12.5, ui.FACE_REGULAR, if pale { k.faint } else if hits.len() == 0 { k.text } else { k.soft })
+    let b = words(mut v, 12.5, ui.FACE_SEMIBOLD, k.text)
+    v.row("f", ui.Box { w: .Fill, h: .Fixed(17.0), align: .Center }) { mut v =>
+        let at: u64 = 0
+        for (from, to) in hits {
+            if to > name.len() || !std.text.starts_with(it.name, name[0..to]) { break }
+            if from > at { v.text("a${at}", name[at..from], t) }
+            v.text("b${from}", name[from..to], b)
+            at = to
+        }
+        if at < name.len() { v.text("a${at}", name[at..name.len()], t) }
+    }
+}
+
+/// `text`, or as much of its beginning as there is room for.
+fn cut(mut v: ui.View<Msg>, text: str, font: ui.Font, room: f32) -> str {
+    if v.measure_text(text, font) <= room { return text.clone() }
+    let (low, high): (u64, u64) = (0, text.len())
+    while high - low > 1 {
+        let m = (low + high) / 2
+        while m > low && text.byte(m) >= 0x80 && text.byte(m) < 0xC0 { m -= 1 }
+        if m == low { break }
+        if v.measure_text("${text[0..m]}\u{2026}", font) <= room { low = m } else { high = m }
+    }
+    if low == 0 { "" } else { "${std.text.trim(text[0..low])}\u{2026}" }
+}
+
+/// What an empty scene offers in the list. The rest is behind the plus.
+const BEGIN_WITH: Vec<str> = ["floor", "player", "coin", "goal", "point"]
+
+/// An empty list: nothing was found, or nothing is there yet, and then how to begin.
+fn nothing_listed(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let t = v.style(ui.Style { font: ui.Font { line_height: 17.0, ..size(12.0, ui.FACE_REGULAR) }, color: .Some(k.soft) })
+    if e.is_filtered() {
+        v.col("none", ui.Box { h: .Hug, pad: ui.Insets.xy(8.0, 4.0) }) { mut v => v.text_box("t", if e.filter.trim().len() == 0 { "Nothing in this scene is like that" } else { "Nothing here matches \u{201C}${e.filter.trim()}\u{201D}" }, .Fill, .Hug, t) }
+        return
+    }
+    v.col("begin", ui.Box { h: .Hug, pad: ui.Insets.xy(0.0, 4.0) }) { mut v =>
+        v.col("say", ui.Box { h: .Hug, pad: ui.Insets { left: 8.0, top: 0.0, right: 8.0, bottom: 8.0 } }) { mut v => v.text_box("t", "Everything in the scene is listed here. Begin with one of these:", .Fill, .Hug, t) }
+        let all = offers()
+        for what in BEGIN_WITH {
+            let .Some(n) = all.find_index({ o => o.what == what }) else { continue }
+            let o = all[n].clone()
+            let st = v.style(ui.Style { radius: 6.0, bg: .Some(ui.Color.clear()), hover_bg: .Some(k.hover) })
+            v.row(o.what, ui.Box { h: .Fixed(30.0), align: .Center, gap: 9.0, style: st, pad: ui.Insets.xy(8.0, 0.0) }) { mut v =>
+                v.on_click(.Create { what: o.what.clone() })
+                mark(mut v, "s", o.symbol, 12.5, k.soft)
+                let n = words(mut v, 12.5, ui.FACE_REGULAR, k.text)
+                v.text_box("n", o.name, .Fill, .Fixed(17.0), n)
+            }
+            v.describe(0, e.lettered(o.note))
+        }
+    }
+}
+
+/// At the pointer while lines are dragged: where they go.
+fn carried_rows(e: Editor, mut v: ui.View<Msg>) {
+    if !e.dragging_row { return }
+    let k = e.ink()
+    let what = e.carried_what
+    let text = if e.lands is .Some(l) { if l.up == NOTHING { "${what} to the top" } else { "${what} into ${e.items[l.up.to_u64()].name}" } } else { what }
+    let holder = v.style(ui.Style { overlay: true, blocks_input: false })
+    v.col("rows_held", ui.Box { w: .Fill, h: .Fill, style: holder, pad: ui.Insets { left: e.pointer_x + 14.0, top: std.f32.clamp(e.pointer_y + 10.0, 0.0, e.win_h - 34.0), right: 0.0, bottom: 0.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 7.0, bg: .Some(if e.lands is .Some(_) { k.mine } else { k.top }), pad: ui.Insets.xy(10.0, 5.0), shadow_blur: 16.0, shadow_dy: 5.0, shadow_alpha: 0.4 })
+        v.row("t", ui.Box { w: .Hug, h: .Hug, style: st }) { mut v => let t = words(mut v, 12.0, ui.FACE_MEDIUM, if e.lands is .Some(_) { k.on_mine } else { k.soft }); v.text("t", text, t) }
+    }
+}
+
+/// The name of whoever changed this just now, if it was not you.
+pub fn Editor.who_touched(e: Editor, id: str) -> str {
+    for t in e.touched { if t.0 == id && t.2 > e.now { return t.1.clone() } }
+    ""
+}

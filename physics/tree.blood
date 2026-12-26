@@ -1,0 +1,139 @@
+namespace physics
+
+/// Something with a box around it, for a tree.
+@derive(Copy)
+priv struct Leaf { span: Span, id: u32 }
+
+@derive(Copy)
+priv struct Node {
+    span: Span
+    /// Of a last node: its first leaf. Of any other: its second child, the first one comes right after it.
+    next: u32
+    /// How many leaves, 0 when there are children.
+    n: u32
+}
+
+/// Boxes in boxes, for the triangles of a surface. It is built once and never changes.
+priv struct Tree { nodes: Vec<Node> = [], leaves: Vec<Leaf> = [] }
+
+@derive(Copy)
+priv struct Task { from: u32, to: u32, parent: u32, deep: u32 }
+
+priv const NOBODY: u32 = 0xffff_ffff
+/// Deep enough for any tree `tree_build` makes: 40 cuts by place, then halves.
+priv const DEEP: u64 = 80
+
+priv fn tree_build(mut t: Tree, few: u32) {
+    t.nodes.clear()
+    if t.leaves.len() == 0 { return }
+    let todo: Vec<Task> = [Task { from: 0, to: t.leaves.len().to_u32(), parent: NOBODY, deep: 0 }]
+    while todo.len() > 0 {
+        let k = todo[todo.len() - 1]
+        todo.truncate(todo.len() - 1)
+        let me = t.nodes.len().to_u32()
+        if k.parent != NOBODY { t.nodes[k.parent.to_u64()].next = me }
+        let span = t.leaves[k.from.to_u64()].span
+        let first = middle(span.lo, span.hi)
+        let mids = Span { lo: first, hi: first }
+        for i in k.from.to_u64() + 1..k.to.to_u64() {
+            let s = t.leaves[i].span
+            span = both(span, s)
+            let m = middle(s.lo, s.hi)
+            mids = both(mids, Span { lo: m, hi: m })
+        }
+        if k.to - k.from <= few {
+            t.nodes.push(Node { span, next: k.from, n: k.to - k.from })
+            continue
+        }
+        let wide = minus(mids.hi, mids.lo)
+        let axis: u8 = if wide.x >= wide.y && wide.x >= wide.z { 0 } else if wide.y >= wide.z { 1 } else { 2 }
+        let cut = middle(mids.lo, mids.hi)
+        let i = k.from.to_u64()
+        let j = k.to.to_u64()
+        while i < j {
+            let s = t.leaves[i].span
+            let m = middle(s.lo, s.hi)
+            let left = if axis == 0 { m.x < cut.x } else if axis == 1 { m.y < cut.y } else { m.z < cut.z }
+            if left {
+                i += 1
+            } else {
+                j -= 1
+                let a = t.leaves[i]
+                t.leaves[i] = t.leaves[j]
+                t.leaves[j] = a
+            }
+        }
+        let half = i.to_u32()
+        if half == k.from || half == k.to || k.deep > 40 { half = k.from + (k.to - k.from) / 2 }
+        t.nodes.push(Node { span, next: 0, n: 0 })
+        todo.push(Task { from: half, to: k.to, parent: me, deep: k.deep + 1 })
+        todo.push(Task { from: k.from, to: half, parent: NOBODY, deep: k.deep + 1 })
+    }
+}
+
+/// The ids of all leaves whose box meets `s`.
+priv fn tree_find(t: Tree, s: Span, mut out: Vec<u32>) {
+    if t.nodes.len() == 0 { return }
+    let stack: [u32; 80] = [0; 80]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = stack[top]
+        let n = t.nodes[at.to_u64()]
+        if !meets(n.span, s) { continue }
+        if n.n > 0 {
+            for i in n.next.to_u64()..(n.next + n.n).to_u64() {
+                let l = t.leaves[i]
+                if meets(l.span, s) { out.push(l.id) }
+            }
+        } else if top + 2 <= DEEP {
+            stack[top] = n.next
+            stack[top + 1] = at + 1
+            top += 2
+        }
+    }
+}
+
+/// A line of the length of `way` from `from`, as thick as `thick`.
+@derive(Copy)
+priv struct Line { from: math.Vec3, over: math.Vec3, way: math.Vec3, thick: f32 }
+
+@inline
+priv fn over_one(x: f32) -> f32 { if x.abs() > 1.0e-12 { 1.0 / x } else if x < 0.0 { -1.0e12 } else { 1.0e12 } }
+
+priv fn line_of(from: math.Vec3, way: math.Vec3, thick: f32) -> Line {
+    Line { from, way, over: math.Vec3 { x: over_one(way.x), y: over_one(way.y), z: over_one(way.z) }, thick }
+}
+
+/// Whether the line goes through the box before the part `most` of its length.
+@inline
+priv fn line_meets(l: Line, s: Span, most: f32) -> bool {
+    let ax = (s.lo.x - l.thick - l.from.x) * l.over.x; let bx = (s.hi.x + l.thick - l.from.x) * l.over.x
+    let ay = (s.lo.y - l.thick - l.from.y) * l.over.y; let by = (s.hi.y + l.thick - l.from.y) * l.over.y
+    let az = (s.lo.z - l.thick - l.from.z) * l.over.z; let bz = (s.hi.z + l.thick - l.from.z) * l.over.z
+    let first = high(high(low(ax, bx), low(ay, by)), low(az, bz))
+    let last = low(low(high(ax, bx), high(ay, by)), high(az, bz))
+    last >= 0.0 && first <= last && first <= most
+}
+
+priv fn tree_line(t: Tree, l: Line, most: f32, mut out: Vec<u32>) {
+    if t.nodes.len() == 0 { return }
+    let stack: [u32; 80] = [0; 80]
+    let top: u64 = 1
+    while top > 0 {
+        top -= 1
+        let at = stack[top]
+        let n = t.nodes[at.to_u64()]
+        if !line_meets(l, n.span, most) { continue }
+        if n.n > 0 {
+            for i in n.next.to_u64()..(n.next + n.n).to_u64() {
+                let f = t.leaves[i]
+                if line_meets(l, f.span, most) { out.push(f.id) }
+            }
+        } else if top + 2 <= DEEP {
+            stack[top] = n.next
+            stack[top + 1] = at + 1
+            top += 2
+        }
+    }
+}

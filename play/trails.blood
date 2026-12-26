@@ -1,0 +1,39 @@
+/// The fog while a game runs: the trails that what moves leaves in it, and who is hidden by it.
+namespace play
+
+/// Tells the fog where everything is that moves, a few times a second. Without fog in the scene it costs nothing.
+fn Game.leave_trails(mut g: Game, s: stage.Scene) {
+    if g.steps % 60 == 1 { g.veils = stage.veils(s, g.now, g.gone) }
+    if g.veils.len() == 0 || g.steps % 4 != 0 { return }
+    let now = g.seconds()
+    let half = g.walker.height * 0.5
+    g.trails.moved(WHO_PLAYS, g.walker.feet.add(math.Vec3.Y.scale(half)), 0.35, half, now)
+    for h in g.hunters { if !g.gone[h.of] { g.trails.moved(h.of, h.walker.feet.add(math.Vec3.Y.scale(h.walker.height * 0.5)), 0.35, h.walker.height * 0.5, now) } }
+    // What falls, flies or is moved, if it is not tiny. A thing larger than two metres would clear the whole place.
+    for i in g.moving {
+        if !g.stirred[i] || g.gone[i] { continue }
+        if !(g.role[i] is .Falls { .. } | .Driven { .. }) { continue }
+        let .Some(box) = g.box_now(s, i) else { continue }
+        let half = box.max.sub(box.min).scale(0.5)
+        let wide = std.num.min(half.x, half.z)
+        if wide > 0.08 { g.trails.moved(i, box.min.add(box.max).scale(0.5), std.num.min(wide, 2.0), std.num.min(half.y, 3.0), now) }
+    }
+}
+
+/// The player, among the numbers of entities.
+const WHO_PLAYS: u64 = 0xfffffffffffffffe
+
+/// Around an entity's own mesh, where it is now.
+fn Game.box_now(g: Game, s: stage.Scene, i: u64) -> Option<math.Aabb> {
+    let .Some(m) = s.things[i].parts.mesh else { return .None }
+    let .Some((_, box)) = g.models.get_cloned(m.model) else { return .None }
+    let out = math.Aabb.EMPTY
+    for c in stage.corners(box) { out = out.expand(g.now[i].transform_point3(c)) }
+    .Some(out)
+}
+
+/// The trails for a picture of the game.
+pub fn Game.wakes(g: Game) -> Vec<render.Wake> { if g.veils.len() > 0 { g.trails.wakes(g.seconds()) } else { [] } }
+
+/// Whether anything of what is at `to` can be made out from `from`, as far as the fog goes.
+fn Game.fog_lets_see(g: Game, from: math.Vec3, to: math.Vec3) -> bool { g.veils.len() == 0 || stage.seen_through(g.veils, from, to) > 0.05 }

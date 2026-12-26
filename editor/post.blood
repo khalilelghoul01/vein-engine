@@ -1,0 +1,246 @@
+/// What the window asks the project's host. It never waits for an answer: a question goes off, the pictures go on, and the
+/// answer is taken in when it is there. One question at a time, so everything happens in the order it was done.
+namespace editor
+
+/// What an answer is for.
+enum Then {
+    /// Something the person changed. `picks`: select what it made. `form`: it came from the command list, which closes.
+    Changed { picks: bool, form: bool, say: str }
+    /// One of `all` changes that are being taken back, and those that are left.
+    Back { left: Vec<u64>, all: u64 }
+    News { of: News }
+    Past
+    /// From which value to which this change went.
+    Values { revision: u64 }
+    /// Something typed in the console that the project answers.
+    Console { verb: str }
+    /// A value typed there.
+    Typed { at: Aim }
+}
+
+/// What changed in the project, for the copy here, and what to do once it is in.
+struct News {
+    /// Somebody else who did it.
+    by: str = ""
+    /// The answer whose new objects are to be selected.
+    made: str = ""
+    say: str = ""
+    bad: bool = false
+    /// The value the console tells then.
+    tell: Option<Aim> = .None
+}
+
+struct Question { method: str, params: str, then: Then }
+
+/// How long a picture may be held up for answers, in all. Nearly every change is through by then, and shows in this very picture.
+const HOLD_UP: u64 = 4_000_000
+/// After this somebody who waits is told so.
+const LONG: u64 = 700_000_000
+const WAITING: str = "Still working on it"
+const ALL_NEWS: str = "{\"action\":\"list\",\"limit\":120}"
+
+/// Something was asked, or is about to be.
+fn Editor.is_asking(e: Editor) -> bool { e.on_way is .Some(_) || e.queue.len() > 0 || e.asks.len() > 0 }
+
+/// Sends what there is to send and takes in the answers that are here.
+fn Editor.send(mut e: Editor, mut c: client.Connection) needs { std.sys.Host, ui.desktop.Host } {
+    let start = std.perf.now_ns()
+    loop {
+        if move e.on_way.take() is .Some(q) {
+            let now = std.perf.now_ns()
+            // Something that takes long holds up the first picture only.
+            let left = if e.asked_at >= start && now < start + HOLD_UP { start + HOLD_UP - now } else { 0 }
+            let .Some(reply) = c.answer(left) else {
+                let is_own = q.then is .Changed { .. } || q.then is .Back { .. } || q.then is .Console { .. } || q.then is .Typed { .. }
+                if is_own && now > e.asked_at + LONG && e.toast.len() == 0 { e.say(WAITING, false); e.toast_until = std.u64.MAX }
+                e.on_way = .Some(move q)
+                return
+            }
+            if e.toast == WAITING { e.toast = "" }
+            let Question { then, .. } = move q
+            e.answered(move then, reply)
+            continue
+        }
+        let .Some(q) = e.next_question() else { return }
+        e.asked_at = std.perf.now_ns()
+        c.send_off(q.method, q.params)
+        e.on_way = .Some(move q)
+    }
+}
+
+fn Editor.next_question(mut e: Editor) -> Option<Question> needs { std.sys.Host, ui.desktop.Host } {
+    if (try e.queue.remove(0)).ok() is .Some(q) {
+        // From what is known by now, not from when it was thought of.
+        if q.then is .News { .. } { q.params = "{\"since\":${e.copy.revision}}" }
+        return .Some(move q)
+    }
+    while (try e.asks.remove(0)).ok() is .Some(a) {
+        match move a {
+            .Import { files } => e.bring_in(files)
+            .TakeBack { revisions } => if revisions.len() > 0 { return .Some(back(revisions, revisions.len())) }
+            .Apply { commands, label, picks, form } => return .Some(Question { method: "apply", params: "{\"commands\":${commands}${if label.len() > 0 { ",\"label\":${core.quoted(label)}" } else { "" }}}", then: .Changed { picks, form, say: "" } })
+            .History { action, revision } => return .Some(Question {
+                method: "history", params: "{\"action\":${core.quoted(action)}${match revision { .Some(n) => ",\"revision\":${n}", .None => "" }}}"
+                then: .Changed { picks: false, form: false, say: if action == "undo" { "Undone" } else { "Done again" } }
+            })
+        }
+    }
+    .None
+}
+
+/// Undoes from the newest to the oldest. Each one only goes when nobody changed the same thing later, so it stops there and says so.
+fn back(revisions: Vec<u64>, all: u64) -> Question {
+    Question { method: "history", params: "{\"action\":\"undo\",\"revision\":${revisions[0]}}", then: .Back { left: revisions.slice(1, revisions.len()).clone(), all } }
+}
+
+fn Editor.answered(mut e: Editor, move then: Then, reply: wire.Reply) needs { std.sys.Host } {
+    match move then {
+        .Changed { picks, form, say } => {
+            if !reply.ok { e.trail.refused(say); e.want_news(News { say: refusal(reply), bad: true }); return }
+            e.trail.heard(reply.result)
+            if form { e.palette = Palette {} }
+            // Several changes in a row are read once, after the last, so that no value jumps back on the way.
+            if !picks && say.len() == 0 && e.asks.any({ a => !(a is .Import { .. }) }) { return }
+            e.want_news(News { made: if picks { reply.result.clone() } else { "" }, say })
+        }
+        .Back { left, all } => {
+            let done = all - left.len() - 1
+            if reply.ok { e.trail.heard(reply.result) }
+            if !reply.ok {
+                let why = if reply.problems.len() > 0 { std.text.replace(reply.problems[0].reason, "${e.me} changed", "You changed") } else { "This cannot be taken back" }
+                e.want_news(News { say: if done > 0 { "${done} of ${all} undone. ${why}" } else { why }, bad: true })
+            } else if left.len() > 0 { let _ = try e.queue.insert(0, back(left, all)) } else { e.want_news(News { say: if all == 1 { "Undone" } else { "${all} changes undone" } }) }
+        }
+        .News { of } => e.take_news(of, reply)
+        .Past => e.read_history(reply)
+        .Values { revision } => {
+            let v = if reply.ok { std.json.Value.parse(reply.result) ?? .Null } else { std.json.Value.Null }
+            let pair = ("", "")
+            if v.get_view("changed") is .Some(l) { if l.at_view(0) is .Some(one) { pair = (value_in(one, "before"), value_in(one, "after")) } }
+            e.told.insert(revision, pair)
+            e.say_values()
+        }
+        .Console { verb } => {
+            if !reply.ok { for p in reply.problems { e.bad("${if p.at.len() > 0 { "${p.at}: " } else { "" }}${p.reason}${if p.fix.len() > 0 { ". ${p.fix}" } else { "" }}") }; return }
+            e.console.answer(words.told(verb, reply.result, false, false))
+            if verb == "do" || verb == "undo" || verb == "redo" { e.trail.heard(reply.result); e.want_news(News {}) }
+        }
+        .Typed { at } => {
+            if reply.ok { e.want_news(News { tell: .Some(at) }) } else { for p in reply.problems { e.bad("${p.reason}${if p.fix.len() > 0 { ". ${p.fix}" } else { "" }}") } }
+        }
+    }
+}
+
+fn refusal(reply: wire.Reply) -> str {
+    if reply.problems.len() == 0 { return "This change did not go through" }
+    let p = reply.problems[0]
+    if p.fix.len() > 0 && p.fix.len() < 70 { "${p.reason}. ${p.fix}" } else { p.reason.clone() }
+}
+
+/// Asks for what changed. One that has not gone off yet is enough for everybody who only wants to know.
+fn Editor.want_news(mut e: Editor, move of: News) {
+    let plain = of.made.len() == 0 && of.say.len() == 0 && of.tell is .None
+    if plain { for q in e.queue { if q.then is .News { of: other } { if of.by.len() == 0 || other.by == of.by { return } } } }
+    e.queue.push(Question { method: "tree", params: "", then: .News { of: move of } })
+}
+
+fn Editor.take_news(mut e: Editor, of: News, reply: wire.Reply) needs { std.sys.Host } {
+    if !reply.ok { e.problems = reply.problems.clone(); return }
+    let touched = try { e.copy.take(reply.result)? } catch { core.Refused { problems } => { e.problems = problems; return } }
+    e.hoped = []
+    if touched.len() == 0 {
+        e.over = []
+        e.stale = true
+        // Nothing came of it, so what was shown ahead of the answer is read again as it is.
+        if of.bad { e.previewed = true; e.reread_sections(); e.news.push("") }
+    } else {
+        for k in touched { e.news.push(k.clone()) }
+        if of.by.len() > 0 {
+            for text in touched {
+                let k = doc.Key.parse(text)
+                if k.doc == e.scene && k.id.len() > 0 && e.touched.find_index({ t => t.0 == k.id }) is .None { e.touched.push((k.id.clone(), of.by.clone(), e.now + 8_000_000_000)) }
+            }
+        }
+        e.reread()
+        if e.queue.find_index({ q => q.then is .Past }) is .None { e.queue.push(Question { method: "history", params: ALL_NEWS, then: .Past }) }
+    }
+    if of.made.len() > 0 { e.pick_new(of.made) }
+    if of.say.len() > 0 { e.say(of.say, of.bad) }
+    if of.tell is .Some(a) { e.tell(.Answer, words.plain(std.json.Value.parse(e.value(a.id, a.kind, a.field)) ?? .Null), a.id) }
+}
+
+/// Selects the entities a change made.
+fn Editor.pick_new(mut e: Editor, result: str) {
+    let v = std.json.Value.parse(result) ?? .Null
+    let .Some(made) = v.get_view("made") else { return }
+    let fresh: Vec<str> = []
+    for i in 0..made.len() { if made.at_view(i) is .Some(one) { fresh.push(text_in(one, "entity")) } }
+    fresh = fresh.filter { id => doc.split_id(id) is .None && e.copy.tree.exists(e.scene, id) }
+    if fresh.len() == 0 { return }
+    e.show_picked = e.show_made
+    e.show_made = false
+    // The first scene comes with a sun, a sky and a camera, and then what was asked for.
+    if fresh.len() >= 4 && e.scenery.things.len() == 0 && (e.copy.tree.ids(e.scene).filter { id => e.copy.tree.parent(e.scene, id) is .None }).len() == 4 { e.pick(fresh[3], false); return }
+    let tops = e.whole_of(fresh)
+    e.pick_many(tops)
+    if tops.len() > 1 { e.cursor = tops[0].clone(); e.anchor = tops[0].clone(); e.reveal = true }
+}
+
+/// Hears what others changed.
+fn Editor.listen(mut e: Editor, mut ears: client.Connection) needs { std.sys.Host } {
+    let .Some(events) = ears.events_now() else { let _ = ears.ask("subscribe", "{}"); e.want_news(News {}); return }
+    if events.len() == 0 { return }
+    let others = ""
+    let behind = false
+    for line in events {
+        let v = std.json.Value.parse(line) ?? .Null
+        if text_in(v, "event") == "problem" { e.host_problems = read_problems(v); e.all_problems(); continue }
+        let .Some(change) = v.get_view("change") else { continue }
+        if whole_in(change, "revision") <= e.copy.revision { continue }
+        behind = true
+        let by = text_in(change, "by")
+        if by != e.me && by.len() > 0 { others = by }
+    }
+    let now = e.now
+    e.touched = e.touched.filter { t => t.2 > now }
+    if behind { e.want_news(News { by: others }) }
+}
+
+fn read_problems(v: std.json.Value) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    if v.get_view("problems") is .Some(list) { for i in 0..list.len() { if list.at_view(i) is .Some(p) { out.push(core.Problem { at: text_in(p, "at"), reason: text_in(p, "reason"), fix: text_in(p, "fix") }) } } }
+    out
+}
+
+/// The window closes: what was done last still has to get there.
+fn Editor.send_last(mut e: Editor, mut c: client.Connection) needs { std.sys.Host, ui.desktop.Host } {
+    e.asks = e.asks.filter { a => !(a is .Import { .. }) }
+    let until = std.perf.now_ns() + 10_000_000_000
+    loop {
+        if move e.on_way.take() is .Some(q) {
+            let now = std.perf.now_ns()
+            let .Some(reply) = c.answer(if now < until { until - now } else { 0 }) else { return }
+            e.queue = []
+            if reply.ok { if q.then is .Back { left, all } { if left.len() > 0 { e.queue.push(back(left, all)) } } }
+        } else { e.queue = [] }
+        let .Some(q) = e.next_question() else { return }
+        c.send_off(q.method, q.params)
+        e.on_way = .Some(move q)
+    }
+}
+
+/// Shows a value that was just set before the project has confirmed it, so that the old one is not seen again for a moment.
+fn Editor.hope(mut e: Editor, kind: str, field: str, value: str) {
+    let .Some(s) = e.sections.find_index({ s => s.kind == kind }) else { return }
+    let .Some(f) = e.sections[s].fields.find_index({ f => f.name == field }) else { return }
+    let v = std.json.Value.parse(value) ?? .Null
+    e.sections[s].fields[f].numbers = numbers(v)
+    e.sections[s].fields[f].value = std.json.Value.encode(v)
+    e.sections[s].fields[f].own = true
+}
+
+/// The name of a thing, a new one from the moment it was typed.
+fn Editor.name_now(e: Editor, id: str) -> str {
+    for h in e.hoped { if h.0 == id { return h.1.clone() } }
+    e.copy.tree.name(e.scene, id)
+}

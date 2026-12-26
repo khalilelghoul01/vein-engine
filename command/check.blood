@@ -1,0 +1,205 @@
+/// Keeps the project whole: nothing may point at, or live inside, something that is not there.
+namespace command
+
+/// What a plan would break. Problems that were already in the files are not its fault.
+fn Project.broken_by(mut p: Project, plan: Plan) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    let gone_prefabs: Vec<str> = []
+    let touched_prefabs: Vec<str> = []
+    let shrunk: Vec<str> = []
+    for e in plan.edits {
+        let now = p.tree.get(e.key)
+        if now == e.before { continue }
+        let k = doc.Key.parse(e.key)
+        if doc.is_prefab(k.doc) && p.tree.live(k.doc) && !touched_prefabs.contains(k.doc) { touched_prefabs.push(k.doc.clone()) }
+        if k.doc == "project" { continue }
+        if takes_away(k, now) && !shrunk.contains(k.doc) { shrunk.push(k.doc.clone()) }
+        if now is .None {
+            if k.attr.len() > 0 || k.field.len() > 0 { continue }
+            let left = p.inside(e.key, k)
+            if left.len() > 0 { out.push(p.in_the_way(e.key, left[0])); continue }
+            if k.id.len() == 0 { if doc.is_prefab(k.doc) { gone_prefabs.push(k.doc.clone()) }; continue }
+            continue
+        }
+        if !p.tree.live(k.doc) { out.push(p.homeless(e.key, k.doc)); continue }
+        if k.id.len() == 0 { continue }
+        let holder = doc.entity_key(k.doc, k.id)
+        if (k.attr.len() > 0 || k.component.len() > 0) && !p.tree.exists(k.doc, k.id) { out.push(p.homeless(e.key, holder)); continue }
+        if k.field.len() > 0 && !p.tree.has(k.doc, k.id, k.component) { out.push(p.homeless(e.key, doc.component_key(k.doc, k.id, k.component))); continue }
+        if k.attr == "parent" {
+            let up = core.unquoted(now ?? "") ?? ""
+            if !p.tree.exists(k.doc, up) { out.push(p.homeless(e.key, doc.entity_key(k.doc, up))) }
+            else if p.in_circle(k.doc, k.id) { out.push(core.Problem { at: p.say(e.key), reason: "would be its own ancestor", fix: "Choose a parent that is not under it" }) }
+        }
+        if k.attr == "prefab" {
+            let source = core.unquoted(now ?? "") ?? ""
+            if !p.tree.live(source) { out.push(p.homeless(e.key, source)) }
+            else if doc.is_prefab(k.doc) && p.reaches(source, k.doc, 0) { out.push(core.Problem { at: p.say(e.key), reason: "a prefab cannot contain itself" }) }
+        }
+    }
+    for d in touched_prefabs {
+        let tops = p.tops(d)
+        if tops != 1 { out.push(core.Problem { at: d.clone(), reason: "a prefab needs exactly one entity without a parent, and this would leave ${tops}", fix: "Give new entities a parent" }) }
+    }
+    if gone_prefabs.len() > 0 {
+        for u in p.copies() {
+            if gone_prefabs.contains(u.1) { out.push(core.Problem { at: u.1.clone(), reason: "is still used by ${p.say(u.0)}", fix: "Delete or detach the copies first" }) }
+        }
+    }
+    if out.len() == 0 && shrunk.len() > 0 {
+        let now = p.stranded(shrunk)
+        if now.len() > 0 {
+            // Only what this plan caused counts, so look at how it was before.
+            let kept = plan.edits.map { e => (e.key.clone(), p.tree.get(e.key)) }
+            p.roll_back(plan)
+            let before = p.stranded(shrunk)
+            for kv in kept { p.tree.write(kv.0, kv.1) }
+            for n in now { if !before.contains(n) { out.push(n.clone()) } }
+        }
+    }
+    out
+}
+
+/// Whether an edit can leave other entities pointing at nothing.
+fn takes_away(k: doc.Key, now: Option<str>) -> bool {
+    if k.component.len() > 0 || k.id.len() == 0 { return false }
+    if k.attr.len() > 0 { return k.attr == "prefab" || (k.attr == "parent" && doc.is_prefab(k.doc)) }
+    now != Option.Some("true")
+}
+
+/// The documents that can notice when something disappears from one of `docs`.
+fn Project.watchers(p: Project, docs: Vec<str>) -> Vec<str> {
+    if docs.find_index({ d => doc.is_prefab(d) }) is .None { return docs.clone() }
+    let every = p.tree.docs_in("scenes/")
+    every.append_move(p.tree.docs_in("prefabs/"))
+    every
+}
+
+/// Whether this entry changes something inside a prefab copy that the prefab does not have.
+fn Project.is_orphan(p: Project, d: str, id: str) -> bool {
+    if doc.split_id(id) is .None { return false }
+    let .Some(b) = p.tree.base(d, id) else { return true }
+    !p.tree.exists(b.0, b.1)
+}
+
+/// Entities whose parent is gone, and entries for something the prefab no longer has.
+fn Project.stranded(p: Project, docs: Vec<str>) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    for d in p.watchers(docs) {
+        for id in p.tree.stored_ids(d) {
+            let key = doc.entity_key(d, id)
+            if p.is_orphan(d, id) { out.push(core.Problem { at: p.say(key), reason: "changes something that would no longer be in the prefab (from ${p.author(p.tree.rev(key))}, revision ${p.tree.rev(key)})", fix: "Reset or undo that first" }); continue }
+            if p.tree.own_text(d, id, "parent") is .Some(up) {
+                if !p.tree.exists(d, up) { out.push(p.homeless(doc.attr_key(d, id, "parent"), doc.entity_key(d, up))) }
+            }
+        }
+    }
+    out
+}
+
+/// After commands took something out of a prefab: drops what copies had changed inside it.
+fn Project.tidy(mut p: Project, mut plan: Plan) fails { core.Refused } {
+    let shrunk: Vec<str> = []
+    for e in plan.edits {
+        let k = doc.Key.parse(e.key)
+        if doc.is_prefab(k.doc) && takes_away(k, p.tree.get(e.key)) && !shrunk.contains(k.doc) { shrunk.push(k.doc.clone()) }
+    }
+    if shrunk.len() == 0 { return }
+    // Dropping one entry can strand another, one prefab further out.
+    for _round in 0..16 {
+        let any = false
+        for d in p.watchers(shrunk) {
+            for id in p.tree.written_ids(d) {
+                if !p.is_orphan(d, id) { continue }
+                for kv in p.stored(d, id) { p.put(mut plan, kv.0, .None)?; any = true }
+            }
+        }
+        if !any { return }
+    }
+}
+
+fn Project.in_the_way(p: Project, key: str, other: str) -> core.Problem {
+    let rev = p.tree.rev(other)
+    let who = if rev > 0 { " (from ${p.author(rev)}, revision ${rev})" } else { "" }
+    core.Problem { at: p.say(key), reason: "cannot go while ${p.say(other)} depends on it${who}", fix: "Deal with that first" }
+}
+
+fn Project.homeless(p: Project, key: str, needs: str) -> core.Problem {
+    let rev = p.tree.rev(needs)
+    let who = if rev > 0 { ", deleted by ${p.author(rev)} at revision ${rev}" } else { "" }
+    core.Problem { at: p.say(key), reason: "needs ${p.say(needs)}, which is not there${who}" }
+}
+
+fn Project.in_circle(p: Project, d: str, id: str) -> bool {
+    let at = id.clone()
+    for _step in 0..10_000 {
+        let .Some(up) = p.tree.parent(d, at) else { return false }
+        if up == id { return true }
+        at = up
+    }
+    true
+}
+
+/// Whether prefab `from` contains a copy of `target`, at any depth.
+fn Project.reaches(p: Project, from: str, target: str, depth: u64) -> bool {
+    if from == target || depth > 16 { return true }
+    for id in p.tree.stored_ids(from) {
+        if p.tree.own_text(from, id, "prefab") is .Some(next) { if p.reaches(next, target, depth + 1) { return true } }
+    }
+    false
+}
+
+fn Project.tops(p: Project, d: str) -> u64 {
+    let n: u64 = 0
+    for id in p.tree.stored_ids(d) { if doc.split_id(id) is .None && p.tree.own_text(d, id, "parent") is .None { n += 1 } }
+    n
+}
+
+/// Every prefab copy in the project: the key that says so, and the prefab.
+fn Project.copies(p: Project) -> Vec<(str, str)> {
+    let out: Vec<(str, str)> = []
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    for d in docs {
+        for id in p.tree.stored_ids(d) { if p.tree.own_text(d, id, "prefab") is .Some(source) { out.push((doc.attr_key(d, id, "prefab"), source)) } }
+    }
+    out
+}
+
+/// Everything wrong with the project right now, which can only come from files edited by hand or by Git.
+pub fn Project.problems(p: Project) -> Vec<core.Problem> {
+    let out: Vec<core.Problem> = []
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    let unknown: Vec<str> = []
+    for d in docs {
+        if doc.is_prefab(d) { let n = p.tops(d); if n != 1 { out.push(core.Problem { at: d.clone(), reason: "a prefab needs exactly one entity without a parent, this has ${n}" }) } }
+        for id in p.tree.stored_ids(d) {
+            let at = p.say(doc.entity_key(d, id))
+            if p.is_orphan(d, id) { out.push(core.Problem { at: at.clone(), reason: "changes something the prefab no longer has", fix: "Delete this entry from the file" }); continue }
+            if p.tree.own_text(d, id, "parent") is .Some(up) {
+                if !p.tree.exists(d, up) { out.push(core.Problem { at: at.clone(), reason: "its parent ${up} does not exist", fix: "Use entity.reparent" }) }
+                else if p.in_circle(d, id) { out.push(core.Problem { at: at.clone(), reason: "is its own ancestor", fix: "Use entity.reparent with an empty parent" }) }
+            }
+            if p.tree.own_text(d, id, "prefab") is .Some(source) { if !p.tree.live(source) { out.push(core.Problem { at: at.clone(), reason: "its prefab ${source} does not exist" }) } }
+            for c in p.tree.stored_components(d, id) {
+                if p.types.find(c) is .None && !unknown.contains(c) { unknown.push(c.clone()) }
+                if core.is_coming(c) { out.push(core.Problem { at: "${at} ${c}", reason: "this component does nothing yet in this version of the engine" }) }
+                for (f, _) in p.tree.own_fields(d, id, c) { if core.is_coming("${c}.${f}") { out.push(core.Problem { at: "${at} ${c}.${f}", reason: "this field does nothing yet in this version of the engine" }) } }
+                p.lost_names(d, id, c, at, mut out)
+                // Some kinds are ready before others.
+                if c == "Particles" || c == "Water" || c == "Rig" {
+                    let field = if c == "Rig" { "like" } else { "kind" }
+                    let kind = if p.tree.full(p.types, d, id, c).get_view(field) is .Some(k) { k.as_str() ?? "" } else { "" }
+                    if core.is_coming("${c} ${kind}") { out.push(core.Problem { at: "${at} ${c}.${field}", reason: "${kind} does nothing yet in this version of the engine" }) }
+                }
+            }
+        }
+    }
+    for c in unknown { out.push(core.Problem { at: c.clone(), reason: "component type is not known. Its data is kept, but it does nothing", fix: core.suggest(c, p.types.names()) }) }
+    if p.tree.get("project@main_scene") is .Some(m) {
+        let d = core.unquoted(m) ?? ""
+        if d.len() > 0 && !p.tree.live(d) { out.push(core.Problem { at: "project setting main_scene", reason: "${d} does not exist" }) }
+    }
+    out
+}

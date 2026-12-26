@@ -1,0 +1,158 @@
+/// How large the panels are: dragged by their edges, hidden and brought back, and the same again at the next start.
+namespace editor
+
+/// The edge of a panel that can be dragged.
+@derive(Copy, Eq, Show)
+pub enum Edge { None, Left, Right, Dock }
+
+const LEFT_W: f32 = 248.0
+const RIGHT_W: f32 = 312.0
+const DOCK_H: f32 = 180.0
+/// What is left of the bottom panel when it is folded away: its tabs.
+const TABS_H: f32 = 38.0
+/// How wide the edge is for the pointer.
+const GRIP: f32 = 7.0
+
+/// What a person chose. What is shown may be less, in a small window.
+@derive(Copy, Eq, Show, std.Json)
+pub struct Sizes {
+    pub left: f32 = LEFT_W
+    pub right: f32 = RIGHT_W
+    pub dock: f32 = DOCK_H
+    pub folded: bool = false
+    /// The list on the left: its order, and whether equal things share a line.
+    pub order: Order = .First
+    pub fold: bool = true
+    /// The game makes no sound.
+    pub quiet: bool = false
+    /// The size of the whole window.
+    pub w: f32 = 1440.0
+    pub h: f32 = 900.0
+}
+
+/// Works out how much room each panel gets in the window as it is now. The view always keeps the largest part.
+fn Editor.share_room(mut e: Editor) {
+    if e.bare { e.left_w = 0.0; e.right_w = 0.0; e.dock_h = 0.0; return }
+    let s = e.sizes
+    e.left_w = std.f32.clamp(s.left, 180.0, std.f32.max(200.0, e.win_w * 0.25)).round()
+    e.right_w = std.f32.clamp(s.right, 264.0, std.f32.max(264.0, e.win_w * 0.36)).round()
+    e.dock_h = if s.folded { TABS_H } else { std.f32.clamp(s.dock * e.low(), 126.0, std.f32.max(150.0, (e.win_h - TOP_H) * 0.6)).round() }
+}
+
+/// In a low window the bottom panel gives way to the view.
+fn Editor.low(e: Editor) -> f32 { std.f32.clamp(e.win_h / 820.0, 0.7, 1.0) }
+
+fn Editor.drag_edge(mut e: Editor, edge: Edge, x: f32, y: f32) {
+    e.edge = edge
+    match edge {
+        .Left => e.sizes.left = std.f32.clamp(x, 180.0, std.f32.max(200.0, e.win_w * 0.25))
+        .Right => e.sizes.right = std.f32.clamp(e.win_w - x, 264.0, std.f32.max(264.0, e.win_w * 0.36))
+        .Dock => {
+            let tall = e.win_h - y
+            // Pushed almost to the bottom, it folds.
+            e.sizes.folded = tall < 84.0
+            if !e.sizes.folded { e.sizes.dock = std.f32.clamp(tall, 126.0, std.f32.max(150.0, (e.win_h - TOP_H) * 0.6)) / e.low() }
+        }
+        .None => ()
+    }
+}
+
+fn Editor.restore_edge(mut e: Editor, edge: Edge) {
+    match edge {
+        .Left => e.sizes.left = LEFT_W
+        .Right => e.sizes.right = RIGHT_W
+        .Dock => { e.sizes.dock = DOCK_H; e.sizes.folded = false }
+        .None => ()
+    }
+}
+
+/// The edge itself: nothing to see until the pointer is there.
+fn grip(e: Editor, mut v: ui.View<Msg>, edge: Edge) {
+    let level = edge is .Dock
+    let held = e.edge == edge
+    let hold = v.style(ui.Style { bg: .Some(ui.Color.clear()) })
+    v.col("grip", ui.Box { w: if level { .Fill } else { .Fixed(GRIP) }, h: if level { .Fixed(GRIP) } else { .Fill }, align: if edge is .Left { .End } else { .Start }, style: hold }) { mut v =>
+        let line = v.style(ui.Style { bg: .Some(if held { e.ink().mine } else { ui.Color.clear() }), hover_bg: .Some(e.ink().mine.with_alpha(0.75)), inherit_hover: true })
+        v.rect("line", ui.Box { w: if level { .Fill } else { .Fixed(2.0) }, h: if level { .Fixed(2.0) } else { .Fill }, style: line })
+    }
+    v.on_input(|move i| match i.kind {
+        .Down { button, clicks } => if clicks > 1 { .Send(Msg.RestoreEdge { edge }) } else { .Send(Msg.DragEdge { edge, x: i.x + i.rect.x, y: i.y + i.rect.y }) }
+        .Move => if held { .Send(Msg.DragEdge { edge, x: i.x + i.rect.x, y: i.y + i.rect.y }) } else { .Pass }
+        .Up { .. } => .Send(Msg.DropEdge)
+        .Cancel => .Send(Msg.DropEdge)
+        _ => .Pass
+    })
+}
+
+/// Files of the editor itself, for this person: `~/.vein-engine`, or next to the sockets when checks run.
+fn own_file(name: str) -> str needs { std.sys.Env } {
+    if std.sys.Env.var("VEIN_RUN") is .Some(d) { if d.len() > 0 { return "${d}/${name}" } }
+    "${std.sys.Env.var("HOME") ?? "/tmp"}/.vein-engine/${name}"
+}
+
+fn read_sizes() -> Sizes needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text(own_file("window.json"))? } catch { _ => return Sizes {} }
+    try { std.json.decode<Sizes>(text)? } catch { _ => Sizes {} }
+}
+
+/// Best effort: a window that cannot remember its size is still a good window.
+fn write_own(name: str, text: str) needs { std.sys.Host } {
+    let file = own_file(name)
+    try {
+        std.sys.Fs.make_dir_all(std.path.parent(file) ?? "/tmp")?
+        std.sys.write_text(file, text)?
+    } catch { _ => () }
+}
+
+/// Remembers the sizes once nothing moves any more.
+fn Editor.keep_sizes(mut e: Editor) needs { std.sys.Host } {
+    if e.frozen || !(e.edge is .None) { return }
+    e.sizes.w = e.win_w
+    e.sizes.h = e.win_h
+    if e.sizes == e.kept { e.sizes_due = 0; return }
+    if e.sizes_due == 0 { e.sizes_due = e.now + 800_000_000; return }
+    if e.now < e.sizes_due { return }
+    e.sizes_due = 0
+    e.kept = e.sizes
+    write_own("window.json", std.json.encode(e.sizes))
+}
+
+/// What a person keeps for themselves about a project: what is open in the list, and what they hid or locked.
+@derive(std.Json)
+struct OwnView { open: Vec<str> = [], hidden: Vec<str> = [], locked: Vec<str> = [] }
+
+/// One small file per project, named after its folder.
+fn own_view_file(root: str) -> str {
+    let n: u64 = 14695981039346656037
+    for i in 0..root.len() { n = (n ^ root.byte(i).to_u64()).wrapping_mul(1099511628211) }
+    "views/${file_name(plain(root))}-${n % 1_000_000_000}.json"
+}
+
+fn Editor.read_own(mut e: Editor) needs { std.sys.Host } {
+    let text = try { std.sys.Fs.read_text(own_file(own_view_file(e.root)))? } catch { _ => return }
+    let v = try { std.json.decode<OwnView>(text)? } catch { _ => return }
+    for id in v.open { e.open.insert(id.clone()) }
+    for id in v.hidden { e.eyes.set.insert(id.clone()) }
+    for id in v.locked { e.locks.set.insert(id.clone()) }
+}
+
+/// Writes it a moment after the last change, and `now` when the window closes.
+fn Editor.keep_own(mut e: Editor, now: bool) needs { std.sys.Host } {
+    if !e.own_changed { return }
+    if e.own_due == 0 { e.own_due = e.now + 800_000_000 }
+    if !now && e.now < e.own_due { return }
+    e.own_due = 0
+    e.own_changed = false
+    write_own(own_view_file(e.root), std.json.encode(OwnView { open: e.open.items(), hidden: e.eyes.set.items(), locked: e.locks.set.items() }))
+}
+
+/// The pointer over an edge, or over something that slides sideways, says so.
+fn Editor.pointer(e: Editor, over: ui.Id) -> ui.PointerCursor {
+    if e.sliding { return .ResizeEW }
+    let middle = ui.key("root").child("page").child("middle")
+    for (edge, id) in [(Edge.Left, middle.child("left")), (Edge.Right, middle.child("right")), (Edge.Dock, middle.child("centre").child("dock"))] {
+        if e.edge == edge || (e.edge is .None && over == id.child("edge").child("grip")) { return if edge is .Dock { .ResizeNS } else { .ResizeEW } }
+    }
+    if e.run is .Some(r) { if r.hand && over == middle.child("centre").child("view") { return .Pointer } }
+    .Default
+}

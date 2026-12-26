@@ -1,0 +1,214 @@
+/// How the built-in people look: a painted face, eyes, hair, cloth, leather. The number of one decides its colours.
+namespace asset
+
+/// As in a picture file, from dark to light where there is an order.
+priv const SKINS: [[f32; 3]; 7] = [[0.880, 0.695, 0.585], [0.930, 0.770, 0.675], [0.830, 0.640, 0.510], [0.735, 0.540, 0.410], [0.600, 0.415, 0.300], [0.450, 0.305, 0.220], [0.345, 0.232, 0.172]]
+priv const HAIRS: [[f32; 3]; 7] = [[0.205, 0.140, 0.100], [0.095, 0.075, 0.068], [0.310, 0.215, 0.145], [0.420, 0.225, 0.120], [0.640, 0.490, 0.310], [0.130, 0.100, 0.085], [0.560, 0.545, 0.530]]
+priv const SHIRTS: [[f32; 3]; 12] = [[0.235, 0.330, 0.420], [0.760, 0.735, 0.680], [0.480, 0.205, 0.180], [0.225, 0.310, 0.235], [0.820, 0.690, 0.440], [0.165, 0.170, 0.185], [0.600, 0.600, 0.610], [0.700, 0.420, 0.300], [0.390, 0.330, 0.430], [0.310, 0.450, 0.470], [0.860, 0.850, 0.830], [0.420, 0.340, 0.260]]
+priv const TROUSERS: [[f32; 3]; 7] = [[0.190, 0.240, 0.330], [0.170, 0.170, 0.180], [0.510, 0.440, 0.350], [0.280, 0.340, 0.430], [0.330, 0.320, 0.280], [0.390, 0.390, 0.400], [0.265, 0.205, 0.165]]
+priv const SHOES: [[f32; 3]; 5] = [[0.300, 0.195, 0.125], [0.110, 0.105, 0.105], [0.820, 0.810, 0.790], [0.420, 0.300, 0.200], [0.220, 0.250, 0.300]]
+priv const IRISES: [[f32; 3]; 5] = [[0.330, 0.205, 0.120], [0.240, 0.140, 0.085], [0.330, 0.430, 0.500], [0.330, 0.390, 0.270], [0.420, 0.300, 0.160]]
+
+/// A man or a woman with bones, clothes and hair.
+fn somebody(p: bone.Person) -> Model {
+    let d = bone.person_doll(p)
+    let n = p.seed
+    let tone = pick(n, 7, 1)
+    // Who has a dark skin seldom has light hair.
+    let locks = if tone > 3 { [1u64, 5, 0][pick(n, 3, 2)] } else { pick(n, 7, 2) }
+    let hair = HAIRS[locks]
+    let skin = SKINS[tone]
+    let shirt = SHIRTS[if n == 0 && p.woman { 7 } else { pick(n, 12, 3) }]
+    let trousers = TROUSERS[if n == 0 && p.woman { 3 } else { pick(n, 7, 4) }]
+    let shoes = SHOES[if n == 0 && p.woman { 2 } else { pick(n, 5, 5) }]
+    let iris = IRISES[if tone > 3 { 1 } else { pick(n, 5, 6) }]
+    let (face, shine) = face_picture(p, skin, hair)
+    let (knit, stitches) = cloth_picture(p.short_sleeves)
+    let (twill, threads) = twill_picture()
+    let (eyes, wet) = eye_picture(iris)
+    let (sole, rubber) = shoe_picture(shoes)
+    let coat: [(f32, [f32; 3]); 6] = [(0.0, scaled(hair, 0.66)), (0.25, scaled(hair, 0.86)), (0.50, scaled(hair, 1.00)), (0.66, scaled(hair, 1.12)), (0.80, scaled(hair, 1.28)), (0.90, scaled(hair, 1.40))]
+    let m = Model {
+        vertices: move d.vertices, indices: move d.indices, figure: .Some(move d.figure)
+        pictures: [move face, move shine, move knit, move stitches, move twill, move threads, move eyes, move wet, move sole, move rubber, tuft_picture(coat)]
+        materials: [
+            Material { name: "Shirt", color: linear(shirt), color_map: .Some(2), normal_map: .Some(3), roughness: 0.92 }
+            Material { name: "Trousers", color: linear(trousers), color_map: .Some(4), normal_map: .Some(5), roughness: 0.88 }
+            Material { name: "Skin", color_map: .Some(0), orm_map: .Some(1) }
+            Material { name: "Locks", color: linear(scaled(hair, 0.62)), roughness: 0.86 }
+            Material { name: "Shoes", color_map: .Some(8), orm_map: .Some(9) }
+            Material { name: "Eyes", color_map: .Some(6), orm_map: .Some(7) }
+            // Glows a five-thousandth, or the renderer would take it for leaves. By its name `stage` knows that these are sheets.
+            Material { name: "Hair", color_map: .Some(10), roughness: 0.80, cutoff: 0.42, two_sided: true, glow: [0.0002, 0.0002, 0.0002] }
+        ]
+    }
+    for k in 0..d.pieces.len() { let (first, count) = d.pieces[k]; m.parts.push(Part { first, count, material: k.to_u32() }) }
+    measure(mut m)
+    m
+}
+
+/// One of `many` for a person of this number. The first for 0.
+priv fn pick(n: u64, many: u64, which: u64) -> u64 { if n == 0 { 0 } else { std.num.min((dots(n * 7 + which, which * 13 + 5) * many.to_f32()).to_u64(), many - 1) } }
+
+priv fn scaled(c: [f32; 3], k: f32) -> [f32; 3] { [std.num.min(c[0] * k, 1.0), std.num.min(c[1] * k, 1.0), std.num.min(c[2] * k, 1.0)] }
+priv fn linear(c: [f32; 3]) -> [f32; 4] { [std.f32.pow(c[0], 2.2), std.f32.pow(c[1], 2.2), std.f32.pow(c[2], 2.2), 1.0] }
+priv fn mixed(a: [f32; 3], b: [f32; 3], k: f32) -> [f32; 3] { let q = std.num.clamp(k, 0.0, 1.0); [a[0] + (b[0] - a[0]) * q, a[1] + (b[1] - a[1]) * q, a[2] + (b[2] - a[2]) * q] }
+priv fn dot_of(mut p: Picture, c: [f32; 3]) { for k in 0..3u64 { p.rgba.push((std.num.clamp(c[k], 0.0, 1.0) * 255.0).round().to_u8()) }; p.rgba.push(255) }
+priv fn sheet(w: u64, h: u64) -> Picture { Picture { w: w.to_u32(), h: h.to_u32(), rgba: Vec.with_capacity(w * h * 4) } }
+priv fn bump(d: f32, r: f32) -> f32 { std.f32.exp(-(d / r) * (d / r)) }
+/// 1 inside, 0 outside, with a soft edge of the width `soft`.
+priv fn within(d: f32, soft: f32) -> f32 { std.num.clamp(0.5 - d / soft, 0.0, 1.0) }
+
+/// Dots that go over into each other, from 0 to 1.
+priv fn cloud(x: f32, y: f32, seed: u64) -> f32 {
+    let (i, j) = (x.floor(), y.floor())
+    let (a, b) = (x - i, y - j)
+    let (s, t) = (a * a * (3.0 - 2.0 * a), b * b * (3.0 - 2.0 * b))
+    let (p, q) = ((i + 1000.0).to_u64(), (j + 1000.0).to_u64())
+    let (p0, p1, q0, q1) = (p * 131 + seed, (p + 1) * 131 + seed, q * 71 + 3, (q + 1) * 71 + 3)
+    (dots(p0, q0) * (1.0 - s) + dots(p1, q0) * s) * (1.0 - t) + (dots(p0, q1) * (1.0 - s) + dots(p1, q1) * s) * t
+}
+
+/// What is its own, from -1 to 1.
+priv fn own(p: bone.Person, k: u64) -> f32 { if p.seed == 0 { 0.0 } else { dots(p.seed * 11 + k, k * 5 + 1) * 2.0 - 1.0 } }
+
+/// The skin of the face, seen from ahead: lips, brows, lashes, a little red on cheeks and nose. And how it shines.
+priv fn face_picture(p: bone.Person, skin: [f32; 3], hair: [f32; 3]) -> (Picture, Picture) {
+    let (w, h) = (512u64, 640u64)
+    let (out, shine) = (sheet(w, h), sheet(w, h))
+    let deep = skin[0] < 0.65
+    let red = mixed(skin, if deep { [0.42, 0.16, 0.12] } else { [0.86, 0.36, 0.30] }, 0.5)
+    let lips = if p.woman { mixed(skin, [0.70, 0.22, 0.22], 0.62) } else { mixed(skin, [0.66, 0.30, 0.26], 0.42) }
+    let brow = scaled(hair, 0.80)
+    let beard: f32 = if p.woman || p.seed == 0 { if p.woman { 0.0 } else { 0.10 } } else { std.num.max(own(p, 1), 0.0) * 0.55 }
+    let (thick, high, wide) = ((if p.woman { 0.0021f32 } else { 0.0034 }) * (1.0 + own(p, 2) * 0.25), 1.6570 + own(p, 3) * 0.0015 + if p.woman { 0.0015 } else { 0.0 }, 0.0235 + own(p, 4) * 0.0018)
+    for j in 0..h { for i in 0..w {
+        let (x, y) = bone.face_spot((i.to_f32() + 0.5) / w.to_f32(), (j.to_f32() + 0.5) / h.to_f32())
+        let a = x.abs()
+        let c = skin
+        let gloss: f32 = 0.50
+        // Never quite even.
+        let even = cloud(x * 260.0, y * 260.0, 1) * 0.6 + cloud(x * 900.0, y * 900.0, 2) * 0.4
+        c = scaled(c, 0.965 + 0.07 * even)
+        let blush = 0.42 * bump(std.f32.hypot(a - 0.044, y - 1.612), 0.020) + 0.34 * bump(std.f32.hypot(a, y - 1.6075), 0.012) + 0.40 * std.num.clamp((a - 0.074) / 0.006, 0.0, 1.0) * bump(y - 1.632, 0.032)
+        c = mixed(c, red, blush * if p.woman { 1.0 } else { 0.8 })
+        // The shine of forehead, nose and chin.
+        gloss -= 0.07 * bump(std.f32.hypot(a, y - 1.690), 0.026) + 0.10 * bump(std.f32.hypot(a, y - 1.622), 0.013)
+        // Under the eye and in its corner it is darker.
+        let (ex, ey) = (a - bone.EYE.x, y - bone.EYE.y)
+        c = scaled(c, 1.0 - 0.13 * bump(std.f32.hypot(ex * 0.75, ey), 0.0125))
+        if beard > 0.0 {
+            let line = std.num.max(std.num.clamp((1.606 - y) / 0.016, 0.0, 1.0) * std.num.clamp((y - 1.528) / 0.016, 0.0, 1.0), 0.0) * std.num.clamp(1.0 - bump(std.f32.hypot(a - 0.040, y - 1.615), 0.020) * 1.1, 0.0, 1.0)
+            c = mixed(c, scaled(hair, 0.9), line * beard * (0.55 + 0.45 * cloud(x * 2200.0, y * 2200.0, 5)))
+        }
+        // Lips.
+        let q = std.num.min(a / wide, 1.2)
+        let up = 1.5822 + (if p.woman { 0.0084f32 } else { 0.0062 }) * (1.0 - std.f32.pow(q, 1.7)) - 0.0018 * bump(a, 0.0042)
+        let down = 1.5822 - (if p.woman { 0.0104f32 } else { 0.0082 }) * (1.0 - q * q)
+        let mouth = std.num.max(std.num.max(y - up, down - y), (a - wide) * 0.8)
+        let on_lips = within(mouth, 0.0016)
+        c = mixed(c, scaled(lips, 0.92 + 0.10 * cloud(x * 1500.0, y * 160.0, 9)), on_lips)
+        gloss -= on_lips * 0.14
+        c = mixed(c, scaled(lips, 0.34), within((y - 1.5822 - 0.0007 * std.f32.cos(q * 5.0)).abs() - 0.00045, 0.0011) * within(a - wide * 0.97, 0.004) * 0.9)
+        // Inside a nostril.
+        c = mixed(c, scaled(red, 0.22), within(std.f32.hypot((a - 0.0062) * 0.8, (y - 1.6010) * 1.3) - 0.0024, 0.0016) * 0.85)
+        // Brows: short hairs that lie outwards.
+        let t = (a - 0.0125) / 0.0360
+        if t > -0.1 && t < 1.1 {
+            let arch = high + 0.0062 * std.f32.sin(std.num.clamp(t, 0.0, 1.0) * 2.35) - 0.0040 * t
+            let half = thick * std.num.min(1.0, std.num.max(0.0, 1.1 - t) * 2.2) * std.num.min(1.0, (t + 0.1) * 6.0)
+            let strand = cloud((a * 0.62 + y * 1.0) * 2100.0, (a - y) * 220.0, 21)
+            c = mixed(c, brow, within((y - arch).abs() - half * (0.72 + 0.6 * strand), 0.0016) * (0.62 + 0.38 * strand))
+        }
+        // The edges of the lids with their lashes, and the fold above.
+        let k = std.num.clamp(ex / 0.0148, -1.0, 1.0)
+        let bow = std.f32.sqrt(1.0 - k * k)
+        let lid = ey - 0.0056 * bow
+        if ex.abs() < 0.0165 {
+            // The skin between the lids and the eye, which one sees from the side.
+            c = mixed(c, mixed(skin, [0.90, 0.74, 0.70], 0.75), within(ey.abs() - 0.0050 * bow, 0.0008))
+            c = mixed(c, scaled(hair, 0.35), within((lid - 0.0004).abs() - if p.woman { 0.0012 } else { 0.0007 }, 0.0010) * if p.woman { 0.95 } else { 0.75 })
+            c = mixed(c, scaled(red, 0.80), within((ey + 0.0056 * bow).abs() - 0.0005, 0.0012) * 0.5)
+            c = scaled(c, 1.0 - 0.26 * within((ey - 0.0092 * bow - 0.0006).abs() - 0.0004, 0.0018) * bow)
+        }
+        dot_of(mut out, c)
+        dot_of(mut shine, [1.0, gloss, 0.0])
+    } }
+    (move out, move shine)
+}
+
+/// From the pupil outwards: black, the iris, the white.
+priv fn eye_picture(iris: [f32; 3]) -> (Picture, Picture) {
+    let (w, h) = (256u64, 64u64)
+    let (out, wet) = (sheet(w, h), sheet(w, h))
+    for j in 0..h { for i in 0..w {
+        let u = (i.to_f32() + 0.5) / w.to_f32()
+        let ray = dots((j * 40 / h) % 40, 77) * 0.6 + dots((j * 17 / h) % 17, 78) * 0.4
+        let white = mixed([0.900, 0.880, 0.860], [0.800, 0.560, 0.520], (u - 0.24) * 1.6)
+        let colored = scaled(iris, 0.72 + 0.75 * ray * std.num.clamp((u - 0.06) / 0.05, 0.0, 1.0) + 0.35 * bump(u - 0.088, 0.018))
+        let c = mixed(mixed(colored, scaled(iris, 0.22), std.num.clamp((u - 0.138) / 0.014, 0.0, 1.0)), white, std.num.clamp((u - 0.156) / 0.010, 0.0, 1.0))
+        c = mixed([0.012, 0.010, 0.010], c, std.num.clamp((u - 0.060) / 0.006, 0.0, 1.0))
+        dot_of(mut out, c)
+        dot_of(mut wet, [1.0, if u < 0.18 { 0.06 } else { 0.16 }, 0.0])
+    } }
+    (move out, move wet)
+}
+
+/// How high the yarn is at a dot of such a picture. `size` says how many rows it has and how many loops in one.
+priv fn yarn(i: u64, j: u64, n: u64, size: (f32, f32)) -> f32 {
+    let (x, y) = ((i % n).to_f32() / n.to_f32() * size.1, (j % n).to_f32() / n.to_f32() * size.0)
+    // Each loop is a V: two strokes that lean to each other.
+    let a = (x - x.floor() - 0.5).abs() * 2.0
+    let s = y + a * 0.75
+    let b = (s - s.floor() - 0.5).abs() * 2.0
+    (1.0 - b * b) * (0.35 + 0.65 * (1.0 - (a * 2.0 - 1.0) * (a * 2.0 - 1.0)))
+}
+
+priv fn thread(i: u64, j: u64, n: u64) -> f32 {
+    let s = ((i % n) + (j % n) * 2).to_f32() / n.to_f32() * 40.0
+    let a = (s - s.floor() - 0.5).abs() * 2.0
+    1.0 - a * a
+}
+
+/// Knitted cloth: rows of small loops. Its colour is light, for a material to darken.
+priv fn cloth_picture(fine: bool) -> (Picture, Picture) {
+    let n: u64 = 256
+    let (out, relief) = (sheet(n, n), sheet(n, n))
+    let size: (f32, f32) = if fine { (64.0, 56.0) } else { (32.0, 28.0) }
+    for j in 0..n { for i in 0..n {
+        let e = yarn(i, j, n, size)
+        let (dx, dy) = (yarn(i + 1, j, n, size) - yarn(i + n - 1, j, n, size), yarn(i, j + 1, n, size) - yarn(i, j + n - 1, n, size))
+        let k: f32 = if fine { 0.22 } else { 0.45 }
+        dot_of(mut relief, [0.5 - dx * k * 0.5, 0.5 - dy * k * 0.5, 0.95])
+        let fleck = dots(i * 3 + 1, j * 5 + 2)
+        let c = 0.80 + 0.15 * e + 0.08 * (fleck - 0.5)
+        dot_of(mut out, [c, c, c])
+    } }
+    (move out, move relief)
+}
+
+/// Strong cloth with slanted threads.
+priv fn twill_picture() -> (Picture, Picture) {
+    let n: u64 = 256
+    let (out, relief) = (sheet(n, n), sheet(n, n))
+    for j in 0..n { for i in 0..n {
+        let e = thread(i, j, n)
+        let (dx, dy) = (thread(i + 1, j, n) - thread(i + n - 1, j, n), thread(i, j + 1, n) - thread(i, j + n - 1, n))
+        dot_of(mut relief, [0.5 - dx * 0.10, 0.5 - dy * 0.10, 0.96])
+        let worn = dots((i / 2) * 7 + 3, 91) * 0.5 + dots(i * 3 + 5, j * 7 + 1) * 0.5
+        let c = 0.78 + 0.12 * e + 0.16 * (worn - 0.5)
+        dot_of(mut out, [c, c, c * 1.01])
+    } }
+    (move out, move relief)
+}
+
+/// A light sole up to the middle, then the shoe itself.
+priv fn shoe_picture(shoes: [f32; 3]) -> (Picture, Picture) {
+    let (out, rubber) = (sheet(64, 4), sheet(64, 4))
+    for _ in 0..4u64 { for i in 0..64u64 {
+        let sole = i < 32
+        dot_of(mut out, if sole { if shoes[0] > 0.7 { [0.86, 0.85, 0.83] } else { scaled(shoes, 0.45) } } else { shoes })
+        dot_of(mut rubber, [1.0, if sole { 0.80 } else { 0.52 }, 0.0])
+    } }
+    (move out, move rubber)
+}

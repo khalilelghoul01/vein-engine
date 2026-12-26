@@ -1,0 +1,252 @@
+/// What the project answers when it is read. Everything here is plain JSON, ready to send.
+/// `describe` is in answer_describe.blood and `Project.query` in answer_query.blood.
+namespace command
+
+const SHOWN_CHANGES: u64 = 10
+const SHOWN_EDITS: u64 = 200
+const SHOWN_NEWS: u64 = 20
+const SHOWN_PLACES: u64 = 10
+const SHOWN_LINES: u64 = 40
+
+/// The first thing an agent asks for: what is in the project, who changed what lately, what is wrong.
+/// Component counts are for the scenes, with what prefab copies bring along.
+pub fn Project.overview(p: Project) -> std.json.Value {
+    let copies: std.Map<str, u64> = std.Map.new()
+    for c in p.copies() { let n = copies.get_cloned(c.1) ?? 0; copies.insert(c.1.clone(), n + 1) }
+    let kinds: std.BTreeMap<str, u64> = std.BTreeMap.new()
+    let scenes: Vec<std.json.Value> = []
+    let prefabs: Vec<std.json.Value> = []
+    for d in p.all_docs() {
+        let ids = p.tree.ids(d)
+        for id in (if doc.is_prefab(d) { [] } else { ids.clone() }) {
+            for c in p.tree.components(d, id) { let n = kinds.get_cloned(c) ?? 0; kinds.insert(c.clone(), n + 1) }
+        }
+        if doc.is_prefab(d) { prefabs.push(core.object([("prefab", core.text(d)), ("entities", whole(ids.len())), ("copies", whole(copies.get_cloned(d) ?? 0))])) }
+        else { scenes.push(core.object([("scene", core.text(d)), ("entities", whole(ids.len()))])) }
+    }
+    let used: Vec<(str, std.json.Value)> = []
+    kinds.for_each { name, n => used.push((name.clone(), whole(n))) }
+    let lately: Vec<std.json.Value> = []
+    for i in 0..std.num.min(SHOWN_CHANGES, p.changes.len()) { lately.push(core.text(p.line(p.changes[p.changes.len() - 1 - i]))) }
+    let next = if scenes.len() == 0 { "Nothing is here yet. Start with `apply` and ${example("scene.create")}, then entity.create. `describe` lists all commands." }
+        else { "Use `query` to find entities (detail \"full\" shows all values), `describe` for commands and component fields, `apply` to change things." }
+    core.object([
+        ("name", core.text(p.setting("name"))), ("revision", whole(p.revision())), ("main_scene", core.text(p.setting("main_scene")))
+        ("scenes", core.list(move scenes)), ("prefabs", core.list(move prefabs)), ("components", core.object(move used))
+        ("changes", core.list(move lately)), ("problems", core.list(p.problems().map { q => json_of(q) })), ("next", core.text(next))
+    ])
+}
+
+fn whole(n: u64) -> std.json.Value { std.json.Value.from_u64(n) }
+
+fn json_of<T: std.Json>(v: T) -> std.json.Value { std.json.Value.parse(std.json.encode(v)) ?? .Null }
+
+fn Project.setting(p: Project, name: str) -> str { core.unquoted(p.tree.get(doc.setting_key(name)) ?? "") ?? "" }
+
+/// Scenes, then prefabs, each sorted.
+fn Project.all_docs(p: Project) -> Vec<str> {
+    let docs = p.tree.docs_in("scenes/")
+    docs.append_move(p.tree.docs_in("prefabs/"))
+    docs
+}
+
+/// One change in one line: `12 ann: Add lamps (8 values), undone by 14`.
+fn Project.line(p: Project, c: Change) -> str {
+    let about = c.label.clone()
+    if about.len() == 0 {
+        let (places, more) = p.places(c, 2, false)
+        about = std.text.join(places, ", ")
+        if more > 0 { about.push(" and ${more} more") }
+    }
+    let end = if p.is_undone(c.revision) { ", undone by ${p.undone[c.revision - 1]}" } else { "" }
+    "${c.revision} ${c.by}: ${about} (${c.edits.len()} ${if c.edits.len() == 1 { "value" } else { "values" }})${end}"
+}
+
+/// `list`, `show` and `compare`. The other actions change the project, and the host runs them.
+pub fn Project.read_history(p: Project, args: HistoryArgs) -> std.json.Value fails { core.Refused } {
+    match args.action {
+        "list" => p.list_changes(args)?
+        "show" => {
+            let .Some(revision) = args.revision else { fail refuse("revision", "missing", "Say which change to show. `list` has their numbers") }
+            let .Some(c) = p.change(revision) else { fail p.no_revision(revision) }
+            let out = core.members(p.show_change(c, SHOWN_EDITS)) ?? []
+            out.push(("at", core.text(moment(c.at))))
+            if p.is_undone(revision) { out.push(("undone_by", whole(p.undone[revision - 1]))) }
+            core.object(move out)
+        }
+        "compare" => {
+            let .Some(from) = args.from else { fail refuse("from", "missing", "Give the revision to compare from, and `revision` to compare to, or leave that out for now") }
+            let to = args.revision ?? p.revision()
+            let edits = p.compare(from, to)?
+            let (changed, more) = p.show_edits(edits, SHOWN_EDITS)
+            core.object([("from", whole(from)), ("to", whole(to)), ("changed", changed), ("more", whole(more))])
+        }
+        _ => fail refuse("action", "`${args.action}` does not read the history", core.suggest(args.action, ["list", "show", "compare", "undo", "redo", "restore"]))
+    }
+}
+
+fn Project.no_revision(p: Project, revision: u64) -> core.Refused { refuse("revision", "there is no revision ${revision}", "The latest is ${p.revision()}") }
+
+fn Project.list_changes(p: Project, args: HistoryArgs) -> std.json.Value fails { core.Refused } {
+    if args.limit < 1 || args.limit > 500 { fail refuse("limit", "should be from 1 to 500, not ${args.limit}", "") }
+    if args.by.len() > 0 && p.changes.find_index({ c => c.by == args.by }) is .None {
+        let known: Vec<str> = []
+        for c in p.changes { if !known.contains(c.by) { known.push(c.by.clone()) } }
+        fail refuse("by", "${args.by} has changed nothing here", core.suggest(args.by, known))
+    }
+    let rev = std.num.min((args.before ?? p.revision() + 1), p.revision() + 1)
+    let out: Vec<std.json.Value> = []
+    let next: u64 = 0
+    while rev > 1 {
+        rev -= 1
+        let c = p.changes[rev - 1]
+        if args.by.len() > 0 && c.by != args.by { continue }
+        if out.len() == args.limit { next = rev + 1; break }
+        let one: Vec<(str, std.json.Value)> = [("revision", whole(rev)), ("by", core.text(c.by)), ("kind", core.text(c.kind)), ("at", core.text(moment(c.at))), ("label", core.text(c.label)), ("what", json_of(c.what)), ("values", whole(c.edits.len()))]
+        if !(c.what is .Edit) { one.push(("target", whole(c.target))) }
+        if c.label.len() == 0 { one.push(("changed", p.places_json(c, 3))) }
+        if p.is_undone(rev) { one.push(("undone_by", whole(p.undone[rev - 1]))) }
+        out.push(core.object(move one))
+    }
+    let all: Vec<(str, std.json.Value)> = [("latest", whole(p.revision())), ("changes", core.list(move out))]
+    // Give this back as `before` to go on.
+    if next > 0 { all.push(("next", whole(next))) }
+    core.object(move all)
+}
+
+fn moment(ms: i64) -> str { std.time.format_rfc3339(std.time.Timestamp { ns: ms * 1_000_000 }) }
+
+/// One change with at most `limit` of its edits: {revision, by, kind, label, what, made, summary, changed: [{at, before, after}], more}.
+/// `summary` says the same in a few lines, without what `made` already tells.
+pub fn Project.show_change(p: Project, c: Change, limit: u64) -> std.json.Value {
+    let (changed, more) = p.show_edits(c.edits, limit)
+    let out: Vec<(str, std.json.Value)> = [("revision", whole(c.revision)), ("by", core.text(c.by)), ("kind", core.text(c.kind)), ("label", core.text(c.label)), ("what", json_of(c.what))]
+    if !(c.what is .Edit) { out.push(("target", whole(c.target))) }
+    out.push(("made", core.list(c.made.map { m => p.made_json(m) })))
+    let (lines, rest) = p.places(c, SHOWN_LINES, true)
+    if rest > 0 { lines.push("and ${rest} more, see history with action \"show\"") }
+    out.push(("summary", core.list(lines.map { s => core.text(s) })))
+    out.push(("changed", changed))
+    out.push(("more", whole(more)))
+    core.object(move out)
+}
+
+fn Project.made_json(p: Project, m: Made) -> std.json.Value {
+    let out: Vec<(str, std.json.Value)> = []
+    if m.alias.len() > 0 { out.push(("as", core.text(m.alias))) }
+    if p.tree.exists(m.scene, m.entity) { out.push(("name", core.text(p.tree.name(m.scene, m.entity)))) }
+    out.push(("entity", core.text(m.entity)))
+    out.push(("scene", core.text(m.scene)))
+    core.object(move out)
+}
+
+/// Edits for reading, and how many were left out. `before` or `after` is missing when there was, or is, no value.
+fn Project.show_edits(p: Project, edits: Vec<Edit>, limit: u64) -> (std.json.Value, u64) {
+    let names = names_in(edits)
+    let n = std.num.min(limit, edits.len())
+    let out: Vec<std.json.Value> = []
+    for i in 0..n {
+        let e = edits[i]
+        let one: Vec<(str, std.json.Value)> = [("at", core.text(p.place(names, e.key)))]
+        if e.before is .Some(v) { one.push(("before", std.json.Value.parse(v) ?? .Null)) }
+        if e.after is .Some(v) { one.push(("after", std.json.Value.parse(v) ?? .Null)) }
+        out.push(core.object(move one))
+    }
+    (core.list(move out), edits.len() - n)
+}
+
+/// Names that the edits themselves mention, for entities that are not in the project (any more).
+fn names_in(edits: Vec<Edit>) -> std.Map<str, str> {
+    let names: std.Map<str, str> = std.Map.new()
+    for e in edits {
+        if !std.text.ends_with(e.key, "@name") { continue }
+        let json = e.before ?? (e.after ?? "")
+        if core.unquoted(json) is .Some(name) { names.insert(e.key[0..e.key.len() - 5].clone(), name) }
+    }
+    names
+}
+
+/// `Project.say`, which for a deleted entity only knows the id, with the name put back.
+fn Project.place(p: Project, names: std.Map<str, str>, key: str) -> str {
+    let said = p.say(key)
+    let k = doc.Key.parse(key)
+    if k.id.len() == 0 || !std.text.starts_with(said, "${k.id} ") { return said }
+    let .Some(name) = names.get_view(doc.entity_key(k.doc, k.id)) else { return said }
+    if name == k.id { return said }
+    "${name} (${k.id})${said[k.id.len()..said.len()]}"
+}
+
+/// What an edit means to a reader.
+enum Sense { Added, Removed, Changed, Nothing }
+
+fn Project.sense(p: Project, e: Edit, k: doc.Key) -> Sense {
+    if k.attr.len() > 0 || k.field.len() > 0 { return .Changed }
+    if e.after == Option.Some("false") { return .Removed }
+    if e.before == Option.Some("false") { return .Added }
+    // Entries that only make room for a difference in a prefab copy say nothing by themselves.
+    let from_prefab = if k.component.len() > 0 { p.tree.inherits(k.doc, k.id, k.component) } else { doc.split_id(k.id) is .Some }
+    if from_prefab { return .Nothing }
+    if e.after is .None { .Removed } else { .Added }
+}
+
+/// What a change touched, shortest first: something new or gone stands for everything inside it.
+/// At most `most` places, and how many more there are. With `in_full`, values are shown, and entities in `made` are left out.
+fn Project.places(p: Project, c: Change, most: u64, in_full: bool) -> (Vec<str>, u64) {
+    let names = names_in(c.edits)
+    let whole_ones: std.Set<str> = std.Set.new()
+    let senses: Vec<(doc.Key, Sense)> = []
+    for e in c.edits {
+        let k = doc.Key.parse(e.key)
+        let s = p.sense(e, k)
+        if k.attr.len() == 0 && k.field.len() == 0 && (s is .Added || s is .Removed) { whole_ones.insert(e.key.clone()) }
+        senses.push((k, s))
+    }
+    let out: Vec<str> = []
+    let more: u64 = 0
+    for i in 0..senses.len() {
+        let (k, s) = senses[i]
+        if s is .Nothing || inside_one(whole_ones, k) { continue }
+        if in_full && c.made.find_index({ m => m.entity == k.id && m.scene == k.doc }) is .Some { continue }
+        if out.len() == most { more += 1; continue }
+        let word = match s { .Added => "new ", .Removed => "gone ", _ => "" }
+        let values = if in_full && word == "" { ": ${brief(k, c.edits[i].before)} to ${brief(k, c.edits[i].after)}" } else { "" }
+        out.push("${word}${p.place(names, c.edits[i].key)}${values}")
+    }
+    if out.len() == 0 && c.edits.len() > 0 && most > 0 && !in_full { out.push(p.place(names, c.edits[0].key)) }
+    (out, more)
+}
+
+fn brief(k: doc.Key, v: Option<str>) -> str {
+    let .Some(s) = v else { return if k.field.len() > 0 { "default" } else { "none" } }
+    if s.len() <= 60 { s.clone() } else { "${s[0..s.floor_char_boundary(57)]}..." }
+}
+
+fn inside_one(ones: std.Set<str>, k: doc.Key) -> bool {
+    if k.id.len() == 0 { return false }
+    if ones.contains(k.doc) { return true }
+    if k.field.len() > 0 && ones.contains(doc.component_key(k.doc, k.id, k.component)) { return true }
+    if (k.attr.len() > 0 || k.component.len() > 0) && ones.contains(doc.entity_key(k.doc, k.id)) { return true }
+    for i in 0..k.id.len() { if k.id.byte(i) == '.' && ones.contains(doc.entity_key(k.doc, k.id[0..i])) { return true } }
+    false
+}
+
+fn Project.places_json(p: Project, c: Change, most: u64) -> std.json.Value {
+    let (places, more) = p.places(c, most, false)
+    if more > 0 { places.push("and ${more} more") }
+    core.list(places.map { s => core.text(s) })
+}
+
+/// What others than `name` changed after `since`: [{revision, by, label, changed: [..]}], short. Oldest
+/// first. When there is too much, the oldest are left out and the first entry is {"more": how many, "note": ..}.
+pub fn Project.news(p: Project, since: u64, name: str) -> std.json.Value {
+    let theirs: Vec<u64> = []
+    for i in std.num.min(since, p.changes.len())..p.changes.len() { if p.changes[i].by != name { theirs.push(i) } }
+    let skip = if theirs.len() > SHOWN_NEWS { theirs.len() - SHOWN_NEWS } else { 0 }
+    let out: Vec<std.json.Value> = []
+    if skip > 0 { out.push(core.object([("more", whole(skip)), ("note", core.text("Older ones: history with \"before\": ${theirs[skip] + 1}"))])) }
+    for i in skip..theirs.len() {
+        let c = p.changes[theirs[i]]
+        out.push(core.object([("revision", whole(c.revision)), ("by", core.text(c.by)), ("label", core.text(c.label)), ("changed", p.places_json(c, SHOWN_PLACES))]))
+    }
+    core.list(move out)
+}

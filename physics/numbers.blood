@@ -1,0 +1,114 @@
+/// Small arithmetic for the hot loops, in f32 all the way. `math.Vec3.length` goes through f64 and `Quat.mul_vec3` makes the
+/// quaternion's length 1 every time, which would be most of the cost here.
+namespace physics
+
+@inline(always)
+priv fn low(a: f32, b: f32) -> f32 { if a < b { a } else { b } }
+@inline(always)
+priv fn high(a: f32, b: f32) -> f32 { if a > b { a } else { b } }
+@inline(always)
+priv fn within(x: f32, a: f32, b: f32) -> f32 { if x < a { a } else if x > b { b } else { x } }
+@inline(always)
+priv fn size(v: math.Vec3) -> f32 { std.f32.sqrt(v.x * v.x + v.y * v.y + v.z * v.z) }
+@inline(always)
+priv fn lows(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: low(a.x, b.x), y: low(a.y, b.y), z: low(a.z, b.z) } }
+@inline(always)
+priv fn highs(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: high(a.x, b.x), y: high(a.y, b.y), z: high(a.z, b.z) } }
+/// The same as the methods of `math.Vec3`, which are not put into the loops here but called, which took a third of a walker's time.
+@inline(always)
+priv fn dot(a: math.Vec3, b: math.Vec3) -> f32 { a.x * b.x + a.y * b.y + a.z * b.z }
+@inline(always)
+priv fn plus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z } }
+@inline(always)
+priv fn minus(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z } }
+@inline(always)
+priv fn times(a: math.Vec3, s: f32) -> math.Vec3 { math.Vec3 { x: a.x * s, y: a.y * s, z: a.z * s } }
+/// `a + b * s`.
+@inline(always)
+priv fn along(a: math.Vec3, b: math.Vec3, s: f32) -> math.Vec3 { math.Vec3 { x: a.x + b.x * s, y: a.y + b.y * s, z: a.z + b.z * s } }
+@inline(always)
+priv fn middle(a: math.Vec3, b: math.Vec3) -> math.Vec3 { times(plus(a, b), 0.5) }
+
+/// Length 1, or `other` when there is no direction in it.
+@inline(always)
+priv fn unit(v: math.Vec3, other: math.Vec3) -> math.Vec3 {
+    let l = size(v)
+    if l > 1.0e-9 { times(v, 1.0 / l) } else { other }
+}
+
+/// Some direction at a right angle to `n`, always the same one for the same `n`.
+@inline
+priv fn across(n: math.Vec3) -> math.Vec3 {
+    let v = if n.x.abs() < 0.6 { math.Vec3 { x: 0.0, y: n.z, z: -n.y } } else { math.Vec3 { x: -n.z, y: 0.0, z: n.x } }
+    unit(v, math.Vec3.X)
+}
+
+/// A turn as the three directions that x, y and z end up in.
+@derive(Copy)
+priv struct Axes { x: math.Vec3 = math.Vec3.X, y: math.Vec3 = math.Vec3.Y, z: math.Vec3 = math.Vec3.Z }
+
+/// `q` has length 1.
+@inline
+priv fn axes_of(q: math.Quat) -> Axes {
+    let xx = q.x * q.x; let yy = q.y * q.y; let zz = q.z * q.z
+    let xy = q.x * q.y; let xz = q.x * q.z; let yz = q.y * q.z
+    let wx = q.w * q.x; let wy = q.w * q.y; let wz = q.w * q.z
+    Axes {
+        x: math.Vec3 { x: 1.0 - 2.0 * (yy + zz), y: 2.0 * (xy + wz), z: 2.0 * (xz - wy) }
+        y: math.Vec3 { x: 2.0 * (xy - wz), y: 1.0 - 2.0 * (xx + zz), z: 2.0 * (yz + wx) }
+        z: math.Vec3 { x: 2.0 * (xz + wy), y: 2.0 * (yz - wx), z: 1.0 - 2.0 * (xx + yy) }
+    }
+}
+/// From the thing's own directions into the world's, and back.
+@inline(always)
+priv fn out_of(a: Axes, v: math.Vec3) -> math.Vec3 { along(along(times(a.x, v.x), a.y, v.y), a.z, v.z) }
+@inline(always)
+priv fn into(a: Axes, v: math.Vec3) -> math.Vec3 { math.Vec3 { x: dot(a.x, v), y: dot(a.y, v), z: dot(a.z, v) } }
+
+/// The turn from one place in time to the next, as an axis times its angle, the short way round.
+priv fn turn_between(from: math.Quat, to: math.Quat) -> math.Vec3 {
+    let d = to.mul(from.conjugate())
+    if d.w < 0.0 { d = d.neg() }
+    let v = math.Vec3 { x: d.x, y: d.y, z: d.z }
+    let s = size(v)
+    if s < 1.0e-7 { return v.scale(2.0) }
+    v.scale(2.0 * std.f32.atan2(s, d.w) / s)
+}
+
+/// A box along the world's axes.
+@derive(Copy)
+priv struct Span { lo: math.Vec3, hi: math.Vec3 }
+
+@inline(always)
+priv fn meets(a: Span, b: Span) -> bool {
+    a.lo.x <= b.hi.x && a.hi.x >= b.lo.x && a.lo.y <= b.hi.y && a.hi.y >= b.lo.y && a.lo.z <= b.hi.z && a.hi.z >= b.lo.z
+}
+@inline(always)
+priv fn both(a: Span, b: Span) -> Span { Span { lo: lows(a.lo, b.lo), hi: highs(a.hi, b.hi) } }
+@inline(always)
+priv fn wider(a: Span, by: f32) -> Span { Span { lo: minus(a.lo, math.Vec3.splat(by)), hi: plus(a.hi, math.Vec3.splat(by)) } }
+
+/// The same as `math.Vec3.cross`, put into the loops.
+@inline(always)
+priv fn cross(a: math.Vec3, b: math.Vec3) -> math.Vec3 { math.Vec3 { x: a.y * b.z - a.z * b.y, y: a.z * b.x - a.x * b.z, z: a.x * b.y - a.y * b.x } }
+
+/// `v` turned by an axis times its angle.
+@inline
+priv fn swung(by: math.Vec3, v: math.Vec3) -> math.Vec3 {
+    let l = dot(by, by)
+    // Of small angles, which is nearly always, the first two parts of the row are exact enough.
+    let s = 1.0 - l * (1.0 / 6.0)
+    let k = 0.5 - l * (1.0 / 24.0)
+    if l > 0.0025 {
+        let a = std.f32.sqrt(l)
+        let (x, y) = std.f32.sin_cos(a)
+        s = x / a
+        k = (1.0 - y) / l
+    }
+    let c = cross(by, v)
+    along(along(v, c, s), cross(by, c), k)
+}
+
+/// `v`, but not longer than `most`.
+@inline
+priv fn shorter(v: math.Vec3, most: f32) -> math.Vec3 { let l = dot(v, v); if l > most * most { times(v, most / std.f32.sqrt(l)) } else { v } }
