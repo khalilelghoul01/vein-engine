@@ -78,8 +78,7 @@ Two rules hold for everything:
 
 ## Later
 
-- [ ] Linux, through Vulkan
-- [ ] Windows, once Blood is steady there
+- [ ] **Windows and Linux.** The editor, the renderer through Vulkan, and finished games for both
 - [ ] Several players over a network
 - [ ] iPhone and iPad
 - [ ] Virtual reality

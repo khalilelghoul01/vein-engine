@@ -34,7 +34,7 @@ What makes it different: **an AI agent can do everything that you can do, and yo
 - **For both:** one history, one set of files in plain text, one set of commands.
 
 > [!NOTE]
-> Vein is young (version 0.3) and changes daily. It runs on Macs with Apple silicon only. What does not work yet is listed [below](#what-does-not-work-yet).
+> Vein is young (version 0.3) and changes daily. Today it runs on Macs with Apple silicon. **Versions for Windows and Linux will come later**, see the [roadmap](ROADMAP.md). What does not work yet is listed [below](#what-does-not-work-yet).
 
 ![The editor with a street open and a car selected](art/pictures/editor.jpg)
 
@@ -57,7 +57,7 @@ Nothing here was painted over. Every picture comes straight out of the engine.
 
 ## Start in five minutes
 
-You need a Mac with Apple silicon, [Homebrew](https://brew.sh), and Apple's command line tools (`xcode-select --install`).
+You need a Mac with Apple silicon (Windows and Linux will come later), [Homebrew](https://brew.sh), and Apple's command line tools (`xcode-select --install`).
 
 **1. Install the Blood compiler and SDL**
 
@@ -251,7 +251,7 @@ About 97,000 lines are Blood, including tests. A layer of about 15,000 lines of 
 
 ## What does not work yet
 
-- Only macOS on Apple silicon. No Windows, Linux, phones or browser.
+- Only macOS on Apple silicon for now. Windows and Linux will come later. Nothing for phones or browsers.
 - You build it yourself. There is no download yet.
 - No multiplayer. No plugins yet.
 - Worlds of blocks, towns, very large worlds and finished games as apps of their own are being built and not in here yet.
