@@ -1,0 +1,37 @@
+namespace play
+
+/// How far the view turns with each picture of a screen, for a hand that turns evenly, between the last two steps as the window shows it.
+priv fn turns(rate: f32) -> Vec<f32> {
+    let (b, s, left, now, before, at) = (Beat {}, Swing {}, 0.0f32, 0.0f32, 0.0f32, 0.0f32)
+    let out: Vec<f32> = []
+    for n in 0u32..200 {
+        // The clock is up to half a millisecond off.
+        let dt = 1.0 / rate + (if n % 3 == 0 { 0.0005 } else if n % 3 == 1 { -0.0004 } else { -0.0001 })
+        left += b.even(dt) * RATE.to_f32()
+        let share = s.share(600.0 / rate, 0.0, left)
+        let count = left.floor()
+        left -= count
+        for _i in 0..count.to_u64() { before = now; now += share.0; s.took(share) }
+        let seen = before + (now - before) * left
+        if n >= 60 { out.push(seen - at) }
+        at = seen
+    }
+    out
+}
+
+test "an even hand turns the view evenly, whatever the screen shows a second" {
+    for rate in [60.0f32, 75.0, 100.0, 120.0, 144.0] {
+        let (least, most, all) = (1.0e9f32, 0.0f32, 0.0f32)
+        let seen = turns(rate)
+        for t in seen { least = std.num.min(least, t); most = std.num.max(most, t); all += t }
+        let mean = all / seen.len().to_f32()
+        assert (rate, (mean - 600.0 / rate).abs() < 600.0 / rate * 0.02) == (rate, true)
+        assert (rate, most - least < mean * 0.08) == (rate, true)
+    }
+}
+
+test "no time is lost when a picture comes late" {
+    let (b, given, clock) = (Beat {}, 0.0f32, 0.0f32)
+    for n in 0u32..500 { let dt: f32 = if n % 50 == 7 { 0.02 } else if n == 300 { 0.4 } else { 0.0101 }; clock += dt; given += b.even(dt) }
+    assert (clock - given).abs() < 0.004
+}

@@ -33,9 +33,9 @@ struct App {
     /// The mouse belongs to the game, and goes back to it when the menu closes.
     caught: bool = false
     again: bool = false
-    /// What the mouse did in a picture without a step.
-    turned_x: f32 = 0.0
-    turned_y: f32 = 0.0
+    /// The time that each picture stands for, and what the mouse did that no step has had yet.
+    beat: play.Beat = play.Beat {}
+    swing: play.Swing = play.Swing {}
     /// The mouse button is down on something of the interface, and was let go of, which counts after somebody saw it down.
     press: bool = false
     lift: bool = false
@@ -138,15 +138,16 @@ fn App.play_on(mut a: App, mut b: code.Runner, mut s: Script) needs { std.sys.Ho
     if (over || menu || a.paused) && a.caught { a.caught = false; a.again = !over }
     if !menu && !over && !a.paused && !h.away && a.again { a.again = false; a.caught = turned_by_mouse(a.game.scene()) }
     if !s.on { pad.mode(true, a.caught) }
-    let dt = (a.now - a.last).to_f32() / 1.0e9
+    let dt = a.beat.even((a.now - a.last).to_f32() / 1.0e9)
     a.last = a.now
     a.passed = std.num.min(dt, 0.1)
     let deeds: Vec<face.Deed> = []
     a.menu_button(h, menu, mut deeds)
     if a.paused || (h.away && !s.on) { a.left = 0.0 } else { a.left = std.f32.min(a.left + dt * a.game.pace() * play.RATE.to_f32(), MOST_STEPS) }
+    if !a.caught { a.swing = play.Swing {} }
+    let swing = if a.caught { a.swing.share(h.x, h.y, a.left) } else { (0.0f32, 0.0f32) }
     let count = a.left.floor()
     a.left -= count
-    let first = true
     if menu || a.paused { a.said = h.jump } else if !h.jump { a.said = false }
     let wanted = a.game.wanted_letters()
     a.name_buttons(wanted)
@@ -160,22 +161,20 @@ fn App.play_on(mut a: App, mut b: code.Runner, mut s: Script) needs { std.sys.Ho
     let board = !menu && !over && a.face.at_board()
     if !h.up { a.used = false } else if !a.used && (board || a.face.hurry()) { a.used = true }
     for _i in 0..count.to_u64() {
-        if a.face.holds(a.game.scene()) || a.game.next is .Some { break }
+        if a.face.holds(a.game.scene()) || a.game.next is .Some { a.swing = play.Swing {}; break }
         let input = play.Input {
             right: std.num.clamp(pad.axis(h.right, h.left) + h.go_x, -1.0, 1.0)
             // In a car the triggers are the gas, so that steering with the stick does not drive.
             forward: std.num.clamp(pad.axis(h.forward, h.back) + (if drives { h.gas } else { h.go_y }), -1.0, 1.0)
-            turn: (if a.caught && first { (a.turned_x + h.x) * fast } else { 0.0 }) + (if looks { h.see_x * PAD_TURNS * stick } else { 0.0 })
-            tilt: (if a.caught && first { 0.0 - (a.turned_y + h.y) * fast * up } else { 0.0 }) + (if looks { h.see_y * PAD_TILTS * stick * up } else { 0.0 })
+            turn: swing.0 * fast + (if looks { h.see_x * PAD_TURNS * stick } else { 0.0 })
+            tilt: (0.0 - swing.1 * fast * up) + (if looks { h.see_y * PAD_TILTS * stick * up } else { 0.0 })
             jump: h.jump && !a.said, run: h.run, use: h.up && !a.used, shoot: (h.shoot && !a.spent) || h.pull
             keys: if a.used { letters & ~play.USE } else { letters }
             click: move a.click.take()
         }
         if !a.one_step(mut b, input) { break }
-        first = false
+        a.swing.took(swing)
     }
-    // What the mouse did in a picture without a step counts in the next.
-    if a.caught && first { a.turned_x += h.x; a.turned_y += h.y } else { a.turned_x = 0.0; a.turned_y = 0.0 }
     let (x, y) = (a.look.x, a.look.y)
     if a.paused { a.hand = a.menu.at_row(x, y); a.heed(move deeds); return }
     for d in a.face.pass(a.game.scene(), a.passed, a.for_buttons(letters, board && h.up)) { deeds.push(d.clone()) }

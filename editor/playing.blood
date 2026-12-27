@@ -8,6 +8,9 @@ pub struct Playing {
     pub game: play.Game
     /// What stands on the screen.
     pub face: face.Face
+    /// The time that each picture stands for, and what the mouse did that no step has had yet.
+    beat: play.Beat = play.Beat {}
+    swing: play.Swing = play.Swing {}
     /// The mouse goes back to the game when the menu closes.
     again: bool = false
     /// The mouse button in the view, and that it was let go of, which counts after somebody saw it down.
@@ -154,15 +157,16 @@ fn Editor.play_on(mut e: Editor, mut b: code.Runner) needs { std.tasks.Tasks, st
     if !menu && r.again { r.again = false; r.caught = !h.away }
     pad.rest((e.left_w + e.view_w * 0.5) / std.num.max(e.win_w, 1.0), (TOP_H + e.view_h * 0.5) / std.num.max(e.win_h, 1.0))
     pad.mode(e.typing is .None && !e.palette.open, r.caught)
-    let dt = (e.now - r.last).to_f32() / 1.0e9
+    let dt = r.beat.even((e.now - r.last).to_f32() / 1.0e9)
     r.last = e.now
     let deeds: Vec<face.Deed> = []
     r.menu_button(h, menu, mut deeds)
     if r.paused { r.left = if r.once { 1.0 } else { 0.0 }; r.once = false } else { r.left = std.f32.min(r.left + dt * e.debug.speed * r.game.pace() * play.RATE.to_f32(), MOST_STEPS) }
+    if !r.caught { r.swing = play.Swing {} }
+    let swing = if r.caught { r.swing.share(h.x, h.y, r.left) } else { (0.0f32, 0.0f32) }
     let count = r.left.floor()
     r.left -= count
     let typing = e.typing is .Some(_) || e.palette.open
-    let first = true
     let use = h.up && !typing
     if menu { r.said = h.jump } else if !h.jump { r.said = false }
     let wanted = r.game.wanted_letters()
@@ -174,13 +178,13 @@ fn Editor.play_on(mut e: Editor, mut b: code.Runner) needs { std.tasks.Tasks, st
     let board = !menu && !over && r.face.at_board()
     if !use { r.used = false } else if !r.used && (board || r.face.hurry()) { r.used = true }
     for _i in 0..count.to_u64() {
-        if r.face.holds(r.game.scene()) || r.game.next is .Some { break }
+        if r.face.holds(r.game.scene()) || r.game.next is .Some { r.swing = play.Swing {}; break }
         let input = play.Input {
             right: if typing { 0.0 } else { std.num.clamp(pad.axis(h.right, h.left) + h.go_x, -1.0, 1.0) }
             // In a car the triggers are the gas, so that steering with the stick does not drive.
             forward: if typing { 0.0 } else { std.num.clamp(pad.axis(h.forward, h.back) + (if drives { h.gas } else { h.go_y }), -1.0, 1.0) }
-            turn: (if r.caught && first { e.turned_x * TURNS } else { 0.0 }) + (if looks { h.see_x * PAD_TURNS / play.RATE.to_f32() } else { 0.0 })
-            tilt: (if r.caught && first { 0.0 - e.turned_y * TURNS } else { 0.0 }) + (if looks { h.see_y * PAD_TILTS / play.RATE.to_f32() } else { 0.0 })
+            turn: swing.0 * TURNS + (if looks { h.see_x * PAD_TURNS / play.RATE.to_f32() } else { 0.0 })
+            tilt: (0.0 - swing.1 * TURNS) + (if looks { h.see_y * PAD_TILTS / play.RATE.to_f32() } else { 0.0 })
             jump: h.jump && !typing && !r.said, run: h.run, use: use && !r.used, shoot: ((h.shoot && !r.spent) || h.pull) && !typing
             keys: if typing { 0 } else if r.used { letters & ~play.USE } else { letters }
             click: move r.click.take()
@@ -188,11 +192,8 @@ fn Editor.play_on(mut e: Editor, mut b: code.Runner) needs { std.tasks.Tasks, st
         // The code has not answered yet: the game goes on with the next picture.
         if !one_step(mut b, mut r, input, SHORT_NS) { break }
         r.game.tell_face(mut r.face)
-        if first { e.turned_x = 0.0; e.turned_y = 0.0 }
-        first = false
+        r.swing.took(swing)
     }
-    // What the mouse did in a picture without a step counts in the next.
-    if r.caught { e.turned_x += h.x; e.turned_y += h.y } else { e.turned_x = 0.0; e.turned_y = 0.0 }
     if count > 0.0 || !r.paused { e.stale = true }
     if !r.paused {
         for d in r.face.pass(r.game.scene(), std.num.min(dt, 0.1), if typing { face.Hands {} } else {

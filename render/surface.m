@@ -1,3 +1,4 @@
+#import <AppKit/AppKit.h>
 #import <Metal/Metal.h>
 #include <unistd.h>
 #include "surface.h"
@@ -22,3 +23,12 @@ void *surface_over(void *memory, size_t bytes, uint32_t w, uint32_t h, uint32_t 
     return t;
 }
 void surface_free(void *texture) { [(id<MTLTexture>)texture release]; }
+
+float screen_rate(void) {
+    if (!NSThread.isMainThread) return 0;
+    @autoreleasepool {
+        NSScreen *at = NSApp.keyWindow.screen ? NSApp.keyWindow.screen : NSScreen.mainScreen;
+        if (@available(macOS 12.0, *)) return at ? (float)at.maximumFramesPerSecond : 0;
+    }
+    return 0;
+}

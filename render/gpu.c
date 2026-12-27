@@ -214,8 +214,10 @@ typedef struct {
     SDL_AtomicInt lately[LATELY];                           /* the last few times that `took` had while things moved */
     bool moving[SHEETS]; uint32_t lately_at;
     SDL_Thread *watch; SDL_Semaphore *work; SDL_AtomicInt end, took; /* tells when a picture is done, and how many microseconds that took */
-    int pace;                                               /* microseconds of the graphics card that a picture may take while things move */
+    int pace;                                               /* microseconds of the graphics card that a picture may take while things move, 0 for as long as the screen shows one */
     float share; uint32_t wait;                             /* how many of the pixels are drawn, each way; pictures until that may change again */
+    uint32_t since, rest; bool raised, poor;                /* pictures since it changed; how many of them before more are tried; it was more that was tried last; fewer than look good */
+    int shows; uint32_t shows_old;                          /* microseconds that the screen shows a picture, and for how many pictures that was not looked up */
 } Live;
 
 typedef struct {
@@ -635,7 +637,6 @@ uint64_t render_open(void) {
     for (int n = 1; n >= 0; n--) if (!own_open(g, &g->own[n], &g->shadows[n], n == 1)) { render_close(handle); return 0; }
     g->live.shown = g->live.shown_before = -1;
     g->live.share = 0.75f;
-    g->live.pace = 6000;
     if (!tables(g) || !ready_begin(g)) { render_close(handle); return 0; }
     return handle;
 }
@@ -2244,7 +2245,7 @@ static bool from_past(Frame *f, const Given *a, uint32_t w, uint32_t h, float sh
     const float passed = since(f, l), left = (float)EYE_RESTS * 1e-9f - (float)(l->now - l->moved) * 1e-9f, end = l->still == 0 ? 0 : left > passed ? passed / left : 1;
     if (!again && (!look(f, n, iw, ih, true) || !movement(f, n, &how, iw, ih) || !custom_moves(f, n->opaque, n->opaque_n, &how, iw, ih) || !flying(f, iw, ih)
         || !focus_on(f, w, h, past ? SDL_max(end, 1 - SDL_expf(-passed / 0.5f)) : 1) || !settle(f, &how, w, h))) return false;
-    t->film.open = !again && how.how[2] > 0 && how.how[0] == 0 ? SDL_min(f->g->film.shutter / SDL_max(passed, 1e-3f), 8.0f) : 0;
+    t->film.open = !again && how.how[2] > 0 && how.how[0] == 0 ? SDL_min(f->g->film.shutter / SDL_max(passed, 1e-3f), 1.0f) : 0;     /* no shutter is open longer than its picture lasts */
     if (!on_top(f, n, w, h, iw, ih) || !film(f, n, w, h, past ? SDL_max(end, 1 - SDL_expf(-passed / 0.2f)) : 1, past ? SDL_max(end, 1 - SDL_expf(-passed / 0.5f)) : 1)) return false;
     l->eye_there = end >= 1 && l->still >= ENOUGH;
     l->looked = l->now;
@@ -2446,9 +2447,19 @@ static int newest(const Live *l) {
     return best;
 }
 
-/* Fewer pixels when the graphics card needs too long, more when there is time. */
-static void steer(Live *l, bool still, bool upscaled) {
+/* How many pixels are drawn, each way. All of them, for as long as the pictures come as fast as the screen shows them. Not to save: a graphics card with time left slows its own
+   clock down until a picture takes three quarters of that time, however few pixels it has. Whoever takes that for a card that is too slow draws a quarter of the picture for nothing. */
+enum { ENOUGH_PIXELS = 1300000, TOO_SLOW = 20000, AT_FIRST = LATELY + 1, AT_MOST = 1000 };
+static void steer(Live *l, bool still, bool upscaled, uint32_t w, uint32_t h) {
+    if (l->shows_old++ % 120 == 0) { const float rate = screen_rate(); l->shows = (int)(1e6f / (rate > 0 ? SDL_clamp(rate, 60.0f, 120.0f) : 120.0f)); }     /* the window may be on another screen now */
+    if (!l->rest) l->rest = AT_FIRST;
+    const float limit = l->pace ? (float)l->pace * 1.2f : (float)l->shows * 0.94f;
+    /* Below three quarters each way it looks soft, and with upscaling below two thirds. A small picture has nothing to give away: on a screen where one sees the pixels
+       every one of them counts. Only somebody who asked for more pictures in the settings gets fewer there too. */
+    const float good = upscaled ? 0.66f : 0.75f, least = l->pace && l->pace < 5000 ? good : SDL_clamp(SDL_sqrtf((float)ENOUGH_PIXELS / ((float)w * (float)h)), good, 1.0f);
+    if (!l->poor && l->share < least) { l->share = least; l->wait = AT_FIRST; }
     if (still) return;
+    l->since++;
     if (l->wait) { l->wait--; return; }
     /* The middle of the last few: when another program keeps the graphics card for one picture, this one need not get less sharp. */
     int t[LATELY];
@@ -2457,19 +2468,29 @@ static void steer(Live *l, bool still, bool upscaled) {
         for (; at > 0 && t[at - 1] > x; at--) t[at] = t[at - 1];
         t[at] = x;
     }
-    const int took = t[LATELY / 2];
+    const float took = (float)t[LATELY / 2];
     if (took <= 0) return;
-    float want = l->share * SDL_sqrtf((float)l->pace / (float)took);
-    if (took > l->pace * 12 / 10 || (took < l->pace * 8 / 10 && l->share < 1)) {
-        want = SDL_clamp(want, l->share * 0.7f, l->share * 1.1f);
-        /* Below three quarters each way it looks soft, and with upscaling below two thirds: so far down only when a picture would not be ready in time for the next one, not to save. */
-        const float sharp = upscaled ? 0.66f : 0.75f, there = (float)took * sharp * sharp / (l->share * l->share);
-        want = SDL_roundf(SDL_clamp(want, there < (float)l->pace * 1.35f ? sharp : 0.5f, 1.0f) * 32) / 32;
-        if (want != l->share) { l->share = want; l->wait = LATELY + 1; }     /* two are on their way with the old share */
-    }
+    /* What it would take with as many as look good. Under 50 pictures a second movement itself gets bad: then, and only then, there are fewer than that. */
+    const float there = took * least * least / (l->share * l->share);
+    if (!l->poor && l->share <= least + 0.001f && took > TOO_SLOW && took > limit) l->poor = true;
+    else if (l->poor && there < TOO_SLOW * 0.8f) { l->poor = false; if (l->share < least) { l->share = least; l->wait = AT_FIRST; l->since = 0; return; } }
+    const float lowest = l->poor ? SDL_max(least * 0.7f, 0.5f) : least;
+    float want = l->share * SDL_sqrtf(limit * 0.95f / took);
+    if (took > limit && l->share > lowest) {
+        want = SDL_clamp(want, SDL_max(l->share * 0.7f, lowest), l->share - 1.0f / 32);
+        /* More was tried and it was too much: the next try waits longer. */
+        l->rest = l->raised && l->since < 60 ? SDL_min(l->rest * 3, (uint32_t)AT_MOST) : AT_FIRST;
+        l->raised = false;
+    } else if (l->share < 1 && l->since >= (took < limit * 0.85f ? l->rest : l->rest * 8) && took <= limit) {
+        want = SDL_clamp(want, l->share + 1.0f / 32, l->share * 1.1f + 1.0f / 32);
+        l->raised = true;
+    } else return;
+    want = SDL_clamp(SDL_roundf(want * 32) / 32, lowest, 1.0f);
+    if (want == l->share) return;
+    l->share = want; l->wait = AT_FIRST; l->since = 0;       /* two are on their way with the old share */
 }
 
-void render_pace(uint64_t handle, uint32_t microseconds) { ((Gpu *)(uintptr_t)handle)->live.pace = (int)SDL_clamp(microseconds, 1000u, 100000u); }
+void render_pace(uint64_t handle, uint32_t microseconds) { ((Gpu *)(uintptr_t)handle)->live.pace = microseconds ? (int)SDL_clamp(microseconds, 1000u, 100000u) : 0; }
 
 /* The next picture for a window: starts one, and tells which finished one to show. `out`: the texture, its size, 1 when it will not
    change any more, how long the graphics card took in microseconds, and the thousandths of the pixels that were drawn, each way,
@@ -2515,7 +2536,7 @@ static uint32_t live_next(Gpu *g, uint32_t w, uint32_t h, const Given *a, bool s
         }
 
         const bool moving = p->still < 2;
-        steer(l, p->still > 0, o->t.film.up_last);
+        steer(l, p->still > 0, o->t.film.up_last, w, h);
         /* In a large picture upscaling takes longer than fs_settle does. Where a picture would not be ready in time anyway it is left out, unless a share was asked for. */
         if (g->film.detail > 0 || (uint64_t)w * h < 2500000 || l->share > 0.7f) l->hurry = false; else if (l->share < 0.6f) l->hurry = true;
         Frame f;
