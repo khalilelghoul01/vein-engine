@@ -2,16 +2,16 @@
 // on the keyboard, and how far the mouse moved, also when the pointer stands still.
 #import <AppKit/AppKit.h>
 #import <Carbon/Carbon.h>
+#import <objc/runtime.h>
 #include <stdint.h>
 #include <string.h>
 
 enum { FORWARD = 1, BACK = 2, LEFT = 4, RIGHT = 8, JUMP = 16, RUN = 32, UP = 64, DOWN = 128, OK = 256, SHOOT = 512 };
 
-static id watcher;
 static uint32_t held;
 static uint32_t letters;                                                        // bit 0 is A, by their places on an American keyboard
 static double moved_x, moved_y;
-static int eating, holding;
+static int eating, holding, placed;
 static int typing;
 static uint8_t typed[256];                                                      // UTF-8, only while a field of the game asks for it
 static uint64_t typed_count;
@@ -69,34 +69,71 @@ static void write_key(NSEvent *e) {
     if (n && typed_count + n <= sizeof typed) { memcpy(typed + typed_count, bytes, n); typed_count += n; }
 }
 
+// Hears one event, and says whether it goes on to the window.
+static BOOL hear(NSEvent *e) {
+    switch (e.type) {
+        case NSEventTypeKeyDown:
+            if (e.modifierFlags & NSEventModifierFlagCommand) return YES;       // Cmd and a key is for the window
+            if (e.modifierFlags & NSEventModifierFlagOption && (e.keyCode == 36 || e.keyCode == 76)) return YES;   // so is Enter with Option: full screen
+            if (catching) { if (!e.isARepeat) { caught = e.keyCode + 1u; catching = 0; } return NO; }
+            if (typing && e.keyCode != 53) { write_key(e); return NO; }
+            held |= bit_of(e.keyCode);
+            letters |= letter_of(e.keyCode);
+            return !eating || e.keyCode == 53;                                  // so is Escape
+        case NSEventTypeKeyUp: held &= ~bit_of(e.keyCode); letters &= ~letter_of(e.keyCode); return YES;
+        case NSEventTypeFlagsChanged:
+            if (catching && e.modifierFlags & flag_of(with_of(e.keyCode))) { caught = with_of(e.keyCode) + 1u; catching = 0; return YES; }
+            for (int i = 0; i < DEEDS; i++) if (flag_of(mine[i])) { if (e.modifierFlags & flag_of(mine[i])) held |= deeds[i]; else held &= ~deeds[i]; }
+            if (e.modifierFlags & NSEventModifierFlagCommand) { held &= RUN; letters = 0; }   // the system keeps back the letting go of keys pressed with Cmd
+            return YES;
+        case NSEventTypeLeftMouseDown: held |= SHOOT; return YES;
+        case NSEventTypeLeftMouseUp: held &= ~(uint32_t)SHOOT; return YES;
+        case NSEventTypeMouseMoved: case NSEventTypeLeftMouseDragged: case NSEventTypeRightMouseDragged: case NSEventTypeOtherMouseDragged:
+            if (placed && e.type == NSEventTypeMouseMoved) { placed = 0; return YES; }   // the window hears once that the pointer stands in the middle now
+            moved_x += e.deltaX; moved_y += e.deltaY;
+            return !holding;
+        default: return YES;
+    }
+}
+
+// Where events leave the queue, and not a monitor of AppKit: that one hears only what is sent on with sendEvent:, and the interface library keeps keys and mouse for itself.
+typedef NSEvent *(*Next)(id, SEL, NSEventMask, NSDate *, NSRunLoopMode, BOOL);
+static Next usual;
+static NSEvent *next_heard(id app, SEL how, NSEventMask mask, NSDate *until, NSRunLoopMode mode, BOOL take) {
+    NSEvent *e = usual(app, how, mask, until, mode, take);
+    while (e && take && [mode isEqualToString:NSDefaultRunLoopMode] && !hear(e)) e = usual(app, how, mask, NSDate.distantPast, mode, take);
+    return e;
+}
 void pad_open(void) {
-    if (watcher || !NSApp) return;
-    NSEventMask what = NSEventMaskLeftMouseDown | NSEventMaskLeftMouseUp | NSEventMaskKeyDown | NSEventMaskKeyUp | NSEventMaskFlagsChanged | NSEventMaskMouseMoved | NSEventMaskLeftMouseDragged | NSEventMaskRightMouseDragged | NSEventMaskOtherMouseDragged;
-    watcher = [NSEvent addLocalMonitorForEventsMatchingMask:what handler:^NSEvent *(NSEvent *e) {
-        switch (e.type) {
-            case NSEventTypeKeyDown: {
-                uint32_t bit = bit_of(e.keyCode);
-                if (e.modifierFlags & NSEventModifierFlagCommand) return e;      // Cmd and a key is for the window
-                if (e.modifierFlags & NSEventModifierFlagOption && (e.keyCode == 36 || e.keyCode == 76)) return e;   // so is Enter with Option: full screen
-                if (catching) { if (!e.isARepeat) { caught = e.keyCode + 1u; catching = 0; } return nil; }
-                if (typing && e.keyCode != 53) { write_key(e); return nil; }
-                held |= bit;
-                letters |= letter_of(e.keyCode);
-                return eating && e.keyCode != 53 ? nil : e;                      // so is Escape
-            }
-            case NSEventTypeKeyUp: held &= ~bit_of(e.keyCode); letters &= ~letter_of(e.keyCode); return e;
-            case NSEventTypeFlagsChanged:
-                if (catching && e.modifierFlags & flag_of(with_of(e.keyCode))) { caught = with_of(e.keyCode) + 1u; catching = 0; return e; }
-                for (int i = 0; i < DEEDS; i++) if (flag_of(mine[i])) { if (e.modifierFlags & flag_of(mine[i])) held |= deeds[i]; else held &= ~deeds[i]; }
-                if (e.modifierFlags & NSEventModifierFlagCommand) { held &= RUN; letters = 0; }   // the system keeps back the letting go of keys pressed with Cmd
-                return e;
-            case NSEventTypeLeftMouseDown: held |= SHOOT; return e;
-            case NSEventTypeLeftMouseUp: held &= ~(uint32_t)SHOOT; return e;
-            default:
-                moved_x += e.deltaX; moved_y += e.deltaY;
-                return holding ? nil : e;
-        }
-    }];
+    if (usual || !NSApp) return;
+    Method m = class_getInstanceMethod([NSApp class], @selector(nextEventMatchingMask:untilDate:inMode:dequeue:));
+    usual = (Next)method_getImplementation(m);
+    method_setImplementation(m, (IMP)next_heard);
+}
+
+// Does what the interface library does with a key that somebody presses, for the test: 1 it was heard, 2 the window got it as well.
+uint32_t pad_try(uint32_t code) {
+    [NSApplication sharedApplication];
+    pad_open();
+    held = letters = 0;
+    [NSApp postEvent:[NSEvent keyEventWithType:NSEventTypeKeyDown location:NSZeroPoint modifierFlags:0 timestamp:0 windowNumber:0 context:nil characters:@"z" charactersIgnoringModifiers:@"z" isARepeat:NO keyCode:(unsigned short)code] atStart:NO];
+    NSEvent *e = [NSApp nextEventMatchingMask:NSEventMaskKeyDown untilDate:[NSDate dateWithTimeIntervalSinceNow:0.2] inMode:NSDefaultRunLoopMode dequeue:YES];
+    return (held || letters ? 1 : 0) | (e ? 2 : 0);
+}
+
+// Where the pointer waits while it is held, in parts of the window from the left and from the top. Else it would stay on the button that began the game, and a click would end it.
+static double rest_x = 0.5, rest_y = 0.5;
+void pad_rest(float x, float y) { rest_x = x; rest_y = y; }
+static void put_pointer(void) {
+    NSView *in = NSApp.keyWindow.contentView;
+    if (!in || !NSScreen.screens.count) return;
+    NSRect r = [in.window convertRectToScreen:[in convertRect:in.bounds toView:nil]];
+    placed = 1;
+    CGWarpMouseCursorPosition(CGPointMake(NSMinX(r) + rest_x * NSWidth(r), NSMaxY(NSScreen.screens[0].frame) - NSMaxY(r) + rest_y * NSHeight(r)));
+    // The system tells nobody that it moved the pointer.
+    NSEvent *e = [NSEvent mouseEventWithType:NSEventTypeMouseMoved location:NSMakePoint(rest_x * NSWidth(r), (1 - rest_y) * NSHeight(r)) modifierFlags:0 timestamp:NSProcessInfo.processInfo.systemUptime
+        windowNumber:in.window.windowNumber context:nil eventNumber:0 clickCount:0 pressure:0];
+    if (e) [NSApp postEvent:e atStart:YES]; else placed = 0;
 }
 
 // eat: keys do not reach the window. hold: the pointer is hidden and stands still, so that the mouse can turn without end.
@@ -104,6 +141,7 @@ void pad_mode(uint32_t eat, uint32_t hold) {
     eating = eat != 0;
     int want = hold != 0;
     if (want == holding) return;
+    if (want) put_pointer();
     holding = want;
     CGAssociateMouseAndMouseCursorPosition(!want);
     if (want) [NSCursor hide]; else [NSCursor unhide];
