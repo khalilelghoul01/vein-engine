@@ -1,0 +1,36 @@
+namespace render
+
+/// A second camera draws many pictures one after the other, as while a camera is picked in the editor: all its pictures have to be sent off whole. What was left behind
+/// kept one of Metal's 64 lists of commands each time, and after a second the program stood still for ever.
+priv fn many_through_a_second_camera() -> str needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let cube = r.put(asset.shape("cube") ?? asset.Model {})?
+    let floor = Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(40.0, 1.0, 40.0))), color: [0.4, 0.4, 0.4], tag: 1 }
+    let how = Onto { live: true, flat: true }
+    let (seen, own): (Vec<u8>, Vec<u8>) = ([], [])
+    let begun: u32 = 0
+    for n in 0u32..150 {
+        // It moves for 100 pictures and then comes to rest.
+        let x = std.num.min(n, 100).to_f32() * 0.02 - 1.0
+        let f = square_of(cube, [], [floor, Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(x, 0.6, 0.0)), color: [0.9, 0.2, 0.1], tag: 2 }])
+        begun = r.onto("second", f, 320, 200, how)?.begun
+        let _ = r.flat_picture("second", mut seen)?
+        let _ = r.live(f, 320, 200)?
+        r.live_done()?
+    }
+    let _ = r.live_picture(mut own)?
+    r.close()
+    if begun < 100 { return "only ${begun} pictures were begun" }
+    if seen.len() != own.len() { return "it has another size" }
+    if apart(seen, own) > 2.0 { return "it shows something else than the window does: ${apart(seen, own)}" }
+    ""
+}
+
+test "a second camera draws on and on, and shows what the window shows" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = many_through_a_second_camera() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}

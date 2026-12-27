@@ -143,7 +143,7 @@ uint32_t render_onto(uint64_t handle, uint32_t id, uint32_t w, uint32_t h, uint3
                 if (!view_once(g, o, &a, w, h, live ? WINDOW : COLORS, live && much ? 0.75f : 1, f)) return 0;
                 const uint32_t next = v->at ^ 1, say[4] = { w, how >> 1 & 1, 0, 0 };
                 SDL_PushGPUFragmentUniformData(f->c, 0, say, sizeof say);
-                if (!WHOLE({ v->made[next] }, w, h, g->onto->over, IN({ o->t.settled[o->t.now], g->clamp }))) { SDL_CancelGPUCommandBuffer(f->c); forget(g); return 0; }
+                if (!WHOLE({ v->made[next] }, w, h, g->onto->over, IN({ o->t.settled[o->t.now], g->clamp }))) { sends_end(true); SDL_CancelGPUCommandBuffer(f->c); forget(g); return 0; }
                 SDL_GenerateMipmapsForGPUTexture(f->c, v->made[next]);
                 SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(f->c);
                 SDL_DownloadFromGPUTexture(p, &(SDL_GPUTextureRegion){ .texture = v->made[next], .mip_level = v->levels - 1, .w = 1, .h = 1, .d = 1 }, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = v->mean });
@@ -156,7 +156,8 @@ uint32_t render_onto(uint64_t handle, uint32_t id, uint32_t w, uint32_t h, uint3
                     if (g->detail) detail_count(g->detail, f->c);
                     if (g->many) many_count(g->many, f->c, SHEETS);
                 }
-                v->busy = SDL_SubmitGPUCommandBufferAndAcquireFence(f->c);
+                /* First what was sent for it, see `sends_begin`: left behind, each picture would keep one of the 64 lists that Metal gives out, and then everything stands still. */
+                v->busy = sends_end(false) ? SDL_SubmitGPUCommandBufferAndAcquireFence(f->c) : NULL;
                 if (!v->busy) { forget(g); return fail("submit"); }
                 if (live) break;
                 SDL_WaitForGPUFences(g->device, true, &v->busy, 1);
