@@ -10,6 +10,8 @@ struct Settings {
     h: f32 = 0.0
     /// 0 quick, 1 balanced, 2 best.
     quality: u64 = 1
+    /// 0 as the game was made, then as in UPSCALINGS.
+    upscaling: u64 = 0
     /// These go from 0 to 1. In the middle the picture is as it was made, and the mouse as fast as usual.
     bright: f32 = 0.5
     music: f32 = 1.0
@@ -30,7 +32,7 @@ enum Page { Rest, Settings, Keys }
 
 /// What a row of the menu is for.
 @derive(Copy, Eq)
-enum Does { GoOn, Settings, LastSave, Quit, Full, Quality, Bright, Music, Sounds, Mouse, Gamepad, Stick, Turned, Keys, Key { n: u64 }, UsualKeys, Back }
+enum Does { GoOn, Settings, LastSave, Quit, Full, Quality, Upscaling, Bright, Music, Sounds, Mouse, Gamepad, Stick, Turned, Keys, Key { n: u64 }, UsualKeys, Back }
 
 /// So much as the slider says: in the middle 1, at the ends `most` times more and less.
 fn times(at: f32, most: f32) -> f32 { std.f32.pow(most, at * 2.0 - 1.0) }
@@ -41,6 +43,7 @@ fn Settings.read(home: str) -> Settings needs { std.sys.Host } {
     let s = std.json.decode<Settings>(text) ?? Settings {}
     if s.keys.len() != 7 { s.keys = [] }
     s.quality = std.num.min(s.quality, 2)
+    s.upscaling = std.num.min(s.upscaling, 5)
     s
 }
 
@@ -52,12 +55,15 @@ fn Settings.write(s: Settings, home: str) needs { std.sys.Host } {
 
 /// The time the graphics card may take for a picture, in microseconds, and how large the picture is that it makes: the window shows it larger.
 fn Settings.pace(s: Settings) -> u32 { match s.quality { 0 => 4500, 1 => 6000, _ => 13000 } }
-fn Settings.size(s: Settings) -> f32 { if s.quality == 0 { 0.67 } else { 1.0 } }
+fn Settings.size(s: Settings) -> f32 { if s.quality == 0 && s.upscaling == 0 { 0.67 } else { 1.0 } }
 
-/// Leaves out what costs time and is no part of the game.
+const UPSCALINGS: [core.Upscaling; 6] = [.Auto, .Off, .Full, .Quality, .Balanced, .Performance]
+
+/// How many pixels are drawn, and for a quick picture without what costs time and is no part of the game.
 fn Settings.simpler(s: Settings, mut f: render.Film) {
+    if s.upscaling > 0 { let u = UPSCALINGS[s.upscaling]; f.detail = u.share(); f.upscales = u != .Off }
     if s.quality > 0 { return }
-    f.edges = .Fast
+    if s.upscaling == 0 { f.edges = .Fast }
     f.shutter = 0.0
     f.length = 0.0
 }
@@ -88,6 +94,7 @@ fn App.fill(mut a: App) -> Vec<face.Row> {
             let some: Vec<(Does, face.Row)> = [
                 (.Full, .One { word: "Full screen", of: ["Off", "On"], at: if a.look.full { 1 } else { 0 } })
                 (.Quality, .One { word: "Picture", of: ["Quick", "Balanced", "Best"], at: s.quality })
+                (.Upscaling, .One { word: "Upscaling", of: ["Automatic", "Off", "Full", "Quality", "Balanced", "Performance"], at: s.upscaling })
                 (.Bright, .Much { word: "Brightness", at: s.bright, shown: percent(times(s.bright, 1.7)) })
                 (.Music, .Much { word: "Music", at: s.music, shown: percent(s.music) })
                 (.Sounds, .Much { word: "Sounds", at: s.sounds, shown: percent(s.sounds) })
@@ -132,6 +139,7 @@ fn App.in_menu(mut a: App, dt: f32, hands: face.Hands, caught: Option<u32>, mut 
         match (a.does[row], t) {
             (.Full, .Choose { at, .. }) => { a.set.full = at == 1; r.full_screen(at == 1) }
             (.Quality, .Choose { at, .. }) => a.set.quality = at
+            (.Upscaling, .Choose { at, .. }) => a.set.upscaling = at
             (.Turned, .Choose { at, .. }) => a.set.turned = at == 1
             (.Bright, .Move { to, .. }) => a.set.bright = to
             (.Music, .Move { to, .. }) => a.set.music = to
@@ -162,7 +170,7 @@ fn App.in_menu(mut a: App, dt: f32, hands: face.Hands, caught: Option<u32>, mut 
     // Somebody plugged in a gamepad, or pulled it out.
     if rows.len() != a.menu.rows.len() { a.open_page(page, .Back) } else { a.menu.rows = rows }
     // Whoever sets how the picture looks has to see it.
-    a.menu.clear = if a.menu.at() < a.does.len() { a.does[a.menu.at()] == .Bright || a.does[a.menu.at()] == .Quality } else { false }
+    a.menu.clear = if a.menu.at() < a.does.len() { a.does[a.menu.at()] == .Bright || a.does[a.menu.at()] == .Quality || a.does[a.menu.at()] == .Upscaling } else { false }
 }
 
 /// A key does one thing: whatever did it before gets the key that this had.

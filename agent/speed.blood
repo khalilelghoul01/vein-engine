@@ -1,0 +1,29 @@
+/// The tool that says what a picture of a scene costs.
+namespace agent
+
+const SPEED: str = """
+    Measure what a picture of a scene costs: how long the graphics card and the processor work for every part of it, how often something is drawn, how many
+    triangles, and the memory. Times are in milliseconds for one picture, and `pictures` is how many a second there could be. The dearest part comes first.
+    Use it before and after you change something that should be fast. Every pixel is drawn, at 1920x1080 if nothing else is said,
+    unless the scene's Camera or `upscaling` says otherwise.
+    """
+
+fn speed_tool() -> mcp.Tool fails { mcp.Error } { mcp.Tool.new("speed", tidy(SPEED), mcp.Schema.from_value(core.Shape.shape<code.SpeedArgs>())?) }
+
+fn Desk.speed(mut d: Desk, arguments: str) -> mcp.Tool.Result needs { std.sys.Host, render.Native, std.tasks.Tasks } {
+    d.sign("")
+    try {
+        let args = std.json.decode<code.SpeedArgs>(arguments) catch {
+            std.json.Bad { field, expected, .. } => {
+                let why = if expected == "a known field" { "is not something this tool takes" } else { "should be ${expected}" }
+                fail core.Refused.one(field ?? "arguments", why, "It takes `scene`, `size` and `upscaling` as text, and `seconds`, `turn` and `forward` as numbers")
+            }
+        }
+        let reply = d.ask("tree", "{\"since\":0}")?
+        if !reply.ok { return tell(reply) }
+        let m = mirror.Mirror.new()
+        m.take(reply.result)?
+        reply.result = std.json.encode(code.speed(m, d.link.root, args)?)
+        tell(reply)
+    } catch { core.Refused { problems } => refusal(problems, "[]") }
+}

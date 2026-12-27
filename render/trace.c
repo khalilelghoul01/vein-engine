@@ -107,6 +107,21 @@ void tree_refit(const float *boxes, const uint32_t *order, TreeNode *nodes, uint
     }
 }
 
+float tree_worth(const TreeNode *nodes, uint32_t nodes_n) {
+    double sum = 0;
+    Box all = EMPTY;
+    for (uint32_t k = 0; k < nodes_n; k++) {
+        const TreeNode *in = &nodes[k];
+        Box a = EMPTY, b = EMPTY;
+        if (in->n0 || in->at0 > k) grow(&a, in->low0, in->high0);
+        if (in->n1 || in->at1 > k) grow(&b, in->low1, in->high1);
+        sum += skin(&a) + skin(&b);
+        if (k == 0) { all = a; if (b.low[0] <= b.high[0]) grow(&all, b.low, b.high); }
+    }
+    const float most = skin(&all);
+    return most > 0 ? (float)(sum / most) : 0;
+}
+
 uint32_t tree_glow(float r, float g, float b) {
     float most = r > g ? (r > b ? r : b) : (g > b ? g : b);
     if (!(most > 1e-5f)) return 0;

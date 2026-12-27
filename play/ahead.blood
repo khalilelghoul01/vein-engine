@@ -12,7 +12,7 @@ struct Threat { of: u64, box: math.Aabb, by: Vec<math.Vec3> }
 fn Game.moved_by(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
     let at: Option<u64> = .Some(i)
     while at is .Some(k) {
-        if g.role[k] is .Driven { n } { if s.things[k].parts.mover is .Some || s.things[k].parts.path is .Some { return .Some(n) } }
+        if g.role[k] is .Driven { n } { if s.all.mover.of(k) is .Some || s.all.path.of(k) is .Some { return .Some(n) } }
         at = s.parent(k)
     }
     .None
@@ -22,7 +22,7 @@ fn Game.moved_by(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
 fn Game.mover_of(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
     let at: Option<u64> = .Some(i)
     while at is .Some(k) {
-        if g.role[k] is .Driven { n } { if s.things[k].parts.mover is .Some { return .Some(n) } }
+        if g.role[k] is .Driven { n } { if s.all.mover.of(k) is .Some { return .Some(n) } }
         at = s.parent(k)
     }
     .None
@@ -31,8 +31,8 @@ fn Game.mover_of(g: Game, s: stage.Scene, i: u64) -> Option<u64> {
 /// Whether it goes to and fro by itself, now or once somebody steps on it. A door does not, nor what waits for a signal or has arrived for good.
 fn Game.restless(g: Game, s: stage.Scene, n: u64) -> bool {
     let d = g.drivers[n]
-    if s.things[d.of].parts.path is .Some(p) { return !g.gone[d.of] && p.points.len() > 0 && !d.trail.done && (d.trail.begun || p.signal.len() == 0) }
-    let .Some(m) = s.things[d.of].parts.mover else { return false }
+    if s.all.path.of(d.of) is .Some(p) { return !g.gone[d.of] && p.points.len() > 0 && !d.trail.done && (d.trail.begun || p.signal.len() == 0) }
+    let .Some(m) = s.all.mover.of(d.of) else { return false }
     if g.gone[d.of] || g.way_of(s, d).length() < 0.3 { return false }
     match m.starts {
         .Always | .Walks => m.repeat != .Once || d.go.along < 1.0
@@ -45,14 +45,14 @@ fn Game.restless(g: Game, s: stage.Scene, n: u64) -> bool {
 /// How far a Mover or a Path will have moved it in so many steps.
 fn Game.drift(g: Game, s: stage.Scene, n: u64, steps: u64) -> math.Vec3 {
     let d = g.drivers[n]
-    if s.things[d.of].parts.path is .Some(p) {
+    if s.all.path.of(d.of) is .Some(p) {
         let t = d.trail
         for _k in 0..steps { t.advance(p, false) }
         let by = t.place(p).0.sub(d.trail.place(p).0)
         // Its metres are along the directions of its parent.
         return if s.parent(d.of) is .Some(u) { pose_of(g.now[u]).turn.mul_vec3(by) } else { by }
     }
-    let .Some(m) = s.things[d.of].parts.mover else { return math.Vec3.ZERO }
+    let .Some(m) = s.all.mover.of(d.of) else { return math.Vec3.ZERO }
     if m.starts == .Near { return math.Vec3.ZERO }
     let w = d.go
     for _k in 0..steps { advance(mut w, m.repeat, m.starts, m.seconds, m.pause, false, false) }

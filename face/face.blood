@@ -326,13 +326,12 @@ fn Face.scan(mut f: Face, s: stage.Scene) {
     f.sees = 0.0
     let part_of: Vec<u32> = []
     for i in 0..s.things.len() {
-        let p: view stage.Parts = s.things[i].parts
         let up: Option<u64> = .None
         // The number of the innermost panel around each entity goes down the tree with it.
         let around = if s.parent(i) is .Some(u) { part_of[u] } else { NONE }
         if around != NONE { up = .Some(around.to_u64()) }
         let own = around
-        if p.panel is .Some(k) {
+        if s.all.panel.of(i) is .Some(k) {
             own = f.parts.len().to_u32()
             f.add(i, .Panel, up)
             let c = Curtain { part: own.to_u64(), open: k.signal.len() == 0, t: 0.0 }
@@ -346,7 +345,7 @@ fn Face.scan(mut f: Face, s: stage.Scene) {
         let far = if own != NONE { f.is_board(f.root(own.to_u64())) } else { false }
         // A Panel can say something itself.
         let into: Option<u64> = if own != NONE { .Some(own.to_u64()) } else { .None }
-        if p.text is .Some(t) {
+        if s.all.text.of(i) is .Some(t) {
             if t.place == .Screen || into is .Some {
                 f.add(i, .Text, into)
                 if !far {
@@ -357,8 +356,8 @@ fn Face.scan(mut f: Face, s: stage.Scene) {
                 }
             }
         }
-        if p.button is .Some { f.add(i, .Button, into) }
-        if p.bar is .Some(b) {
+        if s.all.button.of(i) is .Some { f.add(i, .Button, into) }
+        if s.all.bar.of(i) is .Some(b) {
             let l = Level { part: f.parts.len() }
             f.add(i, .Bar, into)
             let over: Option<u64> = if into is .Some(x) { f.hung_at(x) } else { .None }
@@ -373,14 +372,14 @@ fn Face.scan(mut f: Face, s: stage.Scene) {
             for o in levels { if o.part == l.part { l.now = o.now; l.late = o.late; l.real = o.real; l.first = o.first; l.fresh = o.fresh } }
             f.levels.push(l)
         }
-        if p.minimap is .Some(k) {
+        if s.all.minimap.of(i) is .Some(k) {
             f.add(i, .Minimap, into)
             if k.discover { f.sees = std.num.max(f.sees, std.num.clamp(k.reach * 0.5, 4.0, 60.0)) }
         }
     }
     for i in 0..f.parts.len() {
         if f.parts[i].kids.len() < 2 { continue }
-        let .Some(k) = s.things[f.parts[i].of.to_u64()].parts.panel else { continue }
+        let .Some(k) = s.all.panel.of(f.parts[i].of.to_u64()) else { continue }
         if k.order == .Free { continue }
         let kids: Vec<(f32, u64, str, u64)> = []
         for n in f.parts[i].kids {
@@ -413,12 +412,11 @@ fn tail(s: str) -> (str, u64) {
 }
 
 fn rank(s: stage.Scene, p: Part, row: bool) -> u64 {
-    let parts: view stage.Parts = s.things[p.of.to_u64()].parts
     match p.sort {
         // The largest words are the title.
-        .Text => if parts.text is .Some(t) { 100 - std.num.clamp(t.size, 0.0, 99.0).to_u64() } else { 100 }
+        .Text => if s.all.text.of(p.of.to_u64()) is .Some(t) { 100 - std.num.clamp(t.size, 0.0, 99.0).to_u64() } else { 100 }
         .Bar => 101, .Minimap => 102, .Panel => 103
-        .Button => if parts.button is .Some(b) { match b.does { .Close => if row { 106 } else { 104 }, .Signal | .Scene | .Save | .Load => 105, .Restart => 107, .Quit => 108 } } else { 108 }
+        .Button => if s.all.button.of(p.of.to_u64()) is .Some(b) { match b.does { .Close => if row { 106 } else { 104 }, .Signal | .Scene | .Save | .Load => 105, .Restart => 107, .Quit => 108 } } else { 108 }
     }
 }
 
@@ -430,7 +428,7 @@ fn Face.add(mut f: Face, i: u64, sort: Sort, up: Option<u64>) {
 /// The entity with this name, or the player.
 fn find(s: stage.Scene, name: str) -> u32 {
     for i in 0..s.things.len() {
-        if name.len() == 0 { if s.things[i].parts.player is .Some { return i.to_u32() } } else if s.things[i].name == name || s.things[i].id == name { return i.to_u32() }
+        if name.len() == 0 { if s.all.player.of(i) is .Some { return i.to_u32() } } else if s.things[i].name == name || s.things[i].id == name { return i.to_u32() }
     }
     NONE
 }
@@ -480,7 +478,7 @@ fn Face.say_shortly(mut f: Face, text: str, coin: bool) {
 fn Face.hear(mut f: Face, s: stage.Scene, word: str) -> bool {
     let any = false
     for i in 0..f.curtains.len() {
-        let .Some(k) = s.things[f.parts[f.curtains[i].part].of.to_u64()].parts.panel else { continue }
+        let .Some(k) = s.all.panel.of(f.parts[f.curtains[i].part].of.to_u64()) else { continue }
         if k.signal != word { continue }
         f.curtains[i].open = !f.curtains[i].open
         any = true
@@ -492,7 +490,7 @@ fn Face.hear(mut f: Face, s: stage.Scene, word: str) -> bool {
 pub fn Face.holds(f: Face, s: stage.Scene) -> bool {
     if f.large is .Some(o) { if o.open { return true } }
     if f.asks_password() { return true }
-    for c in f.curtains { if c.open && f.reaches(c.part) && !f.is_board(f.root(c.part)) { if s.things[f.parts[c.part].of.to_u64()].parts.panel is .Some(k) { if k.holds { return true } } } }
+    for c in f.curtains { if c.open && f.reaches(c.part) && !f.is_board(f.root(c.part)) { if s.all.panel.of(f.parts[c.part].of.to_u64()) is .Some(k) { if k.holds { return true } } } }
     f.closing()
 }
 
@@ -558,7 +556,7 @@ pub fn Face.pass(mut f: Face, s: stage.Scene, dt: f32, h: Hands) -> Vec<Deed> {
 /// What a Bar shows now.
 fn Face.fill(mut f: Face, s: stage.Scene, i: u64, dt: f32) {
     let l = f.levels[i]
-    let .Some(b) = s.things[f.parts[l.part].of.to_u64()].parts.bar else { return }
+    let .Some(b) = s.all.bar.of(f.parts[l.part].of.to_u64()) else { return }
     let (value, full): (f32, f32) = if l.want is .Some(n) { (if n < f.m.given.len() { f.m.given[n] ?? 0.0 } else { 0.0 }, 0.0) } else {
         match b.shows {
             "points" => (f.m.points, f.m.most)
@@ -566,7 +564,7 @@ fn Face.fill(mut f: Face, s: stage.Scene, i: u64, dt: f32) {
             _ => if f.m.most_health > 0.0 { (f.m.health, f.m.most_health) } else { (f.m.lives, f.m.most_lives) }
         }
     }
-    if l.want is .Some(n) { let w: view Want = f.wanted[n]; if w.field == "Health.points" && w.of != NONE { if s.things[w.of.to_u64()].parts.health is .Some(h) { full = h.points } } }
+    if l.want is .Some(n) { let w: view Want = f.wanted[n]; if w.field == "Health.points" && w.of != NONE { if s.all.health.of(w.of.to_u64()) is .Some(h) { full = h.points } } }
     if b.full > 0.0 { full = b.full }
     if full <= 0.0 {
         if l.first is .None && value > 0.0 { l.first = .Some(value) }
@@ -670,7 +668,7 @@ fn Face.front_now(f: Face, s: stage.Scene) -> u32 {
     let front = NONE
     for c in f.curtains {
         if !c.open || !f.reaches(c.part) || f.is_board(f.root(c.part)) { continue }
-        if s.things[f.parts[c.part].of.to_u64()].parts.panel is .Some(k) { if k.holds { front = f.parts[f.root(c.part)].of } }
+        if s.all.panel.of(f.parts[c.part].of.to_u64()) is .Some(k) { if k.holds { front = f.parts[f.root(c.part)].of } }
     }
     front
 }
@@ -733,7 +731,7 @@ pub fn Face.back(mut f: Face, s: stage.Scene, mut deeds: Vec<Deed>) -> bool {
         let c = f.curtains[i]
         if !c.open || !f.reaches(c.part) || f.is_board(f.root(c.part)) { continue }
         let of = f.parts[c.part].of
-        let .Some(k) = s.things[of.to_u64()].parts.panel else { continue }
+        let .Some(k) = s.all.panel.of(of.to_u64()) else { continue }
         let closes = f.spots.any { x => x.act is .Close { panel } && panel == of }
         if closes || (k.holds && k.signal.len() > 0) { f.curtains[i].open = false; return true }
     }

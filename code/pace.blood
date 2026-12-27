@@ -1,0 +1,119 @@
+/// Plays a scene and says what a picture of it costs, part by part. For `engine speed` and the tool `speed` for agents.
+namespace code
+
+@derive(std.Json, core.Shape)
+@std.Json(deny_unknown_fields)
+pub struct SpeedArgs {
+    /// Which scene. Empty: the first one.
+    pub scene: str = ""
+    /// Of the picture, in pixels.
+    pub size: str = "1920x1080"
+    /// How long it is measured.
+    pub seconds: f32 = 4.0
+    /// How far the view turns in a second, in degrees. A picture that stands still costs less.
+    pub turn: f32 = 15.0
+    /// From 0, standing, to 1, walking on.
+    pub forward: f32 = 0.0
+    /// `off`, `full`, `quality`, `balanced` or `performance`, as `upscaling` of a Camera. Empty is what the scene's camera says, and every pixel where it leaves that to the time there is.
+    pub upscaling: str = ""
+}
+
+@derive(std.Json)
+pub struct Speed {
+    pub scene: str
+    pub width: u32
+    pub height: u32
+    /// How many a second there could be, and how long the graphics card and the processor need for one, in milliseconds. `slowest`: of the slowest hundredth.
+    pub pictures: f32
+    pub card: f32
+    pub own: f32
+    pub slowest: f32
+    /// In megabytes: all of the program's, and what of it is for the graphics card.
+    pub memory: u64
+    pub card_memory: u64
+    pub things: u64
+    /// How many of the pixels were drawn, each way, and whether the picture was upscaled by MetalFX.
+    pub drawn: f32
+    pub upscaled: bool
+    /// Dearest first.
+    pub parts: Vec<render.Cost>
+}
+
+fn cannot(reason: str) -> core.Refused { core.Refused.one("", "this computer's graphics cannot be used from here: ${reason}", "") }
+
+/// Every pixel is worked out unless upscaling is asked for, as nobody waits for it. 120 pictures a second are asked for, with 60 steps of the game.
+pub fn speed(m: mirror.Mirror, root: str, a: SpeedArgs) -> Speed needs { std.sys.Host, render.Native, std.tasks.Tasks } fails { core.Refused } {
+    let name = if a.scene.len() > 0 { a.scene.clone() } else { m.main_scene() ?? fail core.Refused.one("", "there is no scene in this project yet", "Create one with `scene.create`") }
+    play.is_there(m, name)?
+    let (w, h) = play.size_of(a.size)?
+    if !(a.seconds >= 0.5 && a.seconds <= 60.0) { fail core.Refused.one("seconds", "`${a.seconds}` is not possible", "Between 0.5 and 60") }
+    if a.upscaling.len() > 0 && core.upscaling_called(a.upscaling) is .None { fail core.Refused.one("upscaling", "`${a.upscaling}` is none of them", "One of `off`, `full`, `quality`, `balanced` and `performance`") }
+    let mind = start(m, root)?
+    let out = match try timed(m, root, a, name, w, h, mut mind) { .Ok(x) => x, .Err(render.Error { reason }) => { mind.stop(); fail cannot(reason) } }
+    let wrong = mind.problems.clone()
+    mind.stop()
+    if wrong.len() > 0 { fail core.Refused { problems: wrong } }
+    out
+}
+
+/// Pictures before anything counts: the light has to find its way first.
+const WARM: u64 = 90
+/// And no longer than this for models and shaders, in nanoseconds.
+const PATIENCE: u64 = 60_000_000_000
+
+fn timed(m: mirror.Mirror, root: str, a: SpeedArgs, name: str, w: u32, h: u32, mut mind: Runner) -> Speed needs { std.sys.Host, render.Native, std.tasks.Tasks } fails { render.Error } {
+    let s = stage.Scene.of(m, name)
+    if mind.wants().len() > 0 { s.want(m, mind.wants()) }
+    let models = stage.Models.new(root)
+    let r = render.Renderer.open()?
+    defer r.close()
+    models.read(s)
+    models.prepare(s, mut r)?
+    let g = play.Game.start(s, models)
+    r.pace(100000)
+    if !render.clock(true) { fail render.Error { reason: "it cannot measure" } }
+    defer { let _ = render.clock(false) }
+    let all = (a.seconds * 120.0).to_u64()
+    let took: Vec<u32> = []
+    let warm: u64 = 0
+    let drawn: f32 = 1.0
+    let upscaled = false
+    let from = std.perf.now_ns()
+    let n: u64 = 0
+    while warm == 0 || n < warm + all {
+        let begun = std.perf.now_ns()
+        // Nothing counts before everything is there.
+        if warm == 0 && ((n >= WARM && r.ready() && r.upscaler() != .Coming) || begun - from > PATIENCE) { warm = n; let _ = render.clock_told(1) }
+        if warm == 0 && n >= WARM && !r.ready() { std.time.sleep(std.time.millis(2)) }
+        render.clock_mark("")
+        if n % 2 == 0 {
+            g.timed(play.Input { turn: a.turn / 60.0, forward: a.forward })
+            render.clock_mark("the game's step")
+            mind.step(mut g)
+            if mind.holds() { break }
+            render.clock_mark("the game's own code")
+        }
+        let between: f32 = if n % 2 == 0 { 0.5 } else { 1.0 }
+        let shown = stage.build_at(g.scene(), models, g.view(between, w.to_f32(), h.to_f32()), g.places(between), g.gone(), stage.Marks {})
+        g.drape(models, between, mut shown.frame)
+        render.clock_mark("what there is")
+        if core.upscaling_called(a.upscaling) is .Some(u) { shown.frame.film.detail = u.share(); shown.frame.film.upscales = u != .Off }
+        let l = r.live(shown.frame, w, h)?
+        if warm > 0 && l.took > 0 { took.push(l.took); drawn = l.share.to_f32() / 1000.0; upscaled = r.upscaler() == .There }
+        n += 1
+        while !r.room() { std.time.sleep(std.time.nanos(100_000)) }
+        let now = std.perf.now_ns()
+        if now < begun + 8_333_333 { std.time.sleep(std.time.nanos(begun + 8_333_333 - now)) }
+    }
+    let c = render.clock_told(1) ?? render.Costs {}
+    took.sort()
+    let parts = c.parts.clone()
+    parts.sort_by({ x, y => if x.card + x.own > y.card + y.own { .Less } else if x.card + x.own < y.card + y.own { .Greater } else { .Equal } })
+    let (card, own) = (c.card(), c.own())
+    let longest = std.f32.max(std.f32.max(card, own), 0.001)
+    Speed {
+        scene: name.clone(), width: w, height: h, pictures: 1000.0 / longest, card, own
+        slowest: if took.len() > 0 { took[took.len() * 99 / 100].to_f32() / 1000.0 } else { 0.0 }
+        memory: c.memory / 1_000_000, card_memory: c.card_memory / 1_000_000, things: g.scene().things.len(), drawn, upscaled, parts
+    }
+}

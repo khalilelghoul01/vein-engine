@@ -1,0 +1,33 @@
+/// How long a great many entities take: made, moved, asked and taken away again.
+namespace ecs_speed
+
+@derive(Copy) struct Place { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0, turn: f32 = 0.0 }
+@derive(Copy) struct Speed { x: f32 = 0.0, y: f32 = 0.0, z: f32 = 0.0 }
+
+fn ms(from: u64) -> str { let t = (std.perf.now_ns() - from) / 1000; "${t / 1000}.${(t % 1000) / 100}${(t % 100) / 10} ms" }
+
+pub fn main() -> u8 needs { std.sys.Host } {
+    provide { std.tasks.PoolTasks } {
+        for n in [10000u64, 100000, 1000000] {
+            let a = std.perf.now_ns()
+            let (p, v): (ecs.Column<Place>, ecs.Column<Speed>) = (ecs.Column.new(), ecs.Column.new())
+            for i in 0..n { p.put(i, Place { x: i.to_f32() }); v.put(i, Speed { x: 1.0, y: (i % 7).to_f32() }) }
+            std.sys.Stdio.eprintln("${n}: made ${ms(a)}")
+            for _ in 0..3 {
+                let b = std.perf.now_ns()
+                for r in 0..p.rows.len() { if v.of(p.who[r].to_u64()) is .Some(s) { p.rows[r].x += s.x * 0.016; p.rows[r].y += s.y * 0.016; p.rows[r].z += s.z * 0.016 } }
+                let one = ms(b)
+                let c = std.perf.now_ns()
+let who = p.who.view_of()
+                std.tasks.par_for_chunks_mut(mut p.rows.view_of_mut(), ecs.PART, |k: u64, mut part: [Place]| -> () {
+                    for i in 0..part.len() { if v.of(who[k * ecs.PART + i].to_u64()) is .Some(s) { part[i].x += s.x * 0.016; part[i].y += s.y * 0.016; part[i].z += s.z * 0.016 } }
+                })
+                std.sys.Stdio.eprintln("  moved on one core ${one}, on all ${ms(c)}")
+            }
+            let d = std.perf.now_ns()
+            for i in 0..n / 2 { let _ = p.lose(i * 2) }
+            std.sys.Stdio.eprintln("  half of them gone ${ms(d)}, ${p.len()} left, first ${p.rows[0].x}")
+        }
+    }
+    0
+}

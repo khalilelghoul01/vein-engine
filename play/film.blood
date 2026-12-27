@@ -41,8 +41,8 @@ fn Film.time(f: Film, between: f32) -> f32 { std.num.max((f.age.to_f32() - 1.0 +
 
 priv fn named_in(s: stage.Scene, of: u64, name: str, camera: bool) -> Option<u64> {
     if name.len() == 0 { return .None }
-    for i in of..s.end(of) { if s.things[i].name == name && (!camera || s.things[i].parts.camera is .Some) { return .Some(i) } }
-    s.things.find_index { t => t.name == name && (!camera || t.parts.camera is .Some) }
+    for i in of..s.end(of) { if s.things[i].name == name && (!camera || s.all.camera.of(i) is .Some) { return .Some(i) } }
+    s.seek { i => s.things[i].name == name && (!camera || s.all.camera.has(i)) }
 }
 
 /// Whether a cut scene runs now. The person only watches.
@@ -78,7 +78,7 @@ fn read_shots(s: stage.Scene, of: u64, c: core.Cutscene, player: Option<u64>) ->
 /// The film of the thing `of`, from its beginning, with everything that is missing named.
 fn Game.film_of(mut g: Game, s: stage.Scene, of: u64, tells: bool) -> Film {
     let f = Film { of }
-    let .Some(c) = s.things[of].parts.cutscene else { return move f }
+    let .Some(c) = s.all.cutscene.of(of) else { return move f }
     let (all, ends, wrong) = read_shots(s, of, c, g.played)
     if tells { for w in wrong { g.tell(s, .Some(of), News { what: "said", level: .Warning, text: "The cut scene ${s.things[of].name} ${w}" }) } }
     f.frames = move all
@@ -93,7 +93,7 @@ fn Game.roll(mut g: Game, s: stage.Scene) {
     for n in 0..g.plots.len() {
         let p = g.plots[n]
         if g.gone[p.of] || g.state != .Playing { continue }
-        let begins = if s.things[p.of].parts.cutscene is .Some(c) { if c.signal.len() == 0 { !p.begun } else { g.hears(c.signal) } } else { false }
+        let begins = if s.all.cutscene.of(p.of) is .Some(c) { if c.signal.len() == 0 { !p.begun } else { g.hears(c.signal) } } else { false }
         if !begins { continue }
         g.plots[n].begun = true
         if g.film is .Some { g.end_film(s, true) }
@@ -103,7 +103,7 @@ fn Game.roll(mut g: Game, s: stage.Scene) {
         g.film = .Some(move f)
     }
     let .Some(f) = g.film.take() else { return }
-    let .Some(c) = s.things[f.of].parts.cutscene.clone() else { g.film = .Some(move f); g.end_film(s, false); return }
+    let .Some(c) = s.all.cutscene.get(f.of) else { g.film = .Some(move f); g.end_film(s, false); return }
     if g.gone[f.of] || (skips && c.skip) { g.film = .Some(move f); g.end_film(s, true); return }
     let t = f.age.to_f32() / RATE.to_f32()
     f.age += 1
@@ -128,7 +128,7 @@ fn Game.roll(mut g: Game, s: stage.Scene) {
 /// The player goes on. After a skipped one everything is as if it had been seen: what it would still have sent is sent now.
 fn Game.end_film(mut g: Game, s: stage.Scene, skipped: bool) {
     let .Some(f) = g.film.take() else { return }
-    if s.things[f.of].parts.cutscene.clone() is .Some(c) {
+    if s.all.cutscene.get(f.of) is .Some(c) {
         if skipped { for k in f.shown..f.frames.len() { if f.frames[k].n < c.shots.len() { g.call(s, c.shots[f.frames[k].n].sends, .Some(f.of)) } } }
         g.call(s, c.sends, .Some(f.of))
     }
@@ -207,7 +207,7 @@ fn Game.film_lens(g: Game, between: f32, move own: Lens) -> Lens {
     for n in from..k + 1 {
         let x = f.frames[n]
         let set = Set {}
-        if x.camera is .Some(of) { set.pose = .Some(g.pose_between(of, between)); set.kind = g.copy.things[of].parts.camera.clone() ?? core.Camera {}; set.glass = g.copy.things[of].parts.lens.clone() }
+        if x.camera is .Some(of) { set.pose = .Some(g.pose_between(of, between)); set.kind = g.copy.all.camera.get(of) ?? core.Camera {}; set.glass = g.copy.all.lens.get(of) }
         if x.looks is .Some(at) { set.middle = .Some(g.middle_of(at, between)) }
         sets.push(move set)
     }
@@ -231,6 +231,6 @@ fn Game.film_goes_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {
     let .Some(f) = g.film else { return }
     let .Some(of) = now_at[f.of] else { return }
     let s = std.mem.replace(mut n.copy, stage.Scene.new(""))
-    if s.things[of].parts.cutscene is .Some { n.film_again(s, of, f.age, f.spoke) }
+    if s.all.cutscene.of(of) is .Some { n.film_again(s, of, f.age, f.spoke) }
     n.copy = move s
 }

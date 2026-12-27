@@ -17,7 +17,7 @@ priv fn other(text: str) -> str {
 test "every field of a model, a light, a camera and the sky gets into the scene" {
     let types = core.Types.engine()
     // One of a few words: no other one can be made up.
-    let few: Vec<str> = ["Light.kind", "Camera.edges"]
+    let few: Vec<str> = ["Light.kind", "Camera.edges", "Camera.upscaling"]
     for name in ["Mesh", "Light", "Camera", "Sky"].to_vec() {
         let m = mirror.Mirror.new()
         m.tree.write("scenes/s", .Some("true"))
@@ -29,7 +29,7 @@ test "every field of a model, a light, a camera and the sky gets into the scene"
             if few.contains("${name}.${keys[i]}") { continue }
             m.tree.write(doc.field_key("scenes/s", "a", name, keys[i]), .Some(other(std.json.encode(values[i]))))
         }
-        let p = Scene.of(m, "scenes/s").things[0].parts.clone()
+        let p = Scene.of(m, "scenes/s").all.parts(0)
         let text = match name { "Mesh" => std.json.encode(p.mesh), "Light" => std.json.encode(p.light), "Camera" => std.json.encode(p.camera), _ => std.json.encode(p.sky) }
         let .Object { keys: names, values: got } = std.json.Value.parse(text) ?? .Null else { assert false; continue }
         for i in 0..keys.len() {
@@ -41,12 +41,17 @@ test "every field of a model, a light, a camera and the sky gets into the scene"
     }
 }
 
-test "a camera takes the way of its edges from its word" {
+test "a camera takes the way of its edges and its upscaling from their words" {
     let m = mirror.Mirror.new()
     m.tree.write("scenes/s", .Some("true"))
     m.tree.write(doc.entity_key("scenes/s", "a"), .Some("true"))
     m.tree.write(doc.component_key("scenes/s", "a", "Camera"), .Some("true"))
     m.tree.write(doc.field_key("scenes/s", "a", "Camera", "edges"), .Some("\"fast\""))
-    let c = Scene.of(m, "scenes/s").things[0].parts.camera ?? core.Camera {}
+    let c = Scene.of(m, "scenes/s").all.camera.get(0) ?? core.Camera {}
     assert c.edges is .Fast
+    for (word, share, upscales) in [("quality", 2.0f32 / 3.0, true), ("performance", 0.5, true), ("full", 1.0, true), ("off", 1.0, false), ("auto", 0.0, true)].to_vec() {
+        m.tree.write(doc.field_key("scenes/s", "a", "Camera", "upscaling"), .Some("\"${word}\""))
+        let film = camera_view(math.Mat4.IDENTITY, Scene.of(m, "scenes/s").all.camera.get(0) ?? core.Camera {}, 640.0, 360.0).film
+        assert film.detail == share && film.upscales == upscales
+    }
 }

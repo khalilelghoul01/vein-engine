@@ -111,10 +111,12 @@ Lengths are metres, times are seconds, `y` is up. A place is `game.at(x, y, z)`,
 | Look | `s.sees(a, b)`, `s.ray(from, way, far)`, `s.ray_in("wall enemy", from, way, far)` for groups of a Body, `s.ray_all(from, way, far)` |
 | Components | `s.get<game.Light>(who)`, `s.change<game.Light>(who) { mut l => l.intensity = 0.0 }`, `s.set(who, Star {})`, `s.has<Star>(who)`, `s.take<Star>(who)` |
 | Make | `s.make("prefabs/star", place)`, `s.remove(who)` |
+| Show many | `s.show(who, spots)`: one entity at thousands of places, for what lives in a world of yours, see below |
 | Keep | `s.keep("best", s.time)`, `s.kept<f32>("best")`, `s.forget("best")`, `s.save()`, `s.save_as("1")`, `s.load("1")`, `s.saved_games()` |
 | Keys on things | `s.ask(door, "Open", "e")`, `s.answered(door)`, `s.clicked(door)`; `s.take<game.Prompt>(door)` takes the key away |
 | Signals | `s.send("gate")`, `s.heard("gate")`: the same words as in a Switch or a Mover |
-| Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot` |
+| Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot`. Any letter: `s.hit("f")` pressed in this step, `s.down("f")` held |
+| How it feels | `s.slow(0.25, 0.4)` a quarter as fast for 0.4 seconds, `s.shake(0.6)` shakes the picture |
 | Time and chance | `s.time`, `s.step`, `s.every(0.5)`, `s.random()`, `s.between(1.0, 6.0)`. The same game gets the same numbers |
 | The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.says("Smith", "Good evening")` with the name above it, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
 
@@ -141,6 +143,75 @@ if s.pressed.use { s.load("1") }
 it the engine asks for the rays of all things together: a function that asks is stopped, everything it did in this step is undone, and it
 runs again with the answer. So nothing happens twice, but ten rays that each depend on the one before take ten rounds. Ask for many at once with
 `s.ray_all`. A thing does not hit itself.
+
+## Thousands of things: a world of your own
+
+An entity of the scene can do everything: it has a name, a place in the list on the left, components, a file. For ten guards that is right. For four hundred villagers,
+three thousand trees or a swarm of sparks it is too much. Those live in a **world** (an ECS: entities, components, systems):
+
+- an **entity** is only a number,
+- a **component** is a small struct, and all components of one kind lie side by side in a **column**,
+- a **system** is a function that walks through the columns it needs, from front to back.
+
+A world belongs to your code and is a component like any other: put it on one entity of the scene. This one lets three hundred sheep graze, and needs an entity
+with the component Meadow and another one with the name Sheep and a Mesh:
+
+```blood
+/// Sheep that wander over a meadow and keep out of each other's way.
+namespace code
+
+@derive(Copy)
+struct Place { x: f32 = 0.0, z: f32 = 0.0, turn: f32 = 0.0 }
+
+@derive(Copy)
+struct Hunger { rest: f32 = 0.0, speed: f32 = 0.6 }
+
+@derive(ecs.World)
+struct Meadow {
+    all: ecs.Entities = ecs.Entities {}
+    place: ecs.Column<Place> = ecs.Column<Place> {}
+    hunger: ecs.Column<Hunger> = ecs.Column<Hunger> {}
+}
+
+fn Meadow.start(mut w: Meadow, mut s: game.Scene) {
+    for _ in 0..300 {
+        let sheep = w.make()
+        w.place.put(sheep.row(), Place { x: s.between(-30.0, 30.0), z: s.between(-30.0, 30.0), turn: s.between(0.0, 360.0) })
+        w.hunger.put(sheep.row(), Hunger { rest: s.between(0.0, 4.0) })
+    }
+}
+
+fn Meadow.step(mut w: Meadow, mut s: game.Scene) {
+    let dt = s.step
+    // One system: whoever has eaten enough turns and walks on.
+    ecs.pairs(mut w.place, mut w.hunger, |mut p: Place, mut h: Hunger, _who: u64| -> () {
+        h.rest -= dt
+        if h.rest < -3.0 { h.rest = 4.0; p.turn += 70.0 }
+        if h.rest < 0.0 { let a = p.turn / 57.2958; p.x += std.f32.sin(a) * h.speed * dt; p.z += std.f32.cos(a) * h.speed * dt }
+    })
+    // And all of them are shown at once.
+    let spots: Vec<game.Spot> = []
+    for r in 0..w.place.len() { let p = w.place.rows[r]; spots.push(game.Spot { key: w.place.who[r].to_u64(), at: game.at(p.x, 0.0, p.z), turn: p.turn }) }
+    s.show(s.find("Sheep"), spots)
+}
+```
+
+| | |
+|---|---|
+| Who is there | `w.make()`, `w.remove(who)`, `w.all.there(who)`, `w.all.len()`, `who.row()` its number for the columns, `w.all.who(number)` back again, `ecs.nobody()` |
+| One of them | `w.place.put(n, Place {})`, `w.place.get(n)`, `w.place.has(n)`, `w.place.change(n, \|mut p: Place\| -> () { p.x += 1.0 })`, `w.place.lose(n)` |
+| All of them | `ecs.each(mut a, f)`, `ecs.each2(mut a, b, f)`, `ecs.each3(mut a, b, c, f)` change the first and read the others, `ecs.pairs(mut a, mut b, f)` changes both. Only who has them all counts |
+| On all cores | `ecs.each_on_cores(mut a, system)`, `ecs.each2_on_cores(mut a, b, system)`, with `needs { std.tasks.Tasks }` behind the function. Worth it from some thousands on |
+| Who is near | `ecs.Cells.new(2.0)`, `cells.fill(w.place, \|p: Place\| -> (f32, f32) { (p.x, p.z) })`, `cells.near(x, z, 3.0, f)`, `cells.nearest(x, z, 10.0, but)` |
+| Not every step | `ecs.Beat { every: 0.5 }` in a struct of yours, and `beat.due(dt)` says when |
+| Show them | `s.show(who, spots)` puts the Mesh, or the people of a Crowd, of one entity at all these places. A `game.Spot` has `at`, `turn`, `tip` (90 lies on the ground), `size`, `color` and `key`. `at.y` counts from the ground |
+
+Good to know:
+
+- `key` is the number of your entity, the same in every step. So the engine moves each one smoothly between two steps, and people walk as fast as they go.
+- What is shown is only a picture: nobody bumps into it. Give what one can touch an entity of the scene.
+- When you change the code, a world begins anew, and it is not part of a saved game. What has to last goes into `s.keep`.
+- `samples/village` has 420 people, 2,600 trees that all can fall, and 44 houses. Its own code takes a tenth of a millisecond per picture.
 
 ## Looking for mistakes
 

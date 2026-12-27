@@ -67,7 +67,7 @@ static CardOut many_card(uint k, ManySeen s, uint item, device const ManySwarm &
     o.right = half3(right); o.up = half3(up); o.front = half3(front);
     o.color = half4(half3(many_color(m, s.who) * many_light(m, s.who)), m.foot.y);
     const float first = floor(around), row = saturate((abs(steep) - MANY_RISE.x - 0.2) / 0.2);
-    const float w = max(dot(float4(g.clip[0].w, g.clip[1].w, g.clip[2].w, g.clip[3].w), float4(middle, 1)), 1e-3), high = 2 * half_size.y * g.size.y * 0.5 * length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) / w;
+    const float w = max(dot(float4(g.clip[0].w, g.clip[1].w, g.clip[2].w, g.clip[3].w), float4(middle, 1)), 1e-3), high = 2 * half_size.y * g.size.y / (g.share.x > 0 ? g.share.x : 1) * 0.5 * length(float3(g.clip[0].y, g.clip[1].y, g.clip[2].y)) / w;
     o.pick = half4(half(uint(first) % 8), half(row), half(smoothstep(0.35, 0.65, around - first)), half(saturate((MANY_CARD_ALSO - high / as_type<float>(m.crown.z)) / (MANY_CARD_ALSO - 1))));
     o.item = item;
     return o;
@@ -79,11 +79,11 @@ static float2 card_uv(CardOut i, float x) {
 }
 static bool card_hole(float a, float there, float x) { return saturate(a * 3 - 0.9) * there <= x; }
 
-vertex CardOut vs_many_card(MANY_CORNERS, constant Globals &g [[buffer(0)]]) { const uint slot = order[copy] & 0xffffff; return many_card(id, seen[slot], many_item(slot, g.many), swarms[seen[slot].who & 255], g); }
+vertex CardOut vs_many_card(MANY_CORNERS, constant Globals &g [[buffer(0)]]) { const uint slot = order[copy] & 0xffffff; return many_card(id, seen[slot], many_item(slot, g.many), swarms[seen[slot].who & 511], g); }
 struct CardTag { float4 at [[position]]; float2 uv; half4 pick [[flat]]; uint tag [[flat]]; };
 vertex CardTag vs_many_card_tag(MANY_CORNERS, constant Globals &g [[buffer(0)]]) {
     const uint slot = order[copy] & 0xffffff;
-    const CardOut o = many_card(id, seen[slot], 0, swarms[seen[slot].who & 255], g);
+    const CardOut o = many_card(id, seen[slot], 0, swarms[seen[slot].who & 511], g);
     return { o.at, o.uv, o.pick, many_tag(swarms, seen[slot].who) };
 }
 fragment Thing fs_many_card(CardOut i [[stage_in]], constant Globals &g [[buffer(0)]], texture2d<float> color [[texture(0)]], texture2d<float> look [[texture(1)]], sampler any [[sampler(0)]]) {

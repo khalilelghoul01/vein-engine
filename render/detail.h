@@ -17,6 +17,15 @@ Detail *detail_open(uint64_t gpu, SDL_GPUDevice *device, const char *code, size_
 bool detail_use(Detail *d);
 void detail_close(Detail *d);
 
+/* The lists of a model: its corners as `detail_pack` has them, and the rest as in asset/detail.blood. `two_sided` has a number per part. */
+typedef struct { const void *packed; const uint32_t *triangles, *clusters, *groups, *two_sided; size_t corners_n, triangles_n, clusters_n, groups_n, parts_n; } DetailLists;
+/* Bytes of a corner: first all places, then all the rest. */
+enum { DETAIL_CORNER = 28 };
+/* On any thread. `refs`: which corners of `v`, twelve numbers each. */
+void detail_pack(const float *v, const uint32_t *refs, size_t n, void *out);
+/* Copies a model to the graphics card. `first_group`: where its groups are. Answers an id for `render_detail_free`, or 0. */
+uint32_t detail_send(uint64_t gpu, const DetailLists *l, uint32_t *first_group);
+
 /* What the plan asks for one view: its jobs, how many (four numbers each: item, first group, list, view and more) and its 36 numbers. */
 uint32_t detail_asked(const Detail *d, uint32_t view, const uint32_t **jobs, const float **numbers);
 /* That view is not drawn this time, so nothing is looked for. Only before `detail_cull`. */

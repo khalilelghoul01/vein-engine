@@ -8,6 +8,11 @@ pub struct Debug {
     /// How fast time runs in the game.
     pub speed: f32 = 1.0
     pub numbers: bool = false
+    /// What every part of a picture costs, and the last table of it.
+    pub costs: bool = false
+    pub table: render.Costs = render.Costs {}
+    pub table_at: u64 = 0
+    pub counts: bool = false
     pub names: bool = false
     /// Says what is under the pointer.
     pub pointer: bool = false
@@ -37,6 +42,7 @@ pub enum DebugAct { Turn { what: str }, Speed { to: f32 }, Unwatch { what: str }
 fn debug_words() -> Vec<(str, str, str)> {
     [
         ("numbers", "Pictures a second, and how long each takes", "gauge.with.needle"),
+        ("costs", "What every part of a picture costs", "tablecells"),
         ("names", "The name of every object, over it", "tag"),
         ("pointer", "What is under it, how far and how steep", "scope"),
         ("shapes", "In the game: what things really bump into", "cube.transparent"),
@@ -47,10 +53,10 @@ fn debug_words() -> Vec<(str, str, str)> {
     ]
 }
 
-fn Editor.debug_on(e: Editor, what: str) -> bool { match what { "numbers" => e.debug.numbers, "names" => e.debug.names, "pointer" => e.debug.pointer, "shapes" => e.debug.shapes, "rays" => e.debug.rays, "ways" => e.debug.ways, "speeds" => e.debug.speeds, "minds" => e.debug.minds, _ => false } }
+fn Editor.debug_on(e: Editor, what: str) -> bool { match what { "numbers" => e.debug.numbers, "costs" => e.debug.costs, "names" => e.debug.names, "pointer" => e.debug.pointer, "shapes" => e.debug.shapes, "rays" => e.debug.rays, "ways" => e.debug.ways, "speeds" => e.debug.speeds, "minds" => e.debug.minds, _ => false } }
 
 fn Editor.set_debug(mut e: Editor, what: str, on: bool) {
-    match what { "numbers" => e.debug.numbers = on, "names" => e.debug.names = on, "shapes" => e.debug.shapes = on, "rays" => e.debug.rays = on, "ways" => e.debug.ways = on, "speeds" => e.debug.speeds = on, "minds" => e.debug.minds = on, "pointer" => { e.debug.pointer = on; e.debug.under = .None; e.debug.seen_x = 0.0 }, _ => () }
+    match what { "numbers" => e.debug.numbers = on, "costs" => e.debug.costs = on, "names" => e.debug.names = on, "shapes" => e.debug.shapes = on, "rays" => e.debug.rays = on, "ways" => e.debug.ways = on, "speeds" => e.debug.speeds = on, "minds" => e.debug.minds = on, "pointer" => { e.debug.pointer = on; e.debug.under = .None; e.debug.seen_x = 0.0 }, _ => () }
     e.stale = true
 }
 
@@ -151,6 +157,55 @@ fn debugging(e: Editor, mut v: ui.View<Msg>) {
         }
     }
     if e.debug.numbers { pace(e, k, mut v) }
+    if e.debug.costs { costs(e, k, mut v) }
+}
+
+/// What every part of a picture costs, in the order in which they are made.
+fn costs(e: Editor, k: Ink, mut v: ui.View<Msg>) {
+    let t: view render.Costs = e.debug.table
+    let rows = t.parts.filter { p => p.card >= 0.015 || p.own >= 0.015 }
+    // It stays clear of the ball that turns the view, and of what the editor has to say above.
+    let most = std.num.max((e.view_h - 262.0) / 15.0, 4.0).to_u64()
+    let rest = render.Cost { name: "smaller parts" }
+    if rows.len() > most {
+        // The cheapest of them are one line.
+        let all = rows.map { p => p.card + p.own }
+        all.sort_by({ a, b => if a > b { .Less } else if a < b { .Greater } else { .Equal } })
+        let least = all[most - 1]
+        for p in rows { if p.card + p.own < least { rest.card += p.card; rest.own += p.own; rest.draws += p.draws; rest.triangles += p.triangles } }
+        rows = rows.filter { p => p.card + p.own >= least }
+        rows.push(rest)
+    }
+    v.row("costs", ui.Box { w: .Fill, h: .Fill, justify: .End, align: .End, pad: ui.Insets { left: 12.0, top: 12.0, right: 12.0, bottom: 54.0 } }) { mut v =>
+        let st = v.style(ui.Style { radius: 11.0, bg: .Some(rgb(0x101112).with_alpha(0.78)), pad: ui.Insets.xy(14.0, 11.0) })
+        v.col("c", ui.Box { w: .Fixed(388.0), h: .Hug, style: st }) { mut v =>
+            v.row("a", ui.Box { h: .Hug, align: .End, gap: 6.0, pad: ui.Insets { left: 0.0, top: 0.0, right: 0.0, bottom: 7.0 } }) { mut v =>
+                let big = words(mut v, 20.0, ui.FACE_SEMIBOLD, k.text)
+                let soft = words(mut v, 11.5, ui.FACE_REGULAR, k.soft)
+                v.text("n", if t.pictures > 0 { "${render.ms(t.card())} ms" } else { "" }, big)
+                v.text("t", if t.pictures > 0 { "for a picture, ${t.memory / 1_000_000} MB, ${t.card_memory / 1_000_000} MB of it on the card" } else { "Counting begins with the next pictures" }, soft)
+            }
+            if t.pictures > 0 { cost_line(k, mut v, "head", ["", "card", "processor", "draws", "triangles"], 0) }
+            // What takes more than a twentieth of the time is said louder.
+            let dear = (t.card() + t.own()) * 0.05
+            for i in 0..rows.len() {
+                let p: view render.Cost = rows[i]
+                cost_line(k, mut v, "${i}", [p.name.clone(), if p.card >= 0.005 { render.ms(p.card) } else { "" }, if p.own >= 0.005 { render.ms(p.own) } else { "" }, if p.triangles > p.draws * 2 { render.many(p.draws) } else { "" }, if p.triangles > p.draws * 2 { render.many(p.triangles) } else { "" }], if p.card + p.own >= dear { 2 } else { 1 })
+            }
+        }
+    }
+}
+
+const COST_W: [f32; 5] = [0.0, 48.0, 62.0, 48.0, 62.0]
+
+fn cost_line(k: Ink, mut v: ui.View<Msg>, key: str, cells: [str; 5], weight: u32) {
+    v.row(key, ui.Box { h: .Fixed(15.0), align: .Center }) { mut v =>
+        let l = words(mut v, 11.5, ui.FACE_REGULAR, if weight == 0 { k.faint } else if weight == 1 { k.soft } else { k.text })
+        let r = if weight > 0 { words(mut v, 11.5, ui.FACE_TABULAR_MONO, if weight == 1 { k.soft } else { k.text }) } else { l }
+        v.text("a", cells[0], l)
+        v.space()
+        for i in 1..5 { v.row_ix(i, ui.Box { w: .Fixed(COST_W[i]), h: .Fill, align: .Center, justify: .End }) { mut v => v.text("t", cells[i], r) } }
+    }
 }
 
 fn pace(e: Editor, k: Ink, mut v: ui.View<Msg>) {

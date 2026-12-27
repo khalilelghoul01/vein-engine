@@ -30,7 +30,7 @@ pub struct Middle { pub feet: math.Vec3, pub ahead: math.Vec3 }
 
 /// Where the player will begin, for a scene that is not being played.
 pub fn Scene.player_stands(s: Scene, places: Vec<math.Mat4>) -> Option<Middle> {
-    for i in 0..s.things.len() { if s.things[i].parts.player is .Some { let (_, _, ahead) = facing(places[i]); return .Some(Middle { feet: origin(places[i]), ahead }) } }
+    for i in 0..s.things.len() { if s.all.player.of(i) is .Some { let (_, _, ahead) = facing(places[i]); return .Some(Middle { feet: origin(places[i]), ahead }) } }
     .None
 }
 
@@ -80,7 +80,7 @@ fn canvas_name(picture: str, id: str) -> Option<str> {
 /// The words of all cameras that draw onto a picture, for choosing one.
 pub fn Scene.camera_words(s: Scene) -> Vec<str> {
     let out: Vec<str> = []
-    for t in s.things { if t.parts.camera is .Some(c) { if c.onto.len() > 0 && !out.contains(c.onto) { out.push(c.onto.clone()) } } }
+    for c in s.all.camera.rows { if c.onto.len() > 0 && !out.contains(c.onto) { out.push(c.onto.clone()) } }
     out
 }
 
@@ -114,7 +114,7 @@ pub fn Models.paint(mut m: Models, s: Scene, v: View, places: Vec<math.Mat4>, go
         if p.still { settled = needs.all { n => if m.canvases.get_view(n.name) is .Some(c) { c.settled && (!n.flat || c.stamp == c.begun) } else { false } } }
     } else {
         // Twice, so that a screen that sees a screen, or itself, does not see it dark.
-        let deep = needs.len() > 0 && s.things.any { t => if t.parts.mesh is .Some(k) { k.visible && canvas_name(k.picture, t.id) is .Some } else { false } }
+        let deep = needs.len() > 0 && s.all.mesh.find { k, i => k.visible && canvas_name(k.picture, s.things[i].id) is .Some } is .Some
         for _n in 0..if deep { 2 } else { 1u64 } { for n in needs { let _ = m.draw_onto(s, n, places, all, p.begun, false, 0.0, mut r)? } }
     }
     m.tidy(needs, mut r)
@@ -186,14 +186,13 @@ priv fn Models.needs(m: Models, s: Scene, v: View, places: Vec<math.Mat4>, gone:
     let screens: Vec<u64> = []
     for i in 0..s.things.len() {
         if i < gone.len() && gone[i] { continue }
-        let parts: view Parts = s.things[i].parts
-        if parts.minimap is .Some(k) { if k.camera.len() > 0 { maps.push((k.camera.clone(), k.clone())) } }
-        if parts.mesh is .Some(k) { if k.visible && k.picture.len() > 0 { if canvas_name(k.picture, s.things[i].id) is .Some { screens.push(i) } } }
+        if s.all.minimap.of(i) is .Some(k) { if k.camera.len() > 0 { maps.push((k.camera.clone(), k.to_owned())) } }
+        if s.all.mesh.of(i) is .Some(k) { if k.visible && k.picture.len() > 0 { if canvas_name(k.picture, s.things[i].id) is .Some { screens.push(i) } } }
     }
     if maps.len() == 0 && screens.len() == 0 && p.also.len() == 0 && p.through is .None { return out }
     for (word, _) in maps { m.need_camera(s, word, places, gone, p, maps, true, mut out) }
     for word in p.also { m.need_camera(s, word, places, gone, p, maps, true, mut out) }
-    if p.through is .Some(q) { if q.of < s.things.len() { if s.things[q.of].parts.camera is .Some(c) { out.push(Need { name: THROUGH.clone(), view: camera_view(places[q.of], c, q.w, q.h), camera: true, flat: true }) } } }
+    if p.through is .Some(q) { if q.of < s.things.len() { if s.all.camera.of(q.of) is .Some(c) { out.push(Need { name: THROUGH.clone(), view: camera_view(places[q.of], c, q.w, q.h), camera: true, flat: true }) } } }
     // First what the window sees, then what is seen in there, from the eye of the picture it is seen in. Each has one picture only: a mirror that is seen from
     // two places shows what the nearer one to the window sees, so the third time around it is no longer exact.
     // Mirrors and ways through go before cameras: a camera sees through walls here, and must not take a mirror away from whoever stands before it.
@@ -217,7 +216,7 @@ priv fn Models.needs(m: Models, s: Scene, v: View, places: Vec<math.Mat4>, gone:
 
 priv fn Models.need_seen(m: Models, s: Scene, v: View, screens: Vec<u64>, places: Vec<math.Mat4>, gone: Vec<bool>, p: Painting, maps: Vec<(str, core.Minimap)>, mut out: Vec<Need>) {
     for i in screens {
-        let .Some(k) = s.things[i].parts.mesh else { continue }
+        let .Some(k) = s.all.mesh.of(i) else { continue }
         let name = canvas_name(k.picture, s.things[i].id) ?? ""
         if out.any({ n => n.name == name }) { continue }
         if !v.may_see(m.box(k.model), places[i]) { continue }
@@ -229,13 +228,13 @@ priv fn Models.need_seen(m: Models, s: Scene, v: View, screens: Vec<u64>, places
             out.push(Need { name, view: f.look(v.eye.sub(f.out.scale(f.out.dot(v.eye.sub(f.middle)) * 2.0)), f.out, f.up, w, h), mirrored: true })
             continue
         }
-        let to: Option<u64> = if s.things[i].parts.portal is .Some(q) { s.things.find_index { t => t.name == q.to } } else { .None }
+        let to: Option<u64> = if s.all.portal.of(i) is .Some(q) { s.things.find_index { t => t.name == q.to } } else { .None }
         let .Some(there) = to else { continue }
         // Standing before the one is standing behind the other: the same distances, turned from one to the other.
         let (right, up, forward) = facing(places[there])
         let d = v.eye.sub(f.middle)
         // A place without a shape of its own is where the feet arrive.
-        let middle = origin(places[there]).add(up.scale(if s.things[there].parts.mesh is .None { f.up.length() * 0.5 } else { 0.0 }))
+        let middle = origin(places[there]).add(up.scale(if s.all.mesh.of(there) is .None { f.up.length() * 0.5 } else { 0.0 }))
         let eye = middle.add(right.scale(d.dot(f.right.normalize_or_zero()))).add(up.scale(d.dot(f.up.normalize_or_zero()))).sub(forward.scale(d.dot(f.out)))
         let g = Face { middle, right: right.scale(f.right.length()), up: up.scale(f.up.length()), out: forward }
         out.push(Need { name, view: g.look(eye, forward, g.up, w, h) })
@@ -255,13 +254,13 @@ priv fn Models.need_camera(m: Models, s: Scene, word: str, places: Vec<math.Mat4
 /// over the player.
 pub fn Scene.camera_onto(s: Scene, word: str, places: Vec<math.Mat4>, gone: Vec<bool>, middle: Option<Middle>, turns: bool) -> Option<(u64, View, f32)> {
     for i in 0..s.things.len() {
-        let .Some(c) = s.things[i].parts.camera else { continue }
+        let .Some(c) = s.all.camera.of(i) else { continue }
         if c.onto != word || word.len() == 0 || (i < gone.len() && gone[i]) { continue }
         let w = std.num.clamp(c.wide, 16.0, LARGEST).round()
         let h = if c.tall > 0.0 { std.num.clamp(c.tall, 16.0, LARGEST).round() } else { w }
         let place = places[i]
-        if s.things[i].parts.follow is .None { if middle is .Some(q) { place = over(place, q, turns) } }
-        let glass = s.things[i].parts.lens.clone()
+        if s.all.follow.of(i) is .None { if middle is .Some(q) { place = over(place, q, turns) } }
+        let glass = s.all.lens.get(i)
         return .Some((i, camera_through(place, c, glass, w, h, s.focus_of(glass, places)), c.often))
     }
     .None

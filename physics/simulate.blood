@@ -148,13 +148,16 @@ pub struct World {
     hulls: Vec<Hull> = [Hull {}]
     net_of_hull: Vec<u32> = [0]
     empty_hulls: Vec<u32> = []
-    /// What stands still, what sleeps or is carried, and what is awake, each in a tree of its own.
+    /// What stands still, what sleeps, what is awake and what is carried, each in a tree of its own.
     fixed: Grove = Grove {}
     resting: Grove = Grove {}
     moving: Grove = Grove {}
+    driven: Grove = Grove {}
     /// All that falls and is awake, and all that is carried. When `mixed` they are not in order, nor are `pairs` and `met`.
     awake: Vec<u32> = []
     carried: Vec<u32> = []
+    /// All that is only felt, whatever its kind.
+    ghosts: Vec<u32> = []
     mixed: bool = false
     naps: Vec<Nap> = []
     empty_naps: Vec<u32> = []
@@ -233,6 +236,10 @@ priv fn thing_span(w: World, t: Thing) -> Span {
 priv fn moved(mut w: World, i: u64) {
     w.all[i].ax = axes_of(w.all[i].turn)
     w.all[i].span = thing_span(w, w.all[i])
+    if w.all[i].home == .Driven {
+        let t = w.driven.all[w.all[i].twig.to_u64()]
+        if std.simd.boolx4.bitmask((t.lo <= four(w.all[i].span.lo)) & (four(w.all[i].span.hi) <= t.hi)) == 15 { return }
+    }
     uproot(mut w, i)
     settle(mut w, i)
 }
@@ -242,11 +249,21 @@ priv fn around(w: World, s: Span, mut out: Vec<u32>) {
     grove_find(w.fixed, s, mut out)
     grove_find(w.resting, s, mut out)
     grove_find(w.moving, s, mut out)
+    carried_near(w, s, mut out)
+}
+
+/// The same, only what is carried. Its boxes in the tree are larger than it is.
+priv fn carried_near(w: World, s: Span, mut out: Vec<u32>) {
+    let to = out.len()
+    grove_find(w.driven, s, mut out)
+    for n in to..out.len() { if meets(w.all[out[n].to_u64()].span, s) { out[to] = out[n]; to += 1 } }
+    out.truncate(to)
 }
 
 priv fn wake_around(mut w: World, s: Span) {
     let near: Vec<u32> = []
-    around(w, wider(s, 0.05), mut near)
+    grove_find(w.resting, wider(s, 0.05), mut near)
+    grove_find(w.moving, wider(s, 0.05), mut near)
     for i in near { wake(mut w, i.to_u64()) }
     rouse_around(mut w, wider(s, 0.05))
 }
@@ -370,6 +387,7 @@ pub fn World.add(mut w: World, b: Body) -> BodyId {
         t.age = w.all[i].age + 1
         w.all[i] = t
     } else { w.all.push(t) }
+    if t.ghost { w.ghosts.push(i.to_u32()); w.mixed = true }
     if t.kind != .Still { if t.kind == .Falling { w.awake.push(i.to_u32()) } else { w.carried.push(i.to_u32()) }; w.mixed = true }
     moved(mut w, i)
     id_of(i, t.age)

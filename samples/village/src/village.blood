@@ -1,0 +1,214 @@
+/// A village of its own: woodcutters fell trees and carry the wood home, others walk between the houses, and young trees grow where old ones stood.
+/// Everybody lives in a world of the game, see `ecs`: a column for each thing that somebody can have, and a function for each thing that happens.
+namespace code
+
+@derive(Copy)
+struct Place { x: f32 = 0.0, z: f32 = 0.0, turn: f32 = 0.0 }
+
+/// `kind`: 0 oak, 1 birch, 2 pine.
+@derive(Copy)
+struct Tree { kind: u32 = 0, size: f32 = 1.0, wood: f32 = 1.0, tip: f32 = 0.0, falls: f32 = 0.0, lies: f32 = 0.0, claimed: bool = false }
+
+@derive(Copy)
+struct House { cottage: bool = false }
+
+@derive(Copy, Eq)
+enum Does { Rests, ToTree, Chops, Carries, Strolls }
+
+@derive(Copy)
+struct Soul { does: Does = .Rests, home: ecs.Entity = ecs.nobody(), tree: ecs.Entity = ecs.nobody(), rest: f32 = 0.0, cutter: bool = false, speed: f32 = 1.4 }
+
+/// Where somebody wants to go.
+@derive(Copy)
+struct Goal { x: f32 = 0.0, z: f32 = 0.0, there: bool = false }
+
+@derive(ecs.World)
+struct Village {
+    all: ecs.Entities = ecs.Entities {}
+    place: ecs.Column<Place> = ecs.Column<Place> {}
+    tree: ecs.Column<Tree> = ecs.Column<Tree> {}
+    house: ecs.Column<House> = ecs.Column<House> {}
+    soul: ecs.Column<Soul> = ecs.Column<Soul> {}
+    goal: ecs.Column<Goal> = ecs.Column<Goal> {}
+}
+
+const TREES: u32 = 2600
+const PEOPLE: u32 = 420
+
+fn Village.start(mut w: Village, mut s: game.Scene) {
+    // Houses in rings around a green, their doors to the middle.
+    let rings: [(f32, u32); 3] = [(21.0, 9), (37.0, 15), (54.0, 20)]
+    for (far, many) in rings {
+        for k in 0..many {
+            let a = (k.to_f32() + s.between(-0.16, 0.16)) / many.to_f32() * 6.2832 + far
+            let r = far + s.between(-2.5, 2.5)
+            let e = w.make()
+            w.place.put(e.row(), Place { x: std.f32.sin(a) * r, z: std.f32.cos(a) * r, turn: a * 57.2958 + 180.0 + s.between(-14.0, 14.0) })
+            w.house.put(e.row(), House { cottage: s.between(0.0, 1.0) < 0.45 })
+        }
+    }
+    for _ in 0..TREES {
+        let a = s.between(0.0, 6.2832)
+        let r = 72.0 + 170.0 * std.f32.sqrt(s.between(0.0, 1.0))
+        let e = w.make()
+        w.place.put(e.row(), Place { x: std.f32.sin(a) * r, z: std.f32.cos(a) * r, turn: s.between(0.0, 360.0) })
+        let u = s.between(0.0, 1.0)
+        w.tree.put(e.row(), Tree { kind: if u < 0.35 { 0 } else if u < 0.6 { 1 } else { 2 }, size: s.between(0.6, 1.15) })
+    }
+    for k in 0..PEOPLE {
+        let home = w.house.who[(k.to_u64() * 7) % w.house.len()].to_u64()
+        let at = w.place.get(home) ?? Place {}
+        let e = w.make()
+        w.place.put(e.row(), Place { x: at.x * 0.8 + s.between(-6.0, 6.0), z: at.z * 0.8 + s.between(-6.0, 6.0), turn: s.between(0.0, 360.0) })
+        w.soul.put(e.row(), Soul { home: w.all.who(home), rest: s.between(0.0, 6.0), cutter: k % 3 == 0, speed: s.between(1.1, 1.7) })
+        w.goal.put(e.row(), Goal { there: true })
+    }
+}
+
+fn Village.step(mut w: Village, mut s: game.Scene) needs { std.tasks.Tasks } {
+    w.decide(mut s)
+    w.walk(s.step)
+    w.trees_fall(mut s)
+    w.show(mut s)
+}
+
+/// What everybody does next.
+fn Village.decide(mut w: Village, mut s: game.Scene) {
+    let dt = s.step
+    for r in 0..w.soul.rows.len() {
+        let who = w.soul.who[r].to_u64()
+        let me = w.soul.rows[r]
+        let goal = w.goal.get(who) ?? Goal {}
+        let at = w.place.get(who) ?? Place {}
+        match me.does {
+            .Rests => {
+                me.rest -= dt
+                if me.rest <= 0.0 {
+                    if me.cutter { if w.nearest_tree(at) is .Some(t) {
+                        me.tree = w.all.who(t)
+                        w.tree.change(t, |mut x: Tree| -> () { x.claimed = true })
+                        let p = w.place.get(t) ?? at
+                        let (dx, dz) = (at.x - p.x, at.z - p.z)
+                        let far = std.f32.sqrt(dx * dx + dz * dz) + 0.01
+                        goal = Goal { x: p.x + dx / far * 0.9, z: p.z + dz / far * 0.9 }
+                        me.does = .ToTree
+                    } else { me.rest = 5.0 } }
+                    else {
+                        let h = w.place.rows[w.place.row(w.house.who[(s.between(0.0, 0.9999) * w.house.len().to_f32()).to_u64()].to_u64()) ?? 0]
+                        goal = Goal { x: h.x * s.between(0.2, 0.85) + s.between(-6.0, 6.0), z: h.z * s.between(0.2, 0.85) + s.between(-6.0, 6.0) }
+                        me.does = .Strolls
+                    }
+                }
+            }
+            .Strolls => { if goal.there { me.does = .Rests; me.rest = s.between(1.0, 9.0) } }
+            .ToTree => { if goal.there { me.does = .Chops } }
+            .Chops => {
+                let down = true
+                w.tree.change(me.tree.row(), |mut x: Tree| -> () { x.wood -= dt * 0.22; down = x.wood <= 0.0; if down && x.falls == 0.0 { x.falls = 0.12 } })
+                if down {
+                    let h = w.place.get(me.home.row()) ?? Place {}
+                    goal = Goal { x: h.x * 0.8 + s.between(-4.0, 4.0), z: h.z * 0.8 + s.between(-4.0, 4.0) }
+                    me.does = .Carries
+                }
+            }
+            .Carries => { if goal.there { me.does = .Rests; me.rest = s.between(1.0, 4.0) } }
+        }
+        w.soul.rows[r] = me
+        w.goal.put(who, goal)
+    }
+}
+
+fn Village.nearest_tree(w: Village, at: Place) -> Option<u64> {
+    let (best, who): (f32, Option<u64>) = (1.0e9, .None)
+    for r in 0..w.tree.rows.len() {
+        let t = w.tree.rows[r]
+        if t.claimed || t.size < 0.55 { continue }
+        let p = w.place.get(w.tree.who[r].to_u64()) ?? continue
+        let d = (p.x - at.x) * (p.x - at.x) + (p.z - at.z) * (p.z - at.z)
+        if d < best { best = d; who = .Some(w.tree.who[r].to_u64()) }
+    }
+    who
+}
+
+fn Village.walk(mut w: Village, dt: f32) {
+    // Who is near whom, so that nobody walks through anybody.
+    let near = ecs.Cells.new(1.5)
+    let (houses, people): (ecs.Column<Place>, ecs.Column<Place>) = (ecs.Column<Place> {}, ecs.Column<Place> {})
+    for r in 0..w.house.who.len() { let h = w.house.who[r].to_u64(); houses.put(h, w.place.get(h) ?? Place {}) }
+    for r in 0..w.soul.who.len() { let h = w.soul.who[r].to_u64(); people.put(h, w.place.get(h) ?? Place {}) }
+    near.fill(people, |p: Place| -> (f32, f32) { (p.x, p.z) })
+    for r in 0..w.goal.rows.len() {
+        let who = w.goal.who[r].to_u64()
+        let g = w.goal.rows[r]
+        if g.there { continue }
+        let speed = (w.soul.get(who) ?? Soul {}).speed
+        let there = false
+        w.place.change(who, |mut p: Place| -> () {
+            let (dx, dz) = (g.x - p.x, g.z - p.z)
+            let far = std.f32.sqrt(dx * dx + dz * dz)
+            if far < 0.35 { there = true; return }
+            let (x, z) = (dx / far, dz / far)
+            // Around houses, and aside for others.
+            for h in houses.rows {
+                let (hx, hz) = (p.x - h.x, p.z - h.z)
+                let d = std.f32.sqrt(hx * hx + hz * hz)
+                if d < 7.0 && d > 0.01 { let push = (7.0 - d) / 2.4; let side: f32 = if hx * z - hz * x > 0.0 { 1.0 } else { -1.0 }; x += hx / d * push + hz / d * side * push; z += hz / d * push - hx / d * side * push }
+            }
+            near.near(p.x, p.z, 1.1, |of: u64, d: f32| -> () { if of != who && d > 0.01 { let q = people.get(of) ?? Place {}; x += (p.x - q.x) / d * (1.1 - d); z += (p.z - q.z) / d * (1.1 - d) } })
+            let long = std.f32.sqrt(x * x + z * z)
+            if long < 0.001 { return }
+            p.x += x / long * speed * dt
+            p.z += z / long * speed * dt
+            let want = std.f32.atan2(-x, -z) * 57.2958
+            let by = want - p.turn
+            by -= std.f32.floor(by / 360.0 + 0.5) * 360.0
+            p.turn += by * 0.12
+        })
+        if there { w.goal.rows[r].there = true }
+    }
+}
+
+fn Village.trees_fall(mut w: Village, mut s: game.Scene) {
+    let gone: Vec<ecs.Entity> = []
+    for r in 0..w.tree.rows.len() {
+        let t = w.tree.rows[r]
+        if t.size < 1.0 && t.falls == 0.0 { t.size += 0.0004 * s.step * 60.0 * 0.2 }
+        if t.falls > 0.0 {
+            if t.tip < 86.0 { t.falls += (0.15 + t.tip * 0.035) * s.step * 28.0; t.tip += t.falls * s.step * 6.0; if t.tip > 86.0 { t.tip = 86.0 } }
+            else { t.lies += s.step; if t.lies > 9.0 { gone.push(w.all.who(w.tree.who[r].to_u64())) } }
+        }
+        w.tree.rows[r] = t
+    }
+    for e in gone {
+        let p = w.place.get(e.row()) ?? Place {}
+        let kind = (w.tree.get(e.row()) ?? Tree {}).kind
+        w.remove(e)
+        // A young one grows in its place.
+        let n = w.make()
+        w.place.put(n.row(), Place { x: p.x + s.between(-2.0, 2.0), z: p.z + s.between(-2.0, 2.0), turn: s.between(0.0, 360.0) })
+        w.tree.put(n.row(), Tree { kind, size: 0.12 })
+    }
+}
+
+fn Village.show(w: Village, mut s: game.Scene) {
+    let spots: Vec<Vec<game.Spot>> = [[], [], [], [], [], [], []]
+    for r in 0..w.house.rows.len() {
+        let who = w.house.who[r]
+        let p = w.place.get(who.to_u64()) ?? Place {}
+        let k: u64 = if w.house.rows[r].cottage { 1 } else { 0 }
+        spots[k].push(game.Spot { key: who.to_u64(), at: game.at(p.x, -0.12, p.z), turn: p.turn })
+    }
+    for r in 0..w.tree.rows.len() {
+        let (who, t) = (w.tree.who[r].to_u64(), w.tree.rows[r])
+        let p = w.place.get(who) ?? Place {}
+        spots[2 + t.kind.to_u64()].push(game.Spot { key: who, at: game.at(p.x, -0.05, p.z), turn: p.turn, size: t.size, tip: t.tip })
+    }
+    for r in 0..w.soul.rows.len() {
+        let who = w.soul.who[r].to_u64()
+        let p = w.place.get(who) ?? Place {}
+        spots[6].push(game.Spot { key: who, at: game.at(p.x, 0.0, p.z), turn: p.turn + 180.0 })
+        if w.soul.rows[r].does == .Carries { let a = p.turn / 57.2958; spots[5].push(game.Spot { key: who, at: game.at(p.x + std.f32.cos(a) * 0.24, 1.42, p.z - std.f32.sin(a) * 0.24), turn: p.turn }) }
+    }
+    for (name, k) in [("Houses", 0u64), ("Cottages", 1), ("Oaks", 2), ("Birches", 3), ("Pines", 4), ("Logs", 5), ("People", 6)] { s.show(s.find(name), spots[k]) }
+    s.watch("people", w.soul.len()); s.watch("trees", w.tree.len())
+}

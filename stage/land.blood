@@ -56,11 +56,11 @@ fn land_of(s: Scene, m: Models, places: Vec<math.Mat4>, on: str, piece: Piece, c
     for i in 0..count {
         let t: view Thing = s.things[i]
         if s.parent(i) is .Some(up) { moves[i] = moves[up]; chosen[i] = chosen[up] }
-        if goes(t.parts) { moves[i] = true }
+        if s.all.goes(i) { moves[i] = true }
         if on.len() > 0 && t.name == on { chosen[i] = true }
-        if t.parts.water is .Some(w) { waters.push((places[i], w)) }
+        if s.all.water.of(i) is .Some(w) { waters.push((places[i], w.to_owned())) }
         if moves[i] { continue }
-        let .Some(mesh) = t.parts.mesh else { continue }
+        let .Some(mesh) = s.all.mesh.of(i) else { continue }
         if !mesh.visible { continue }
         let box = m.box(mesh.model)
         if box.is_empty() { continue }
@@ -80,7 +80,7 @@ fn land_of(s: Scene, m: Models, places: Vec<math.Mat4>, on: str, piece: Piece, c
         let how: u32 = 0
         if on.len() > 0 { if !chosen[i] { how = 1 } }
         // A Terrain is ground wherever it lies: one within a wider one does not stand on it as a house does.
-        let land = if s.things[i].parts.mesh is .Some(x) { is_terrain(x.model) } else { false }
+        let land = if s.all.mesh.of(i) is .Some(x) { is_terrain(x.model) } else { false }
         if land && how == 0 { terrains.push(i.to_u32()) }
         if how == 0 && !land {
             let at = b.center()
@@ -91,15 +91,15 @@ fn land_of(s: Scene, m: Models, places: Vec<math.Mat4>, on: str, piece: Piece, c
                 }
             }
         }
-        if how != 1 { under.push((i, b)); ground.lay(s, m, places, i, b, piece, 0.0) }
-        if how != 0 { stands.lay(s, m, places, i, b, piece, clear) }
+        if how != 1 { under.push((i, b)); ground.lay(s, m, places, i, b, piece, 0.0, false) }
+        if how != 0 { stands.lay(s, m, places, i, b, piece, clear, how == 1) }
     }
     ground.sort(piece, 0.0)
     stands.sort(piece, clear)
     let trails: Vec<(math.Mat4, Lanes)> = []
     for i in terrains {
         let k = i.to_u64()
-        let .Some(mesh) = s.things[k].parts.mesh else { continue }
+        let .Some(mesh) = s.all.mesh.of(k) else { continue }
         if !std.text.contains(mesh.model, " trail ") { continue }
         let (.Some(g), .Some(back)) = (ground_named(mesh.model), places[k].try_inverse()) else { continue }
         trails.push((back, lanes_of(g.trails, [], { _: f32, _: f32 => 0.0f32 })))
@@ -111,16 +111,16 @@ fn land_of(s: Scene, m: Models, places: Vec<math.Mat4>, on: str, piece: Piece, c
 fn spread(b: math.Aabb) -> f32 { (b.max.x - b.min.x) * (b.max.z - b.min.z) }
 
 /// Whether it leaves its place while the scene plays, by itself or because somebody takes it.
-fn goes(p: Parts) -> bool {
-    let falls = if p.body is .Some(b) { b.kind == .Falling } else { false }
-    falls || p.player is .Some || p.pickup is .Some || p.holdable is .Some || p.chaser is .Some || p.follow is .Some || p.mover is .Some || p.spin is .Some
-        || p.swing is .Some || p.path is .Some || p.look_at is .Some || p.vehicle is .Some || p.soft is .Some || p.swarm is .Some
+fn Columns.goes(c: Columns, i: u64) -> bool {
+    let falls = if c.body.of(i) is .Some(b) { b.kind == .Falling } else { false }
+    falls || c.player.has(i) || c.pickup.has(i) || c.holdable.has(i) || c.chaser.has(i) || c.follow.has(i) || c.mover.has(i) || c.spin.has(i)
+        || c.creature.has(i) || c.swing.has(i) || c.path.has(i) || c.look_at.has(i) || c.vehicle.has(i) || c.soft.has(i) || c.swarm.has(i)
 }
 
 /// Every height at which a vertical line meets a thing from above.
 fn heights(s: Scene, m: Models, places: Vec<math.Mat4>, i: u64, x: f32, z: f32) -> Vec<f32> {
     let out: Vec<f32> = []
-    let .Some(mesh) = s.things[i].parts.mesh else { return out }
+    let .Some(mesh) = s.all.mesh.of(i) else { return out }
     let .Some((points, corners)) = m.form(mesh.model) else { return out }
     // Ground knows its height at every place without a search through all of its triangles.
     if is_terrain(mesh.model) && !turned_over(places[i]) { if on_terrain(points, places[i], x, z) is .Some((y, _)) { out.push(y) }; return out }
@@ -160,10 +160,10 @@ fn Net.nine(n: Net, k: u32) -> [f32; 9] {
     [p[at], p[at + 1], p[at + 2], p[at + 3], p[at + 4], p[at + 5], p[at + 6], p[at + 7], p[at + 8]]
 }
 
-/// Adds the triangles of a thing that lie in the piece or no farther from it than `reach`.
-fn Net.lay(mut n: Net, s: Scene, m: Models, places: Vec<math.Mat4>, i: u64, box: math.Aabb, piece: Piece, reach: f32) {
-    let .Some(mesh) = s.things[i].parts.mesh else { return }
-    let .Some((points, corners)) = m.form(mesh.model) else { return }
+/// Adds the triangles of a thing that lie in the piece or no farther from it than `reach`. `light`: a coarse form of it is enough.
+fn Net.lay(mut n: Net, s: Scene, m: Models, places: Vec<math.Mat4>, i: u64, box: math.Aabb, piece: Piece, reach: f32, light: bool) {
+    let .Some(mesh) = s.all.mesh.of(i) else { return }
+    let .Some((points, corners)) = (if light { m.light_form(mesh.model) } else { m.form(mesh.model) }) else { return }
     // The ground is ground however large it is.
     if corners.len() / 3 > HEAVY && !is_terrain(mesh.model) {
         let (a, b) = (box.min, box.max)

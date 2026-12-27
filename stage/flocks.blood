@@ -21,28 +21,23 @@ pub fn members_of(k: core.Swarm) -> u32 { std.num.clamp(k.count, 0.0, MOST_SWARM
 /// Reads the models that Swarms need, also those of what may be made while it plays. The same `Models` serve every scene that is looked at, small
 /// pictures of files between two pictures of the window too, so nothing here may take away what another scene needs.
 fn Models.breed(mut m: Models, s: Scene) needs { std.sys.Host } {
-    let all = swarming_in(s.things)
-    for k in s.kits { all += swarming_in(k.things) }
+    let all = swarming_in(s.all)
+    for k in s.kits { all += swarming_in(k.all) }
     // Particles that are models are drawn as swarms are.
     let pieces = m.effects.pieces()
-    pieces.append_move(m.pieces_in(s.things))
-    for k in s.kits { pieces.append_move(m.pieces_in(k.things)) }
+    pieces.append_move(m.pieces_in(s.all))
+    for k in s.kits { pieces.append_move(m.pieces_in(k.all)) }
     all += pieces.len().to_u32() * MOST_PIECES
     if all == 0 { return }
     m.swarming = std.num.max(m.swarming, all)
     for name in pieces { m.breed_one(name) }
-    m.breed_for(s.things)
-    for k in s.kits { m.breed_for(k.things) }
+    m.breed_for(s.all)
+    for k in s.kits { m.breed_for(k.all) }
 }
 
-fn swarming_in(things: Vec<Thing>) -> u32 { let all: u32 = 0; for t in things { if t.parts.swarm is .Some(k) { all += members_of(k) } }; all }
+fn swarming_in(c: Columns) -> u32 { let all: u32 = 0; for k in c.swarm.rows { all += members_of(k) }; all }
 
-fn Models.breed_for(mut m: Models, things: Vec<Thing>) needs { std.sys.Host } {
-    for t in things {
-        let .Some(k) = t.parts.swarm else { continue }
-        m.breed_one(k.model)
-    }
-}
+fn Models.breed_for(mut m: Models, c: Columns) needs { std.sys.Host } { for k in c.swarm.rows { m.breed_one(k.model) } }
 
 fn Models.breed_one(mut m: Models, name: str) needs { std.sys.Host } {
     let there = if m.kin.get_view(name) is .Some(q) { q.room >= m.swarming || q.room == 0 } else { false }
@@ -98,16 +93,17 @@ fn Models.send_swarms(mut m: Models, s: Scene, mut r: render.Renderer) needs { r
 
 /// Tells the renderer where the trees are, those of the Scatters and single ones, so that birds fly around them. Only when something changed.
 fn Models.send_crowns(mut m: Models, s: Scene, mut r: render.Renderer) {
-    if swarming_in(s.things) == 0 && s.kits.len() == 0 { return }
+    if swarming_in(s.all) == 0 && s.kits.len() == 0 { return }
     let key = Key {}
     key.add_text(s.doc)
-    for t in s.things {
-        if t.parts.plant is .Some(p) {
+    for t_at in 0..s.things.len() {
+        let t: view Thing = s.things[t_at]
+        if s.all.plant.of(t_at) is .Some(p) {
             // Where it stands may be up to what it belongs to.
             for q in [origin(t.local), if t.parent == NONE { math.Vec3.ZERO } else { origin(s.things[t.parent.to_u64()].local) }] { key.add(q.x.to_bits()); key.add(q.y.to_bits()); key.add(q.z.to_bits()) }
             key.add(m.plant_box(s, t.id, p).max.y.to_bits())
         }
-        if t.parts.scatter is .None { continue }
+        if s.all.scatter.of(t_at) is .None { continue }
         let .Some(x) = m.sown.get_view(t.id) else { continue }
         key.add((x.key & 0xffffffff).to_u32())
         key.add((x.key >> 32).to_u32())
@@ -132,8 +128,9 @@ priv fn crown(foot: math.Vec3, high: f32, wide: f32, mut out: Vec<f32>) {
 /// Rough balls, four numbers each, for all trees.
 fn Models.crowns_in(m: Models, s: Scene) -> Vec<f32> {
     let out: Vec<f32> = []
-    for t in s.things {
-        let .Some(k) = t.parts.scatter else { continue }
+    for t_at in 0..s.things.len() {
+        let t: view Thing = s.things[t_at]
+        let .Some(k) = s.all.scatter.of(t_at) else { continue }
         let .Some(x) = m.sown.get_view(t.id) else { continue }
         let (seed, differs) = (seed_of(k.seed), std.num.clamp(k.differs, 0.0, 1.0))
         for row in x.rows {
@@ -146,10 +143,10 @@ fn Models.crowns_in(m: Models, s: Scene) -> Vec<f32> {
             }
         }
     }
-    if s.things.any({ t => t.parts.plant is .Some }) {
+    if s.all.plant.len() > 0 {
         let places = s.places([])
         for i in 0..s.things.len() {
-            let .Some(p) = s.things[i].parts.plant else { continue }
+            let .Some(p) = s.all.plant.of(i) else { continue }
             let (b, tall) = (m.plant_box(s, s.things[i].id, p), tall_of(places[i]))
             crown(origin(places[i]), b.max.y * tall, (b.max.x - b.min.x + b.max.z - b.min.z) * 0.25 * tall, mut out)
         }
@@ -163,9 +160,8 @@ fn Models.show_swarms(m: Models, s: Scene, places: Vec<math.Mat4>, gone: Vec<boo
     f.wood = wood_of(s)
     for i in 0..s.things.len() {
         if gone.len() > 0 { if gone[i] { continue } }
-        let p: view Parts = s.things[i].parts
-        if p.chaser is .Some || p.harm is .Some || p.creature is .Some { f.scares.push(m.scare_of(p, places[i], i.to_u32() + 1)) }
-        let .Some(k) = p.swarm else { continue }
+        if s.all.chaser.has(i) || s.all.harm.has(i) || s.all.creature.has(i) { f.scares.push(m.scare_of(s.all, i, places[i])) }
+        let .Some(k) = s.all.swarm.of(i) else { continue }
         let .Some(q) = m.kin.get_view(k.model) else { continue }
         if q.id.n == 0 || members_of(k) == 0 { continue }
         let touch: render.Contact = .Nothing
@@ -175,7 +171,7 @@ fn Models.show_swarms(m: Models, s: Scene, places: Vec<math.Mat4>, gone: Vec<boo
         }
         let flock = render.Flock { kind: q.kind ?? .Thing, apart: std.num.clamp(k.apart, 0.0, 10.0), together: std.num.clamp(k.together, 0.0, 10.0), shy: std.num.clamp(k.shy, 0.0, 10.0) }
         let at = origin(places[i])
-        for n in 0..s.things.len() { if s.things[n].parts.water is .Some(w) { meet(places[n], w, at, mut flock) } }
+        for r in 0..s.all.water.len() { meet(places[s.all.water.who[r].to_u64()], s.all.water.rows[r], at, mut flock) }
         let broken = q.problem is .Some
         f.many.push(render.Many {
             model: q.id, count: members_of(k), place: at, around: std.num.clamp(k.around, 0.01, 20000.0)
@@ -199,14 +195,14 @@ fn meet(place: math.Mat4, w: core.Water, at: math.Vec3, mut f: render.Flock) {
 
 /// Swarms flee from what hunts, hurts or lives in the scene, the farther the larger it is. What hurts also catches whoever gets into it: a fish in the jaws of a
 /// shark, a moth in a flame. A Creature has to bite first, see `Game.bite`.
-fn Models.scare_of(m: Models, p: Parts, place: math.Mat4, tag: u32) -> render.Scare {
-    let b = math.Aabb.EMPTY
-    if p.mesh is .Some(mesh) { for c in corners(m.box(mesh.model)) { b = b.expand(place.transform_point3(c)) } }
+fn Models.scare_of(m: Models, c: Columns, i: u64, place: math.Mat4) -> render.Scare {
+    let (b, tag) = (math.Aabb.EMPTY, i.to_u32() + 1)
+    if c.mesh.of(i) is .Some(mesh) { for q in corners(m.box(mesh.model)) { b = b.expand(place.transform_point3(q)) } }
     if b.is_empty() { return render.Scare { place: origin(place), far: 6.0, id: tag } }
     let size = b.max.sub(b.min)
     let thin = std.num.min(size.x, std.num.min(size.y, size.z))
-    let tame = if p.creature is .Some(c) { c.mind == .Calm || c.mind == .Friend || c.mind == .Herd } else { false }
+    let tame = if c.creature.of(i) is .Some(k) { k.mind == .Calm || k.mind == .Friend || k.mind == .Herd } else { false }
     // A field of lava as wide as the scene does not chase everybody out of it.
     let far = (5.0 + std.num.min(size.length() * 2.0, 25.0)) * if tame { 0.5 } else { 1.0 }
-    render.Scare { place: b.center(), far, id: tag, takes: if p.harm is .Some { thin * 0.5 + 0.1 } else { 0.0 } }
+    render.Scare { place: b.center(), far, id: tag, takes: if c.harm.has(i) { thin * 0.5 + 0.1 } else { 0.0 } }
 }

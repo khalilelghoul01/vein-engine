@@ -504,7 +504,7 @@ static float3 flock_foot(device const ManySwarm &m, float3 way, float lean) {
 static void flock_bend(device const ManySwarm &m, uint who, float4 turn, thread float3 &at, thread float3 &normal) {
     const float4 k = m.more[2];
     if (uint(k.x) & 8) return;
-    const uint s = many_seed(who >> 8, m.what.y);
+    const uint s = many_seed(who >> 9, m.what.y);
     const float t = m.how.x, phase = fract(t * k.y * (0.9 + 0.2 * many_chance(s, 30)) + many_chance(s, 31)) * TURN;
     if (uint(k.x) & 1) {                                     // a wave that runs from the head to the tail and gets larger on its way. In between they glide
         const float beats = mix(1.0, smoothstep(-0.7, 0.1, sin(t * (1.7 + many_chance(s, 32)) + many_chance(s, 33) * TURN)), k.w);

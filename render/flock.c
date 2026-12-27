@@ -235,7 +235,7 @@ static bool send(Flocks *f, SDL_GPUCommandBuffer *c, uint32_t sets) {
     SDL_UnmapGPUTransferBuffer(f->device, f->send);
     f->cells_n = cells;
     SDL_GPUCopyPass *p = render_sends(c);
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, 0 }, &(SDL_GPUBufferRegion){ f->buffers[NUMBERS], 0, bytes }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, 0 }, &(SDL_GPUBufferRegion){ f->buffers[NUMBERS], 0, bytes }, false);
     render_sent(p);
     return room(f, CELLS, cells * 4ull, true) && room(f, FIRST, cells * 4ull + 4, false) && room(f, SUMS, (cells / BLOCK + 2) * 4ull, false);
 }

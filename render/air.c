@@ -124,7 +124,7 @@ static bool air_look(Frame *f, uint32_t w, uint32_t h, bool first, SDL_GPUTextur
         }
     }
     if (!a->there) {
-        SDL_GPUComputePass *c = computing(f, a->noise, a->patches, NULL, NULL, true, NULL, 0);
+        SDL_GPUComputePass *c = computing(f, a->noise, a->patches, NULL, NULL, NULL, 0);
         if (!c) return false;
         SDL_DispatchGPUCompute(c, AIR_NOISE / 8, AIR_NOISE / 8, AIR_NOISE);
         SDL_EndGPUComputePass(c);
@@ -158,7 +158,7 @@ static bool air_look(Frame *f, uint32_t w, uint32_t h, bool first, SDL_GPUTextur
         all->how[3] = spread(turn, 5) + 0.5f;
         v->now ^= 1;
         SDL_PushGPUComputeUniformData(f->c, 1, all, sizeof *all);
-        SDL_GPUStorageTextureReadWriteBinding to[3] = { { .texture = v->cells[v->now], .cycle = true }, { .texture = v->sum, .cycle = true }, { .texture = v->sunny, .cycle = true } };
+        SDL_GPUStorageTextureReadWriteBinding to[3] = { { .texture = v->cells[v->now], .cycle = false }, { .texture = v->sum, .cycle = false }, { .texture = v->sunny, .cycle = false } };
         SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, to, 3, NULL, 0);
         if (!c) return fail("fog");
         SDL_BindGPUComputePipeline(c, a->fill);

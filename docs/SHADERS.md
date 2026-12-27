@@ -122,6 +122,12 @@ The fields are those of a Mesh from `color` to `settings`, with the same meaning
 
 In the window: right click a thing, then "Make a material". It writes the file and the thing uses it. In Files each material is a ball that wears it. Drag the ball onto another thing, and that one uses it too. Choose any thing that is made of it and change its colour, roughness or settings on the right: that changes the material, so everything made of it changes too. Undo and redo go through scenes and materials in the order you changed them. When somebody else changed the file since, it stays as they left it.
 
+### Pictures of a surface
+
+A thing with a `picture` takes the finer pictures of the same surface along by their names, as every library of textures has them: beside `bricks.png` those are `bricks_normal.png`, `bricks_rough.png`, `bricks_ao.png`, `bricks_metal.png`, `bricks_height.png`, or three in one, `bricks_arm.png`. `maps` names others, `none` leaves them out. `relief` says how strongly they show. With a picture of the height one sees down into the joints.
+
+Without pictures, `wear` and the names of models still give bark, stone, plaster, wood and thatch a grain of their own.
+
 ## What it costs
 
 A shader costs what its function costs, for each pixel that it covers. `cells` in space is the dearest word: use it once or twice. `mountains` costs by its layers. What light does with the surface costs the same as always, except for see-through ones, which are lit once more for each layer of glass. Numbers are in SPEED.md.

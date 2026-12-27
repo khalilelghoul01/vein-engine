@@ -19,6 +19,7 @@ struct Settled { float4 light [[color(0)]]; float4 memo [[color(1)]]; };
 // pictures are put together is it known which light came from which distance. The rest of the light is what gets soft.
 struct SettledLens { float4 light [[color(0)]]; float4 memo [[color(1)]]; float4 crisp [[color(2)]]; };
 struct Both { float4 light, memo, crisp; };
+static bool broken(float4 v) { return any((as_type<uint4>(v) & 0x7f800000u) == 0x7f800000u); }      // the compiler leaves out `isnan`, so the bits are looked at
 struct Lens {
     float4 size;                                             // of the finished picture, and 1 over it
     float4 blur;                                             // x: f * f / 2N over the height of the sensor, in halves of the pixels of the picture. y: f. z: the largest radius, in those pixels. w: a number that differs between pictures
@@ -110,6 +111,7 @@ template <bool LENS> static Both settled(Full i, constant Globals &g, constant S
     if (k.how.z == 0) return { float4(first, sure), MEMO(stands, 0, 0, as_file), crisp_first };
     if (k.how.x > 0) {
         float4 old = past.read(uint2(i.at.xy));
+        if (k.last_size.w > 0) old.a = k.last_size.w;
         float all = old.a + sure;
         const float4 memo = last_memo.read(uint2(i.at.xy));
         return { float4((old.rgb * old.a + c * sure) / max(all, 1e-5), min(all, k.how.y)), MEMO(max(stands, memo.x - 0.03), 0, memo.w, (memo.w * old.a + as_file * sure) / max(all, 1e-5)),
@@ -138,10 +140,11 @@ template <bool LENS> static Both settled(Full i, constant Globals &g, constant S
         const float4 memo = last_memo.read(uint2(clamp((uv + moved) * k.size.xy, float2(0), k.size.xy - 1)));
         if (memo.x > 0.1) { apart = apart_in(memo); moved += apart * k.size.zw; }
     }
-    const float2 was = uv + moved, there = was * k.size.xy / room;
+    // The pictures from before may lie in a larger room, and nobody ever drew beyond their edge: what is read there may be anything.
+    const float2 was = uv + moved, there = clamp(was * k.size.xy, 0.5, k.size.xy - 0.5) / room, inside = clamp(was * k.size.xy, 1.0, k.size.xy - 1) / room;
     const float expect = m.z, known = last_memo.sample(s, there, level(0)).x;
     // How far away the thin thing is: the one that is here now, or the one that was seen best where this comes from.
-    const float4 lately = last_memo.gather(s, there).wzxy, thins = last_memo.gather(s, there, int2(0), component::w).wzxy;
+    const float4 lately = last_memo.gather(s, inside).wzxy, thins = last_memo.gather(s, inside, int2(0), component::w).wzxy;
     float best = max(max(lately.x, lately.y), max(lately.z, lately.w)), thin = best == lately.x ? thins.x : best == lately.y ? thins.y : best == lately.z ? thins.z : thins.w;
     if (stands > 0 && expect > 0) thin = far_code(float4(expect)).x;
     float4 then = 1e9;                                       // how far away what was there was, in metres
@@ -152,10 +155,12 @@ template <bool LENS> static Both settled(Full i, constant Globals &g, constant S
     if (max(max(then.x, then.y), max(then.z, then.w)) < expect * 0.97 - 0.03) return { float4(first, sure * 0.5), MEMO(stands > 0 ? 0.35 : 0, apart, thin, as_file), crisp_first };
     float3 old = smooth_past(past, s, was, k.size.xy, room).rgb;
     const float4 flat = past.sample(s, there, level(0));
-    float weight = flat.a * trust;
+    float weight = (k.last_size.w > 0 ? k.last_size.w : flat.a) * trust;
     // The same filter as for the light, without reading as often: what the sharp one makes of the light it makes of a part of it too.
     float4 old_crisp = LENS ? last_crisp.sample(s, there, level(0)) : 0;
     if (LENS) old_crisp.rgb *= clamp(old / max(flat.rgb, 1e-4), 0.5, 2.0);
+    // One broken number in the past would stay for ever, and the glow would make a black patch of it.
+    if (broken(float4(old, weight)) || (LENS && broken(old_crisp))) return { float4(first, sure * 0.5), MEMO(stands > 0 ? 0.35 : 0, apart, thin, as_file), crisp_first };
     // Not where something wide was one picture ago (nearer than what is here now, and not thin itself).
     float hold = missed ? max(known - 0.1, 0.0) * trust : 0;
     if (any(then < expect * 0.97 - 0.03 && (lately < 0.3 || (k.last_size.z == 0 && abs(far_code(then) - thin) > 1.7 / 255)))) { hold = 0; weight *= 0.25; }
@@ -655,7 +660,17 @@ static float3 film(float3 c) {
     c = float3(dot(c, float3(1.19687900512017, -0.0980208811401368, -0.0990297440797205)), dot(c, float3(-0.0528968517574562, 1.15190312990417, -0.0989611768448433)), dot(c, float3(-0.0529716355144438, -0.0980434501171241, 1.15107367264116)));
     return pow(saturate(c), 2.2);
 }
+// No petal and no paint is as pure as the red of a screen. What comes near to it is pulled in softly, as the dyes of a film do it, or red flowers in a red evening burn like neon:
+// colors up to 0.8 of the way from grey stay as they are, the purest there is ends at 0.93. Red goes to orange on that way and not to pink, so it gets less of the blue.
+static float3 natural(float3 c) {
+    const float most = max(max3(c), 1e-6);
+    const float3 far = 1 - c / most, over = max(far - 0.8, 0.0);
+    float3 o = most * (1 - (min(far, 0.8) + over / (1 + over * 2.7)));
+    if (c.r >= most) o.b = mix(c.b, o.b, 0.35 + 0.65 * smoothstep(0.0, 1.0, c.g / most));
+    return o;
+}
 static float3 tone(float3 c) {
+    c = natural(c);
     const float most = max(max3(c), 1e-6), high = film(float3(most)).g;
     const float pure = (1 - min(c.r, min(c.g, c.b)) / most) * (1 - smoothstep(16.0, 48.0, most));   // the light of a tail lamp gets white much later than that of a candle, the sun always
     return mix(film(c), c * (high / most), 0.55 * (1 - smoothstep(0.4, 1.0, high) * (1 - 0.8 * pure * pure)));

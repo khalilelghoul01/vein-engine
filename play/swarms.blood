@@ -20,7 +20,7 @@ pub fn Game.brushed(mut g: Game, touches: Vec<render.Touch>) {
     for t in touches {
         if t.tag == 0 || t.count == 0 || t.tag.to_u64() > g.copy.things.len() { continue }
         let of = t.tag.to_u64() - 1
-        if g.copy.things[of].parts.swarm is .None { continue }
+        if g.copy.all.swarm.of(of) is .None { continue }
         // A hundred at once are one piece of news, or there would be a hundred sounds. The graphics card names them in any order, and the same
         // game has to come out every time: so the smallest number counts, and the middle of the Swarm when it could not name them all.
         let mine = Brush { of, count: t.count, member: t.member, place: if t.member == u32.MAX { stage.origin(g.now[of]) } else { t.place } }
@@ -37,7 +37,7 @@ fn Game.count_brushes(mut g: Game, s: stage.Scene) {
     all.sort_by_key({ b => b.of })
     for b in all {
         if g.gone[b.of] || g.state != .Playing { continue }
-        let .Some(k) = s.things[b.of].parts.swarm else { continue }
+        let .Some(k) = s.all.swarm.of(b.of) else { continue }
         if k.points > 0.0 {
             let points = k.points * b.count.to_f32()
             g.points += points
@@ -75,7 +75,7 @@ fn Game.startle(mut g: Game, at: math.Vec3, far: f32) {
 fn Game.startle_all(mut g: Game, s: stage.Scene) {
     let now = g.steps
     g.bangs.retain { b => b.until > now }
-    if !s.things.any({ t => t.parts.swarm is .Some }) { g.bangs.clear(); return }
+    if s.all.swarm.len() == 0 { g.bangs.clear(); return }
     for k in 0..g.fresh.len() {
         let far = loud(g.fresh[k])
         if far >= LOUD { g.startle(g.fresh[k].place, far) }
@@ -133,7 +133,7 @@ fn Game.heard_from(g: Game) -> Vec<math.Mat4> {
     let out: Vec<math.Mat4> = []
     for f in g.flocks {
         let i = f.tag.to_u64()
-        if i == 0 || i > g.copy.things.len() || i > g.now.len() || g.copy.things[i - 1].parts.swarm is .None || g.copy.things[i - 1].parts.sound is .None { continue }
+        if i == 0 || i > g.copy.things.len() || i > g.now.len() || g.copy.all.swarm.of(i - 1) is .None || g.copy.all.sound.of(i - 1) is .None { continue }
         if out.len() == 0 { out = g.now.clone() }
         out[i - 1] = math.Mat4.from_translation(f.place)
     }
@@ -143,7 +143,7 @@ fn Game.heard_from(g: Game) -> Vec<math.Mat4> {
 /// Swarms whose signal was sent in the last step come now.
 fn Game.call_swarms(mut g: Game, s: stage.Scene) {
     for i in 0..s.things.len() {
-        if s.things[i].parts.swarm is .Some(k) { if g.hears(k.signal) && !g.called.contains(i.to_u32()) { g.called.push(i.to_u32()) } }
+        if s.all.swarm.of(i) is .Some(k) { if g.hears(k.signal) && !g.called.contains(i.to_u32()) { g.called.push(i.to_u32()) } }
     }
 }
 
@@ -154,9 +154,10 @@ pub fn Game.swarms_called(g: Game) -> Vec<u32> { g.called.clone() }
 /// get into a flock, a Creature is after one or afraid of it, something was loud a moment ago, or the code asked for one.
 fn Game.touchy(g: Game) -> bool {
     let (some, bites) = (false, false)
-    for t in g.copy.things {
-        if t.parts.harm is .Some(_) { bites = true }
-        let .Some(k) = t.parts.swarm else { continue }
+    for t_at in 0..g.copy.things.len() {
+        let t: view stage.Thing = g.copy.things[t_at]
+        if g.copy.all.harm.of(t_at) is .Some(_) { bites = true }
+        let .Some(k) = g.copy.all.swarm.of(t_at) else { continue }
         if k.points > 0.0 || k.harm > 0.0 { return true }
         some = true
         let low = std.text.lower(t.name.trim())

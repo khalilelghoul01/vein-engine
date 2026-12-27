@@ -268,8 +268,8 @@ SDL_GPUTexture *drops_draw(Drops *d, SDL_GPUCommandBuffer *c, DropsView **of, co
         if (!k->on || !k->look.room[3]) continue;
         DropsLook look = k->look;
         look.pull[3] = f->scene[0] ? 1 : 0;                  /* while drawing: whether there are rays */
-        SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, (SDL_GPUColorTargetInfo[2]){ { .texture = v->seen[0], .load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 1e6f, 0, 0, 0 }, .cycle = true },
-            { .texture = v->much, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true } }, 2, NULL);
+        SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, (SDL_GPUColorTargetInfo[2]){ { .texture = v->seen[0], .load_op = SDL_GPU_LOADOP_CLEAR, .clear_color = { 1e6f, 0, 0, 0 }, .cycle = false },
+            { .texture = v->much, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = false } }, 2, NULL);
         if (!r) { render_refuse("a liquid"); return NULL; }
         SDL_SetGPUViewport(r, &view); SDL_SetGPUScissor(r, &part);
         SDL_PushGPUVertexUniformData(c, 0, f->globals, (uint32_t)f->bytes); SDL_PushGPUVertexUniformData(c, 1, &look, sizeof look);
@@ -292,8 +292,8 @@ SDL_GPUTexture *drops_draw(Drops *d, SDL_GPUCommandBuffer *c, DropsView **of, co
         }
 
         SDL_GPUTexture *deep = v->deep[front == v->deep[0]];
-        r = SDL_BeginGPURenderPass(c, &(SDL_GPUColorTargetInfo){ .texture = v->lit, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = true }, 1,
-            &(SDL_GPUDepthStencilTargetInfo){ .texture = deep, .load_op = SDL_GPU_LOADOP_DONT_CARE, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = true });
+        r = SDL_BeginGPURenderPass(c, &(SDL_GPUColorTargetInfo){ .texture = v->lit, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = false }, 1,
+            &(SDL_GPUDepthStencilTargetInfo){ .texture = deep, .load_op = SDL_GPU_LOADOP_DONT_CARE, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = false });
         if (!r) { render_refuse("a liquid"); return NULL; }
         SDL_SetGPUViewport(r, &view); SDL_SetGPUScissor(r, &part);
         SDL_BindGPUGraphicsPipeline(r, d->lit);

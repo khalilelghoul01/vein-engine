@@ -30,6 +30,18 @@ fn Parts.grounded(mut p: Parts) {
     }
 }
 
+/// The same for a thing of a scene.
+fn Columns.grounded(mut c: Columns, i: u64) {
+    if c.terrain.get(i) is .Some(t) {
+        let name = terrain_name(t)
+        let same = if c.mesh.of(i) is .Some(m) { m.model == name || m.model.starts_with("${name} ") } else { false }
+        if !same { c.mesh.put(i, core.Mesh { model: name, roughness: 0.95, shader: if is_high(t) { "shaders/land.shader" } else { "" } }) }
+    } else {
+        let left = if c.mesh.of(i) is .Some(m) { is_terrain(m.model) } else { false }
+        if left { let _ = c.mesh.lose(i) }
+    }
+}
+
 /// Heights in rows along z, `across` in each, `square` metres apart, around the middle.
 struct Hills { across: u64, square: f32, high: Vec<f32> }
 
@@ -200,51 +212,23 @@ fn terrain_model(g: Soil) -> asset.Model {
         let along = math.Vec3.new(1.0, dx, 0.0).normalize_or_zero()
         m.vertices.append_copy([x, h.high[j * n + i], z, up.x, up.y, up.z, x / GROUND_PICTURE, z / GROUND_PICTURE, along.x, along.y, along.z, -1.0])
     } }
-    // Where it is steep all around there is rock. One steep square alone is none.
-    let steep: Vec<f32> = Vec.filled<f32>(n * n, 0.0)
-    for j in 2..n - 2 { for i in 2..n - 2 {
-        let k = j * n + i
-        let (dx, dz) = (h.high[k + 2] - h.high[k - 2], h.high[k + 2 * n] - h.high[k - 2 * n])
-        steep[k] = (dx * dx + dz * dz).sqrt() * 0.25 / h.square
-    } }
-    let rocks: Vec<u32> = []
-    let thin: Vec<Vec<u32>> = []
-    for _ in 0..HOLE_STEPS { thin.push([]) }
     for j in 0..n - 1 { for i in 0..n - 1 {
         let k = j * n + i
         let (a, b, c, d) = (h.high[k], h.high[k + 1], h.high[k + n], h.high[k + n + 1])
         let (p, q, r, s) = (k.to_u32(), (k + 1).to_u32(), (k + n).to_u32(), (k + n + 1).to_u32())
-        let slope = (steep[k] + steep[k + 1] + steep[k + n] + steep[k + n + 1]) * 0.25
         // The fold goes where the ground bends less.
-        let six: [u32; 6] = if (a - d).abs() <= (b - c).abs() { [p, r, s, p, s, q] } else { [p, r, q, q, r, s] }
-        let (x, z) = ((i.to_f32() + 0.5 - half) * h.square, (j.to_f32() + 0.5 - half) * h.square)
-        // Beside a river there is gravel, and its edge is cut as it should be.
-        if t.ground is .Sand || rivers.any({ d => d.winds(x, z) is .Some(_) }) || lanes.near(x, z) is .Some(_) {
-            if slope > 0.9 { for x in six { rocks.push(x) } } else { for x in six { m.indices.push(x) } }
-            continue
-        }
-        let steep = steep_at(slope, x, z)
-        if steep < HOLES_FROM { for x in six { m.indices.push(x) }; continue }
-        for x in six { rocks.push(x) }
-        if hole_step(steep) is .Some(k) { for x in six { thin[k].push(x) } }
+        m.indices.append_copy(if (a - d).abs() <= (b - c).abs() { [p, r, s, p, s, q] } else { [p, r, q, q, r, s] })
     } }
-    let green = m.indices.len().to_u32()
-    m.parts.push(asset.Part { first: 0, count: green, material: 0 })
-    if rocks.len() > 0 {
-        m.parts.push(asset.Part { first: green, count: rocks.len().to_u32(), material: 1 })
-        m.indices.append_copy(rocks)
-    }
+    m.parts.push(asset.Part { first: 0, count: m.indices.len().to_u32(), material: 0 })
     // Turf when its colour is green, and earth with fallen leaves when it is not. Either way it is as dark and as warm as asked for.
-    let sandy = t.ground is .Sand
     let (ground, wants) = ground_cover(t)
     let stone = grow.skins(.Rock).bark
-    m.materials.push(asset.Material { name: "ground", color: toned(wants, ground.color), roughness: 0.95, color_map: .Some(0), normal_map: .Some(1) })
-    m.materials.push(asset.Material { name: "rock", color: toned(t.rock, stone.color), roughness: 0.9, color_map: .Some(2), normal_map: .Some(3) })
+    let rock = toned(t.rock, stone.color)
+    m.materials.push(asset.Material { name: "ground", color: toned(wants, ground.color), roughness: 0.95, color_map: .Some(0), normal_map: .Some(1), glow: [-rock[0], -rock[1], -rock[2]], glow_map: .Some(2), orm_map: .Some(3) })
     m.pictures.push(ground.color)
     m.pictures.push(ground.relief)
     m.pictures.push(stone.color)
     m.pictures.push(stone.relief)
-    lay_thin_turf(mut m, thin)
     asset.measure(mut m)
     m
 }
@@ -279,16 +263,14 @@ fn made_land(name: str) -> Option<asset.Body> {
     let g = ground_named(name)?
     if is_high(g.land) { return .Some(high_land(name, move g)) }
     let model = terrain_model(g)
-    // Without the turf that hangs over rock with holes in it.
-    let corners: Vec<u32> = Vec.with_capacity(model.indices.len())
-    for p in model.parts { if model.materials[p.material.to_u64()].cutoff == 0.0 { corners.append_copy(model.indices.slice(p.first.to_u64(), (p.first + p.count).to_u64())) } }
+    let corners = model.indices.clone()
     let last: u32 = 0
     for i in corners { last = std.num.max(last, i) }
     let points: Vec<f32> = Vec.with_capacity((last.to_u64() + 1) * 3)
     for i in 0..last.to_u64() + 1 { let at = i * asset.STRIDE; points.append_copy([model.vertices[at], model.vertices[at + 1], model.vertices[at + 2]]) }
     lay_gravel(mut model, g.rivers, g.land.rock)
     if g.trails.len() > 0 { let h = hills_of(g.land); h.dig(g.rivers); lay_trails(mut model, h.lanes(g), g.land.rock) }
-    .Some(asset.Body { name: name.clone(), model: move model, points, corners, thin: [] })
+    .Some(asset.Body { name: name.clone(), model: move model, points, corners })
 }
 
 /// How high the ground of a Terrain is at a place in the world, and which way is up on it: for waves on a shore, for ways through a land and for what
@@ -296,8 +278,8 @@ fn made_land(name: str) -> Option<asset.Body> {
 pub fn ground_at(s: Scene, m: Models, places: Vec<math.Mat4>, x: f32, z: f32) -> Option<(f32, math.Vec3)> {
     let best: Option<(f32, math.Vec3)> = .None
     for i in 0..s.things.len() {
-        if s.things[i].parts.terrain is .None { continue }
-        let .Some(mesh) = s.things[i].parts.mesh else { continue }
+        if s.all.terrain.of(i) is .None { continue }
+        let .Some(mesh) = s.all.mesh.of(i) else { continue }
         let .Some((points, _)) = m.form(mesh.model) else { continue }
         if on_terrain(points, places[i], x, z) is .Some((y, up)) {
             if best is .Some((h, _)) { if h >= y { continue } }

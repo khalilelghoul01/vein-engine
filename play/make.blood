@@ -93,6 +93,7 @@ fn Game.cast_moulds(mut g: Game, s: stage.Scene, models: stage.Models) {
         if s.kits[n].things.len() == 0 { g.moulds.push(Mould { one: [] }); continue }
         let alone = stage.Scene.new(s.kits[n].name)
         alone.things = s.kits[n].things.clone()
+        alone.all = s.kits[n].all.clone()
         let one = set_up(alone, models, true, g.groups)
         // A shot has no body, and is moved by hand.
         if s.kits[n].name.starts_with(stage.SHOT) { one.solids = []; one.casts = []; one.solid = [NONE]; one.bulky = [false]; one.moves = [true] }
@@ -100,10 +101,10 @@ fn Game.cast_moulds(mut g: Game, s: stage.Scene, models: stage.Models) {
         for (name, size) in one.models.entries() { if !g.models.contains(name) { g.models.insert(name.clone(), size) } }
         for (image, wide) in one.cards.entries() { g.cards.insert(image.clone(), wide) }
         // Names are looked for in the prefab first, and then in the scene.
-        for k in 0..one.drivers.len() { if alone.things[one.drivers[k].of].parts.look_at is .Some(p) { if one.drivers[k].eye == .Nobody { one.drivers[k].eye = g.outside_by(s, p.target) } } }
-        for k in 0..one.hunters.len() { if alone.things[one.hunters[k].of].parts.follow is .Some(p) { if one.hunters[k].whom == .Nobody { one.hunters[k].whom = g.outside_by(s, p.target) } } }
+        for k in 0..one.drivers.len() { if alone.all.look_at.of(one.drivers[k].of) is .Some(p) { if one.drivers[k].eye == .Nobody { one.drivers[k].eye = g.outside_by(s, p.target) } } }
+        for k in 0..one.hunters.len() { if alone.all.follow.of(one.hunters[k].of) is .Some(p) { if one.hunters[k].whom == .Nobody { one.hunters[k].whom = g.outside_by(s, p.target) } } }
         for k in 0..one.doors.len() {
-            let .Some(p) = alone.things[one.doors[k].of].parts.portal else { continue }
+            let .Some(p) = alone.all.portal.of(one.doors[k].of) else { continue }
             if one.doors[k].to is .Some || p.to.len() == 0 { continue }
             if s.things.find_index({ t => t.name == p.to }) is .Some(to) {
                 let (low, middle) = arrival(s, models, g.now, to)
@@ -114,7 +115,7 @@ fn Game.cast_moulds(mut g: Game, s: stage.Scene, models: stage.Models) {
             if one.ties[k].to != .Nothing { continue }
             if g.hook_of(s, NONE.to_u64(), one.ties[k].made.to) is .Thing { n: to } { one.ties[k].to = .Thing { n: to + OUTSIDE } }
         }
-        for k in 0..one.nests.len() { one.nests[k].kit = kit_of(s, alone.things[one.nests[k].of]) }
+        for k in 0..one.nests.len() { one.nests[k].kit = kit_of(s, alone.all, one.nests[k].of) }
         // All copies play the same time lines.
         for k in 0..one.reels.len() { one.reels[k].tape += g.tapes.len() }
         g.tapes.append_move(std.mem.take(mut one.tapes))
@@ -126,14 +127,12 @@ fn Game.cast_moulds(mut g: Game, s: stage.Scene, models: stage.Models) {
     if g.moulds.any({ m => m.one.len() > 0 }) { g.make_room() }
     for k in 0..g.nests.len() {
         let n = g.nests[k].of
-        g.nests[k].kit = kit_of(s, s.things[n])
+        g.nests[k].kit = kit_of(s, s.all, n)
         // What a Spawner makes in all is there to be found from the beginning. Without an end, nobody ever has everything.
         if g.nests[k].kit >= g.moulds.len() { continue }
-        let .Some(p) = s.things[n].parts.spawner else { continue }
+        let .Some(p) = s.all.spawner.of(n) else { continue }
         let total = std.num.clamp(p.total, 0.0, 1000000.0)
-        for t in s.kits[g.nests[k].kit].things {
-            if t.parts.pickup is .Some(x) { g.most += x.points * total; g.to_find += if total > 0.0 { total.to_u64() } else { 1 } }
-        }
+        for x in s.kits[g.nests[k].kit].all.pickup.rows { g.most += x.points * total; g.to_find += if total > 0.0 { total.to_u64() } else { 1 } }
     }
 }
 
@@ -145,7 +144,7 @@ priv fn Game.make_room(mut g: Game) {
     g.moving.reserve(ROOM); g.solids.reserve(ROOM); g.empty.reserve(ROOM); g.copies.reserve(ROOM)
 }
 
-fn kit_of(s: stage.Scene, t: stage.Thing) -> u64 { if t.parts.spawner is .Some(p) { s.kit(p.prefab) ?? NONE.to_u64() } else { NONE.to_u64() } }
+fn kit_of(s: stage.Scene, c: stage.Columns, i: u64) -> u64 { if c.spawner.of(i) is .Some(p) { s.kit(p.prefab) ?? NONE.to_u64() } else { NONE.to_u64() } }
 
 fn Game.outside_by(g: Game, s: stage.Scene, name: str) -> Whom { match g.whom_by(s, name) { .Thing { n } => .Thing { n: n + OUTSIDE }, w => w } }
 
@@ -356,7 +355,7 @@ fn Game.hatch(mut g: Game, mut s: stage.Scene) {
     for n in 0..g.nests.len() {
         let x = g.nests[n]
         if g.gone[x.of] { continue }
-        let .Some(p) = s.things[x.of].parts.spawner.clone() else { continue }
+        let .Some(p) = s.all.spawner.get(x.of) else { continue }
         if !x.begun { if p.signal.len() > 0 && !g.hears(p.signal) { continue }; g.nests[n].begun = true; x.begun = true }
         if g.state != .Playing || x.kit >= g.moulds.len() { continue }
         let total = std.num.clamp(p.total, 0.0, 1000000000.0).to_u64()

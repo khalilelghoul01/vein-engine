@@ -48,8 +48,8 @@ static void own_bend(thread OwnRaw &c, constant float4 *numbers, bool before = f
 
 #if defined(OWN_MANY)
 #define OWN_FROM MANY_CORNERS, constant float4 *numbers [[buffer(3)]]
-static OwnRaw own_raw(uint id, ManySeen s, device const ManySwarm &m, device const packed_float3 *places, device const DetailLook *looks, float moves) {
-    const ManyCorner k = many_corner(id, s, m, places, looks, moves);
+static OwnRaw own_raw(uint id, ManySeen s, device const ManySwarm &m, device const packed_float3 *places, device const DetailLook *looks, float moves, float3 eye) {
+    const ManyCorner k = many_corner(id, s, m, places, looks, moves, eye);
     const float4 q = float4(short4(s.turn)) / 32767;
     OwnRaw c;
     c.at = float3(places[id]) * float(s.size); c.normal = detail_way(float2(looks[id].normal) / 32767); c.uv = k.uv;
@@ -99,8 +99,8 @@ static OwnThin own_thin(OwnRaw c, constant float4x4 &clip) {
 vertex OwnCorner vs_own(OWN_FROM, constant Globals &g [[buffer(0)]]) {
     const uint slot = order[copy];
     const ManySeen s = seen[slot];
-    device const ManySwarm &m = swarms[s.who & 255];
-    OwnRaw c = own_raw(id, s, m, places, looks, 1);
+    device const ManySwarm &m = swarms[s.who & 511];
+    OwnRaw c = own_raw(id, s, m, places, looks, 1, mix(m.player.xyz, g.eye.xyz, g.eye.w));
     const float3 was = c.at;
     own_bend(c, numbers);
     OwnCorner o = own_corner(c, g, many_color(m, s.who), float4(m.color.w, m.other.w, m.plain.w, 1), many_item(slot, g.many));
@@ -109,13 +109,13 @@ vertex OwnCorner vs_own(OWN_FROM, constant Globals &g [[buffer(0)]]) {
 }
 vertex Thin vs_own_thin(OWN_FROM, constant float4x4 &clip [[buffer(0)]]) {
     const ManySeen s = seen[order[copy]];
-    OwnRaw c = own_raw(id, s, swarms[s.who & 255], places, looks, 1);
+    OwnRaw c = own_raw(id, s, swarms[s.who & 511], places, looks, 1, swarms[s.who & 511].player.xyz);
     own_bend(c, numbers);
     const OwnThin t = own_thin(c, clip);
-    return { t.at, t.uv, swarms[s.who & 255].lists.z, float4(0), t.normal };
+    return { t.at, t.uv, swarms[s.who & 511].lists.z, float4(0), t.normal };
 }
 static OwnThin own_shade(uint id, ManySeen s, device const ManySwarm &m, device const packed_float3 *places, device const DetailLook *looks, constant float4 *numbers, constant Shadow &v) {
-    OwnRaw c = own_raw(id, s, m, places, looks, many_moves(v, max((v.clip * float4(float3(s.place), 1)).w, 0.1)));
+    OwnRaw c = own_raw(id, s, m, places, looks, many_moves(v, max((v.clip * float4(float3(s.place), 1)).w, 0.1)), m.player.xyz);
     const float3 was = c.at;
     own_bend(c, numbers);
     OwnThin o = own_thin(c, v.clip);
@@ -125,12 +125,12 @@ static OwnThin own_shade(uint id, ManySeen s, device const ManySwarm &m, device 
 }
 vertex Thin vs_own_shade(OWN_FROM, constant Shadow &v [[buffer(0)]]) {
     const ManySeen s = seen[order[copy]];
-    const OwnThin t = own_shade(id, s, swarms[s.who & 255], places, looks, numbers, v);
+    const OwnThin t = own_shade(id, s, swarms[s.who & 511], places, looks, numbers, v);
     return { t.at, t.uv, 0, float4(0), t.normal };
 }
 vertex OwnThin vs_own_holes(OWN_FROM, constant Shadow &v [[buffer(0)]]) {
     const ManySeen s = seen[order[copy]];
-    return own_shade(id, s, swarms[s.who & 255], places, looks, numbers, v);
+    return own_shade(id, s, swarms[s.who & 511], places, looks, numbers, v);
 }
 #else
 vertex OwnCorner vs_own(OWN_FROM, constant Globals &g [[buffer(0)]]) {
@@ -297,12 +297,12 @@ fragment float4 fs_own_through(OwnCorner i [[stage_in]], bool front [[front_faci
     // A normal that was leaned so far that it looks away from the eye gets light that does not exist.
     const float3 v = normalize(g.eye.xyz - i.world * g.eye.w);
     p.world = i.world; p.n = normalize(l.normal + v * max(0.03 - dot(l.normal, v), 0.0)); p.color = l.color * mix(covers, 1.0, saturate(l.metallic)); p.rough = calmer(l.roughness, dot(dfdx(p.n), dfdx(p.n)) + dot(dfdy(p.n), dfdy(p.n)));
-    p.metal = saturate(l.metallic); p.open = saturate(l.open); p.glow = l.glow; p.through = l.through; p.leaf = max3(l.through) > 0;
+    p.metal = saturate(l.metallic); p.open = saturate(l.open); p.glow = l.glow; p.through = l.through; p.leaf = max3(l.through) > 0; p.cloth = p.earth = false;
     const LightMaps maps = { t.sun, t.lamps, t.around, t.brdf, t.soft, t.sharp, t.far, t.compare, t.clamp };
     float3 light = light_on(p, i.at.xy, g, lamps, shadows, masks, maps, false, nullptr, float4(0), false, Arriving());
     light /= max(1 - max3(light), 1e-3);
     // The haze in front of it belongs to what is behind too, and that has its own already.
-    light = max(light - haze_color(g, -v) * fogged(g, distance(g.eye.xyz, i.world)) * (1 - covers), 0);
+    light = max(light - through_air(g, float3(0), -v, distance(g.eye.xyz, i.world)) * (1 - covers), 0);
     const float4 before = air_front(g, air, shadows, t.sun, t.air, t.air_sunny, i.at.xy * g.size.zw, deep, air_turn(g, int2(i.at.xy)));
     light = light * before.a * water_tints(g, distance(g.eye.xyz, i.world)) + before.rgb * covers;
 #ifdef OWN_BEHIND
@@ -410,7 +410,7 @@ static Thing own_thing(OwnCorner i, bool front, bool cut, constant Globals &g, c
 #endif
     const bool leaf = max3(l.through) > 0;
     uint metal = uint(saturate(l.metallic) * 63 + 0.5);
-    metal = leaf ? LEAF : metal >= IN_CROWN ? 63 : metal;
+    metal = leaf ? LEAF : metal >= LOOSE ? 63 : metal;
     if (l.drawn) return { float4(fold(l.normal), fold(n)), float4(sqrt(l.color), l.roughness), min(i.item + 1, 0xfffffu) | DRAWN << 20 | uint(clamp(l.ink, 0.0, 7.8) * 8 + 0.5) << 26, float4(max(l.shade, 0), 1) };
     return { float4(fold(l.normal), fold(n)), float4(sqrt(l.color), l.roughness), min(i.item + 1, 0xfffffu) | metal << 20 | uint(saturate(l.open) * 63 + 0.5) << 26, float4(leaf ? l.through : l.glow, 1) };
 }

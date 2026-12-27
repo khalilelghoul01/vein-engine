@@ -79,12 +79,27 @@ static bool map_go(Frame *f, SkyMaps *m, int many, int which, int from, int n) {
     return true;
 }
 
+/* Room for a second map beside the first, for a sun that wanders. Where it stands still there is only one, which is 34 megabytes less. */
+static bool map_beside(Frame *f, SkyMaps *m) {
+    Gpu *g = f->g;
+    if (m->rows == 2) return true;
+    SDL_GPUTexture *more = map_new(g, MAP_HIGH * 2);
+    SDL_GPUCopyPass *p = more ? SDL_BeginGPUCopyPass(f->c) : NULL;
+    if (!p) { drop(g, &more); return fail("no memory for the sky"); }
+    SDL_CopyGPUTextureToTexture(p, &(SDL_GPUTextureLocation){ .texture = m->is }, &(SDL_GPUTextureLocation){ .texture = more }, MAP_WIDE, MAP_HIGH, 1, false);
+    SDL_CopyGPUTextureToTexture(p, &(SDL_GPUTextureLocation){ .texture = m->is, .y = MAP_HIGH }, &(SDL_GPUTextureLocation){ .texture = more, .y = MAP_HIGH * 2 }, MAP_WIDE, FOOT, 1, false);
+    SDL_EndGPUCopyPass(p);
+    drop(g, &m->is);
+    m->is = more; m->rows = 2;
+    return true;
+}
 /* A window: this picture's part of the work. More of it while only the rough map is there, or nothing else changes and the card has time. */
 static bool sky_step(Frame *f, SkyMaps *m, const float *now) {
     const int goal = m->making ? m->making - 1 : m->shown;
     if (!m->is || sky_other(m->of[goal], now)) {
         memcpy(m->of[QUICK], now, sizeof m->of[QUICK]);
-        if (!map_go(f, m, 2, QUICK, 0, 0)) return false;
+        if (!m->is) m->rows = 1;
+        if (!map_go(f, m, m->rows, QUICK, 0, 0)) return false;
         m->shown = QUICK; m->making = 1; m->done = m->faded = 0;
         memcpy(m->of[0], now, sizeof m->of[0]);
         return true;
@@ -92,10 +107,11 @@ static bool sky_step(Frame *f, SkyMaps *m, const float *now) {
     if (m->making && m->done < PIECES) {
         const int from = m->done, n = SDL_min(m->shown == QUICK || f->g->o->past.quiet > 8 ? 4 : 1, PIECES - from);
         m->done += n;
-        return map_go(f, m, 2, m->making - 1, from, n);
+        return map_go(f, m, m->rows, m->making - 1, from, n);
     }
     if (m->making) { if (++m->faded >= FADING) { m->shown = m->making - 1; m->making = m->faded = 0; } }
     else if (!sky_near(m->of[m->shown], now)) {
+        if (m->shown == 0 && !map_beside(f, m)) return false;
         m->making = m->shown == 0 ? 2 : 1; m->done = m->faded = 0;
         memcpy(m->of[m->making - 1], now, sizeof m->of[0]);
     }
@@ -109,10 +125,10 @@ static bool sky_over(Frame *f, float *plain) {
     const SkyPicture *p = list_at(&g->skies, *over);
     const bool window = g->o == &g->own[1];
     *over = 0;
-    f->sky = NULL;
+    f->sky = NULL; f->pictured = NULL;
     if (window) g->sky_making = false;
     if (plain[PLACED] == 0) return true;                     /* a flat view sees one colour */
-    if (p && p->is) { f->sky = p->is; *over = OVER_PICTURE; return true; }
+    if (p && p->is) { f->sky = p->is; f->pictured = p; *over = OVER_PICTURE; return true; }
     if (!(plain[CLOUDS] > 0)) return true;
     float now[4];
     sky_numbers(plain, now);
@@ -123,6 +139,7 @@ static bool sky_over(Frame *f, float *plain) {
     } else if (f->draft || !m->is || m->making || m->shown == QUICK || memcmp(m->of[m->shown], now, sizeof now)) {
         m = g->clouds;                                       /* a picture by itself has the whole of its own sky, and a draft the rough one, which takes a 30th of the time */
         m->shown = f->draft ? QUICK : 0;
+        m->unused = 0;
         if (f->draft) {
             const bool there = !memcmp(m->of[QUICK], now, sizeof now);
             memcpy(m->of[QUICK], now, sizeof now);
@@ -184,13 +201,89 @@ static void sky_colours(const uint16_t *pixels, uint32_t w, uint32_t h, int kind
     for (int k = 0; k < 9; k++) out[k] /= SDL_max(total[k / 3], 1.0f);
 }
 
-/* Takes the bytes of a picture file. `colours`: nine numbers, see sky_colours. Returns its number for a frame, or 0. */
+/* Finds the sun in the picture of a sky, takes it out, and gives the rest as nine colours, for `pictured_light` in sky.metal. `own`: a small copy of the picture, three numbers a
+   pixel, twice as wide as high. `sun`: the way to it, its light as a lamp has it, that is what comes from a white wall that faces it, the angle it fills, and 1 when there is one. */
+static void sky_way(int i, int j, int w, int h, float *d) {
+    const float t = ((float)i + 0.5f) / (float)w * 6.2831853f - 3.14159265f, p = ((float)j + 0.5f) / (float)h * 3.14159265f;
+    d[0] = SDL_sinf(p) * SDL_sinf(t); d[1] = SDL_cosf(p); d[2] = -SDL_sinf(p) * SDL_cosf(t);
+}
+static float bright(const float *c) { return 0.2126f * c[0] + 0.7152f * c[1] + 0.0722f * c[2]; }
+static void sky_parted(float *own, int w, int h, float *sun, float (*sh)[4]) {
+    double mean = 0, all = 0; float most = 0, top[3] = { 0, 1, 0 };
+    memset(sun, 0, 32); memset(sh, 0, 144);
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        const float *c = own + (j * w + i) * 3, l = bright(c), part = SDL_sinf(((float)j + 0.5f) / (float)h * 3.14159265f);
+        mean += SDL_min(l, 6) * part; all += part;
+        if (l > most) { most = l; sky_way(i, j, w, h, top); }
+    }
+    mean /= all;
+    const float limit = SDL_min(12.0f * (float)mean, 0.1f * most), rest = 3 * (float)mean, one = 6.2831853f / (float)w * 3.14159265f / (float)h;     /* of what is around the brightest place, all above this is the sun */
+    if (most > 40 * mean && top[1] > -0.05f) {
+        double e[3] = { 0 }, to[3] = { 0 }, wide = 0;
+        for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+            float *c = own + (j * w + i) * 3, d[3], l = bright(c);
+            sky_way(i, j, w, h, d);
+            if (l < limit || d[0] * top[0] + d[1] * top[1] + d[2] * top[2] < 0.985f) continue;                             /* ten degrees around it */
+            const float size = one * SDL_sqrtf(SDL_max(1 - d[1] * d[1], 0)), keep = rest / l;
+            for (int k = 0; k < 3; k++) { const float gone = c[k] * (1 - keep); e[k] += gone * size; to[k] += d[k] * bright(c) * size; }
+            wide += size;
+            for (int k = 0; k < 3; k++) c[k] *= keep;
+        }
+        sh[2][3] = limit;                                    /* what is brighter than this is the sun */
+        const double n = SDL_sqrt(to[0] * to[0] + to[1] * to[1] + to[2] * to[2]);
+        if (n > 0) { for (int k = 0; k < 3; k++) { sun[k] = (float)(to[k] / n); sun[3 + k] = (float)(e[k] / 3.14159265); } sun[6] = SDL_min(SDL_max(2 * SDL_sqrtf((float)wide / 3.14159265f), 0.0093f), 0.0524f); sun[7] = 1; }
+    }
+    const float y[9] = { 0.282095f, 0.488603f, 0.488603f, 0.488603f, 1.092548f, 1.092548f, 0.315392f, 1.092548f, 0.546274f };
+    for (int j = 0; j < h; j++) for (int i = 0; i < w; i++) {
+        const float *c = own + (j * w + i) * 3; float d[3];
+        sky_way(i, j, w, h, d);
+        const float size = one * SDL_sqrtf(SDL_max(1 - d[1] * d[1], 0)), f[9] = { 1, d[1], d[2], d[0], d[0] * d[1], d[1] * d[2], 3 * d[2] * d[2] - 1, d[0] * d[2], d[0] * d[0] - d[1] * d[1] };
+        for (int k = 0; k < 9; k++) for (int q = 0; q < 3; q++) sh[k][q] += c[q] * f[k] * y[k] * y[k] * size;
+    }
+}
+
+enum { SMALL_WIDE = 512, SMALL_HIGH = 256 };
+/* That small copy. Every pixel of the picture counts, as a sun is only a few of them wide. */
+static float *sky_small(const uint16_t *pixels, uint32_t w, uint32_t h, int kind) {
+    float *own = SDL_calloc(SMALL_WIDE * SMALL_HIGH, 12);
+    if (!own) return NULL;
+    if (kind == 0 && w >= SMALL_WIDE && h >= SMALL_HIGH) {
+        for (int j = 0; j < SMALL_HIGH; j++) {
+            const uint32_t y0 = (uint32_t)j * h / SMALL_HIGH, y1 = (uint32_t)(j + 1) * h / SMALL_HIGH;
+            for (int i = 0; i < SMALL_WIDE; i++) {
+                const uint32_t x0 = (uint32_t)i * w / SMALL_WIDE, x1 = (uint32_t)(i + 1) * w / SMALL_WIDE;
+                float *to = own + (j * SMALL_WIDE + i) * 3;
+                for (uint32_t y = y0; y < y1; y++) for (uint32_t x = x0; x < x1; x++) for (int k = 0; k < 3; k++) to[k] += SDL_max(picture_half(pixels[((size_t)y * w + x) * 4 + (size_t)k]), 0.0f);
+                for (int k = 0; k < 3; k++) to[k] /= (float)((y1 - y0) * (x1 - x0));
+            }
+        }
+        return own;
+    }
+    for (int j = 0; j < SMALL_HIGH * 4; j++) for (int i = 0; i < SMALL_WIDE * 4; i++) {
+        float d[3], x, y;
+        sky_way(i, j, SMALL_WIDE * 4, SMALL_HIGH * 4, d);
+        sky_place(kind, d, &x, &y);
+        const uint16_t *c = pixels + ((size_t)SDL_min((uint32_t)(y * (float)h), h - 1) * w + SDL_min((uint32_t)(x * (float)w), w - 1)) * 4;
+        for (int k = 0; k < 3; k++) own[(j / 4 * SMALL_WIDE + i / 4) * 3 + k] += SDL_max(picture_half(c[k]), 0.0f) / 16;
+    }
+    return own;
+}
+/* Tells the shaders of a picture what light the sky gives. */
+static void sky_shines(Frame *f, float *plain) {
+    Field *to = (Field *)(plain + GIVEN / 4);
+    SDL_zero(to->pictured);
+    if (!f->pictured) return;
+    memcpy(to->pictured, f->pictured->light, sizeof to->pictured);
+    to->pictured[0][3] = SDL_cosf(plain[TURNED]); to->pictured[1][3] = SDL_sinf(plain[TURNED]);
+}
+
+/* Takes the bytes of a picture file. `colours`: nine numbers, see sky_colours, and eight for the sun in it, see sky_parted. Returns its number for a frame, or 0. */
 uint32_t render_sky(uint64_t handle, const uint8_t *file, size_t n, float *colours, size_t colours_n) {
     Gpu *g = (Gpu *)(uintptr_t)handle;
     uint32_t w = 0, h = 0, id = 0;
     problem[0] = 0;
     SDL_ClearError();
-    if (colours_n != 9 || !ready_to_draw(g)) return problem[0] ? 0 : fail("sky");
+    if (colours_n != 17 || !ready_to_draw(g)) return problem[0] ? 0 : fail("sky");
     uint16_t *pixels = picture_light(file, n, MAP_WIDE, &w, &h);
     if (!pixels) { SDL_SetError("%s", ""); fail("cannot be read as a picture. hdr, exr, png and jpg can"); return 0; }
     const float shape = (float)w / (float)h;
@@ -209,6 +302,9 @@ uint32_t render_sky(uint64_t handle, const uint8_t *file, size_t n, float *colou
         memcpy(at, pixels, bytes);
         SDL_UnmapGPUTransferBuffer(g->device, up);
         sky_colours(pixels, w, h, kind, colours);
+        float *own = sky_small(pixels, w, h, kind);
+        if (own) sky_parted(own, SMALL_WIDE, SMALL_HIGH, colours + 9, made.light);
+        SDL_free(own);
         c = SDL_AcquireGPUCommandBuffer(g->device);
         SDL_GPUCopyPass *p = c ? SDL_BeginGPUCopyPass(c) : NULL;
         if (p) {

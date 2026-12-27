@@ -71,9 +71,9 @@ fn Face.ground(f: Face, s: stage.Scene, k: core.Minimap, reach: f32, feet: math.
     let .Some((i, v, _)) = s.camera_onto(k.camera, all, gone, .Some(stage.Middle { feet, ahead }), k.turns) else { return g }
     g.seen = .Some(v)
     g.zoom = SPARE
-    let own = s.things[i].parts.camera ?? core.Camera {}
+    let own = s.all.camera.get(i) ?? core.Camera {}
     if own.flat > 0.0 { g.zoom = std.num.max(own.flat / (g.reach * 2.0), SPARE) }
-    if s.things[i].parts.follow is .None { let c = v.clip.mul_vec4(feet.extend(1.0)); g.mx = c.x / std.num.max(c.w, 0.001); g.my = c.y / std.num.max(c.w, 0.001) }
+    if s.all.follow.of(i) is .None { let c = v.clip.mul_vec4(feet.extend(1.0)); g.mx = c.x / std.num.max(c.w, 0.001); g.my = c.y / std.num.max(c.w, 0.001) }
     g
 }
 
@@ -88,7 +88,7 @@ fn Face.map(mut f: Face, s: stage.Scene, part: u64, k: core.Minimap, a: Area, v:
     // Without a game it shows where the player will begin.
     let feet = f.m.feet
     let ahead = f.m.ahead
-    if f.bare { for i in 0..s.things.len() { if s.things[i].parts.player is .Some { feet = stage.origin(all[i]); break } } }
+    if f.bare { for i in 0..s.things.len() { if s.all.player.of(i) is .Some { feet = stage.origin(all[i]); break } } }
     let g = f.ground(s, k, k.reach, feet, ahead, all, gone)
     let paper = k.look is .Paper && g.seen is .None
     let dot: f32 = if paper { a.h * 0.5 / DOTS } else { 0.0 }
@@ -129,8 +129,8 @@ fn List.lay_chart(mut l: List, s: stage.Scene, g: Ground, a: Area, round: f32, a
     let far = 1.06 * std.f32.sqrt(1.0 + g.wide * g.wide)
     let many: Vec<(f32, Chart)> = []
     for i in 0..s.things.len() {
-        let .Some(mesh) = s.things[i].parts.mesh else { continue }
-        if !mesh.visible || (i < gone.len() && gone[i]) || s.things[i].parts.pickup is .Some || s.things[i].parts.player is .Some { continue }
+        let .Some(mesh) = s.all.mesh.of(i) else { continue }
+        if !mesh.visible || (i < gone.len() && gone[i]) || s.all.pickup.of(i) is .Some || s.all.player.of(i) is .Some { continue }
         let m = all[i]
         let (cx, cz) = (m.w_axis.x - feet.x, m.w_axis.z - feet.z)
         // Large enough to be seen, and near enough. Models are about a metre or as large as they are; the edge cuts off the rest.
@@ -176,15 +176,14 @@ fn Face.signs(f: Face, s: stage.Scene, g: Ground, a: Area, round: bool, corner: 
     let seen: Vec<Spotted> = []
     for i in 0..s.things.len() {
         if i < gone.len() { if gone[i] { continue } }
-        let p: view stage.Parts = s.things[i].parts
-        if p.marker is .Some(k) { if k.symbol == WAY { continue } }
-        let sign: u32 = if p.marker is .Some { 5 } else if p.goal is .Some { 1 } else if p.pickup is .Some { 2 } else if p.chaser is .Some || is_foe(p) || p.hazard is .Some || (p.harm is .Some && p.player is .None) { 3 } else if p.passage is .Some || p.portal is .Some { 4 } else { 0 }
-        if sign != 0 && dark && !(sign == 5 && (p.marker ?? core.Marker {}).edge) && !f.known(s, stage.origin(all[i])) { continue }
-        if sign != 0 { seen.push(Spotted { of: i, sign, order: if sign == 5 { if (p.marker ?? core.Marker {}).edge { 2 } else { 3 } } else if sign == 1 { 1 } else { 0 } }) }
+        if s.all.marker.of(i) is .Some(k) { if k.symbol == WAY { continue } }
+        let sign: u32 = if s.all.marker.of(i) is .Some { 5 } else if s.all.goal.of(i) is .Some { 1 } else if s.all.pickup.of(i) is .Some { 2 } else if s.all.chaser.of(i) is .Some || is_foe(s.all, i) || s.all.hazard.of(i) is .Some || (s.all.harm.of(i) is .Some && s.all.player.of(i) is .None) { 3 } else if s.all.passage.of(i) is .Some || s.all.portal.of(i) is .Some { 4 } else { 0 }
+        if sign != 0 && dark && !(sign == 5 && (s.all.marker.get(i) ?? core.Marker {}).edge) && !f.known(s, stage.origin(all[i])) { continue }
+        if sign != 0 { seen.push(Spotted { of: i, sign, order: if sign == 5 { if (s.all.marker.get(i) ?? core.Marker {}).edge { 2 } else { 3 } } else if sign == 1 { 1 } else { 0 } }) }
     }
     // Many signs on one map get smaller, and what would lie on another that matters more is only a point.
     let crowd: u64 = 0
-    for q in seen { if q.sign == 5 { let (px, py) = g.at(stage.origin(all[q.of])); if (s.things[q.of].parts.marker ?? core.Marker {}).edge || px * px + py * py < 1.0 { crowd += 1 } } }
+    for q in seen { if q.sign == 5 { let (px, py) = g.at(stage.origin(all[q.of])); if (s.all.marker.get(q.of) ?? core.Marker {}).edge || px * px + py * py < 1.0 { crowd += 1 } } }
     let less = std.num.clamp(std.f32.sqrt(8.0 / std.num.max(crowd.to_f32(), 1.0)), 0.66, 1.0)
     let taken: Vec<(f32, f32, f32)> = []
     let said: Vec<(str, f32, f32, f32)> = []
@@ -193,7 +192,7 @@ fn Face.signs(f: Face, s: stage.Scene, g: Ground, a: Area, round: bool, corner: 
     for order in 0..4u32 { for q in seen {
         if q.order != order { continue }
         let at = stage.origin(all[q.of])
-        let own = s.things[q.of].parts.marker ?? core.Marker {}
+        let own = s.all.marker.get(q.of) ?? core.Marker {}
         let stays = q.sign == 1 || (q.sign == 5 && own.edge)
         // Another floor is another map.
         if (at.y - g.feet.y).abs() > 8.0 && !stays && !paper && words <= 0.0 { continue }
@@ -267,4 +266,4 @@ priv fn List.point(mut l: List, x: f32, y: f32, r: f32, c: core.Vec3, paper: boo
 }
 
 /// Whether it hunts the player.
-priv fn is_foe(p: stage.Parts) -> bool { if p.creature is .Some(c) { (c.mind == .Hunter || c.mind == .Guard) && std.text.lower(c.foes).contains("player") } else { false } }
+priv fn is_foe(c: stage.Columns, i: u64) -> bool { if c.creature.of(i) is .Some(k) { (k.mind == .Hunter || k.mind == .Guard) && std.text.lower(k.foes).contains("player") } else { false } }

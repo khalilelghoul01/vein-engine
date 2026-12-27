@@ -192,8 +192,9 @@ You build a game by putting components on objects. Most games need no code.
 
 | Area | What works today |
 |---|---|
-| **Picture** | Physically based materials, sun with soft shadows, many lamps, light that bounces, mirrors, fog with shafts of light, sky with clouds and hours of the day, motion blur, HDR brightness |
-| **Very many things** | Models of millions of triangles are cut into small pieces and only what is seen is drawn. 100,000 birds, 1,000 people, a million copies |
+| **Picture** | Physically based materials, sun with soft shadows, many lamps, light that bounces, mirrors, fog with shafts of light, sky with clouds and hours of the day, light from an HDR sky, relief and roughness from pictures, contact shadows, motion blur, smooth edges, HDR brightness |
+| **Upscaling** | Fewer pixels are drawn and MetalFX makes the full picture of them: full, quality, balanced, performance, off, or chosen by the engine. Players of a finished game can choose too |
+| **Very many things** | Every solid model is cut into clusters of triangles, as in Nanite. Each picks its own detail, and only what is seen is drawn. 100,000 birds, 1,000 people, a million copies |
 | **Nature** | Trees, grass, ferns, flowers, rocks and hills grown from a number, sea, pools, rivers and liquid |
 | **People and animals** | Bodies with bones that walk, run, sit and jump by what they really do. `man-12` and `woman-7` are two of hundreds. Wolf, dog, deer, stag. Models without bones get them |
 | **Creatures** | They find their way, see, hear, chase, flee, guard and follow. Rules in plain words: `sees player: chase` |
@@ -201,7 +202,7 @@ You build a game by putting components on objects. Most games need no code.
 | **Particles** | 16 kinds, from fire and smoke to rain and confetti, several together in one file |
 | **2D** | Flat pictures, layers that move with depth, maps of tiles, a side camera |
 | **Game parts** | Player, coins, doors, lifts, portals, ladders, switches, checkpoints, health, shooting, saving, small and large map, key prompts, screens in the world, cut scenes with a time line |
-| **Code** | Components of your own in Blood. Save the file while the game plays, and it is in the game about a second later |
+| **Code** | Components of your own in Blood. Save the file while the game plays, and it is in the game about a second later. An ECS for what a game has thousands of: `@derive(ecs.World)`, columns, systems, on all cores |
 | **Sound** | Sound in space, and steps, splashes and hits by themselves |
 | **Plugins** | A folder with components, prefabs, shaders, sounds and commands that somebody else made. Added by you or by an agent, switched off without losing what was made with it. Its code runs only after a person has allowed it |
 | **Finding faults** | A console with raycasts, slow motion, single steps, and a view of what bodies really look like |
@@ -226,21 +227,25 @@ The parcel in the bar, "Make an app" under Cmd K, `engine ship` in the terminal,
 | `reef` | A small game under water: five jars to find in and around a sunken ship, a whale that swims over you, and an edge where it gets dark. Its models are written in Python, their wood, weed and moving skin are shader files |
 | `paper-hills` | A 2D game from the side |
 | `living-room` | A room to try the editor on |
+| `village` | 420 people who live, work and go home, 44 houses and 2,600 trees that can be felled, on the ECS |
 | `falling-stars` | A whole game in 20 lines of code: catch twenty stars within a minute |
 | `market` | Three plugins, a scene for each: a dialogue with choices, an inventory, glowing crystals |
 
 ## How fast it is
 
-The goal is 120 pictures a second at 1920 x 1080, which leaves 8.3 milliseconds for each. **Some scenes are there, others are not yet.** Time of the graphics card on an Apple M4, with every pixel drawn:
+The goal is 120 pictures a second at 1920 x 1080, which leaves 8.3 milliseconds for each. **Some scenes are there, most of the large ones are not yet.** Time of the graphics card on an Apple M4 at 1920 x 1080 while playing, with every pixel drawn and without upscaling:
 
-| Sample | Drawing alone, in a test program | Real window, while playing |
-|---|---|---|
-| Sky Garden | 3.9 | about 4 |
-| Forest | 4.9 | up to 9 |
-| Wolf Wood | 5.7 | about 10 |
-| Scenes full of water | 17 to 25, an older version | 6 to 11 |
+| Scene | Milliseconds |
+|---|---|
+| Sky Garden | about 4 |
+| Living room | 6.8 |
+| Evening Bay | 12.0 |
+| The street of The Letter | 13.0 |
+| Village, 420 people and 2,600 trees | 13.5 |
+| Forest | 16.7 |
+| Wolf Wood, the clearing | 20.0 |
 
-The second column is a first, rough value, taken at 1920 x 1032: other programs used the graphics card at the same time. It is being measured again, and making the real window faster is what we work on right now.
+With upscaling, in a large window of 3200 x 1920 pixels, the forest at dawn goes from 35 pictures a second to 41 (quality) and 48 (performance), and a test town from 56 to 70 and 82. The engine chooses by itself how many pixels there is time for. `engine speed` measures your own scene and says what each part of a picture costs.
 
 Each number with its date and how it was taken: [docs/SPEED.md](docs/SPEED.md).
 
@@ -262,7 +267,7 @@ flowchart TD
 
 There is one way to change a project: a command. The window, the agent tools and the terminal all send the same ones to the same place. So nothing can exist for people only or for agents only.
 
-About 97,000 lines are Blood, including tests. A layer of about 15,000 lines of C and Objective-C and 10,000 lines of shaders talks to Metal, sound and the keyboard. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+About 120,000 lines are Blood, including tests. A layer of about 18,000 lines of C and Objective-C and 11,000 lines of shaders talks to Metal, sound and the keyboard. More in [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## What does not work yet
 
@@ -271,7 +276,7 @@ About 97,000 lines are Blood, including tests. A layer of about 15,000 lines of 
 - No multiplayer.
 - Worlds of blocks, towns and very large worlds are being built and not in here yet.
 - Games as apps of their own need macOS 26 and an Apple chip, and are not signed with an Apple account.
-- Water scenes miss the speed goal.
+- Most large scenes miss the goal of 120 pictures a second at full size. No frame generation, no DLSS.
 - Models with bones from other programs were never tried.
 - Files and commands may still change between versions.
 

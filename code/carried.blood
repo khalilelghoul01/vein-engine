@@ -4,7 +4,7 @@ namespace code
 
 fn carried_files() -> Vec<(str, str)> {
     [
-        ("component.blood", r########"namespace game
+        ("game/component.blood", r########"namespace game
 
 /// A component of your own game. Write a struct, a comment above every field, and `@derive(game.Component)`: it then stands in the inspector and
 /// is there for agents as the components of the engine are.
@@ -104,7 +104,7 @@ pub fn shape_record(names: Vec<str>, docs: Vec<str>, shapes: Vec<str>, doc: str)
 
 fn line(s: str) -> str { std.json.Value.encode(.Str { value: std.text.trim(s).replace("\n", " ") }) }
 "########),
-        ("entity.blood", r########"namespace game
+        ("game/entity.blood", r########"namespace game
 
 /// One thing in the scene. It is a number, so it can be kept in a `priv` field; `s.there(who)` says if it still is.
 @derive(Copy, Eq)
@@ -125,7 +125,25 @@ impl Value for Entity {
     }
 }
 "########),
-        ("flocks.blood", r########"/// Words for Swarms: where a flock is and what it does.
+        ("game/feel.blood", r########"/// Words for keys of the game's own, and for how a moment feels: slow time and a shaken picture.
+namespace game
+
+fn letter_bit(key: str) -> u32 {
+    if key.len() != 1 { return 0 }
+    let c = key.byte(0) | 32
+    if c < 'a' || c > 'z' { 0 } else { 1u32 << (c - 'a').to_u32() }
+}
+
+/// This letter was pressed down in this very step: `if s.hit("f") { .. }`. `f` also fires a Shooter on the Player, and `e` is the use key.
+pub fn Scene.hit(s: Scene, key: str) -> bool { let b = letter_bit(key); s.letters & b != 0 && s.lettered & b == 0 }
+/// This letter is held down.
+pub fn Scene.down(s: Scene, key: str) -> bool { s.letters & letter_bit(key) != 0 }
+/// Time goes slower for a moment, for a hit that has to be felt: `s.slow(0.25, 0.4)` is a quarter as fast for 0.4 seconds of the clock.
+pub fn Scene.slow(mut s: Scene, speed: f32, seconds: f32) { s.out.push(SLOW); put_number(mut s.out, speed); put_number(mut s.out, seconds) }
+/// Shakes the picture once, as something heavy that falls: from 0 to 1 and a little more. It fades by itself.
+pub fn Scene.shake(mut s: Scene, much: f32) { s.out.push(SHAKE); put_number(mut s.out, much) }
+"########),
+        ("game/flocks.blood", r########"/// Words for Swarms: where a flock is and what it does.
 namespace game
 
 /// What the birds or fish of a Swarm do.
@@ -152,7 +170,7 @@ pub fn Scene.flock(mut s: Scene, who: Entity) -> Option<Flock> {
     .Some(Flock { at: h.at, count: h.side.x.to_u32(), near: h.side.y.to_u32(), startled: h.side.z.to_u32(), nearest: h.far })
 }
 "########),
-        ("line.blood", r########"namespace game
+        ("game/line.blood", r########"namespace game
 
 /// Sends a message, unless it is empty, and waits for the next one. `.None`: the engine is gone, or has no more to say.
 fn talk(line: Vec<u8>) -> Option<Reader> needs { std.sys.Stdio } {
@@ -176,9 +194,9 @@ fn hear() -> Option<Reader> needs { std.sys.Stdio } {
     .Some(r)
 }
 "########),
-        ("package.blood", r########"Package { name: "game" }
+        ("game/package.blood", r########"Package { name: "game" }
 "########),
-        ("parts.blood", r########"/// The components of the engine, for the code of a game. Written from `core/` by the test in `code/`: change them there.
+        ("game/parts.blood", r########"/// The components of the engine, for the code of a game. Written from `core/` by the test in `code/`: change them there.
 namespace game
 
 /// Walks along points while the scene plays, as a guard or a train.
@@ -664,6 +682,10 @@ pub struct Light {
 @derive(Copy, game.Value)
 pub enum Edges { Best, Fast, None }
 
+/// How many pixels are drawn while something moves, and who makes the full picture of them.
+@derive(Copy, game.Value)
+pub enum Upscaling { Auto, Full, Quality, Balanced, Performance, Off }
+
 /// A viewpoint. It looks along its own negative z axis.
 @derive(game.Component)
 pub struct Camera {
@@ -695,8 +717,12 @@ pub struct Camera {
     /// How edges get smooth. `best` puts many pictures together, so that wires, twigs and leaves stay whole. `fast` uses one picture only: nothing can leave a
     /// trail, but thin things flicker. `none` leaves every pixel hard, for pixel games.
     pub edges: Edges = .Best
-    /// How finely the picture is worked out while something moves, from 0.5, half as wide and high, to 1. 0 finds it by itself: as fine as there is time for
-    /// at 120 pictures a second.
+    /// Upscaling draws fewer pixels while something moves and makes the full picture of them and of the pictures before: faster, and nearly as sharp. `auto` draws as many as there is
+    /// time for at 120 pictures a second. `quality` draws 67 of 100 each way, `balanced` 59, `performance` 50, where fine stripes far away may flicker. `full` draws all and only smooths
+    /// edges with it, `off` draws all without it. A Mac with a chip of Apple uses MetalFX, other computers the engine's own way. What stands still is always drawn in full. In a scene
+    /// with a Player the Camera on the player counts.
+    pub upscaling: Upscaling = .Auto
+    /// The same as a number: how many pixels are drawn each way while something moves, from 0.5 to 1. 0 leaves it to `upscaling`.
     pub detail: f32 = 0.0
 }
 
@@ -717,6 +743,9 @@ pub struct Mesh {
     /// Light the surface gives off in its own colour. It does not light other things.
     pub glow: f32 = 0.0
     pub visible: bool = true
+    /// Throws a shadow. Switch it off for mountains at the horizon when the sun is low: shadows are only worked out some 400 metres far, so that of a mountain
+    /// would lie on the land as a strip that ends in the middle of nowhere. Also for what is too small to matter.
+    pub shadow: bool = true
     /// `camera:WORD` shows what the Camera with this word in `onto` sees, as a screen. `mirror` makes it a mirror, `portal` a window to where its
     /// Portal leads. An image file such as `assets/bricks.png` (PNG, JPEG or WebP) lies on it instead of its own surface, and where the image is see-through
     /// the model has holes. Empty keeps the model's own.
@@ -724,6 +753,12 @@ pub struct Mesh {
     /// How often the image repeats. On built-in shapes and terrain that is along one metre, and its height follows the image, so nothing is stretched however
     /// long a wall is: 0.5 makes it 2 metres wide. 0 lays it once over each side. On a model file it multiplies the model's own layout.
     pub tiles: f32 = 1.0
+    /// The finer pictures of the same surface: its relief, how rough, how metallic and how dark in its corners it is, and how high. Empty finds them beside `picture` by
+    /// their names, as every library of textures has them: `bricks_normal.png`, `bricks_rough.png`, `bricks_ao.png`, `bricks_metal.png`, `bricks_height.png`, or three in one as
+    /// `bricks_arm.png`. A name such as `assets/stone` takes those of stone, with any `picture` or none. `none` leaves them out.
+    pub maps: str = ""
+    /// How strongly the relief shows, 1 as it was made. With a picture of the height one also sees that much deeper into the joints.
+    pub relief: f32 = 1.0
     /// 1 is solid, 0 cannot be seen. Below 1 it looks like thin glass in its colour: it mirrors, and its shadow is lighter. Things that show through are
     /// drawn after one another, so keep it for windows, ghosts and what fades away. With a `shader`, the shader decides.
     pub opacity: f32 = 1.0
@@ -746,6 +781,9 @@ pub struct Sky {
     pub ground: Vec3 = Vec3 { x: 0.32, y: 0.31, z: 0.3 }
     /// How bright the surroundings are, and how much soft light they give.
     pub strength: f32 = 1.0
+    /// How much more soft light it gives than it looks like, while a sun shines. With a low sun what lies in the shade is still a fifth as bright as what is lit: when shade
+    /// comes out black, take 2 or 3, and the sky itself stays as it is.
+    pub light: f32 = 1.0
     /// A picture all around instead of the colours, such as `assets/sunset.hdr`: twice as wide as high, or six squares in a cross. It gives
     /// the soft light too.
     pub picture: str = ""
@@ -755,6 +793,10 @@ pub struct Sky {
     pub clouds: f32 = 0.35
     /// Metres until things are half hidden in fog. 0 is no fog.
     pub fog: f32 = 0.0
+    /// Metres above which that fog gets thin, as morning mist that lies in a valley. 0: it is the same at every height.
+    pub fog_high: f32 = 0.0
+    /// How many metres one can see on a clear day. Air hides far things little by little and makes them blue. 0: there is no air, as on the moon.
+    pub clear: f32 = 25000.0
 }
 
 @derive(Copy, game.Value)
@@ -807,12 +849,16 @@ pub struct Player {
     pub run: f32 = 1.8
     /// How high it jumps, in metres. 0 is not at all.
     pub jump: f32 = 1.1
-    /// Its height in metres. It is a sixth of that to each side, or as wide as its Sprite when it has one.
+    /// Its height in metres, also when a game changes it while it plays: it grows as soon as there is room. It is a sixth of that to each side, or as wide as its Sprite when it has one.
     pub height: f32 = 1.75
     /// How often it may come to harm. After the last one the game is lost.
     pub lives: f32 = 1.0
     /// It can jump again in the air this many times.
     pub extra_jumps: f32 = 0.0
+    /// How far behind it the camera is, in metres, with `view` at `behind`. 0 is the usual 3.2.
+    pub distance: f32 = 0.0
+    /// How far over its head the camera looks from, in metres. For somebody small in high grass.
+    pub over: f32 = 0.0
 }
 
 /// Turns all the time while the scene plays.
@@ -927,6 +973,10 @@ pub struct Panel {
     pub round: f32 = 2.5
     /// An image file that fills it, such as `assets/title.png`, or `camera:WORD` for what the Camera with this word in `onto` sees.
     pub image: str = ""
+    /// Red, green and blue from 0 to 1 that the image is multiplied with: a white sign takes this colour.
+    pub tint: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// How much of it, and of all that lies in it, is to be seen, from 0 to 1: for coming and going slowly, by an Animation or by code.
+    pub seen: f32 = 1.0
     /// It can only be seen after this signal. Empty is from the start.
     pub signal: str = ""
     /// The game stands still while it is seen, as behind a menu.
@@ -1433,8 +1483,9 @@ pub struct Finish {
     /// the brightness is fixed, and `exposure` alone decides.
     pub eye: f32 = 1.0
     /// Fast movements leave a soft trail, from 0 to 1 (photographers: motion blur). 1 is what a cinema camera shows, whose shutter is open for 1/48 of a second.
-    /// Things that stand still, and things in front of what moves, stay sharp. Only in the game, never in the editor's own view.
-    pub trail: f32 = 0.0
+    /// Things that stand still, and things in front of what moves, stay sharp. Only in the game, never in the editor's own view, and there a
+    /// scene without a Finish has it too.
+    pub trail: f32 = 0.5
     /// Fine grain of a film, from 0 to 1.
     pub grain: f32 = 0.0
     /// Uses the full brightness of an HDR screen, where there is one. Others get the same picture, fitted to them.
@@ -1710,6 +1761,7 @@ pub struct Vehicle {
 pub struct Crowd {
     /// Prefabs or models they are chosen from. Empty takes built-in figures.
     pub models: Vec<str> = []
+    /// 0 is nobody of their own: then the code of the game says where they are, with `s.show`.
     pub count: f32 = 100.0
     /// Metres within which they live. 0 is the whole World.
     pub around: f32 = 0.0
@@ -1806,7 +1858,7 @@ pub struct Rig {
     pub reach: str = ""
 }
 "########),
-        ("run.blood", r########"/// What the program around a game's code does. The engine writes that program itself, so none of this is of use in a game.
+        ("game/run.blood", r########"/// What the program around a game's code does. The engine writes that program itself, so none of this is of use in a game.
 namespace game
 
 /// A world with nothing in it. The engine fills it with its first message.
@@ -1880,6 +1932,8 @@ fn Scene.status(mut s: Scene, mut r: Reader) {
         jump: k.jump && !s.keys.jump, run: k.run && !s.keys.run, use: k.use && !s.keys.use, shoot: k.shoot && !s.keys.shoot,
     }
     s.keys = k
+    s.lettered = s.letters
+    s.letters = r.word()
 }
 
 /// Makes a component of the game known, in the order of the program.
@@ -2078,6 +2132,23 @@ pub fn whole(mut s: Scene, starting: bool, run: |mut Scene| -> ()) {
     if s.back() { s.turn.aside.push((site, NONE)); if starting { s.turn.halt = true } }
 }
 
+/// The first time through this step, not the second time for those who asked something.
+pub fn opens(s: Scene) -> bool { s.turn.round == 0 }
+
+/// Whether a function with a world of the game's own runs now. It runs once in every step: a world is too large to be put back when its function asks something.
+pub fn worldly(mut s: Scene) -> bool {
+    if s.turn.round > 0 { return false }
+    s.note()
+    true
+}
+/// After it.
+pub fn worldly_done(mut s: Scene, what: str) {
+    if s.turn.asked.len() == 0 { return }
+    s.turn.asked.clear()
+    s.turn.undo.clear()
+    s.error("`${what}` has a world of its own, so it cannot ask the scene for rays, ways, sight or flocks. Ask in `step(mut s: game.Scene)` and keep the answer")
+}
+
 fn Scene.put_aside(mut s: Scene, site: u32, who: u32) {
     s.turn.aside.push((site, who))
     s.things[who.to_u64()].waits = true
@@ -2165,7 +2236,7 @@ pub fn finish(mut s: Scene) needs { std.sys.Clock } {
     s.line = line
 }
 "########),
-        ("saving.blood", r########"/// What a game keeps for the next time, and its saved games.
+        ("game/saving.blood", r########"/// What a game keeps for the next time, and its saved games.
 ///
 /// The components of a game's own are saved with it, without anybody asking. `s.keep` is for what belongs to no entity: the best time, which
 /// doors are open, how the player likes the sound.
@@ -2252,7 +2323,7 @@ fn Scene.hear_shelf(mut s: Scene, mut r: Reader) {
     for _ in 0..n { s.shelf.push(SavedGame { slot: r.text(), title: r.text(), at: r.long(), played: r.number() }) }
 }
 "########),
-        ("scene.blood", r########"/// The world of a game while it plays, for the code of that game.
+        ("game/scene.blood", r########"/// The world of a game while it plays, for the code of that game.
 namespace game
 
 /// What is held down on the keyboard, the mouse or a gamepad.
@@ -2359,6 +2430,9 @@ pub struct Scene {
     pub lives: f32 = 0.0
     pub news: Vec<News> = []
     pub pen: Pen = Pen {}
+    /// The letters that are down, one bit each, now and in the step before.
+    priv letters: u32 = 0
+    priv lettered: u32 = 0
     priv things: Vec<Thing> = []
     /// Our number for each of the engine's.
     priv ours: Vec<u32> = []
@@ -2765,7 +2839,47 @@ fn Scene.wished(mut s: Scene, who: Entity) {
     } else { s.out.push_bytes(s.scratch[0..n]) }
 }
 "########),
-        ("table.blood", r########"namespace game
+        ("game/shown.blood", r########"/// A great many things that are no entities of the scene: the ones that a game keeps in a world of its own, see `ecs`.
+namespace game
+
+/// Where one of many stands, and how.
+@derive(Copy)
+pub struct Spot {
+    pub at: Vec3
+    /// Around `y`, in degrees. At 0 it looks to where its model looks.
+    pub turn: f32 = 0.0
+    /// Tipped over to the front by so many degrees, as a tree that falls. 90 lies on the ground.
+    pub tip: f32 = 0.0
+    pub size: f32 = 1.0
+    /// Red, green and blue from 0 to 1, times the colour of the model. For people, the clothes.
+    pub color: Vec3 = Vec3 { x: 1.0, y: 1.0, z: 1.0 }
+    /// Its number, the same in every step, such as `who.row()`. So the engine knows who went where, and moves them smoothly between two steps.
+    pub key: u64
+}
+
+/// Shows an entity of the scene at all these places in place of its own, until other places are said: a stone, a tree, a sheaf of corn. With a Crowd in place of a
+/// Mesh they are people, who walk and run as fast as they move. All of them together are one message and one thing to draw.
+///
+/// With `ground`, `at.y` counts from the ground under each one, so that nobody has to know how high the land is.
+pub fn Scene.show(mut s: Scene, who: Entity, spots: Vec<Spot>, ground: bool = true) {
+    if !s.is(who) { return }
+    s.out.push(SHOW)
+    word32(mut s.out, s.things[who.number.to_u64()].of)
+    put_yes(mut s.out, ground)
+    word32(mut s.out, spots.len().to_u32())
+    s.out.reserve(spots.len() * SPOT_BYTES)
+    for p in spots {
+        word32(mut s.out, p.key.to_u32())
+        spot(mut s.out, p.at)
+        put_number(mut s.out, p.turn)
+        put_number(mut s.out, p.tip)
+        put_number(mut s.out, p.size)
+        word32(mut s.out, tone(p.color.x) << 16 | tone(p.color.y) << 8 | tone(p.color.z))
+    }
+}
+fn tone(v: f32) -> u32 { ((if v > 0.0 { if v < 1.0 { v } else { 1.0 } } else { 0.0 }) * 255.0 + 0.5).to_u32() }
+"########),
+        ("game/table.blood", r########"namespace game
 
 fn Table.row(t: Table, who: u32) -> Option<u64> {
     if who.to_u64() >= t.at.len() { return .None }
@@ -3029,7 +3143,7 @@ fn round_number(n: f64) -> str {
     std.json.encode(short)
 }
 "########),
-        ("value.blood", r########"/// What a field of a component can hold, and how it goes to the engine and back: each value says itself what it is, so the engine can show
+        ("game/value.blood", r########"/// What a field of a component can hold, and how it goes to the engine and back: each value says itself what it is, so the engine can show
 /// it, and keep it when the code changes, without knowing the struct it came from.
 namespace game
 
@@ -3077,6 +3191,13 @@ fn number(from: [u8], mut at: u64) -> Option<f64> {
         WHOLE => { at += 1; let v = std.bytes.load_i64_le(from, at); at += 8; .Some(v.to_f64()) }
         _ => { pass(from, mut at); .None }
     }
+}
+
+/// The number that stands at this place in a row of values, or nothing when it is no number.
+pub fn number_in(row: [u8], nth: u64) -> Option<f64> {
+    let at: u64 = 0
+    for _ in 0..nth { pass(row, mut at) }
+    number(row, mut at)
 }
 
 /// Goes over one value without reading it.
@@ -3331,7 +3452,7 @@ pub fn plain(v: std.json.Value, mut to: Vec<u8>) {
     }
 }
 "########),
-        ("vec3.blood", r########"namespace game
+        ("game/vec3.blood", r########"namespace game
 
 /// A place, a direction, a size, a speed or a colour. `y` is up.
 @derive(Copy, Eq)
@@ -3382,7 +3503,7 @@ fn spot_at(from: [u8], mut at: u64) -> Vec3 {
     Vec3 { x, y, z }
 }
 "########),
-        ("ways.blood", r########"/// Words for creatures and for ways: asking for one, sending somebody along it, and what a Creature notices.
+        ("game/ways.blood", r########"/// Words for creatures and for ways: asking for one, sending somebody along it, and what a Creature notices.
 namespace game
 
 /// The way from one place to another for somebody as large as a person, around everything solid and over bridges: the places where it turns, and the end. Nothing when
@@ -3411,7 +3532,7 @@ pub fn Scene.go_to(mut s: Scene, who: Entity, place: Vec3) { if s.wish(GO_TO, wh
 /// of a Swarm start too, and those beside them after them.
 pub fn Scene.scare(mut s: Scene, place: Vec3, far: f32) { s.out.push(SCARE); spot(mut s.out, place); word32(mut s.out, f32.to_bits(far)) }
 "########),
-        ("wire.blood", r########"/// The lines between the engine and the program that a game's code is built into. Each message is its length, its kind and its bytes, on the
+        ("game/wire.blood", r########"/// The lines between the engine and the program that a game's code is built into. Each message is its length, its kind and its bytes, on the
 /// standard input and output of the program.
 ///
 /// Engine to program: `HELLO` with all there is, at the beginning and whenever the numbers stand for other things; `STEP` once for each step of the
@@ -3420,7 +3541,7 @@ pub fn Scene.scare(mut s: Scene, place: Vec3, far: f32) { s.out.push(SCARE); spo
 namespace game
 
 /// Raised with every change of what is in the messages. The engine writes this package itself, so the two always fit.
-pub const LINES: u32 = 6
+pub const LINES: u32 = 8
 
 pub const HELLO: u8 = 1
 pub const STEP: u8 = 2
@@ -3468,8 +3589,14 @@ pub const SCARE: u8 = 26
 pub const BURST: u8 = 27
 /// Words that somebody says: the name, the words.
 pub const SAYS: u8 = 28
+/// Time goes slower for a moment: how fast, for how many seconds of the clock. The picture shakes: how hard.
+pub const SLOW: u8 = 29
+pub const SHAKE: u8 = 30
+/// An entity at many places: entity, whether they stand on the ground, how many, and for each its number, place, turn, tip, size and colour.
+pub const SHOW: u8 = 31
+pub const SPOT_BYTES: u64 = 32
 /// The last one.
-pub const WISHES: u8 = 28
+pub const WISHES: u8 = 31
 
 pub const NOTE: u8 = 0
 pub const WARNING: u8 = 1
@@ -3536,6 +3663,426 @@ pub struct Place {
     pub right: Vec3 = Vec3 { x: 1.0, y: 0.0, z: 0.0 }
     pub up: Vec3 = Vec3 { x: 0.0, y: 1.0, z: 0.0 }
     pub back: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 }
+}
+"########),
+        ("ecs/beats.blood", r########"/// When systems run, and what each of them costs.
+namespace ecs
+
+/// Something that does not have to happen in every step: `every` 0.5 is twice a second. Give each its own `rest` in the beginning, and they do not all fall into the same step.
+@derive(Copy)
+pub struct Beat { pub every: f32 = 1.0, pub rest: f32 = 0.0 }
+
+/// Whether it is time, once per `every` seconds.
+pub fn Beat.due(mut b: Beat, dt: f32) -> bool {
+    b.rest -= dt
+    if b.rest > 0.0 { return false }
+    b.rest = if b.rest + b.every > 0.0 { b.rest + b.every } else { b.every }
+    true
+}
+
+/// How long each system takes, in microseconds, as a mean over about the last second.
+pub struct Costs { pub all: Vec<(str, f32)> = [] }
+
+/// Notes that `name` took so many nanoseconds in this step.
+pub fn Costs.note(mut c: Costs, name: str, nanos: u64) {
+    let us = nanos.to_f32() / 1000.0
+    for k in 0..c.all.len() { if c.all[k].0 == name { c.all[k].1 += (us - c.all[k].1) * 0.05; return } }
+    c.all.push((name.clone(), us))
+}
+
+/// Everything together.
+pub fn Costs.sum(c: Costs) -> f32 { let t: f32 = 0.0; for x in c.all { t += x.1 }; t }
+"########),
+        ("ecs/cells.blood", r########"/// Who is near? A net of squares over the ground, filled anew in every step, so nothing has to be kept in order while everybody moves.
+namespace ecs
+
+/// Filling it costs about as much as walking through the places once, and asking looks only at the squares around.
+pub struct Cells {
+    /// How wide a square is, in metres. About as wide as one usually asks.
+    wide: f32
+    /// Where the rows of each square begin in `order`. There are as many squares as a power of two; far ones share.
+    from: Vec<u32> = []
+    order: Vec<u32> = []
+    spots: Vec<(f32, f32, u32)> = []
+}
+
+pub fn Cells.new(wide: f32) -> Cells { Cells { wide: if wide > 0.0001 { wide } else { 1.0 } } }
+
+fn square_of(x: f32, z: f32, wide: f32, mask: u64) -> u64 { cell_of((x / wide).floor().to_i64(), (z / wide).floor().to_i64(), mask) }
+fn cell_of(i: i64, j: i64, mask: u64) -> u64 {
+    let h = i.to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ j.to_u64().wrapping_mul(0xc2b2ae3d27d4eb4f)
+    (h ^ (h >> 29)) & mask
+}
+
+/// Takes in where everybody is. `at` says where along x and z a component is.
+pub fn Cells.fill<A>(mut c: Cells, places: Column<A>, at: |A| -> (f32, f32)) {
+    let n = places.rows.len()
+    let squares: u64 = 16
+    while squares < n { squares *= 2 }
+    c.spots.clear()
+    c.from.clear()
+    c.order.clear()
+    for _ in 0..squares + 1 { c.from.push(0) }
+    for r in 0..n { let (x, z) = at(places.rows[r]); c.spots.push((x, z, places.who[r])) }
+    for s in c.spots { let k = square_of(s.0, s.1, c.wide, squares - 1); c.from[k + 1] = c.from[k + 1] + 1 }
+    for k in 0..squares { c.from[k + 1] = c.from[k + 1] + c.from[k] }
+    for _ in 0..n { c.order.push(0) }
+    let next = c.from.clone()
+    for r in 0..n { let k = square_of(c.spots[r].0, c.spots[r].1, c.wide, squares - 1); c.order[next[k].to_u64()] = r.to_u32(); next[k] = next[k] + 1 }
+}
+
+/// Calls `f` for everybody within `far` metres, with their number and how far away they are.
+pub fn Cells.near(c: Cells, x: f32, z: f32, far: f32, f: |u64, f32| -> ()) {
+    if c.from.len() < 2 || !(far >= 0.0) { return }
+    let mask = c.from.len() - 2
+    let (i0, i1) = (((x - far) / c.wide).floor().to_i64(), ((x + far) / c.wide).floor().to_i64())
+    let (j0, j1) = (((z - far) / c.wide).floor().to_i64(), ((z + far) / c.wide).floor().to_i64())
+    let i = i0
+    while i <= i1 {
+        let j = j0
+        while j <= j1 {
+            let k = cell_of(i, j, mask)
+            for n in c.from[k].to_u64()..c.from[k + 1].to_u64() {
+                let (px, pz, who) = c.spots[c.order[n].to_u64()]
+                // Another square may share this place in the list.
+                if (px / c.wide).floor().to_i64() != i || (pz / c.wide).floor().to_i64() != j { continue }
+                let d = ((px - x) * (px - x) + (pz - z) * (pz - z)).sqrt()
+                if d <= far { f(who.to_u64(), d) }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// The nearest one, other than `but`.
+pub fn Cells.nearest(c: Cells, x: f32, z: f32, far: f32, but: u64) -> Option<u64> {
+    let (best, who): (f32, Option<u64>) = (far, .None)
+    c.near(x, z, far, |of: u64, d: f32| -> () { if of != but && (d < best || who is .None) { best = d; who = .Some(of) } })
+    who
+}
+"########),
+        ("ecs/column.blood", r########"/// Entities, components and systems: how the engine keeps a great many things, and how a game does.
+///
+/// An entity is a number. What it is like stands in components, and all components of one kind lie close together in a column, whoever has them.
+/// So a system that moves everything with a speed walks through two columns and touches nothing else, on all cores when that is worth it.
+namespace ecs
+
+/// How many rows one core takes at a time. A column with fewer rows is not worth a second core.
+pub const PART: u64 = 2048
+
+/// All components of one kind. Row n belongs to entity `who[n]`.
+///
+/// Rows have no gaps: when one goes, the last one takes its place. Asking an entity for its row takes as long with ten rows as with a million.
+pub struct Column<T> {
+    pub rows: Vec<T> = []
+    pub who: Vec<u32> = []
+    /// For each entity 1 more than its row, and 0 for none. As long as the highest entity that ever had a row.
+    at: Vec<u32> = []
+    /// Goes up whenever something in it may have changed.
+    pub turn: u32 = 1
+}
+
+pub fn Column.new<T>() -> Column<T> { Column<T> { rows: [], who: [], at: [], turn: 1 } }
+
+pub fn Column.len<T>(c: Column<T>) -> u64 { c.who.len() }
+
+/// The row of an entity.
+@inline
+pub fn Column.row<T>(c: Column<T>, of: u64) -> Option<u64> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(k.to_u64() - 1) }
+}
+
+@inline
+pub fn Column.has<T>(c: Column<T>, of: u64) -> bool { of < c.at.len() && c.at[of] != 0 }
+
+/// What an entity has of this kind.
+@inline
+pub fn Column.of<T>(c: Column<T>, of: u64) -> Option<view T> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(c.rows[k.to_u64() - 1]) }
+}
+
+/// The same as a value of one's own.
+pub fn Column.get<T: std.Clone>(c: Column<T>, of: u64) -> Option<T> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(c.rows[k.to_u64() - 1].clone()) }
+}
+
+/// The entity of the first row.
+pub fn Column.first<T>(c: Column<T>) -> Option<u64> { if c.who.len() > 0 { .Some(c.who[0].to_u64()) } else { .None } }
+
+/// The first entity whose component is like that.
+pub fn Column.find<T>(c: Column<T>, f: |T, u64| -> bool) -> Option<u64> {
+    for r in 0..c.rows.len() { if f(c.rows[r], c.who[r].to_u64()) { return .Some(c.who[r].to_u64()) } }
+    .None
+}
+
+/// Gives it to an entity, in place of what it had.
+pub fn Column.put<T>(mut c: Column<T>, of: u64, move value: T) {
+    c.turn += 1
+    if c.row(of) is .Some(r) { c.rows[r] = value; return }
+    while c.at.len() <= of { c.at.push(0) }
+    c.rows.push(value)
+    c.who.push(of.to_u32())
+    c.at[of] = c.rows.len().to_u32()
+}
+
+/// Changes what an entity has. False when it has none.
+pub fn Column.change<T>(mut c: Column<T>, of: u64, f: |mut T| -> ()) -> bool {
+    let .Some(r) = c.row(of) else { return false }
+    c.turn += 1
+    f(mut c.rows[r])
+    true
+}
+
+/// Takes it away. False when there was none.
+pub fn Column.lose<T>(mut c: Column<T>, of: u64) -> bool {
+    let .Some(r) = c.row(of) else { return false }
+    c.turn += 1
+    let last = c.rows.len() - 1
+    let _ = try c.rows.swap_remove(r)
+    let _ = try c.who.swap_remove(r)
+    c.at[of] = 0
+    if r != last { c.at[c.who[r].to_u64()] = (r + 1).to_u32() }
+    true
+}
+
+pub fn Column.clear<T>(mut c: Column<T>) { c.rows.clear(); c.who.clear(); c.at.clear(); c.turn += 1 }
+
+/// Gives entity `first + n` a copy of what entity n has in `from`.
+pub fn Column.copy_all<T: std.Clone>(mut c: Column<T>, from: Column<T>, first: u64) {
+    for r in 0..from.rows.len() { c.put(first + from.who[r].to_u64(), from.rows[r].clone()) }
+}
+
+/// Whether entity `i` has the same as entity `j` of `other`.
+pub fn Column.same<T: std.Eq>(c: Column<T>, i: u64, other: Column<T>, j: u64) -> bool {
+    match c.of(i) {
+        .Some(a) => if other.of(j) is .Some(b) { a == b } else { false }
+        .None => !other.has(j)
+    }
+}
+
+/// Gives entity `i` what entity `j` of `from` has, also when that is nothing.
+pub fn Column.copy_one<T: std.Clone>(mut c: Column<T>, i: u64, from: Column<T>, j: u64) {
+    if from.get(j) is .Some(v) { c.put(i, v) } else { let _ = c.lose(i) }
+}
+
+/// Takes it from every entity from `first` to before `end`.
+pub fn Column.bare<T>(mut c: Column<T>, first: u64, end: u64) {
+    if c.rows.len() == 0 { return }
+    for of in first..std.num.min(end, c.at.len()) { let _ = c.lose(of) }
+}
+
+/// The first row whose entity comes before the one in the row in front of it, if any: rows that came one after the other are in order.
+fn Column.mixed<T>(c: Column<T>) -> bool {
+    for r in 1..std.num.max(c.who.len(), 1) { if c.who[r] < c.who[r - 1] { return true } }
+    false
+}
+
+/// Puts the rows in the order of their entities, as they are until one of them goes. Then two columns are read from front to back together.
+pub fn Column.tidy<T>(mut c: Column<T>) {
+    if !c.mixed() { return }
+    c.turn += 1
+    let to: u64 = 0
+    for of in 0..c.at.len() {
+        if c.at[of] == 0 { continue }
+        let r = c.at[of].to_u64() - 1
+        if r != to {
+            c.rows.swap(r, to)
+            c.who.swap(r, to)
+            c.at[c.who[r].to_u64()] = (r + 1).to_u32()
+            c.at[of] = (to + 1).to_u32()
+        }
+        to += 1
+    }
+}
+
+/// How much memory it takes, without what its rows point to.
+pub fn Column.bytes<T>(c: Column<T>) -> u64 { c.rows.cap() * std.mem.size_of<T>() + (c.who.cap() + c.at.cap()) * 4 }
+"########),
+        ("ecs/package.blood", r########"Package {
+    name: "ecs"
+    deps: []
+}
+"########),
+        ("ecs/world.blood", r########"/// A world: a struct with a column for each kind of component. Every system is a function that walks through the columns it needs.
+///
+///     @derive(ecs.World)
+///     struct Village {
+///         all: ecs.Entities = ecs.Entities {}
+///         place: ecs.Column<Place> = ecs.Column<Place> {}
+///         speed: ecs.Column<Speed> = ecs.Column<Speed> {}
+///         hungry: ecs.Column<Hunger> = ecs.Column<Hunger> {}
+///     }
+///
+///     let who = village.make()
+///     village.place.put(who.row(), Place { x: 3.0 })
+///     ecs.each2(mut village.place, village.speed, |mut p: Place, v: Speed, _of: u64| -> () { p.x += v.x * dt })
+///     village.remove(who)
+///
+/// Nothing is looked up by a name or a type while the game runs: which columns a system touches stands in its code, and the compiler checks it.
+namespace ecs
+
+/// Somebody or something in a world: a number, and how many had this number before. What still points to one that is gone finds nothing, also when another has its number.
+@derive(Copy, Eq, Show)
+pub struct Entity { n: u32 = 4294967295, age: u32 = 0 }
+
+pub fn nobody() -> Entity { Entity {} }
+
+/// Its number, for the columns.
+@inline
+pub fn Entity.row(e: Entity) -> u64 { e.n.to_u64() }
+
+/// Who is in a world.
+pub struct Entities {
+    ages: Vec<u32> = []
+    here: Vec<bool> = []
+    free: Vec<u32> = []
+}
+
+pub fn Entities.make(mut a: Entities) -> Entity {
+    if (try a.free.pop()).ok() is .Some(n) { a.here[n.to_u64()] = true; return Entity { n, age: a.ages[n.to_u64()] } }
+    a.ages.push(0)
+    a.here.push(true)
+    Entity { n: (a.ages.len() - 1).to_u32(), age: 0 }
+}
+
+@inline
+pub fn Entities.there(a: Entities, e: Entity) -> bool { let n = e.row(); n < a.ages.len() && a.here[n] && a.ages[n] == e.age }
+
+/// Who has this number now.
+pub fn Entities.who(a: Entities, n: u64) -> Entity { if n < a.here.len() && a.here[n] { Entity { n: n.to_u32(), age: a.ages[n] } } else { nobody() } }
+
+pub fn Entities.len(a: Entities) -> u64 { a.here.len() - a.free.len() }
+
+/// Everything that is the same for every world. `@derive(ecs.World)` writes it for a struct of which one field is `ecs.Entities` and the others are columns.
+@deriver(ecs.derive_world, uses: [ecs.Held, ecs.first_of, ecs.all_of])
+pub trait World {
+    /// Somebody new, with nothing yet.
+    fn make(mut w: Self) -> Entity
+    fn there(w: Self, e: Entity) -> bool
+    /// Takes somebody away, with everything they have.
+    fn remove(mut w: Self, e: Entity)
+    /// Puts every column in the order of the entities, so that systems walk through them from front to back. Worth it after many came and went, not in every step.
+    fn tidy(mut w: Self)
+    /// The names of the fields, how many rows each has and how many bytes it takes: for tables, for the console and for agents.
+    fn table(w: Self) -> Vec<Kind>
+}
+pub struct Kind { pub name: str, pub rows: u64, pub bytes: u64 }
+
+/// For `derive_world`: only `Entities` knows who is there and gives numbers.
+pub fn first_of(all: Vec<Option<Entity>>) -> Entity { for x in all { if x is .Some(e) { return e } }; nobody() }
+pub fn all_of(all: Vec<Option<bool>>) -> bool { for x in all { if x is .Some(y) { return y } }; false }
+
+@budget(max_steps: 4000000)
+pub fn derive_world(s: std.meta.Schema) -> std.meta.DerivePlan fails { std.meta.Refused } {
+    let info = std.meta.def_info(s, s.target)
+    let fields = match info.shape {
+        .Struct { fields, linear: false } => fields
+        _ => fail std.meta.Refused { field: "", reason: "a world is a struct" }
+    }
+    let b = std.meta.builder(s)
+    let held = std.meta.declared_use(s, "ecs.Held")?
+    let me = std.meta.param(mut b, 0)
+    let who = std.meta.param(mut b, 1)
+    let (gives, knows): (Vec<std.meta.Expr>, Vec<std.meta.Expr>) = ([], [])
+    let (forgets, sorts, kinds): (Vec<std.meta.Expr>, Vec<std.meta.Expr>, Vec<std.meta.Expr>) = ([], [], [])
+    for f in fields {
+        let own = std.meta.field_expr(mut b, me, f.name)
+        gives.push(std.meta.trait_call_typed(mut b, held, "give", [f.ty], [std.meta.inout_arg(own)]))
+        knows.push(std.meta.trait_call_typed(mut b, held, "knows", [f.ty], [std.meta.read_arg(own), std.meta.read_arg(who)]))
+        forgets.push(std.meta.trait_call_typed(mut b, held, "forget", [f.ty], [std.meta.inout_arg(own), std.meta.read_arg(who)]))
+        sorts.push(std.meta.trait_call_typed(mut b, held, "sorted", [f.ty], [std.meta.inout_arg(own)]))
+        let name = std.meta.str_lit(mut b, f.name)
+        kinds.push(std.meta.trait_call_typed(mut b, held, "kind", [f.ty], [std.meta.read_arg(own), std.meta.read_arg(name)]))
+    }
+    let first = std.meta.declared_use(s, "ecs.first_of")?
+    let all = std.meta.declared_use(s, "ecs.all_of")?
+    let fns: Vec<std.meta.ImplFn> = []
+    for (name, body) in [("make", quote { $first([..$gives]) }), ("there", quote { $all([..$knows]) }), ("remove", quote { ..$forgets; () }), ("tidy", quote { ..$sorts; () }), ("table", quote { [..$kinds] })] {
+        fns.push(std.meta.ImplFn { name: name.clone(), overflow: std.meta.OverflowMode.Default, body })
+    }
+    std.meta.emit(b, fns)
+}
+
+/// What a world can hold: who is in it, and the columns.
+pub trait Held {
+    /// A new entity, when this is what gives the numbers.
+    fn give(mut h: Self) -> Option<Entity>
+    fn knows(h: Self, e: Entity) -> Option<bool>
+    fn forget(mut h: Self, e: Entity)
+    fn sorted(mut h: Self)
+    fn kind(h: Self, name: str) -> Kind
+}
+
+impl Held for Entities {
+    fn give(mut h: Entities) -> Option<Entity> { .Some(h.make()) }
+    fn knows(h: Entities, e: Entity) -> Option<bool> { .Some(h.there(e)) }
+    fn forget(mut h: Entities, e: Entity) { if h.there(e) { h.here[e.row()] = false; h.ages[e.row()] = h.ages[e.row()].wrapping_add(1); h.free.push(e.n) } }
+    fn sorted(mut _h: Entities) {}
+    fn kind(h: Entities, name: str) -> Kind { Kind { name: name.clone(), rows: h.len(), bytes: h.ages.cap() * 4 + h.here.cap() + h.free.cap() * 4 } }
+}
+
+impl<T> Held for Column<T> {
+    fn give(mut _h: Column<T>) -> Option<Entity> { .None }
+    fn knows(_h: Column<T>, _e: Entity) -> Option<bool> { .None }
+    fn forget(mut h: Column<T>, e: Entity) { let _ = h.lose(e.row()) }
+    fn sorted(mut h: Column<T>) { h.tidy() }
+    fn kind(h: Column<T>, name: str) -> Kind { Kind { name: name.clone(), rows: h.len(), bytes: h.bytes() } }
+}
+
+/// Calls `f` with every component of a kind, and with the number of who has it.
+pub fn each<A>(mut a: Column<A>, f: |mut A, u64| -> ()) {
+    a.turn += 1
+    for r in 0..a.rows.len() { f(mut a.rows[r], a.who[r].to_u64()) }
+}
+
+/// With everybody who has both. The first may be changed, the second is only read.
+pub fn each2<A, B>(mut a: Column<A>, b: Column<B>, f: |mut A, B, u64| -> ()) {
+    a.turn += 1
+    if b.rows.len() * 2 < a.rows.len() {
+        for r in 0..b.rows.len() { if a.row(b.who[r].to_u64()) is .Some(k) { f(mut a.rows[k], b.rows[r], b.who[r].to_u64()) } }
+        return
+    }
+    for r in 0..a.rows.len() { let of = a.who[r].to_u64(); if b.row(of) is .Some(k) { f(mut a.rows[r], b.rows[k], of) } }
+}
+
+/// With everybody who has all three.
+pub fn each3<A, B, C>(mut a: Column<A>, b: Column<B>, c: Column<C>, f: |mut A, B, C, u64| -> ()) {
+    a.turn += 1
+    for r in 0..a.rows.len() { let of = a.who[r].to_u64(); if b.row(of) is .Some(k) { if c.row(of) is .Some(l) { f(mut a.rows[r], b.rows[k], c.rows[l], of) } } }
+}
+
+/// With everybody who has both, and both may be changed.
+pub fn pairs<A, B>(mut a: Column<A>, mut b: Column<B>, f: |mut A, mut B, u64| -> ()) {
+    a.turn += 1
+    b.turn += 1
+    for r in 0..a.rows.len() { let of = a.who[r].to_u64(); if b.row(of) is .Some(k) { f(mut a.rows[r], mut b.rows[k], of) } }
+}
+
+/// What a system does with one component, when it runs on all cores. The struct itself holds what the system has to know, such as how long the step is.
+pub trait Work<A> { fn run(s: Self, mut a: A, of: u64) }
+/// The same with a second component that is only read.
+pub trait Work2<A, B> { fn run(s: Self, mut a: A, b: B, of: u64) }
+
+/// Lets a system work on every component of a kind, on all cores. It comes out the same however many there are, as no component sees another.
+pub fn each_on_cores<A: std.Portable, S: Work<A> + std.Shareable>(mut a: Column<A>, system: S) needs { std.tasks.Tasks } {
+    a.turn += 1
+    let who = a.who.view_of()
+    std.tasks.par_for_chunks_mut(mut a.rows.view_of_mut(), PART, |k: u64, mut part: [A]| -> () { for i in 0..part.len() { system.run(mut part[i], who[k * PART + i].to_u64()) } })
+}
+
+pub fn each2_on_cores<A: std.Portable, B: std.Shareable, S: Work2<A, B> + std.Shareable>(mut a: Column<A>, b: Column<B>, system: S) needs { std.tasks.Tasks } {
+    a.turn += 1
+    let who = a.who.view_of()
+    std.tasks.par_for_chunks_mut(mut a.rows.view_of_mut(), PART, |k: u64, mut part: [A]| -> () {
+        for i in 0..part.len() { let of = who[k * PART + i].to_u64(); if b.row(of) is .Some(r) { system.run(mut part[i], b.rows[r], of) } }
+    })
 }
 "########),
     ]
@@ -3656,10 +4203,12 @@ Lengths are metres, times are seconds, `y` is up. A place is `game.at(x, y, z)`,
 | Look | `s.sees(a, b)`, `s.ray(from, way, far)`, `s.ray_in("wall enemy", from, way, far)` for groups of a Body, `s.ray_all(from, way, far)` |
 | Components | `s.get<game.Light>(who)`, `s.change<game.Light>(who) { mut l => l.intensity = 0.0 }`, `s.set(who, Star {})`, `s.has<Star>(who)`, `s.take<Star>(who)` |
 | Make | `s.make("prefabs/star", place)`, `s.remove(who)` |
+| Show many | `s.show(who, spots)`: one entity at thousands of places, for what lives in a world of yours, see below |
 | Keep | `s.keep("best", s.time)`, `s.kept<f32>("best")`, `s.forget("best")`, `s.save()`, `s.save_as("1")`, `s.load("1")`, `s.saved_games()` |
 | Keys on things | `s.ask(door, "Open", "e")`, `s.answered(door)`, `s.clicked(door)`; `s.take<game.Prompt>(door)` takes the key away |
 | Signals | `s.send("gate")`, `s.heard("gate")`: the same words as in a Switch or a Mover |
-| Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot` |
+| Keys | `s.keys` held now, `s.pressed` in this step: `right`, `forward`, `jump`, `run`, `use`, `shoot`. Any letter: `s.hit("f")` pressed in this step, `s.down("f")` held |
+| How it feels | `s.slow(0.25, 0.4)` a quarter as fast for 0.4 seconds, `s.shake(0.6)` shakes the picture |
 | Time and chance | `s.time`, `s.step`, `s.every(0.5)`, `s.random()`, `s.between(1.0, 6.0)`. The same game gets the same numbers |
 | The game | `s.points`, `s.health`, `s.lives`, `s.score(1.0)`, `s.hurt(who, 10.0)`, `s.win("why")`, `s.lose("why")`, `s.enter("scenes/cellar")`, `s.say("Hello")`, `s.says("Smith", "Good evening")` with the name above it, `s.sound("coin")`, `s.burst(me, "explosion")` particles, `s.news` |
 
@@ -3686,6 +4235,75 @@ if s.pressed.use { s.load("1") }
 it the engine asks for the rays of all things together: a function that asks is stopped, everything it did in this step is undone, and it
 runs again with the answer. So nothing happens twice, but ten rays that each depend on the one before take ten rounds. Ask for many at once with
 `s.ray_all`. A thing does not hit itself.
+
+## Thousands of things: a world of your own
+
+An entity of the scene can do everything: it has a name, a place in the list on the left, components, a file. For ten guards that is right. For four hundred villagers,
+three thousand trees or a swarm of sparks it is too much. Those live in a **world** (an ECS: entities, components, systems):
+
+- an **entity** is only a number,
+- a **component** is a small struct, and all components of one kind lie side by side in a **column**,
+- a **system** is a function that walks through the columns it needs, from front to back.
+
+A world belongs to your code and is a component like any other: put it on one entity of the scene. This one lets three hundred sheep graze, and needs an entity
+with the component Meadow and another one with the name Sheep and a Mesh:
+
+```blood
+/// Sheep that wander over a meadow and keep out of each other's way.
+namespace code
+
+@derive(Copy)
+struct Place { x: f32 = 0.0, z: f32 = 0.0, turn: f32 = 0.0 }
+
+@derive(Copy)
+struct Hunger { rest: f32 = 0.0, speed: f32 = 0.6 }
+
+@derive(ecs.World)
+struct Meadow {
+    all: ecs.Entities = ecs.Entities {}
+    place: ecs.Column<Place> = ecs.Column<Place> {}
+    hunger: ecs.Column<Hunger> = ecs.Column<Hunger> {}
+}
+
+fn Meadow.start(mut w: Meadow, mut s: game.Scene) {
+    for _ in 0..300 {
+        let sheep = w.make()
+        w.place.put(sheep.row(), Place { x: s.between(-30.0, 30.0), z: s.between(-30.0, 30.0), turn: s.between(0.0, 360.0) })
+        w.hunger.put(sheep.row(), Hunger { rest: s.between(0.0, 4.0) })
+    }
+}
+
+fn Meadow.step(mut w: Meadow, mut s: game.Scene) {
+    let dt = s.step
+    // One system: whoever has eaten enough turns and walks on.
+    ecs.pairs(mut w.place, mut w.hunger, |mut p: Place, mut h: Hunger, _who: u64| -> () {
+        h.rest -= dt
+        if h.rest < -3.0 { h.rest = 4.0; p.turn += 70.0 }
+        if h.rest < 0.0 { let a = p.turn / 57.2958; p.x += std.f32.sin(a) * h.speed * dt; p.z += std.f32.cos(a) * h.speed * dt }
+    })
+    // And all of them are shown at once.
+    let spots: Vec<game.Spot> = []
+    for r in 0..w.place.len() { let p = w.place.rows[r]; spots.push(game.Spot { key: w.place.who[r].to_u64(), at: game.at(p.x, 0.0, p.z), turn: p.turn }) }
+    s.show(s.find("Sheep"), spots)
+}
+```
+
+| | |
+|---|---|
+| Who is there | `w.make()`, `w.remove(who)`, `w.all.there(who)`, `w.all.len()`, `who.row()` its number for the columns, `w.all.who(number)` back again, `ecs.nobody()` |
+| One of them | `w.place.put(n, Place {})`, `w.place.get(n)`, `w.place.has(n)`, `w.place.change(n, \|mut p: Place\| -> () { p.x += 1.0 })`, `w.place.lose(n)` |
+| All of them | `ecs.each(mut a, f)`, `ecs.each2(mut a, b, f)`, `ecs.each3(mut a, b, c, f)` change the first and read the others, `ecs.pairs(mut a, mut b, f)` changes both. Only who has them all counts |
+| On all cores | `ecs.each_on_cores(mut a, system)`, `ecs.each2_on_cores(mut a, b, system)`, with `needs { std.tasks.Tasks }` behind the function. Worth it from some thousands on |
+| Who is near | `ecs.Cells.new(2.0)`, `cells.fill(w.place, \|p: Place\| -> (f32, f32) { (p.x, p.z) })`, `cells.near(x, z, 3.0, f)`, `cells.nearest(x, z, 10.0, but)` |
+| Not every step | `ecs.Beat { every: 0.5 }` in a struct of yours, and `beat.due(dt)` says when |
+| Show them | `s.show(who, spots)` puts the Mesh, or the people of a Crowd, of one entity at all these places. A `game.Spot` has `at`, `turn`, `tip` (90 lies on the ground), `size`, `color` and `key`. `at.y` counts from the ground |
+
+Good to know:
+
+- `key` is the number of your entity, the same in every step. So the engine moves each one smoothly between two steps, and people walk as fast as they go.
+- What is shown is only a picture: nobody bumps into it. Give what one can touch an entity of the scene.
+- When you change the code, a world begins anew, and it is not part of a saved game. What has to last goes into `s.keep`.
+- `samples/village` has 420 people, 2,600 trees that all can fall, and 44 houses. Its own code takes a tenth of a millisecond per picture.
 
 ## Looking for mistakes
 

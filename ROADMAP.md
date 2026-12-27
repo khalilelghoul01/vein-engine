@@ -15,12 +15,16 @@ Two rules hold for everything:
 - [x] Editor window: list, view, inspector, files, activity, problems, console, command palette
 - [x] Tools for agents over MCP, and everything in the terminal
 - [x] Game code in Blood, checked and reloaded while the game plays
+- [x] An ECS for games with thousands of things: worlds, columns, systems on all cores
+- [x] `engine speed`: what each part of a picture costs, on the graphics card and the processor
 - [x] Pictures and a list of what is on them, raycasts, and a game that agents play step by step
 - [x] Plugins: components, prefabs, models, shaders and sounds that somebody else made, added with one command
 
 **Picture**
 - [x] Physically based materials, sun with soft shadows, lamps, bounced light, mirrors
-- [x] Models of millions of triangles, with detail chosen on the graphics card
+- [x] Every solid model in clusters of triangles that pick their own detail on the graphics card, what is hidden left out
+- [x] Light from an HDR sky, relief, roughness and metal from pictures, contact shadows, mirrors, film curve, glow, motion blur
+- [x] Upscaling with MetalFX, and a way of our own where it does not fit
 - [x] Skies with clouds and hours of the day, fog with shafts of light
 - [x] Shader files with settings, 15 ready ones, materials that many things share
 - [x] Several cameras, camera pictures on screens and mirrors
@@ -57,7 +61,7 @@ Two rules hold for everything:
 - [ ] **Worlds of blocks** that one can dig and build in, with light, caves and trees
 - [ ] **A town** with houses, streets, traffic, people and lamps at night
 - [ ] **Working together in the window**: see where an agent is looking, pause agents, pin notes to a place
-- [ ] **Speed.** Every sample in 4 milliseconds, water scenes in 6 (17 to 25 now), no single slow picture, no waiting when a large wood opens, and a command that measures it all
+- [ ] **Speed.** Every sample in 4 milliseconds, water scenes in 6 (12 now), forests in 8 (17 to 20 now), no single slow picture, no waiting when a large wood opens
 - [ ] **Baking.** Surfaces described in a small file (brick, marble, leather, wet sand) and baked on the graphics card: colour, normal, height, roughness, metal, 16 bits per channel. The same for HDR surroundings, out of any sky or place in a scene
 - [ ] **Path tracing.** Pictures with real light: Metal ray tracing on Apple silicon, OpenPBR materials, dispersion, light under the skin, wetness, hair as fibres, a real camera with depth of field and an open shutter. The same on Linux without a screen, on the processor or through WGSL
 - [ ] Flocks that fear and hunt, bats, bees, butterflies, geese

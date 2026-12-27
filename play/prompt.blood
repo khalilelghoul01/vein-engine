@@ -49,7 +49,7 @@ fn Game.add_question(mut g: Game, s: stage.Scene, i: u64) {
     if g.questions.any({ q => q.of == i }) { return }
     let at = i
     let up = s.parent(i)
-    while up is .Some(n) { if s.things[n].parts.prompt is .Some { at = n }; up = s.parent(n) }
+    while up is .Some(n) { if s.all.prompt.of(n) is .Some { at = n }; up = s.parent(n) }
     g.questions.push(Question { of: i, at })
 }
 
@@ -67,7 +67,7 @@ fn Game.cost_of(g: Game, far: f32, middle: math.Vec3) -> f32 { far + (1.0 - midd
 /// Whether the player looks at a thing: along its eyes, or where the camera stands aside, roughly towards it.
 fn Game.looks_at(g: Game, of: u64, box: math.Aabb, middle: math.Vec3) -> bool {
     let eye = g.head(g.look)
-    if g.look.boom > BEHIND + 0.5 { return flat(middle.sub(eye)).normalize_or_zero().dot(flat(g.gaze()).normalize_or_zero()) > 0.75 }
+    if g.from_afar() { return flat(middle.sub(eye)).normalize_or_zero().dot(flat(g.gaze()).normalize_or_zero()) > 0.75 }
     let p = pose_of(g.now[of])
     let back = p.turn.conjugate()
     let (from, way) = (back.mul_vec3(eye.sub(p.place)), back.mul_vec3(g.gaze()))
@@ -85,7 +85,7 @@ fn Game.looks_at(g: Game, of: u64, box: math.Aabb, middle: math.Vec3) -> bool {
 }
 
 /// Whether something is behind the player or right beside it, where the picture goes with the eyes.
-fn Game.behind_back(g: Game, middle: math.Vec3) -> bool { g.look.boom <= BEHIND + 0.5 && flat(middle.sub(g.head(g.look))).normalize_or_zero().dot(flat(g.gaze()).normalize_or_zero()) < 0.2 }
+fn Game.behind_back(g: Game, middle: math.Vec3) -> bool { !g.from_afar() && flat(middle.sub(g.head(g.look))).normalize_or_zero().dot(flat(g.gaze()).normalize_or_zero()) < 0.2 }
 
 /// Whether nothing stands between the player's eyes and a thing. Its middle is enough, or its upper end.
 fn Game.in_sight(g: Game, s: stage.Scene, of: u64, box: math.Aabb) -> bool { g.clear_to(s, of, box, g.head(g.look), g.never_hiding()) }
@@ -114,7 +114,7 @@ fn Game.clear_to(g: Game, s: stage.Scene, of: u64, box: math.Aabb, eye: math.Vec
 }
 
 /// Whether the thing itself does something with the use key, so that a Prompt without a signal speaks for that.
-fn leans(p: stage.Parts) -> bool { (if p.switch is .Some(k) { k.when == .Press } else { false }) || p.sign is .Some || p.holdable is .Some || p.vehicle is .Some }
+fn leans(c: stage.Columns, i: u64) -> bool { (if c.switch.of(i) is .Some(k) { k.when == .Press } else { false }) || c.sign.has(i) || c.holdable.has(i) || c.vehicle.has(i) }
 
 /// What the use key does at this thing, or at the one with the Prompt itself.
 fn Game.offer_at(g: Game, q: Question) -> Option<Offer> {
@@ -125,10 +125,10 @@ fn Game.offer_at(g: Game, q: Question) -> Option<Offer> {
 /// Whether this answer can be given now.
 fn Game.answers(g: Game, s: stage.Scene, q: Question) -> bool {
     if q.done || g.gone[q.of] { return false }
-    let .Some(k) = s.things[q.of].parts.prompt else { return false }
+    let .Some(k) = s.all.prompt.of(q.of) else { return false }
     // What is in the hands is thrown with the same key, and goes first.
     if g.carries is .Some && bit_of_key(k.key) == USE { return false }
-    if k.sends.len() == 0 && leans(s.things[q.of].parts) { return g.offer_at(q) is .Some }
+    if k.sends.len() == 0 && leans(s.all, q.of) { return g.offer_at(q) is .Some }
     true
 }
 
@@ -149,7 +149,7 @@ fn Game.mind_prompts(mut g: Game, s: stage.Scene, i: Input) -> Asked {
     let best: Option<(f32, u64)> = .None
     for n in 0..g.questions.len() {
         let q = g.questions[n]
-        let .Some(k) = s.things[q.of].parts.prompt else { continue }
+        let .Some(k) = s.all.prompt.of(q.of) else { continue }
         if g.gone[q.at] { g.questions[n].seen = false; continue }
         if q.box.is_empty() { q.box = g.box_seen(s, q.at); g.questions[n].box = q.box }
         let (far, middle) = g.off(q.at, q.box)
@@ -184,9 +184,9 @@ fn Game.mind_prompts(mut g: Game, s: stage.Scene, i: Input) -> Asked {
     for n in 0..g.questions.len() {
         let q = g.questions[n]
         if g.asking != Option.Some(q.at) || !g.answers(s, q) { g.questions[n].held = 0; g.questions[n].begun = false; continue }
-        let .Some(k) = s.things[q.of].parts.prompt else { continue }
+        let .Some(k) = s.all.prompt.of(q.of) else { continue }
         let bit = bit_of_key(k.key)
-        let mine = k.sends.len() > 0 || !leans(s.things[q.of].parts)
+        let mine = k.sends.len() > 0 || !leans(s.all, q.of)
         // A Switch below hears the key by itself.
         if bit == USE && (mine || k.hold > 0.0) { left = .Taken }
         if fresh & bit != 0 {
@@ -217,8 +217,8 @@ fn Game.mind_prompts(mut g: Game, s: stage.Scene, i: Input) -> Asked {
 fn Game.start_below(mut g: Game, s: stage.Scene, of: u64) {
     for i in of..s.end(of) {
         let .Driven { n } = g.role[i] else { continue }
-        if s.things[i].parts.mover is .Some(m) { if m.starts == .Signal && m.signal.len() == 0 { call(mut g.drivers[n].go, m.repeat) } }
-        if s.things[i].parts.swing is .Some(m) { if m.starts == .Signal && m.signal.len() == 0 { call(mut g.drivers[n].sway, m.repeat) } }
+        if s.all.mover.of(i) is .Some(m) { if m.starts == .Signal && m.signal.len() == 0 { call(mut g.drivers[n].go, m.repeat) } }
+        if s.all.swing.of(i) is .Some(m) { if m.starts == .Signal && m.signal.len() == 0 { call(mut g.drivers[n].sway, m.repeat) } }
     }
 }
 
@@ -245,8 +245,8 @@ fn Game.asks(g: Game) -> Vec<face.Ask> {
         for q in g.questions {
             if q.at != at { continue }
             box = q.box
-            let .Some(k) = s.things[q.of].parts.prompt else { continue }
-            if q.of == at || card is .None { card = .Some(k.clone()) }
+            let .Some(k) = s.all.prompt.of(q.of) else { continue }
+            if q.of == at || card is .None { card = .Some(k.to_owned()) }
             if !g.answers(s, q) { continue }
             let lock = ""
             if k.needs.len() > 0 && !g.keys.contains(k.needs) { lock = needs_words(k.needs) } else if g.offer_at(q) is .Some(o) { if o.shut { lock = missing_words(o) } }
@@ -263,7 +263,7 @@ fn Game.asks(g: Game) -> Vec<face.Ask> {
         if o.does == .Throw { if g.carries is .Some(c) { if g.steps - c.since > REMIND { used = true; continue } } }
         let box = g.ready_box(of) ?? g.box_seen(s, of)
         let answers: Vec<face.Answer> = if used { [] } else {
-            [face.Answer { key: "E", words: if o.does == .Throw && (if s.things[of].parts.holdable is .Some(k) { k.throw <= 0.0 } else { false }) { "Put down" } else { verb(o.does) }, lock: if o.shut { missing_words(o) } else { "" } }]
+            [face.Answer { key: "E", words: if o.does == .Throw && (if s.all.holdable.of(of) is .Some(k) { k.throw <= 0.0 } else { false }) { "Put down" } else { verb(o.does) }, lock: if o.shut { missing_words(o) } else { "" } }]
         }
         used = true
         out.push(face.Ask { of: o.of, low: box.min, high: box.max, answers })
@@ -271,14 +271,14 @@ fn Game.asks(g: Game) -> Vec<face.Ask> {
     for q in g.questions {
         if out.len() > MOST_POINTS { break }
         if !q.seen || g.asking == Option.Some(q.at) || out.any({ a => a.of.to_u64() == q.at }) || !g.answers(s, q) { continue }
-        let above = if s.things[q.of].parts.prompt is .Some(k) { k.above } else { 0.0 }
+        let above = if s.all.prompt.of(q.of) is .Some(k) { k.above } else { 0.0 }
         out.push(face.Ask { of: q.at.to_u32(), low: q.box.min, high: q.box.max, above })
     }
     out
 }
 
 /// Whether there is anything to use or to click in this game, so that somebody who looks through the player's eyes wants to know where the middle is.
-fn Game.has_uses(g: Game) -> bool { g.questions.len() > 0 || g.has_holdable || g.knobs.any({ k => if g.copy.things[k.of].parts.switch is .Some(w) { w.when == .Press && !k.done } else { false } }) }
+fn Game.has_uses(g: Game) -> bool { g.questions.len() > 0 || g.has_holdable || g.knobs.any({ k => if g.copy.all.switch.of(k.of) is .Some(w) { w.when == .Press && !k.done } else { false } }) }
 
 /// Whether the player looks at one of them.
 fn Game.on_one(g: Game, asks: Vec<face.Ask>) -> bool {
@@ -296,8 +296,7 @@ pub fn Game.can_click(g: Game, from: math.Vec3, way: math.Vec3) -> bool {
     if hit.of == NOBODY { return false }
     let at: Option<u64> = .Some(hit.of.to_u64())
     while at is .Some(i) {
-        let p: view stage.Parts = g.copy.things[i].parts
-        if p.prompt is .Some || p.holdable is .Some || (if p.switch is .Some(w) { w.when == .Press } else { false }) { return true }
+        if g.copy.all.prompt.of(i) is .Some || g.copy.all.holdable.of(i) is .Some || (if g.copy.all.switch.of(i) is .Some(w) { w.when == .Press } else { false }) { return true }
         at = g.copy.parent(i)
     }
     false
@@ -309,7 +308,7 @@ fn missing_words(o: Offer) -> str { if o.does == .Go { "Closed" } else { needs_w
 /// The thing that asks now, for whoever draws an edge around it.
 pub fn Game.meant(g: Game) -> Option<str> {
     let .Some(at) = g.asking else { return .None }
-    for q in g.questions { if q.at == at { if g.copy.things[q.of].parts.prompt is .Some(k) { if k.outline { return .Some(g.copy.things[at].id.clone()) } } } }
+    for q in g.questions { if q.at == at { if g.copy.all.prompt.of(q.of) is .Some(k) { if k.outline { return .Some(g.copy.things[at].id.clone()) } } } }
     .None
 }
 

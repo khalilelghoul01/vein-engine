@@ -212,7 +212,7 @@ fn Game.bans_now(g: Game, s: stage.Scene) -> Vec<mind.Ban> {
         let p = stage.origin(g.now[of]).sub(stage.origin(g.made_place(of)))
         let up: Option<u64> = .Some(of)
         let moves = false
-        while up is .Some(i) { if g.role[i] is .Driven { .. } { if s.things[i].parts.spin is .None { moves = true } }; if g.role[i] is .Falls { .. } | .Hunts { .. } { moves = true }; let over = s.parent(i); if g.role[i] == .Rides && g.moves[i] && (if over is .Some(o) { !g.moves[o] } else { true }) { moves = true }; up = over }
+        while up is .Some(i) { if g.role[i] is .Driven { .. } { if s.all.spin.of(i) is .None { moves = true } }; if g.role[i] is .Falls { .. } | .Hunts { .. } { moves = true }; let over = s.parent(i); if g.role[i] == .Rides && g.moves[i] && (if over is .Some(o) { !g.moves[o] } else { true }) { moves = true }; up = over }
         if !moves { out.push(mind.Ban { of: of.to_u32(), lo: box.min.add(p), hi: box.max.add(p) }) }
     }
     out
@@ -297,7 +297,7 @@ fn Game.live(mut g: Game, s: stage.Scene) {
     let ring = g.heard.len() > 0
     for n in 0..g.brains.len() {
         let h = g.brains[n].hunter
-        if !g.hunts(g.hunters[h]) || s.things[g.brains[n].of].parts.creature is .None { continue }
+        if !g.hunts(g.hunters[h]) || s.all.creature.of(g.brains[n].of) is .None { continue }
         let b = std.mem.replace(mut g.brains[n], Brain { of: 0, hunter: 0 })
         if ring { for r in 0..b.rules.len() { for w in b.rules[r].when { if w.sense == .Signal && g.hears(w.who) && r < b.rang.len() { b.rang[r] = now } } } }
         if (now + b.of) % THINK == 0 || b.written is .None { g.think(s, n, mut b) }
@@ -618,7 +618,7 @@ fn Game.nearest_of(g: Game, b: Brain, e: Eye, feet: math.Vec3) -> f32 {
 }
 
 fn Game.think(mut g: Game, s: stage.Scene, n: u64, mut b: Brain) {
-    let .Some(c) = s.things[b.of].parts.creature.clone() else { return }
+    let .Some(c) = s.all.creature.get(b.of) else { return }
     let now = g.steps
     let changed = if b.written is .Some(w) { w != c } else { true }
     if changed { g.read_creature(s, mut b, c) }
@@ -639,7 +639,7 @@ fn Game.think(mut g: Game, s: stage.Scene, n: u64, mut b: Brain) {
     if g.sent_or_scared(s, n, mut b, c) { return }
     let share: f32 = 1.0
     let h = g.frail[b.of]
-    if h != NONE { if s.things[h.to_u64()].parts.health is .Some(k) { share = g.life[h.to_u64()] / std.num.max(k.points, 0.001) } }
+    if h != NONE { if s.all.health.of(h.to_u64()) is .Some(k) { share = g.life[h.to_u64()] / std.num.max(k.points, 0.001) } }
     let does: Option<u64> = .None
     let bits: u64 = 0
     for r in 0..b.rules.len() {
@@ -785,7 +785,7 @@ fn Game.do_it(mut g: Game, s: stage.Scene, n: u64, mut b: Brain, c: core.Creatur
             if to is .Some(p) { g.head_for(n, mut b, p, 0.6, true) }
         }
         .Patrol => {
-            let .Some(path) = s.things[b.of].parts.path else { g.do_it(s, n, mut b, c, .Guard, whom); return }
+            let .Some(path) = s.all.path.of(b.of) else { g.do_it(s, n, mut b, c, .Guard, whom); return }
             if path.points.len() == 0 { g.do_it(s, n, mut b, c, .Guard, whom); return }
             if b.wait > now { b.goes = false; return }
             if b.goes && (b.there || (now < b.shut && b.asked == 0)) {
@@ -1077,7 +1077,7 @@ fn Game.at_its_throat(g: Game, b: Brain, feet: math.Vec3) -> Option<f32> {
 /// Whoever hunts a flock runs along the ground below it. For anybody else `at` stays as it is.
 fn Game.under_flock(g: Game, s: stage.Scene, of: Whom, at: math.Vec3, feet: math.Vec3) -> math.Vec3 {
     let .Thing { n } = of else { return at }
-    if s.things[n].parts.swarm is .None { return at }
+    if s.all.swarm.of(n) is .None { return at }
     let y = if g.world.cast(at, math.Vec3.NEG_Y, 60.0, g.unseen_ghosts()) is .Some(hit) { hit.point.y } else { feet.y }
     math.Vec3.new(at.x, y, at.z)
 }
@@ -1087,7 +1087,7 @@ fn Game.edge_of(g: Game, s: stage.Scene, of: Whom) -> f32 {
     if of == .Player { return g.walker.radius }
     let .Thing { n } = of else { return 0.5 }
     // Among a flock it snaps at whoever is there.
-    if s.things[n].parts.swarm is .Some(k) { return std.num.min(k.around * 0.5, 4.0) }
+    if s.all.swarm.of(n) is .Some(k) { return std.num.min(k.around * 0.5, 4.0) }
     if g.role[n] is .Hunts { n: h } { g.hunters[h].walker.radius + g.hunters[h].nose * 0.5 } else { 0.5 }
 }
 
@@ -1121,7 +1121,7 @@ fn Game.strike(mut g: Game, s: stage.Scene, mut b: Brain, c: core.Creature) {
             let hurts = if g.played is .Some(p) { g.frail[p] == p.to_u32() } else { false }
             if hurts { if g.played is .Some(p) { let _ = g.hurt(s, p, c.harm, d, 3.5, .Some(b.of)) } } else { g.perish(s, "${s.things[b.of].name} caught you", .Some(b.of)) }
         }
-        .Thing { n } => { if s.things[n].parts.swarm is .Some { g.bite(b.of, k.feet.add(math.Vec3.Y.scale(k.height * 0.5)).add(d.normalize_or_zero().scale(k.radius + c.reach * 0.5)), c.reach + 0.5) } else if g.frail[n] != NONE { let _ = g.hurt(s, g.frail[n].to_u64(), c.harm, d, 2.0, .Some(b.of)) } }
+        .Thing { n } => { if s.all.swarm.of(n) is .Some { g.bite(b.of, k.feet.add(math.Vec3.Y.scale(k.height * 0.5)).add(d.normalize_or_zero().scale(k.radius + c.reach * 0.5)), c.reach + 0.5) } else if g.frail[n] != NONE { let _ = g.hurt(s, g.frail[n].to_u64(), c.harm, d, 2.0, .Some(b.of)) } }
         .Nobody => ()
     }
 }

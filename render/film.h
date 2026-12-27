@@ -11,7 +11,7 @@ typedef struct {
     float warmth, corners, eye, grain;
     float shadows[3], sharpen, middle[3], mist, lights[3], rays;    /* the three wheels, 1 1 1 is as it is */
     float bend, fringe, flare, breathes;
-    float table, table_n, table_by, veil;                    /* a picture with a table of colours: its number, steps to a side, how much of it */
+    float table, table_n, table_by, upscales;                /* a picture with a table of colours: its number, steps to a side, how much of it. 1 when upscale.m may be used */
 } FilmGiven;
 enum { EDGES_BEST, EDGES_FAST, EDGES_NONE };
 /* For measuring: the part named by `again` is worked out six times instead of once. */
@@ -29,6 +29,8 @@ typedef struct {
     SDL_GPUTexture *extra;                                   /* flare and beams, in a quarter of the size */
     SDL_GPUTexture *cube;                                    /* what the screen shows for each color of the light, for the look `cube_for` */
     float cube_for[24]; bool cube_there, crisp_there;
+    Upscale *up;                                             /* what puts the pictures together while things move, see upscale.m, or NULL */
+    uint32_t up_run, up_w, up_h, up_same; bool up_last, up_ever;       /* pictures it made in a row; the size asked for last, and for how many pictures; it made the last one; there was one before */
     float open;                                              /* how much of the way since the last picture falls into the time the shutter is open. 0: nothing is smeared */
 } FilmTargets;
 typedef struct {

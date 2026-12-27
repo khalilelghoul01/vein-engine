@@ -17,24 +17,31 @@ priv struct Quiet { key: u64, n: u32 }
 
 /// Which tree a thing is in.
 @derive(Copy, Eq)
-priv enum Home { None, Fixed, Resting, Moving }
+priv enum Home { None, Fixed, Resting, Moving, Driven }
+
+/// The box in which what is carried stands in its tree: with room for where it goes in the next steps. Nothing is done to the tree until it comes out of there.
+priv fn roomy(t: Thing) -> Span {
+    if !t.sent { return wider(t.span, 0.05) }
+    let s = if t.goal_turn == t.turn { t.span } else { both(t.span, wider(Span { lo: t.goal, hi: t.goal }, t.big)) }
+    wider(s, 0.05 + low(12.0 * size(minus(t.goal, t.place)), 2.0 * t.big + 1.0))
+}
 
 priv fn settle(mut w: World, i: u64) {
     let t = w.all[i]
     let k = i.to_u32()
-    w.all[i].home = if t.kind == .Still { .Fixed } else if t.kind == .Falling && !t.asleep { .Moving } else { .Resting }
-    w.all[i].twig = match w.all[i].home { .Fixed => enter(mut w.fixed, t.span, k), .Moving => enter(mut w.moving, t.span, k), _ => enter(mut w.resting, t.span, k) }
+    w.all[i].home = if t.kind == .Still { .Fixed } else if t.kind == .Carried { .Driven } else if t.asleep { .Resting } else { .Moving }
+    w.all[i].twig = match w.all[i].home { .Fixed => enter(mut w.fixed, t.span, k), .Moving => enter(mut w.moving, t.span, k), .Driven => enter(mut w.driven, roomy(t), k), _ => enter(mut w.resting, t.span, k) }
 }
 
 priv fn uproot(mut w: World, i: u64) {
     let t = w.all[i]
-    match t.home { .Fixed => leave(mut w.fixed, t.twig), .Moving => leave(mut w.moving, t.twig), .Resting => leave(mut w.resting, t.twig), .None => {} }
+    match t.home { .Fixed => leave(mut w.fixed, t.twig), .Moving => leave(mut w.moving, t.twig), .Driven => leave(mut w.driven, t.twig), .Resting => leave(mut w.resting, t.twig), .None => {} }
     w.all[i].home = .None
 }
 
 /// Plants one of the trees anew, with `more` things in it. What has another home by now is left out.
 priv fn plant_all(mut w: World, home: Home, more: Vec<u32>) {
-    let g = match home { .Fixed => std.mem.replace(mut w.fixed, Grove {}), .Moving => std.mem.replace(mut w.moving, Grove {}), _ => std.mem.replace(mut w.resting, Grove {}) }
+    let g = match home { .Fixed => std.mem.replace(mut w.fixed, Grove {}), .Moving => std.mem.replace(mut w.moving, Grove {}), .Driven => std.mem.replace(mut w.driven, Grove {}), _ => std.mem.replace(mut w.resting, Grove {}) }
     let seeds: Vec<Seed> = Vec.with_capacity(g.many + more.len())
     for t in g.all { if t.id != NOBODY && w.all[t.id.to_u64()].home == home { seeds.push(seed_of(w, t.id)) } }
     for i in more { seeds.push(seed_of(w, i)) }
@@ -43,10 +50,11 @@ priv fn plant_all(mut w: World, home: Home, more: Vec<u32>) {
     match home {
         .Fixed => { w.fixed = move g }
         .Moving => { w.moving = move g }
+        .Driven => { w.driven = move g }
         _ => { w.resting = move g }
     }
 }
-priv fn seed_of(w: World, i: u32) -> Seed { let s = w.all[i.to_u64()].span; Seed { lo: four(s.lo), hi: four(s.hi), id: i } }
+priv fn seed_of(w: World, i: u32) -> Seed { let t = w.all[i.to_u64()]; let s = if t.kind == .Carried { roomy(t) } else { t.span }; Seed { lo: four(s.lo), hi: four(s.hi), id: i } }
 
 /// After every step what is awake is somewhere else. Mostly the boxes only have to be fitted anew.
 priv fn follow(mut w: World) {
@@ -72,6 +80,7 @@ priv fn follow(mut w: World) {
 priv fn tend(mut w: World) {
     if w.fixed.fresh > 64 && w.fixed.fresh * 2 > w.fixed.many { plant_all(mut w, .Fixed, []) }
     if w.resting.fresh > 64 && w.resting.fresh * 2 > w.resting.many { plant_all(mut w, .Resting, []) }
+    if w.driven.fresh > 64 && w.driven.fresh > w.driven.many { plant_all(mut w, .Driven, []) }
 }
 
 /// Moves many things to another tree at once. One by one is quicker for a few, planting anew for many.
@@ -268,6 +277,7 @@ pub fn World.shift(mut w: World, by: math.Vec3) {
     let far = four(by)
     for t in mut w.fixed.all { t.lo = t.lo + far; t.hi = t.hi + far }
     for t in mut w.resting.all { t.lo = t.lo + far; t.hi = t.hi + far }
+    for t in mut w.driven.all { t.lo = t.lo + far; t.hi = t.hi + far }
     for t in mut w.moving.all { t.lo = t.lo + far; t.hi = t.hi + far }
     for l in mut w.links { if l.b == NOBODY { l.on_b = plus(l.on_b, by) } }
     for l in mut w.limps { shift_limp(mut l, by) }

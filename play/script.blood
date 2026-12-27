@@ -37,7 +37,7 @@ pub struct PlayArgs {
     pub size: str = ""
     /// Makes a film of everything the player sees, from the first step to the last, at most 60 seconds: a file that ends in .mp4, such as films/walk.mp4.
     pub film: str = ""
-    /// Pictures in each second of the film: 10, 12, 15, 20, 30 or 60.
+    /// Pictures in each second of the film: 10, 12, 15, 20, 30 or 60, or 2 or 5 for a quick look at a long one.
     pub frames: u32 = 30
 }
 
@@ -462,7 +462,7 @@ fn Run.screen(mut r: Run) -> face.List needs { face.Native } {
 fn Run.button_of(r: Run, k: Step) -> str {
     let .Some(t) = k.click else { return "" }
     if t.point is .Some { return "" }
-    if r.pick(t.name) is .Some(i) { if r.game.copy.things[i].parts.button is .Some(b) { return b.text.clone() } }
+    if r.pick(t.name) is .Some(i) { if r.game.copy.all.button.of(i) is .Some(b) { return b.text.clone() } }
     ""
 }
 
@@ -624,7 +624,7 @@ fn Run.note_heard(mut r: Run, p: sound.Player) {
     r.out.heard = all
 }
 
-fn size_of(text: str) -> (u32, u32) fails { core.Refused } {
+pub fn size_of(text: str) -> (u32, u32) fails { core.Refused } {
     let parts = std.text.split(text, "x")
     if parts.len() == 2 {
         let w = std.num.parse_u32(parts[0]) ?? 0
@@ -723,7 +723,7 @@ fn Run.click_of(mut r: Run, k: Step) -> Option<Pointed> {
     let went = Went { step: r.at + 1, what: "click ${label_of(t)}", ok: true, at: tidy(r.game.seconds()) }
     let thing: Option<u64> = if t.point is .Some { .None } else { r.pick(t.name) }
     let g: view Game = r.game
-    if thing is .Some(i) { if g.copy.things[i].parts.button is .Some { return .None } }
+    if thing is .Some(i) { if g.copy.all.button.of(i) is .Some { return .None } }
     if t.point is .None && thing is .None { went.ok = false; went.why = "it is not there any more"; r.out.ways.push(went); return .None }
     let from = g.head(g.look)
     let p = Pointed { from, way: (if t.point is .Some(p) { point_of(p) } else { g.middle(g.copy, r.models, thing ?? 0).center() }).sub(from).normalize_or_zero() }
@@ -849,8 +849,8 @@ fn Run.going(mut r: Run, k: Step) -> Option<Input> {
         if t.point is .None && r.thing is .None { r.went.why = "it is not there any more"; r.went.at = tidy(g.seconds()); r.out.ways.push(r.went.clone()); return .None }
         // A gate is reached by going through the part of it that counts.
         if r.thing is .Some(i) {
-            if s.things[i].parts.goal is .None && s.things[i].parts.passage is .None && s.things[i].parts.pickup is .None {
-                for n in i + 1..s.end(i) { if s.things[n].parts.goal is .Some || s.things[n].parts.passage is .Some { r.thing = .Some(n); break } }
+            if s.all.goal.of(i) is .None && s.all.passage.of(i) is .None && s.all.pickup.of(i) is .None {
+                for n in i + 1..s.end(i) { if s.all.goal.of(n) is .Some || s.all.passage.of(n) is .Some { r.thing = .Some(n); break } }
             }
         }
         r.trip = Trip { thing: r.thing, point: if t.point is .Some(p) { point_of(p) } else { math.Vec3.ZERO }, run: k.run }
@@ -970,13 +970,16 @@ fn Run.draw_with(mut r: Run, mut d: render.Renderer) -> Vec<u8> needs { std.sys.
 }
 
 /// Everything that is in the next picture. `now` as for `Game.paint`.
-fn Run.framed(mut r: Run, mut d: render.Renderer, now: Option<f64>) -> stage.Shown needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+fn Run.framed(mut r: Run, mut d: render.Renderer, now: Option<f64>) -> stage.Shown needs { std.sys.Host, render.Native, face.Native } fails { render.Error } { r.framed_at(mut d, now, 1.0)? }
+
+/// The same between the step before, 0, and this one, 1.
+fn Run.framed_at(mut r: Run, mut d: render.Renderer, now: Option<f64>, part: f32) -> stage.Shown needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
     r.models.settle(r.game.copy, mut d)?
     for p in r.models.problems() { if !r.out.problems.contains(p) { r.out.problems.push(p.clone()) } }
-    let v = r.game.view(1.0, r.w.to_f32(), r.h.to_f32())
-    let _ = r.game.paint(mut r.models, v, 1.0, now, mut d, r.face.screens(r.game.copy))?
+    let v = r.game.view(part, r.w.to_f32(), r.h.to_f32())
+    let _ = r.game.paint(mut r.models, v, part, now, mut d, r.face.screens(r.game.copy))?
     if r.face.has_boards() {
-        r.face.lay_boards(r.game.copy, v, r.game.places(1.0), r.game.gone(), r.models)
+        r.face.lay_boards(r.game.copy, v, r.game.places(part), r.game.gone(), r.models)
         r.open_painter()?
         if move r.painter.take() is .Some(p) {
             let done = try r.face.paint_boards(r.game.copy, mut r.models, mut p, mut d, true)
@@ -984,14 +987,14 @@ fn Run.framed(mut r: Run, mut d: render.Renderer, now: Option<f64>) -> stage.Sho
             let _ = done?
         }
         // Mirrors and other cameras see them too.
-        let _ = r.game.paint(mut r.models, v, 1.0, now, mut d, r.face.screens(r.game.copy))?
+        let _ = r.game.paint(mut r.models, v, part, now, mut d, r.face.screens(r.game.copy))?
     }
-    let shown = stage.build_at(r.game.copy, r.models, v, r.game.places(1.0), r.game.gone(), stage.Marks { hover: r.game.meant(), called: .Some(r.game.swarms_called()), noises: r.game.noises() })
+    let shown = stage.build_at(r.game.copy, r.models, v, r.game.places(part), r.game.gone(), stage.Marks { hover: r.game.meant(), called: .Some(r.game.swarms_called()), noises: r.game.noises() })
     shown.frame.stirs = r.game.stirs()
-    r.game.drape(r.models, 1.0, mut shown.frame)
+    r.game.drape(r.models, part, mut shown.frame)
     for b in r.game.beams() { shown.beam(b.way, b.thick, b.color) }
     shown.frame.wakes = r.game.wakes()
-    r.game.dust(r.models, 1.0, mut shown.frame)
+    r.game.dust(r.models, part, mut shown.frame)
     shown
 }
 

@@ -26,9 +26,9 @@ fn Game.sting(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>, met: Vec<u64>
 fn Game.sting_one(mut g: Game, s: stage.Scene, by: u64, to: u64) {
     if g.prize[by] == NONE || g.frail[to] == NONE { return }
     let (by, who) = (g.prize[by].to_u64(), g.frail[to].to_u64())
-    let .Some(h) = s.things[by].parts.harm else { return }
+    let .Some(h) = s.all.harm.of(by) else { return }
     // Two that both hurt leave each other alone, or a crowd of enemies would do the player's work.
-    if g.gone[who] || (s.things[who].parts.harm is .Some && g.played != Option.Some(who)) || (who >= by && who < s.end(by)) { return }
+    if g.gone[who] || (s.all.harm.of(who) is .Some && g.played != Option.Some(who)) || (who >= by && who < s.end(by)) { return }
     let n = g.sores.find_index { x => x.by == by && x.who == who }
     if n is .Some(n) {
         g.sores[n].seen = g.steps
@@ -41,7 +41,7 @@ fn Game.sting_one(mut g: Game, s: stage.Scene, by: u64, to: u64) {
 
 /// Takes points from a Health and pushes its owner away. `false` when it has none, or was hurt a moment ago.
 fn Game.hurt(mut g: Game, s: stage.Scene, who: u64, points: f32, way: math.Vec3, push: f32, by: Option<u64>) -> bool {
-    let .Some(h) = s.things[who].parts.health else { return false }
+    let .Some(h) = s.all.health.of(who) else { return false }
     let me = g.played == Option.Some(who)
     if g.gone[who] || points <= 0.0 || g.steps < g.calm[who] || (me && (g.state != .Playing || g.film is .Some)) { return false }
     g.life[who] -= points
@@ -62,7 +62,7 @@ fn Game.hurt(mut g: Game, s: stage.Scene, who: u64, points: f32, way: math.Vec3,
 
 fn Game.heal(mut g: Game, s: stage.Scene, points: f32) {
     let .Some(p) = g.played else { return }
-    let .Some(h) = s.things[p].parts.health else { return }
+    let .Some(h) = s.all.health.of(p) else { return }
     let more = std.num.min(points, h.points - g.life[p])
     if more <= 0.0 { return }
     g.life[p] += more
@@ -98,7 +98,7 @@ fn Game.perish(mut g: Game, s: stage.Scene, why: str, by: Option<u64>) {
     if seat is .Some(k) { g.after_a_life(s, k) }
     g.harm = 0.0
     if g.played is .Some(p) {
-        if s.things[p].parts.health is .Some(h) { g.life[p] = h.points }
+        if s.all.health.of(p) is .Some(h) { g.life[p] = h.points }
         // A moment to look around in.
         g.calm[p] = g.steps + RATE
     }
@@ -106,8 +106,7 @@ fn Game.perish(mut g: Game, s: stage.Scene, why: str, by: Option<u64>) {
     // A friend comes along instead.
     for n in 0..g.hunters.len() {
         if !g.hunts(g.hunters[n]) { continue }
-        let p: view stage.Parts = s.things[g.hunters[n].of].parts
-        let friend = p.chaser is .None && p.hazard is .None && p.harm is .None && g.hunters[n].whom == .Player
+        let friend = s.all.chaser.of(g.hunters[n].of) is .None && s.all.hazard.of(g.hunters[n].of) is .None && s.all.harm.of(g.hunters[n].of) is .None && g.hunters[n].whom == .Player
         g.hunters[n].walker.feet = if friend { g.walker.feet.add(math.Vec3.Y.scale(if g.hunters[n].ghost { g.hunters[n].over } else { 0.0 })) } else { g.hunters[n].feet }
         g.hunters[n].walker.velocity = math.Vec3.ZERO
         g.hunters[n].pace = math.Vec3.ZERO

@@ -36,7 +36,7 @@ To spare them this, you need a paid account as an Apple developer. Put its name 
 
 ## What the player can set
 
-Under Escape: full screen or a window, the quality of the picture in three steps, brightness, loudness of music and sounds, speed and direction of the mouse, a gamepad, and every key. Cmd F also switches between full screen and a window.
+Under Escape: full screen or a window, the quality of the picture in three steps, upscaling, brightness, loudness of music and sounds, speed and direction of the mouse, a gamepad, and every key. Cmd F also switches between full screen and a window.
 
 Settings and saved games lie in the player's own `Library/Application Support`, in a folder with the name of the game. A new version of your game with the same name finds them again.
 

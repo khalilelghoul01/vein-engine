@@ -53,6 +53,22 @@ test "code sends a creature somewhere, also through a saved game, and frightens 
     }
 }
 
+test "code turns a creature where it stands, and it stays on its feet" {
+    provide { std.sys.Host } {
+        let g = start(walled(r#""mind":"calm","rules":["else: stand"],"foes":"""#))
+        go(mut g, 0.5, Input {})
+        let dog = g.brains[0].of
+        let feet = g.hunters[0].walker.feet
+        for _ in 0..120 { g.ask([.Put { of: dog.to_u32(), place: stage.origin(g.now[dog]), turn: math.Quat.from_axis_angle(math.Vec3.Y, 90.0 * TURN) }]); g.step(Input {}) }
+        assert g.hunters[0].walker.feet.distance(feet) < 0.02
+        assert rest_of(yaw_of(g.now[dog]) - 90.0).abs() < 1.0
+        // Somewhere else at once, on its feet there.
+        g.ask([.Put { of: dog.to_u32(), place: stage.origin(g.now[dog]).add(math.Vec3.X.scale(2.0)), turn: math.Quat.IDENTITY }])
+        g.step(Input {})
+        assert g.hunters[0].walker.feet.distance(feet.add(math.Vec3.X.scale(2.0))) < 0.05
+    }
+}
+
 test "ten hunters come round what hurts and stand all around the player" {
     provide { std.sys.Host } {
         let all: Vec<(str, str)> = [("floor", FLOOR), ("me", r#"{"Transform":{"position":[0,0,3]},"Player":{},"Health":{"points":100000}}"#)
@@ -147,5 +163,16 @@ test "a creature finds its way over hills, on the ground and never in it" {
             top = std.num.max(top, off)
         }
         assert count(g, "arrived") == 1 && low > -0.25 && top < 0.5
+    }
+}
+
+test "a signal that code sends is heard by the scene and by the rest of the code, once" {
+    provide { std.sys.Host } {
+        let g = start([("floor", FLOOR), ("me", ME)])
+        g.ask([.Send { signal: "bell" }])
+        g.step(Input {})
+        assert g.hears("bell") && g.told().signals == ["bell"]
+        g.step(Input {})
+        assert !g.hears("bell") && g.told().signals.len() == 0
     }
 }

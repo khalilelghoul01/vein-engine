@@ -86,7 +86,7 @@ uint32_t render_sheet_done(uint64_t handle, uint32_t id, uint64_t *out, size_t o
     SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(c);
     /* `cycle`: a picture that is still being drawn keeps the one before. */
     SDL_UploadToGPUTexture(pass, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = s->memory, .pixels_per_row = s->row, .rows_per_layer = s->h },
-        &(SDL_GPUTextureRegion){ .texture = p->made, .w = s->w, .h = s->h, .d = 1 }, true);
+        &(SDL_GPUTextureRegion){ .texture = p->made, .w = s->w, .h = s->h, .d = 1 }, false);
     SDL_EndGPUCopyPass(pass);
     if (s->w > 1 || s->h > 1) SDL_GenerateMipmapsForGPUTexture(c, p->made);
     if (!(p->busy[k] = SDL_SubmitGPUCommandBufferAndAcquireFence(c))) return fail("submit");

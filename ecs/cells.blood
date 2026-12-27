@@ -1,0 +1,68 @@
+/// Who is near? A net of squares over the ground, filled anew in every step, so nothing has to be kept in order while everybody moves.
+namespace ecs
+
+/// Filling it costs about as much as walking through the places once, and asking looks only at the squares around.
+pub struct Cells {
+    /// How wide a square is, in metres. About as wide as one usually asks.
+    wide: f32
+    /// Where the rows of each square begin in `order`. There are as many squares as a power of two; far ones share.
+    from: Vec<u32> = []
+    order: Vec<u32> = []
+    spots: Vec<(f32, f32, u32)> = []
+}
+
+pub fn Cells.new(wide: f32) -> Cells { Cells { wide: if wide > 0.0001 { wide } else { 1.0 } } }
+
+fn square_of(x: f32, z: f32, wide: f32, mask: u64) -> u64 { cell_of((x / wide).floor().to_i64(), (z / wide).floor().to_i64(), mask) }
+fn cell_of(i: i64, j: i64, mask: u64) -> u64 {
+    let h = i.to_u64().wrapping_mul(0x9e3779b97f4a7c15) ^ j.to_u64().wrapping_mul(0xc2b2ae3d27d4eb4f)
+    (h ^ (h >> 29)) & mask
+}
+
+/// Takes in where everybody is. `at` says where along x and z a component is.
+pub fn Cells.fill<A>(mut c: Cells, places: Column<A>, at: |A| -> (f32, f32)) {
+    let n = places.rows.len()
+    let squares: u64 = 16
+    while squares < n { squares *= 2 }
+    c.spots.clear()
+    c.from.clear()
+    c.order.clear()
+    for _ in 0..squares + 1 { c.from.push(0) }
+    for r in 0..n { let (x, z) = at(places.rows[r]); c.spots.push((x, z, places.who[r])) }
+    for s in c.spots { let k = square_of(s.0, s.1, c.wide, squares - 1); c.from[k + 1] = c.from[k + 1] + 1 }
+    for k in 0..squares { c.from[k + 1] = c.from[k + 1] + c.from[k] }
+    for _ in 0..n { c.order.push(0) }
+    let next = c.from.clone()
+    for r in 0..n { let k = square_of(c.spots[r].0, c.spots[r].1, c.wide, squares - 1); c.order[next[k].to_u64()] = r.to_u32(); next[k] = next[k] + 1 }
+}
+
+/// Calls `f` for everybody within `far` metres, with their number and how far away they are.
+pub fn Cells.near(c: Cells, x: f32, z: f32, far: f32, f: |u64, f32| -> ()) {
+    if c.from.len() < 2 || !(far >= 0.0) { return }
+    let mask = c.from.len() - 2
+    let (i0, i1) = (((x - far) / c.wide).floor().to_i64(), ((x + far) / c.wide).floor().to_i64())
+    let (j0, j1) = (((z - far) / c.wide).floor().to_i64(), ((z + far) / c.wide).floor().to_i64())
+    let i = i0
+    while i <= i1 {
+        let j = j0
+        while j <= j1 {
+            let k = cell_of(i, j, mask)
+            for n in c.from[k].to_u64()..c.from[k + 1].to_u64() {
+                let (px, pz, who) = c.spots[c.order[n].to_u64()]
+                // Another square may share this place in the list.
+                if (px / c.wide).floor().to_i64() != i || (pz / c.wide).floor().to_i64() != j { continue }
+                let d = ((px - x) * (px - x) + (pz - z) * (pz - z)).sqrt()
+                if d <= far { f(who.to_u64(), d) }
+            }
+            j += 1
+        }
+        i += 1
+    }
+}
+
+/// The nearest one, other than `but`.
+pub fn Cells.nearest(c: Cells, x: f32, z: f32, far: f32, but: u64) -> Option<u64> {
+    let (best, who): (f32, Option<u64>) = (far, .None)
+    c.near(x, z, far, |of: u64, d: f32| -> () { if of != but && (d < best || who is .None) { best = d; who = .Some(of) } })
+    who
+}

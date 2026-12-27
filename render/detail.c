@@ -11,7 +11,7 @@ static const uint32_t UNIT[HEAPS] = { 12, 16, 4, CLUSTER * 4, GROUP * 4 };
 enum { LISTED, WAITING, SEEN, INDICES, PYRAMID, COUNTERS, BINS, JOBS, VIEWS, BUFFERS };
 enum { K_GROUPS, K_GROUPS_AGAIN, K_CLUSTERS, K_CLUSTERS_AGAIN, K_SUMS, K_INDICES, K_PYRAMID, K_PYRAMID_MORE, KERNELS };
 /* Places in the counters, as in detail.metal. */
-enum { C_GROUPS = 0, C_INDEX = 6, C_WAIT_GROUPS = 12, C_WAIT_CLUSTERS = 15, C_SHORT = 23 };
+enum { C_GROUPS = 0, C_INDEX = 6, C_WAIT_GROUPS = 12, C_WAIT_CLUSTERS = 15, C_USED = 22, C_SHORT = 23 };
 
 typedef struct { uint32_t at, size; } Piece;
 typedef struct { SDL_GPUBuffer *buffer; uint32_t room; Piece *free; uint32_t free_count, free_room; } Heap;
@@ -54,7 +54,7 @@ Detail *detail_open(uint64_t gpu, SDL_GPUDevice *device, const char *code, size_
     static const struct { const char *name; uint32_t in, out, textures, x, y; } make[KERNELS] = {
         [K_GROUPS] = { "detail_groups", 5, 3, 0, 64, 1 }, [K_GROUPS_AGAIN] = { "detail_groups_again", 3, 3, 0, 64, 1 },
         [K_CLUSTERS] = { "detail_clusters", 5, 5, 0, 32, 1 }, [K_CLUSTERS_AGAIN] = { "detail_clusters_again", 3, 4, 0, 64, 1 },
-        [K_SUMS] = { "detail_sums", 0, 2, 0, 1, 1 }, [K_INDICES] = { "detail_indices", 3, 2, 0, 128, 1 },
+        [K_SUMS] = { "detail_sums", 0, 2, 0, 256, 1 }, [K_INDICES] = { "detail_indices", 3, 2, 0, 128, 1 },
         [K_PYRAMID] = { "detail_pyramid", 0, 1, 1, 16, 16 }, [K_PYRAMID_MORE] = { "detail_pyramid_more", 0, 1, 0, 16, 16 } };
     bool ok = true;
     for (int k = 0; k < KERNELS && ok; k++) {
@@ -116,7 +116,8 @@ static bool find_room(Detail *d, int k, uint32_t size, Piece *out) {
             if (h->free[i].size == 0) memmove(h->free + i, h->free + i + 1, (--h->free_count - i) * sizeof *h->free);
             return true;
         }
-        uint64_t room = (uint64_t)h->room + size + (h->room ? size / 4 : 0);
+        /* Models come one after another, and each time all that is there is copied: so it grows by a half, and by no more than 8 MB more than is needed. */
+        uint64_t room = (uint64_t)h->room + SDL_max(size, SDL_min(h->room / 2, (8u << 20) / UNIT[k]));
         if (room * UNIT[k] > UINT32_MAX) return SDL_SetError("the detailed models are too big for this graphics card");
         SDL_GPUBuffer *more = SDL_CreateGPUBuffer(d->device, &(SDL_GPUBufferCreateInfo){ .usage = k <= LOOKS ? SHOWN : IN, .size = (uint32_t)room * UNIT[k] });
         SDL_GPUCommandBuffer *c = more ? SDL_AcquireGPUCommandBuffer(d->device) : NULL;
@@ -158,19 +159,23 @@ static Look look_of(const float *v) {
     return l;
 }
 
-/* The lists of `asset.Detail`. `two_sided` has a number per part. `first_group` is where its groups are. Answers an id, or 0. */
-uint32_t render_detail_put(uint64_t gpu, const float *v, size_t vn, const uint32_t *refs, size_t rn, const uint32_t *triangles, size_t tn,
-                           const uint32_t *clusters, size_t cn, const uint32_t *groups, size_t gn, const uint32_t *two_sided, size_t sn, uint32_t *first_group, size_t fn) {
+void detail_pack(const float *v, const uint32_t *refs, size_t n, void *out) {
+    float *places = out;
+    Look *looks = (Look *)((char *)out + n * UNIT[PLACES]);
+    for (size_t i = 0; i < n; i++) { const float *p = v + (size_t)refs[i] * STRIDE; memcpy(places + i * 3, p, 12); looks[i] = look_of(p); }
+}
+
+uint32_t detail_send(uint64_t gpu, const DetailLists *l, uint32_t *first_group) {
     Detail **at = render_detail_of(gpu), *d = at ? *at : NULL;
     if (!d) return 0;
-    if (vn % STRIDE || cn % CLUSTER || gn % GROUP || !rn || !tn || !cn || !gn || fn != 1 || (rn | tn) > 1u << 28) return render_refuse("the detail does not fit together");
+    const size_t rn = l->corners_n, tn = l->triangles_n, cn = l->clusters_n, gn = l->groups_n;
+    if (cn % CLUSTER || gn % GROUP || !rn || !tn || !cn || !gn || (rn | tn) > 1u << 28) return render_refuse("the detail does not fit together");
     uint32_t counts[HEAPS] = { (uint32_t)rn, (uint32_t)rn, (uint32_t)tn, (uint32_t)(cn / CLUSTER), (uint32_t)(gn / GROUP) };
-    for (size_t i = 0; i < rn; i++) if (refs[i] >= vn / STRIDE) return render_refuse("the detail does not fit together");
     for (uint32_t i = 0; i < counts[CLUSTERS]; i++) {
-        const uint32_t *c = clusters + (size_t)i * CLUSTER;
-        if ((uint64_t)c[10] + (c[12] >> 16) > rn || (uint64_t)c[11] + (c[12] & 0xffff) > tn || (c[12] & 0xffff) > 128 || c[13] >= sn) return render_refuse("the detail does not fit together");
+        const uint32_t *c = l->clusters + (size_t)i * CLUSTER;
+        if ((uint64_t)c[10] + (c[12] >> 16) > rn || (uint64_t)c[11] + (c[12] & 0xffff) > tn || (c[12] & 0xffff) > 128 || c[13] >= l->parts_n) return render_refuse("the detail does not fit together");
     }
-    for (uint32_t i = 0; i < counts[GROUPS]; i++) if ((uint64_t)groups[i * GROUP + 9] + groups[i * GROUP + 10] > counts[CLUSTERS]) return render_refuse("the detail does not fit together");
+    for (uint32_t i = 0; i < counts[GROUPS]; i++) if ((uint64_t)l->groups[i * GROUP + 9] + l->groups[i * GROUP + 10] > counts[CLUSTERS]) return render_refuse("the detail does not fit together");
     Held h = { .used = true };
     uint64_t total = 0;
     for (int k = 0; k < HEAPS; k++) total += (uint64_t)counts[k] * UNIT[k];
@@ -180,22 +185,20 @@ uint32_t render_detail_put(uint64_t gpu, const float *v, size_t vn, const uint32
     bool ok = to != NULL;
     for (int k = 0; k < HEAPS && ok; k++) ok = find_room(d, k, counts[k], &h.in[k]);
     if (ok) {
-        float *places = (float *)to;
-        Look *looks = (Look *)(to + rn * UNIT[PLACES]);
-        for (size_t i = 0; i < rn; i++) { const float *p = v + (size_t)refs[i] * STRIDE; memcpy(places + i * 3, p, 12); looks[i] = look_of(p); }
-        char *next = (char *)(looks + rn);
-        memcpy(next, triangles, tn * 4);
+        memcpy(to, l->packed, rn * DETAIL_CORNER);
+        char *next = to + rn * DETAIL_CORNER;
+        memcpy(next, l->triangles, tn * 4);
         next += tn * 4;
         for (uint32_t i = 0; i < counts[CLUSTERS]; i++, next += CLUSTER * 4) {
             uint32_t c[CLUSTER];
-            memcpy(c, clusters + (size_t)i * CLUSTER, sizeof c);
-            if (two_sided[c[13]]) c[9] = 127u << 24;         /* its backs are seen too */
+            memcpy(c, l->clusters + (size_t)i * CLUSTER, sizeof c);
+            if (l->two_sided[c[13]]) c[9] = 127u << 24;      /* its backs are seen too */
             c[10] += h.in[PLACES].at; c[11] += h.in[TRIANGLES].at;
             memcpy(next, c, sizeof c);
         }
         for (uint32_t i = 0; i < counts[GROUPS]; i++, next += GROUP * 4) {
             uint32_t g[GROUP];
-            memcpy(g, groups + (size_t)i * GROUP, sizeof g);
+            memcpy(g, l->groups + (size_t)i * GROUP, sizeof g);
             g[9] += h.in[CLUSTERS].at;
             memcpy(next, g, sizeof g);
         }
@@ -228,6 +231,19 @@ uint32_t render_detail_put(uint64_t gpu, const float *v, size_t vn, const uint32
     d->held[id] = h;
     *first_group = h.in[GROUPS].at;
     return id + 1;
+}
+
+/* The lists of `asset.Detail`. `two_sided` has a number per part. `first_group` is where its groups are. Answers an id, or 0. */
+uint32_t render_detail_put(uint64_t gpu, const float *v, size_t vn, const uint32_t *refs, size_t rn, const uint32_t *triangles, size_t tn,
+                           const uint32_t *clusters, size_t cn, const uint32_t *groups, size_t gn, const uint32_t *two_sided, size_t sn, uint32_t *first_group, size_t fn) {
+    if (vn % STRIDE || !rn || fn != 1) return render_refuse("the detail does not fit together");
+    for (size_t i = 0; i < rn; i++) if (refs[i] >= vn / STRIDE) return render_refuse("the detail does not fit together");
+    void *packed = SDL_malloc(rn * DETAIL_CORNER);
+    if (!packed) return render_refuse("memory for the detailed model");
+    detail_pack(v, refs, rn, packed);
+    const uint32_t id = detail_send(gpu, &(DetailLists){ packed, triangles, clusters, groups, two_sided, rn, tn, cn, gn, sn }, first_group);
+    SDL_free(packed);
+    return id;
 }
 
 void render_detail_free(uint64_t gpu, uint32_t id) {
@@ -360,7 +376,7 @@ bool detail_cull(Detail *d, SDL_GPUCommandBuffer *c, SDL_GPUBuffer *instances, c
     SDL_GPUCopyPass *p = render_sends(c);
     uint32_t from = 0;
     for (int k = 0; k < 4; k++) {
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->upload, from }, &(SDL_GPUBufferRegion){ d->buffers[into[k]], 0, sizes[k] }, true);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->upload, from }, &(SDL_GPUBufferRegion){ d->buffers[into[k]], 0, sizes[k] }, false);
         from += sizes[k];
     }
     render_sent(p);
@@ -436,7 +452,7 @@ bool detail_short(Detail *d) {
     d->counted = false;
     const uint32_t *n = SDL_MapGPUTransferBuffer(d->device, d->download, false);
     if (!n) return false;
-    uint32_t missing = n[C_SHORT];
+    const uint32_t missing = n[C_SHORT], need = n[C_USED];
     if (SDL_getenv("RENDER_DETAIL")) {
         SDL_Log("detail: %u jobs, groups %u + %u, hidden groups %u clusters %u, clusters %u, triangles %u, short %u", d->job_count, n[0], n[3], n[18], n[19], n[20], n[22] / 3, missing);
         for (uint32_t k = 0; k < told(d); k++) SDL_Log("  list %u%s: %u triangles", k, k < d->camera_bins ? " camera" : k < d->bins ? "" : " camera again", n[COUNTS + k * BIN] / 3);
@@ -445,6 +461,7 @@ bool detail_short(Detail *d) {
     bool longer = false;
     if (missing & 1 && d->most_groups < 1u << 22) { d->most_groups *= 2; longer = true; }
     if ((missing & 1 || missing & 2) && d->most_clusters < 1u << 23) { d->most_clusters *= 2; longer = true; }
-    if (missing & 4 && d->most_indices < 192u << 20) { d->most_indices *= 2; longer = true; }
+    /* As many as there would have been and a quarter more, in whole millions. */
+    if (missing & 4 && d->most_indices < 192u << 20) { d->most_indices = SDL_clamp((need + need / 4) >> 20, (d->most_indices >> 20) + 1, 192u) << 20; longer = true; }
     return longer;
 }

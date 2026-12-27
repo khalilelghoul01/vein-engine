@@ -3,13 +3,14 @@ namespace render
 
 /// What tells such a model from every other one. All of it goes into the material, see `material_of`.
 @derive(Copy, Eq, Hash)
-struct Dress { model: u32, picture: u32, shines: bool = false, tint: u32 = 0, bright: u32 = 0, look: u32 = 0, holes: bool = false, veil: bool = false }
+struct Dress { model: u32, picture: u32, shines: bool = false, tint: u32 = 0, bright: u32 = 0, look: u32 = 0, holes: bool = false, veil: bool = false, relief: u32 = 0, grain: u32 = 0, metals: bool = false, bumps: u32 = 0, deep: u32 = 0 }
 
 /// Whether it needs a model of its own.
-fn Item.dressed(i: Item) -> bool { i.picture != 0 || i.look.n != 0 || i.opacity < 1.0 }
+fn Item.dressed(i: Item) -> bool { i.picture != 0 || i.relief != 0 || i.grain != 0 || i.look.n != 0 || i.opacity < 1.0 }
 
 fn Dress.of(i: Item) -> Dress {
     let d = Dress { model: i.model.n, picture: i.picture, shines: i.shines, look: i.look.n, holes: i.holes && i.picture != 0, veil: i.opacity < 1.0 && i.look.n == 0 }
+    if !i.shines && (i.relief != 0 || i.grain != 0) { d.relief = i.relief; d.grain = i.grain; d.metals = i.metals; d.bumps = std.f32.to_bits(i.bumps); d.deep = std.f32.to_bits(i.deep) }
     // Paint takes colour and glow from the item itself, so that many colours share one material.
     if i.shines {
         for c in i.color { d.tint = d.tint << 8 | (std.num.clamp(c, 0.0, 1.0) * 255.0 + 0.5).to_u32() }
@@ -19,7 +20,10 @@ fn Dress.of(i: Item) -> Dress {
 }
 
 priv fn material_of(d: Dress) -> asset.Material {
-    if !d.shines { return if d.holes { asset.Material { cutoff: 0.5, two_sided: true } } else { asset.Material {} } }
+    if !d.shines {
+        let own = asset.Material { metallic: if d.metals { 1.0 } else { 0.0 }, bumps: std.f32.from_bits(d.bumps), deep: std.f32.from_bits(d.deep) }
+        return if d.holes { asset.Material { cutoff: 0.5, two_sided: true, ..own } } else { own }
+    }
     let light = std.f32.from_bits(d.bright)
     let one = light / 255.0
     asset.Material { color: [0.0, 0.0, 0.0, 1.0], glow: [(d.tint >> 16).to_f32() * one, (d.tint >> 8 & 255).to_f32() * one, (d.tint & 255).to_f32() * one] }
@@ -61,17 +65,20 @@ priv fn Renderer.tailor(mut r: Renderer, d: Dress) -> u32 needs { Native } fails
         c
     } else { return 0 }
     let map = d.picture
-    if map != 0 {
-        let id = r.material(material_of(d), if d.shines { [0, 0, 0, map] } else { [map, 0, 0, 0] })?
+    if map != 0 || d.relief != 0 || d.grain != 0 {
+        let id = r.material(material_of(d), if d.shines { [0, 0, 0, map] } else { [map, d.relief, d.grain, 0] })?
         made.materials = [id]
         for k in 0..made.pieces.len() { made.pieces[k].material = id; made.pieces[k].kind = if d.holes { CUT | TWO_SIDED } else { made.pieces[k].kind & TWO_SIDED }; made.pieces[k].through = false }
         made.whole = !d.holes
+        // Clusters say which of them show only their back, and here all backs show.
+        if d.holes { made.fine = .None; made.stays = true }
     }
     if d.look != 0 { r.wear(mut made, d.look)? }
     if d.veil {
         for k in 0..made.pieces.len() { made.pieces[k].through = true }
         made.whole = false
         made.fine = .None
+        made.stays = true
         made.veil = true
     }
     // Their places are used again, or a game that shows and hides things would fill the list. Those of other models are not: a frame may still name one.
@@ -99,8 +106,15 @@ pub fn Renderer.image(r: Renderer, rgba: [u8], w: u32, h: u32) -> u32 needs { Na
     id
 }
 
+/// The same for a picture of numbers and not of colours, for `Item.relief` and `Item.grain`.
+pub fn Renderer.numbers(r: Renderer, rgba: [u8], w: u32, h: u32) -> u32 needs { Native } fails { Error } {
+    let id = Native.picture(r.gpu, rgba, w, h, 0)
+    if id == 0 { fail problem() }
+    id
+}
+
 /// Gives it back. What wore it has its own colours again.
 pub fn Renderer.drop_image(mut r: Renderer, id: u32) needs { Native } {
-    r.undress { d, _ => d.picture == id }
+    r.undress { d, _ => d.picture == id || d.relief == id || d.grain == id }
     Native.free(r.gpu, 1, id)
 }

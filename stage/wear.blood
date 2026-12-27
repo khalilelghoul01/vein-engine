@@ -33,13 +33,20 @@ fn Models.painted(m: Models, mesh: core.Mesh) -> (str, f32, f32) {
     (mesh.picture.clone(), mesh.tiles, mesh.opacity)
 }
 
+/// The name of its finer pictures, see grain.blood, and how strongly their relief shows.
+fn Models.grained(m: Models, mesh: core.Mesh) -> (str, f32) {
+    let (picture, maps, relief) = if m.looks.cover(mesh) is .Some(c) { (c.of.picture.clone(), c.of.maps.clone(), c.of.relief) } else { (mesh.picture.clone(), mesh.maps.clone(), mesh.relief) }
+    if maps == "none" || picture.len() > 0 && !is_file(picture) { return ("", 0.0) }
+    (if maps.len() > 0 { maps } else { picture }, if relief.is_finite() { std.num.clamp(relief, 0.0, 4.0) } else { 1.0 })
+}
+
 fn is_file(picture: str) -> bool { picture.len() > 0 && picture != "mirror" && picture != "portal" && camera_word(picture) is .None }
 
 /// Reads the pictures that meshes show, and cuts the models for them.
 fn Models.want_suits(mut m: Models, s: Scene) needs { std.sys.Host } {
     m.suits.turn += 1
-    m.suit_all(s.things)
-    for k in s.kits { m.suit_all(k.things) }
+    m.suit_all(s.things, s.all)
+    for k in s.kits { m.suit_all(k.things, k.all) }
     let turn = m.suits.turn
     if !m.suits.all.any({ x => x.seen + OUT_OF_USE < turn }) { return }
     let kept: Vec<Suit> = []
@@ -50,16 +57,18 @@ fn Models.want_suits(mut m: Models, s: Scene) needs { std.sys.Host } {
     m.suits.all = move kept
 }
 
-fn Models.suit_all(mut m: Models, things: Vec<Thing>) needs { std.sys.Host } {
+fn Models.suit_all(mut m: Models, things: Vec<Thing>, all: Columns) needs { std.sys.Host } {
     let places: Vec<math.Mat4> = []
-    for i in 0..things.len() {
-        let .Some(mesh) = things[i].parts.mesh else { continue }
+    for r in 0..all.mesh.len() {
+        let (mesh, i): (view core.Mesh, u64) = (all.mesh.rows[r], all.mesh.who[r].to_u64())
         let (picture, tiles, _) = m.painted(mesh)
-        if !is_file(picture) { continue }
+        let (grain, _) = m.grained(mesh)
+        m.grains.want(grain)
+        if picture.len() > 0 && !is_file(picture) || picture.len() == 0 && m.grains.of(grain) is .None { continue }
         m.prints.want(picture, .Mesh)
         if places.len() == 0 { for t in things { places.push(if t.parent == NONE || t.parent.to_u64() >= places.len() { t.local } else { places[t.parent.to_u64()].mul(t.local) }) } }
         let size = metres_of(places[i])
-        let (high, holes) = (m.prints.shape_of(picture), m.prints.has_holes(picture))
+        let (high, holes) = if picture.len() > 0 { (m.prints.shape_of(picture), m.prints.has_holes(picture)) } else { (m.grains.shape_of(grain), false) }
         let .Some(key) = suit_key(mesh.model, size, tiles, high, holes) else { continue }
         if m.suits.at.get_cloned(key) is .Some(k) { m.suits.all[k].seen = m.suits.turn; continue }
         let model = if asset.shape(mesh.model) is .Some(x) { x } else if ground_named(mesh.model) is .Some(g) { if is_high(g.land) { continue }; terrain_model(g) } else { asset.load(m.root, mesh.model) catch { core.Refused { .. } => continue } }
@@ -162,7 +171,17 @@ fn Suits.find(s: Suits, model: str, size: math.Vec3, tiles: f32, high: f32, hole
 /// Gives a mesh its picture and lets one see through it.
 fn Models.clothe(m: Models, mesh: core.Mesh, id: str, mut item: render.Item) {
     let (picture, tiles, opacity) = m.painted(mesh)
+    item.throws = mesh.shadow
     if opacity < 1.0 { item.opacity = std.num.clamp(opacity, 0.0, 1.0) }
+    let (grain, relief) = m.grained(mesh)
+    if m.grains.of(grain) is .Some(g) {
+        item.relief = g.normal
+        item.grain = g.orm
+        item.metals = g.metals
+        item.bumps = relief
+        item.deep = if g.high { relief * DEEP } else { 0.0 }
+        if picture.len() == 0 { if m.suits.find(mesh.model, metres_of(item.world), tiles, g.h.to_f32() / g.w.to_f32(), false) is .Some(own) { item.model = own } }
+    }
     if picture.len() == 0 { return }
     if canvas_name(picture, id) is .Some(name) { item = m.screen(item, name); return }
     let .Some(p) = m.prints.of(picture) else { item.color = PINK; return }

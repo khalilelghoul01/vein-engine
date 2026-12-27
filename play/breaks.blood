@@ -102,11 +102,10 @@ struct Blow {
 /// Cuts everything that can break, and finds everything that can go off. `models` still knows the whole models.
 fn Game.arm(mut g: Game, s: stage.Scene, models: stage.Models) {
     for i in 0..s.things.len() {
-        let p: view stage.Parts = s.things[i].parts
-        if p.blast is .Some { g.bombs.push(Bomb { of: i, due: g.fuse_of(s, i) }) }
-        let .Some(b) = p.breakable.clone() else { continue }
+        if s.all.blast.of(i) is .Some { g.bombs.push(Bomb { of: i, due: g.fuse_of(s, i) }) }
+        let .Some(b) = s.all.breakable.of(i).clone() else { continue }
         let c: Option<u32> = .None
-        if p.mesh is .Some(mesh) { if models.skin(mesh.model) is .Some(k) { c = g.cut_of(b, mesh.model, k, g.now[i]) } }
+        if s.all.mesh.of(i) is .Some(mesh) { if models.skin(mesh.model) is .Some(k) { c = g.cut_of(b, mesh.model, k, g.now[i]) } }
         if c is .Some(n) { g.frags.push(Frag { of: i, cut: n }) }
         else { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "This cannot break: it needs a model with triangles, and at most ${TOO_MANY} corners" }) }
     }
@@ -218,7 +217,7 @@ fn Game.mind_breaks(mut g: Game, mut s: stage.Scene) {
     for w in 0..g.wrecks.len() { if g.wrecks[w].left > 0 { g.move_wreck(s, w) } }
     g.cut_finer()
     // Its light goes out with it.
-    for i in std.mem.take(mut g.dark) { s.things[i].parts.light = .None; g.touched(i) }
+    for i in std.mem.take(mut g.dark) { let _ = s.all.light.lose(i); g.touched(i) }
 }
 
 /// Whether a tag of the world of physics is a wreck, and which.
@@ -241,7 +240,7 @@ priv fn Game.feel_hits(mut g: Game, s: stage.Scene) {
                 if g.bombs.len() > 0 && b.speed > 2.5 && other != PLAYER { g.touch_off(s, i) }
                 let .Some(k) = g.frag(i) else { continue }
                 cut = g.frags[k].cut
-                let .Some(p) = s.things[i].parts.breakable else { continue }
+                let .Some(p) = s.all.breakable.of(i) else { continue }
                 strength = p.strength
                 mass = g.weight_of(s, i, cut)
             }
@@ -261,7 +260,7 @@ priv fn Game.feel_hits(mut g: Game, s: stage.Scene) {
 
 /// Kilograms.
 priv fn Game.weight_of(g: Game, s: stage.Scene, i: u64, cut: u32) -> f32 {
-    let own: f32 = if s.things[i].parts.body is .Some(b) { b.mass } else { 0.0 }
+    let own: f32 = if s.all.body.of(i) is .Some(b) { b.mass } else { 0.0 }
     if own > 0.0 { own } else { std.num.max(g.cuts[cut.to_u64()].volume * HEAVY, 0.05) }
 }
 
@@ -270,7 +269,7 @@ priv fn Game.heed_words(mut g: Game, s: stage.Scene) {
     for n in 0..g.frags.len() {
         let i = g.frags[n].of
         if g.gone[i] { continue }
-        if s.things[i].parts.breakable is .Some(b) { if g.hears(b.signal) { let _ = g.fall_apart(s, i, 0.0) } }
+        if s.all.breakable.of(i) is .Some(b) { if g.hears(b.signal) { let _ = g.fall_apart(s, i, 0.0) } }
     }
 }
 
@@ -288,17 +287,17 @@ fn Game.break_at(mut g: Game, s: stage.Scene, b: Blow) -> bool {
     let .Some(i) = g.whom(b.tag) else { return false }
     let .Some(k) = g.frag(i) else { return false }
     if g.gone[i] { return false }
-    let .Some(p) = s.things[i].parts.breakable.clone() else { return false }
+    let .Some(p) = s.all.breakable.get(i) else { return false }
     let pose = pose_of(g.now[i])
     let n = g.frags[k].cut
     if g.cuts[n.to_u64()].pane is .Some { n = g.cut_pane(n, pose.from(b.at)); if n == NONE { return false } }
     let (linear, turning) = if g.role[i] is .Falls { n } { g.world.velocity(g.fallers[n].body) } else { (math.Vec3.ZERO, math.Vec3.ZERO) }
-    let body = s.things[i].parts.body.clone() ?? core.Body {}
+    let body = s.all.body.get(i) ?? core.Body {}
     let stands = p.stands && g.role[i] == .Rides && !g.moves[i] && p.like != .Glass && p.like != .Dust
     g.tell(s, .Some(i), News { what: "broke", word: word_of(p.like), points: b.worth, place: b.at, strength: b.speed })
     g.call(s, p.sends, .Some(i))
     g.take_out(s, i)
-    if s.things[i].parts.light is .Some { g.dark.push(i) }
+    if s.all.light.of(i) is .Some { g.dark.push(i) }
 
     let slot = g.wrecks.find_index({ w => w.left == 0 }) ?? g.wrecks.len()
     let many = g.cuts[n.to_u64()].all.len()
@@ -419,7 +418,7 @@ priv fn Game.crumble(mut g: Game, s: stage.Scene, w: u64, b: Blow) -> bool {
             next.push(j)
         }
     }
-    let body = s.things[g.wrecks[w].of].parts.body.clone() ?? core.Body {}
+    let body = s.all.body.get(g.wrecks[w].of) ?? core.Body {}
     for k in 0..falls.len() {
         let c = g.wrecks[w].chips[k]
         if c.fate != .Stands || held[k] { continue }
@@ -520,7 +519,7 @@ priv fn Game.split(mut g: Game, s: stage.Scene, w: u64, k: u64, finer: u32) {
     let (speed, turning) = g.world.velocity(c.body)
     g.world.remove(c.body)
     g.wrecks[w].chips[k].fate = .Gone
-    let body = s.things[g.wrecks[w].of].parts.body.clone() ?? core.Body {}
+    let body = s.all.body.get(g.wrecks[w].of) ?? core.Body {}
     let many = g.cuts[finer.to_u64()].all.len()
     for n in 0..many {
         let at = c.now.then(Pose { place: g.cuts[finer.to_u64()].all[n].hull.middle })

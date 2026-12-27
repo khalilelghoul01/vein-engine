@@ -209,6 +209,9 @@ priv fn put_in_order(mut w: World) {
     w.carried.sort()
     w.carried.dedup()
     w.carried.retain { k => w.all[k.to_u64()].alive && w.all[k.to_u64()].kind == .Carried }
+    w.ghosts.sort()
+    w.ghosts.dedup()
+    w.ghosts.retain { k => w.all[k.to_u64()].alive && w.all[k.to_u64()].ghost }
     w.pairs.sort_by { x, y => x.key.cmp(y.key) }
     w.met.sort_by { x, y => tags_of(x).cmp(tags_of(y)) }
 }
@@ -435,22 +438,21 @@ priv fn after_look(mut w: World) -> bool {
     true
 }
 
-/// Ghosts that are carried also feel sleepers and other carried things, which look at nobody themselves.
+/// Ghosts also feel sleepers and what is carried, which look at nobody themselves.
 priv fn carried_ghosts(mut w: World) {
     let ids: Vec<u32> = []
-    for i in w.carried {
+    for i in w.ghosts {
         let t = w.all[i.to_u64()]
         if t.walker { continue }
         ids.clear()
-        around(w, t.span, mut ids)
+        if t.kind == .Carried { around(w, t.span, mut ids) }
+        // Falling things that are awake looked for themselves.
+        else if t.kind == .Falling && t.seen == w.steps { continue }
+        else { carried_near(w, t.span, mut ids) }
         for k in ids {
             let o = w.all[k.to_u64()]
-            if o.ghost == t.ghost || o.walker || through(t, o) || (o.kind == .Still && !o.ghost) { continue }
-            // Falling things that are awake found it already, and of two carried ones the ghost tells.
-            if o.kind == .Falling && o.seen == w.steps { continue }
-            if o.kind == .Carried && !t.ghost { continue }
-            if !overlap(w, t, o) { continue }
-            let (a, b) = if o.kind == .Falling { (k, i) } else { (i, k) }
+            if o.ghost || o.walker || through(t, o) || o.kind == .Still || (o.kind == .Falling && o.seen == w.steps) || !overlap(w, t, o) { continue }
+            let (a, b) = if o.kind == .Falling || t.kind != .Carried && t.kind != .Falling { (k, i) } else { (i, k) }
             w.now.found.push(Found { a, b, ghost: true })
         }
     }

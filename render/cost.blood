@@ -1,0 +1,42 @@
+/// What every part of a picture costs. Off, it costs nothing; on, the graphics card notes the time around every pass and counts what it draws. See clock.m.
+namespace render
+
+/// One part, for one picture. `card` and `own` are milliseconds of the graphics card and of the processor. What the card did at the same time is shared
+/// out, so all parts together are the whole picture.
+@derive(Eq, Show, std.Json)
+pub struct Cost { pub name: str, pub card: f32 = 0.0, pub own: f32 = 0.0, pub draws: u64 = 0, pub triangles: u64 = 0 }
+
+/// The mean of the last pictures. Memory is in bytes: all of the program's, and what of it is for the graphics card.
+@derive(Eq, Show, std.Json)
+pub struct Costs { pub pictures: u32 = 0, pub memory: u64 = 0, pub card_memory: u64 = 0, pub parts: Vec<Cost> = [] }
+
+/// Begins or ends to measure. `false`: this graphics card cannot tell.
+pub fn clock(on: bool) -> bool needs { Native } { Native.clock(if on { 1 } else { 0 }) != 0 }
+
+/// What the processor did since the last mark was `name`. Without a name it only begins to count here.
+pub fn clock_mark(name: str) needs { Native } { let b = std.bytes.of_str(name); Native.clock_mark(b.view_of()) }
+
+/// What was counted since the last time, once that were `enough` pictures.
+pub fn clock_told(enough: u32) -> Option<Costs> needs { Native } {
+    let out: Vec<u8> = Vec.filled(8192, 0u8)
+    let n = Native.clock_told(enough, mut out)
+    if n == 0 { return .None }
+    let all = Costs {}
+    for l in std.text.lines(std.text.from_utf8_lossy(out[0..n.to_u64()])) {
+        let w = std.text.split(l, "\t")
+        if w.len() == 4 && w[0] == "pictures" { all.pictures = std.num.parse_u32(w[1]) ?? 0; all.memory = std.num.parse_u64(w[2]) ?? 0; all.card_memory = std.num.parse_u64(w[3]) ?? 0 }
+        if w.len() != 5 { continue }
+        all.parts.push(Cost { name: w[0].clone(), card: (std.num.parse_f32(w[1]) ?? 0.0) / 1000.0, own: (std.num.parse_f32(w[2]) ?? 0.0) / 1000.0, draws: std.num.parse_u64(w[3]) ?? 0, triangles: std.num.parse_u64(w[4]) ?? 0 })
+    }
+    .Some(all)
+}
+
+pub fn Costs.card(c: Costs) -> f32 { let sum: f32 = 0.0; for p in c.parts { sum += p.card }; sum }
+pub fn Costs.own(c: Costs) -> f32 { let sum: f32 = 0.0; for p in c.parts { sum += p.own }; sum }
+
+/// Milliseconds with two digits behind the point.
+pub fn ms(n: f32) -> str { let k = (std.f32.max(n, 0.0) * 100.0).round().to_u64(); "${k / 100}.${k % 100 / 10}${k % 10}" }
+/// 950, 12.4k, 3.1M; nothing for 0.
+pub fn many(n: u64) -> str {
+    if n == 0 { "" } else if n < 1000 { "${n}" } else if n < 1_000_000 { "${n / 1000}.${n % 1000 / 100}k" } else { "${n / 1_000_000}.${n % 1_000_000 / 100_000}M" }
+}

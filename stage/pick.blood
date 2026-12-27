@@ -29,9 +29,9 @@ pub fn bounds(s: Scene, _models: Models, shown: Shown, ids: Vec<str>) -> Option<
 }
 
 /// How far something reaches that covers the ground or the air around its place. `None` for everything that has a box of its own.
-fn reach(p: Parts) -> Option<math.Aabb> {
-    let (side, low, high) = if p.terrain is .Some(k) { (k.size * 0.5, 0.0f32, k.height) } else if p.scatter is .Some(k) { (k.around, 0.0f32, 3.0f32) }
-        else if p.swarm is .Some(k) { (k.around, -k.around, k.around) } else { return .None }
+fn Columns.reach(c: Columns, i: u64) -> Option<math.Aabb> {
+    let (side, low, high) = if c.terrain.of(i) is .Some(k) { (k.size * 0.5, 0.0f32, k.height) } else if c.scatter.of(i) is .Some(k) { (k.around, 0.0f32, 3.0f32) }
+        else if c.swarm.of(i) is .Some(k) { (k.around, -k.around, k.around) } else { return .None }
     // Of something larger one sees more from near than from where all of it is in the view.
     let far = std.num.clamp(side, SMALL, 45.0)
     .Some(math.Aabb.new(math.Vec3.new(-far, std.num.max(low, -far), -far), math.Vec3.new(far, std.num.clamp(high, 0.0, far), far)))
@@ -43,7 +43,7 @@ pub fn worth_seeing(s: Scene, models: Models, shown: Shown, ids: Vec<str>) -> Op
     let all: Vec<u64> = []
     if ids.len() == 0 { for i in 0..s.things.len() { all.push(i) } }
     for id in ids { if s.find(id) is .Some(i) { for n in i..s.end(i) { all.push(n) } } }
-    for i in all { if reach(s.things[i].parts) is .Some(b) { let at = origin(shown.places[i]); out = out.expand(at.add(b.min)).expand(at.add(b.max)) } }
+    for i in all { if s.all.reach(i) is .Some(b) { let at = origin(shown.places[i]); out = out.expand(at.add(b.min)).expand(at.add(b.max)) } }
     if out.is_empty() { return bounds(s, models, shown, ids) }
     for i in all {
         if shown.boxes[i].is_empty() { continue }
@@ -66,7 +66,7 @@ pub fn inside_box(s: Scene, shown: Shown, v: View, x0: f32, y0: f32, x1: f32, y1
     let boxes: std.OrderedMap<str, math.Aabb> = std.OrderedMap.new()
     for i in 0..s.things.len() {
         let t: view Thing = s.things[i]
-        if shown.boxes[i].is_empty() && t.parts.light is .None && t.parts.camera is .None { continue }
+        if shown.boxes[i].is_empty() && s.all.light.of(i) is .None && s.all.camera.of(i) is .None { continue }
         let id = whole(t.id)
         let b = boxes.get_cloned(id) ?? math.Aabb.EMPTY
         if shown.boxes[i].is_empty() { b = b.expand(origin(shown.places[i])) } else { box_at(shown.places[i], shown.boxes[i], mut b) }
@@ -108,7 +108,7 @@ fn left_out(s: Scene, without: Vec<str>) -> Vec<bool> {
 /// Where a ray meets the mesh of thing `i` first, if that is nearer than `least`.
 fn thing_meets(s: Scene, models: Models, shown: Shown, i: u64, r: math.Ray, least: f32) -> Option<Touched> {
     if shown.boxes[i].is_empty() { return .None }
-    let .Some(mesh) = s.things[i].parts.mesh else { return .None }
+    let .Some(mesh) = s.all.mesh.of(i) else { return .None }
     let .Some(back) = shown.places[i].try_inverse() else { return .None }
     // Not made length 1 again, so that distances stay those of the world.
     let own = math.Ray.new(back.transform_point3(r.origin), back.transform_vector3(r.dir))

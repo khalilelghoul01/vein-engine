@@ -70,7 +70,7 @@ uint32_t render_folk_make(uint64_t gpu, const float *v, size_t vn, const uint32_
     Many **at = render_many_of(gpu), *m = at ? *at : NULL;
     if (!m) return 0;
     const size_t n = vn / STRIDE, parts_n = forms_n ? pn / (2 * forms_n) : 0, poses_n = holds ? posn / (holds * 12ull) : 0;
-    if (!forms_n || forms_n > 4 || !n || vn % STRIDE || on_n != n || by_n != n || !parts_n || pn != parts_n * 2 * forms_n || tn != pn || en < forms_n || an < 8) return render_refuse("the forms of the figure do not fit together");
+    if (!forms_n || forms_n > 8 || !n || vn % STRIDE || on_n != n || by_n != n || !parts_n || pn != parts_n * 2 * forms_n || tn != pn || en < forms_n || an < 8) return render_refuse("the forms of the figure do not fit together");
     if (!holds || holds > MOST_HOLDS || !poses_n || poses_n > MOST_POSES || posn != poses_n * holds * 12) return render_refuse("the poses of the figure do not fit together");
     for (size_t k = 0; k < in; k++) if (ix[k] >= n) return render_refuse("the forms of the figure do not fit together");
     for (size_t k = 0; k < pn; k += 2) if ((uint64_t)parts[k] + parts[k + 1] > in || parts[k + 1] % 3) return render_refuse("the parts of the figure do not fit together");
@@ -115,6 +115,10 @@ uint32_t render_folk_make(uint64_t gpu, const float *v, size_t vn, const uint32_
         if (f && !(errors[f] > errors[f - 1])) errors[f] = errors[f - 1] + 1e-4f;
     }
 
+    if (SDL_getenv("RENDER_DRAWS")) for (uint32_t f = 0; f < forms_n; f++) {
+        SDL_Log("figure form %u of %u, error %.4f m:", f, forms_n, (double)errors[f]);
+        for (size_t p = 0; p < parts_n; p++) SDL_Log("   part %u: %u triangles", (uint32_t)p, table[(f * parts_n + p) * 2 + 1] / 3);
+    }
     /* Around everything it does. The coarsest form is close enough to all others for that, and it is quick. */
     float low[3] = { INFINITY, INFINITY, INFINITY }, high[3] = { -INFINITY, -INFINITY, -INFINITY }, reach = 0;
     if (is == last_i) last_v = last_i = 0;                   /* a last form without triangles */
@@ -326,8 +330,8 @@ bool folk_step(Many *m, SDL_GPUCommandBuffer *c, SDL_GPUComputePipeline *mixes, 
         SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, q->first * 2 * PLANTED_BYTES },
             &(SDL_GPUBufferRegion){ m->buffers[PLANTED], m->lists[f->lists[q->list].list - 1].first * PLANTED_BYTES, q->count * 2 * PLANTED_BYTES }, false);
     }
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, places }, &(SDL_GPUBufferRegion){ f->ones, 0, ones }, true);
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, places + ones }, &(SDL_GPUBufferRegion){ f->mixes, 0, f->people_n * MIXES }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, places }, &(SDL_GPUBufferRegion){ f->ones, 0, ones }, false);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ f->send, places + ones }, &(SDL_GPUBufferRegion){ f->mixes, 0, f->people_n * MIXES }, false);
     SDL_EndGPUCopyPass(p);
 
     SDL_GPUComputePass *r = SDL_BeginGPUComputePass(c, NULL, 0, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = f->rows, .cycle = false }, 1);

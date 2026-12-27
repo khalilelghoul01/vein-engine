@@ -67,6 +67,18 @@ pub struct Light {
 @std.Json(rename_all: "lowercase")
 pub enum Edges { Best, Fast, None }
 
+/// How many pixels are drawn while something moves, and who makes the full picture of them.
+@derive(Copy, Eq, Show, std.Json, Shape)
+@std.Json(rename_all: "lowercase")
+pub enum Upscaling { Auto, Full, Quality, Balanced, Performance, Off }
+
+pub fn upscaling_called(word: str) -> Option<Upscaling> {
+    match word { "auto" => .Some(.Auto), "full" => .Some(.Full), "quality" => .Some(.Quality), "balanced" => .Some(.Balanced), "performance" => .Some(.Performance), "off" => .Some(.Off), _ => .None }
+}
+
+/// How many of the pixels are drawn each way. 0 is as many as there is time for.
+pub fn Upscaling.share(u: Upscaling) -> f32 { match u { .Auto => 0.0, .Full | .Off => 1.0, .Quality => 2.0 / 3.0, .Balanced => 0.59, .Performance => 0.5 } }
+
 /// A viewpoint. It looks along its own negative z axis.
 @derive(Eq, Show, std.Json, Shape)
 @std.Json(deny_unknown_fields)
@@ -99,8 +111,12 @@ pub struct Camera {
     /// How edges get smooth. `best` puts many pictures together, so that wires, twigs and leaves stay whole. `fast` uses one picture only: nothing can leave a
     /// trail, but thin things flicker. `none` leaves every pixel hard, for pixel games.
     pub edges: Edges = .Best
-    /// How finely the picture is worked out while something moves, from 0.5, half as wide and high, to 1. 0 finds it by itself: as fine as there is time for
-    /// at 120 pictures a second.
+    /// Upscaling draws fewer pixels while something moves and makes the full picture of them and of the pictures before: faster, and nearly as sharp. `auto` draws as many as there is
+    /// time for at 120 pictures a second. `quality` draws 67 of 100 each way, `balanced` 59, `performance` 50, where fine stripes far away may flicker. `full` draws all and only smooths
+    /// edges with it, `off` draws all without it. A Mac with a chip of Apple uses MetalFX, other computers the engine's own way. What stands still is always drawn in full. In a scene
+    /// with a Player the Camera on the player counts.
+    pub upscaling: Upscaling = .Auto
+    /// The same as a number: how many pixels are drawn each way while something moves, from 0.5 to 1. 0 leaves it to `upscaling`.
     pub detail: f32 = 0.0
 }
 
@@ -122,6 +138,9 @@ pub struct Mesh {
     /// Light the surface gives off in its own colour. It does not light other things.
     pub glow: f32 = 0.0
     pub visible: bool = true
+    /// Throws a shadow. Switch it off for mountains at the horizon when the sun is low: shadows are only worked out some 400 metres far, so that of a mountain
+    /// would lie on the land as a strip that ends in the middle of nowhere. Also for what is too small to matter.
+    pub shadow: bool = true
     /// `camera:WORD` shows what the Camera with this word in `onto` sees, as a screen. `mirror` makes it a mirror, `portal` a window to where its
     /// Portal leads. An image file such as `assets/bricks.png` (PNG, JPEG or WebP) lies on it instead of its own surface, and where the image is see-through
     /// the model has holes. Empty keeps the model's own.
@@ -129,6 +148,12 @@ pub struct Mesh {
     /// How often the image repeats. On built-in shapes and terrain that is along one metre, and its height follows the image, so nothing is stretched however
     /// long a wall is: 0.5 makes it 2 metres wide. 0 lays it once over each side. On a model file it multiplies the model's own layout.
     pub tiles: f32 = 1.0
+    /// The finer pictures of the same surface: its relief, how rough, how metallic and how dark in its corners it is, and how high. Empty finds them beside `picture` by
+    /// their names, as every library of textures has them: `bricks_normal.png`, `bricks_rough.png`, `bricks_ao.png`, `bricks_metal.png`, `bricks_height.png`, or three in one as
+    /// `bricks_arm.png`. A name such as `assets/stone` takes those of stone, with any `picture` or none. `none` leaves them out.
+    pub maps: str = ""
+    /// How strongly the relief shows, 1 as it was made. With a picture of the height one also sees that much deeper into the joints.
+    pub relief: f32 = 1.0
     /// 1 is solid, 0 cannot be seen. Below 1 it looks like thin glass in its colour: it mirrors, and its shadow is lighter. Things that show through are
     /// drawn after one another, so keep it for windows, ghosts and what fades away. With a `shader`, the shader decides.
     pub opacity: f32 = 1.0
@@ -153,6 +178,9 @@ pub struct Sky {
     pub ground: Vec3 = Vec3 { x: 0.32, y: 0.31, z: 0.3 }
     /// How bright the surroundings are, and how much soft light they give.
     pub strength: f32 = 1.0
+    /// How much more soft light it gives than it looks like, while a sun shines. With a low sun what lies in the shade is still a fifth as bright as what is lit: when shade
+    /// comes out black, take 2 or 3, and the sky itself stays as it is.
+    pub light: f32 = 1.0
     /// A picture all around instead of the colours, such as `assets/sunset.hdr`: twice as wide as high, or six squares in a cross. It gives
     /// the soft light too.
     pub picture: str = ""
@@ -162,6 +190,10 @@ pub struct Sky {
     pub clouds: f32 = 0.35
     /// Metres until things are half hidden in fog. 0 is no fog.
     pub fog: f32 = 0.0
+    /// Metres above which that fog gets thin, as morning mist that lies in a valley. 0: it is the same at every height.
+    pub fog_high: f32 = 0.0
+    /// How many metres one can see on a clear day. Air hides far things little by little and makes them blue. 0: there is no air, as on the moon.
+    pub clear: f32 = 25000.0
 }
 
 @derive(Copy, Eq, Show, std.Json, Shape)
@@ -219,12 +251,16 @@ pub struct Player {
     pub run: f32 = 1.8
     /// How high it jumps, in metres. 0 is not at all.
     pub jump: f32 = 1.1
-    /// Its height in metres. It is a sixth of that to each side, or as wide as its Sprite when it has one.
+    /// Its height in metres, also when a game changes it while it plays: it grows as soon as there is room. It is a sixth of that to each side, or as wide as its Sprite when it has one.
     pub height: f32 = 1.75
     /// How often it may come to harm. After the last one the game is lost.
     pub lives: f32 = 1.0
     /// It can jump again in the air this many times.
     pub extra_jumps: f32 = 0.0
+    /// How far behind it the camera is, in metres, with `view` at `behind`. 0 is the usual 3.2.
+    pub distance: f32 = 0.0
+    /// How far over its head the camera looks from, in metres. For somebody small in high grass.
+    pub over: f32 = 0.0
 }
 
 /// Turns all the time while the scene plays.

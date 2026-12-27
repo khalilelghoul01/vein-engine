@@ -13,9 +13,47 @@ The goal: a picture at 1920 x 1080 is ready in **8.3 milliseconds** on an Apple 
 
 **Corrected on 26 December 2026, 09:40:** Sky Garden, Forest and Wolf Wood above were measured with `stage/speed`, a small program that only draws the scene. The real window in Play (`engine open`, version 0.3, 1920 x 1032, all pixels) needs more. Own time of the graphics card per picture, standing and walking: Wolf Wood 9.7 and 10.1, Evening Bay 6.3 and 6.5 (others used 19 to 24 % of the card), Sky Garden 4.0 and 3.9, Forest 8.9 and 9.0, Shoal 11.1 and 8.4 (beside many other programs, so upper limits). One cause in the Forest: the window puts itself together 1.67 times for each picture, which costs about 2 ms and is being changed. Wolf Wood is still being looked at.
 
+**Clusters for everything, 27 December 2026, 01:20 to 01:35.** Version 26 against version 27, 1920 x 1080, every pixel, in turn, by a stopwatch of its own (begin and end of the card's jobs as Metal tells them, middle of 300 to 500 pictures). Other programs used the card as well, so compare the columns and not the days.
+
+| Scene | Version 26 | Version 27 |
+|---|---|---|
+| Town, turning | 19.6 ms | 16.1 ms |
+| Town, walking | 17.6 ms | 14.1 ms |
+| Village, turning | 15.8 ms | 13.6 ms |
+| Village, walking | 15.8 ms | 13.5 ms |
+| Village green | 14.9 ms | 14.0 ms |
+| Clearing in the wood | 20.1 ms | 20.0 ms |
+| Forest | 16.6 ms | 16.7 ms |
+| Street | 12.7 ms | 13.0 ms |
+| Evening Bay | 12.0 ms | 12.0 ms |
+| Living room | 6.9 ms | 6.8 ms |
+
+Triangles per picture: town 2.0 million to 0.36 million, its shadows 4.0 to 1.3 million; village 4.6 to 1.0 million, its shadows 0.6 to 0.18 million. Memory: town 1363 to 1622 MB, because its models are there whole and as clusters; village 1170 to 1179, forest 1196 to 1210 MB.
+
+What did not help: to let loose pieces go from afar (window sills, ledges). It halved the triangles of the farthest forms only, 0 to 3 % where a picture is, and took twice as long to cut.
+
+**Upscaling, version 28, 27 December 2026, 12:40.** The finished app, hidden window of 3200 x 1920 pixels, middle of 150 pictures, one after the other. `Camera.upscaling` written into the scene:
+
+| Upscaling | Pixels each way | Town | Forest at dawn |
+|---|---|---|---|
+| `off` | 100 % | 17.9 ms, 56 a second | 29.0 ms, 35 a second |
+| `full` | 100 % | 20.1 ms, 50 a second | |
+| `quality` | 67 % | 14.3 ms, 70 a second | 24.2 ms, 41 a second |
+| `balanced` | 59 % | 13.3 ms, 75 a second | |
+| `performance` | 50 % | 12.1 ms, 82 a second | 21.0 ms, 48 a second |
+| `auto` | 50 % here, by our own way | 11.1 ms, 90 a second | 20.3 ms, 49 a second |
+
+MetalFX itself takes longer the larger the finished picture is. At 1920 x 1080 it takes as long as our own way, at 3200 x 1920 about 1.5 ms longer. So it gives the better picture, and the fewer pixels give the speed. That is why `auto` leaves it out where a large picture is late.
+
+How close to the exact picture, while walking, 1280 x 720 (dB, more is closer), 67 % each way, our own way and MetalFX: street 33.1 and 33.9, clearing 32.6 and 34.2, town 30.4 and 31.8. With 50 % in the town 30.4. Then fine stripes far away flicker (zebra crossings), at 67 % they do not.
+
+`engine speed` puts a clock around every part. That slows down our own way more than MetalFX, so it shows a larger gain than there is. Compare upscaling in the window.
+
+**The clock was wrong until version 26:** a pass with nothing to do got a beginning from long before, and up to 5 ms were counted that nobody needed, in scenes without mirrors under "reflections, smooth things". Tables from before are too high there, and too low for the steps next to it.
+
 Below is the diary behind these numbers: each part when it was measured, on what, how busy the Mac was, how many, and how. It also keeps what did not help. Newest last within each part.
 
-Measure yourself: `RENDER_TIMES=1` in front of a program of the engine prints what each pass costs.
+Measure yourself: `engine speed scene=NAME` plays a scene without a window and prints what each part of a picture costs, on the graphics card and the processor, with the memory. In the editor the same table is live under the beetle, Costs.
 
 ## Flocks, 26 December 2026, 01:05 to 01:12
 
@@ -514,3 +552,24 @@ Apple M4, 1920 x 1080, drawn without a window, the eye stands still, 60 pictures
 Under water this saves about 2.6 ms: water costs about 2.9 instead of 5.5. The goal is 1.8, so it is not reached. In the valley nothing is won: the two rounds of its movement row were 0.23 and 1.18, so that row says little. The goal there is 0.8.
 
 The look was compared in still pictures of the reef, the valley and the bay (above, at the water line, below), and in five pictures in a row while the eye turns in the reef, enlarged. No bands in the beams. Nothing is set in a scene for this.
+
+## The village, 26 December 2026, 21:45 to 23:55
+
+`samples/village`: 420 people with bones who live, work and go home, 44 houses, 2,600 trees that can be felled, a meadow, mist. Apple M4, 1920 x 1080, every pixel, `engine speed seconds=2`, other programs drew as well.
+
+| | before | now |
+|---|---|---|
+| Pictures a second, view from the green | 63 | 67 |
+| Graphics card, milliseconds | 15.9 | 14.8 |
+| Processor, milliseconds | | 0.94, of it the game's own code 0.10 |
+| Memory, MB | 1350 | 1215, now 1170 |
+| of it for the graphics card, MB | 943 to 953 | 827 |
+| View from above, the first of its film | | 62 a second, 16.0 ms |
+
+The aim, 4 ms and 360 MB on the card, is not reached on this Mac. The dearest parts from above: things 4.4 ms, choosing what is seen 2.2, settling 1.7, light 1.6.
+
+A night with one lamp in a wood: 47 pictures a second before, 59 now (21.3 and 17.0 ms).
+
+10,000 things with components of their own, all moving, one step: 9.9 ms before, 2.6 now. Sending them to be drawn: 2.4 before, 1.9 now.
+
+A paused game drew 38 pictures a second for ever before. Now the last one is drawn about 4 seconds after the pause.

@@ -48,7 +48,12 @@ static void film_close(Gpu *g) {
     FilmLooks *l = &g->films;
     for (SDL_GPUGraphicsPipeline **p = &l->settle; p <= &l->lens; p++) if (*p) SDL_ReleaseGPUGraphicsPipeline(g->device, *p);
 }
-static void film_drop(Gpu *g, FilmTargets *t) { for (SDL_GPUTexture **k = &t->memo[0]; k <= &t->cube; k++) drop(g, k); t->cube_there = t->crisp_there = false; }
+static void film_drop(Gpu *g, FilmTargets *t) {
+    for (SDL_GPUTexture **k = &t->memo[0]; k <= &t->cube; k++) drop(g, k);
+    t->cube_there = t->crisp_there = t->up_last = false;
+    upscale_free(t->up);
+    t->up = NULL; t->up_run = 0;
+}
 
 /* How far away everything is that one sees, water too. */
 static SDL_GPUTexture *seen_depth(Gpu *g) { return g->o->wet ? g->o->wet : g->o->t.near[g->o->t.now]; }
@@ -121,15 +126,75 @@ static bool settle_once(Frame *f, uint32_t w, uint32_t h) {
     return WHOLE({ t->settled[t->now], t->film.memo[t->now] }, w, h, g->films.settle, IN({ t->hdr, g->clamp }, { seen_depth(g), g->clamp }, { t->move ? t->move : g->white, g->clamp },
         { t->settled[old], g->clamp }, { t->near[old], g->clamp }, { t->film.memo[old], g->clamp }));
 }
+/* Upscaling, see upscale.m. Only for the window while things move: what stands still gets better with every picture, which fs_settle does without an end. A lens has to know
+   what is sharp, and pixel games what shows as in a file: that too only fs_settle tells. A large one takes a while to be made, so not for every size of a window that
+   is being dragged. */
+static bool upscales(const Gpu *g) { return g->o == &g->own[1] && !g->live.hurry && g->film.upscales > 0 && g->film.edges == EDGES_BEST && !has_lens(g) && file_from(g) == 0; }
+static bool upscale_there(Frame *f, uint32_t w, uint32_t h) {
+    Gpu *g = f->g;
+    Targets *t = &g->o->t;
+    FilmTargets *m = &t->film;
+    const bool wanted = upscales(g) && w >= 256 && h >= 256;
+    if (!wanted) w = h = 0;
+    m->up_same = m->up_w == w && m->up_h == h ? m->up_same + 1 : 0;
+    m->up_w = w; m->up_h = h;
+    if (!wanted && m->up_same > 600) { upscale_free(m->up); m->up = NULL; }              /* a hundred megabytes and more */
+    const int is = wanted ? upscale_ready(&m->up, (UpscaleSize){ t->w, t->h, w, h }, !m->up_ever || m->up_same > 12) : UPSCALE_NONE;
+    m->up_ever |= is != UPSCALE_NONE;
+    if (is != UPSCALE_THERE) m->up_run = 0;
+    return is == UPSCALE_THERE;
+}
+/* The picture in `hdr`, put to those before it, in `into`. */
+static bool enlarge(Frame *f, const Settle *k, SDL_GPUTexture *into) {
+    Gpu *g = f->g;
+    Targets *t = &g->o->t;
+    FilmTargets *m = &t->film;
+    if (!target(g, &t->move, HDR, false)) return false;
+    if (k->how[0] > 0) {                                     /* nothing moves, and nobody said so in `move` */
+        SDL_GPURenderPass *r = SDL_BeginGPURenderPass(f->c, &(SDL_GPUColorTargetInfo){ .texture = t->move, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE }, 1, NULL);
+        if (!r) return false;
+        SDL_EndGPURenderPass(r);
+    }
+    const float *now = f->globals, *shift = ((const Field *)(now + GIVEN / 4))->shift;
+    const UpscaleGiven all = { .light = t->hdr, .near = seen_depth(g), .move = t->move, .out = into, .iw = (uint32_t)now[52], .ih = (uint32_t)now[53], .x = shift[0] * now[52] / 2, .y = shift[1] * now[53] / 2,
+        .anew = k->how[2] == 0 || m->up_run == 0 };
+    bool done = true;
+    for (int n = TIMES(g, SETTLING); n > 0 && done; n--) done = upscale(m->up, f->c, &all);
+    m->up_run = done ? m->up_run + 1 : 0;
+    return done;
+}
+/* The memory of thin things is as if nothing had been seen. */
+static bool forget_thin(Frame *f) {
+    const Targets *t = &f->g->o->t;
+    SDL_GPUColorTargetInfo all[2];
+    for (int n = 0; n < 2; n++) all[n] = (SDL_GPUColorTargetInfo){ .texture = t->film.memo[n], .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE };
+    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(f->c, all, 2, NULL);
+    if (!r) return fail("settling");
+    SDL_EndGPURenderPass(r);
+    return true;
+}
+enum { BESIDE = 8, AS_MANY = 8 };                            /* pictures that upscaling makes unseen before it takes over, and how many one of its pictures counts for afterwards */
 /* Puts the picture in `hdr` to those before it. */
 static bool settle(Frame *f, const Settle *k, uint32_t w, uint32_t h) {
     Gpu *g = f->g;
     Targets *t = &g->o->t;
     const uint32_t old = t->now ^ 1;
     if (g->film.edges != EDGES_BEST) return alone(f, k, w, h);
-    for (int n = 0; n < 2; n++) if (!target(g, &t->settled[n], HDR, false) || !target(g, &t->film.memo[n], PLAIN, false)) return false;
+    for (int n = 0; n < 2; n++) {                            /* upscaling writes into them too */
+        if (!t->settled[n]) t->settled[n] = texture(g, HDR, t->w, t->h, 1, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET | SDL_GPU_TEXTUREUSAGE_COMPUTE_STORAGE_WRITE, false);
+        if (!t->settled[n] || !target(g, &t->film.memo[n], PLAIN, false)) return fail("no memory for a picture of this size");
+    }
     if (!target(g, &t->near[old], DEPTH, false)) return false;
+    const bool still = k->how[0] > 0, up = upscale_there(f, w, h);
+    if (up && !still && (t->film.up_run >= BESIDE || k->how[2] == 0) && enlarge(f, k, t->settled[t->now])) {
+        if (!t->film.up_last && !forget_thin(f)) return false;
+        t->film.up_last = true;
+        t->film.up_run = SDL_max(t->film.up_run, (uint32_t)BESIDE);
+        return part(f, "settling");
+    }
     Settle how = *k;
+    how.last_size[3] = t->film.up_last ? AS_MANY : 0;
+    t->film.up_last = false;
     how.last_size[2] = file_from(g) > 0;                      /* who has the last place of the memo, see MEMO in film.metal */
     if (has_lens(g)) {
         if (!target(g, &t->film.crisp[0], HDR, false) || !target(g, &t->film.crisp[1], HDR, false)) return false;
@@ -140,7 +205,9 @@ static bool settle(Frame *f, const Settle *k, uint32_t w, uint32_t h) {
     SDL_PushGPUFragmentUniformData(f->c, 1, &how, sizeof how);
     if (has_lens(g)) push_lens(f, w, h, 2, 3, 1, true);
     for (int n = TIMES(g, SETTLING); --n;) if (!settle_once(f, w, h)) return false;
-    return settle_once(f, w, h) && part(f, "settling");
+    if (!settle_once(f, w, h)) return false;
+    if (up && t->film.up_run < BESIDE) enlarge(f, k, t->settled[old]);                 /* which nobody reads any more in this picture */
+    return part(f, "settling");
 }
 
 

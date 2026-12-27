@@ -154,22 +154,36 @@ kernel void detail_clusters_again(uint n [[thread_position_in_grid]], constant D
     detail_see(past, c, one.x, one.z + past.most.w, count, seen, bins);
 }
 
-// Gives every bin its place among the indices, and says how much there is to do next.
-kernel void detail_sums(constant DetailPast &past [[buffer(0)]], device uint *count [[buffer(1)]], device DetailBin *bins [[buffer(2)]]) {
-    uint used = count[DETAIL_USED], from = past.turn.x ? past.most.w : 0, to = from + (past.turn.x ? past.turn.y : past.most.w);
-    for (uint b = from; b < to; b++) {
-        uint n = bins[b].indices;
-        if (used + n > past.most.z) { count[DETAIL_SHORT] |= 4; n = 0; bins[b].indices = 0; bins[b].next = past.most.z; } else bins[b].next = used;
-        bins[b].first = used;
-        used += n;
+// Gives every bin its place among the indices, and says how much there is to do next. Each of the 256 adds up its share of the bins; the first then says where each
+// share begins. DETAIL_USED also counts what found no room, so that the list can grow to what it takes.
+kernel void detail_sums(uint k [[thread_index_in_threadgroup]], constant DetailPast &past [[buffer(0)]], device uint *count [[buffer(1)]], device DetailBin *bins [[buffer(2)]]) {
+    threadgroup uint begins[256];
+    uint from = past.turn.x ? past.most.w : 0, to = from + (past.turn.x ? past.turn.y : past.most.w);
+    uint share = (to - from + 255) / 256, a = min(from + k * share, to), b = min(a + share, to), sum = 0;
+    for (uint i = a; i < b; i++) sum += bins[i].indices;
+    begins[k] = sum;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    if (k == 0) {
+        uint used = count[DETAIL_USED];
+        for (uint i = 0; i < 256; i++) { uint n = begins[i]; begins[i] = used; used += n; }
+        count[DETAIL_USED] = used;
+        uint seen = min(count[DETAIL_SEEN], past.most.y);
+        count[DETAIL_FROM] = count[DETAIL_DONE];
+        count[DETAIL_INDEX + past.turn.x * 3] = seen - count[DETAIL_DONE];
+        count[DETAIL_DONE] = seen;
+        count[DETAIL_WAIT_GROUPS] = (min(count[DETAIL_HID_GROUPS], past.most.x) + 63) / 64;
+        count[DETAIL_WAIT_CLUSTERS] = (min(count[DETAIL_HID_CLUSTERS], past.most.y) + 63) / 64;
     }
-    count[DETAIL_USED] = used;
-    uint seen = min(count[DETAIL_SEEN], past.most.y), at = DETAIL_INDEX + past.turn.x * 3;
-    count[DETAIL_FROM] = count[DETAIL_DONE];
-    count[at] = seen - count[DETAIL_DONE];
-    count[DETAIL_DONE] = seen;
-    count[DETAIL_WAIT_GROUPS] = (min(count[DETAIL_HID_GROUPS], past.most.x) + 63) / 64;
-    count[DETAIL_WAIT_CLUSTERS] = (min(count[DETAIL_HID_CLUSTERS], past.most.y) + 63) / 64;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    uint at = begins[k];
+    for (uint i = a; i < b; i++) {
+        uint n = bins[i].indices;
+        bool fits = at + n <= past.most.z;
+        if (!fits) { atomic_fetch_or_explicit((device atomic_uint *)&count[DETAIL_SHORT], 4, memory_order_relaxed); bins[i].indices = 0; }
+        bins[i].first = fits ? at : 0;
+        bins[i].next = fits ? at : past.most.z;
+        at += n;
+    }
 }
 
 kernel void detail_indices(uint at [[threadgroup_position_in_grid]], uint k [[thread_index_in_threadgroup]], constant DetailPast &past [[buffer(0)]],

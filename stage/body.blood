@@ -38,10 +38,10 @@ pub fn Models.fetch_bodies(mut m: Models, s: Scene) needs { std.sys.Fs, std.sys.
 
 fn Models.has_body(mut m: Models, move b: asset.Body) {
     if m.is_there(b.name) { return }
-    let asset.Body { name, model, points, corners, thin } = move b
+    let asset.Body { name, model, points, corners } = move b
     m.whole.insert(name.clone(), Skin {
         vertices: model.vertices.clone(), corners: model.indices.clone(), parts: model.parts.map { p => (p.first, p.count) }, hair: asset.hair_of(model)
-        bumps: model.materials.any { x => x.normal_map is .Some }, figure: model.figure.clone(), thin: .Some(thin), bends: false
+        bumps: model.materials.any { x => x.normal_map is .Some }, plain: asset.is_plain(model), figure: model.figure.clone(), bends: false
     })
     m.known.insert(name, Form { box: math.Aabb.new(model.low, model.high), points, corners, waiting: .Some(move model) })
 }
@@ -59,15 +59,21 @@ pub fn Models.need_bodies(mut m: Models, s: Scene) -> bool {
     if some { m.bend_bodies(s) }
     some
 }
-fn Models.bend_bodies(mut m: Models, s: Scene) { for t in s.things { m.bend_body(t) }; for k in s.kits { for t in k.things { m.bend_body(t) } } }
-fn Models.bend_body(mut m: Models, t: Thing) {
-    if t.parts.mesh is .Some(mesh) { if asset.is_body(mesh.model) && (t.parts.soft is .Some || t.parts.breakable is .Some || t.parts.animated is .Some) { m.body_skin(mesh.model, skin_name(t)) } }
+fn Models.bend_bodies(mut m: Models, s: Scene) { m.bend_all(s.all); for k in s.kits { m.bend_all(k.all) } }
+fn Models.bend_all(mut m: Models, c: Columns) {
+    for r in 0..c.mesh.len() {
+        let (mesh, i): (view core.Mesh, u64) = (c.mesh.rows[r], c.mesh.who[r].to_u64())
+        if asset.is_body(mesh.model) && c.bends(i) { m.body_skin(mesh.model, skin_name(c, i)) }
+    }
 }
+
+/// Whether its skin moves: it is soft, breaks or has bones.
+fn Columns.bends(c: Columns, i: u64) -> bool { c.soft.has(i) || c.breakable.has(i) || c.animated.has(i) }
 
 fn slow_in(s: Scene) -> Vec<str> {
     let out: Vec<str> = []
-    for t in s.things { if t.parts.mesh is .Some(x) { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } } }
-    for k in s.kits { for t in k.things { if t.parts.mesh is .Some(x) { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } } } }
+    for x in s.all.mesh.rows { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } }
+    for k in s.kits { for x in k.all.mesh.rows { if is_slow(x.model) && !out.contains(x.model) { out.push(x.model.clone()) } } }
     out
 }
 
@@ -76,16 +82,14 @@ fn Models.body_skin(mut m: Models, body: str, name: str) {
     // Not made yet: the look after it has come does this.
     let .Some(i) = m.whole.index_of_str_opt(body) else { return }
     if name == body { let all = m.whole.values_view_mut(); all[i].bends = true; return }
-    let k = if m.whole.get_view(body) is .Some(k) { Skin { vertices: k.vertices.clone(), corners: k.corners.clone(), parts: k.parts.clone(), hair: k.hair.clone(), bumps: k.bumps, figure: k.figure.clone(), thin: k.thin.clone() } } else { return }
+    let k = if m.whole.get_view(body) is .Some(k) { Skin { vertices: k.vertices.clone(), corners: k.corners.clone(), parts: k.parts.clone(), hair: k.hair.clone(), bumps: k.bumps, plain: k.plain, figure: k.figure.clone() } } else { return }
     m.whole.insert(name.clone(), k)
 }
 
 /// Whether something that this scene shows is still being made: a body, a land or a plant.
 pub fn Models.lacks(m: Models, s: Scene) -> bool {
-    for t in s.things {
-        if t.parts.mesh is .Some(x) { if is_slow(x.model) && !m.is_there(x.model) { return true } }
-        if t.parts.plant is .Some(p) { if !m.has_plant(name_of(p)) { return true } }
-    }
+    for x in s.all.mesh.rows { if is_slow(x.model) && !m.is_there(x.model) { return true } }
+    for p in s.all.plant.rows { if !m.has_plant(name_of(p)) { return true } }
     for x in m.sown.values_view() {
         if x.scene != s.doc { continue }
         for row in x.rows { if m.seedlings.get_view(row.model) is .Some(q) { if q.of is .Plant(_) && !m.has_plant(row.model) { return true } } }
@@ -107,8 +111,8 @@ fn Models.shown_as(m: Models, name: str) -> str {
 /// Asks for the lands of a scene.
 fn Models.settle_lands(mut m: Models, s: Scene) {
     let names: Vec<str> = []
-    for t in s.things { if t.parts.mesh is .Some(x) { if is_terrain(x.model) { names.push(x.model.clone()) } } }
-    for k in s.kits { for t in k.things { if t.parts.mesh is .Some(x) { if is_terrain(x.model) { names.push(x.model.clone()) } } } }
+    for x in s.all.mesh.rows { if is_terrain(x.model) { names.push(x.model.clone()) } }
+    for k in s.kits { for x in k.all.mesh.rows { if is_terrain(x.model) { names.push(x.model.clone()) } } }
     let had = m.grounds.get_cloned(s.doc) ?? []
     if names == had { return }
     for i in 0..names.len() {

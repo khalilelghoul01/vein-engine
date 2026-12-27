@@ -24,20 +24,20 @@ const MOST_RIVERS: u64 = render.MOST_RUNS
 /// Lets the water run in every river that is new or lies differently now.
 fn Models.dig(mut m: Models, s: Scene) {
     let ids: Vec<str> = []
-    if s.things.any({ t => if t.parts.water is .Some(w) { w.kind == .River } else { false } }) {
+    if s.all.water.rows.any({ w => w.kind == .River }) {
         let places = s.places([])
         let around = m.surroundings_key(s, places)
         for i in 0..s.things.len() {
             let t: view Thing = s.things[i]
-            let .Some(w) = t.parts.water else { continue }
+            let .Some(w) = s.all.water.of(i) else { continue }
             if w.kind != .River || ids.len() >= MOST_RIVERS || !places[i].is_finite() { continue }
             ids.push(t.id.clone())
             let key = Key { a: (around & 0xffffffff).to_u32(), b: (around >> 32).to_u32() }
             for x in [w.width, w.length, w.deep, w.flow] { key.add(x.to_bits()) }
             for v in [places[i].x_axis, places[i].y_axis, places[i].z_axis, places[i].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
             for k in 0..s.things.len() {
-                if s.things[k].parts.scatter is .Some { if m.sown.get_view(s.things[k].id) is .Some(x) { key.add((x.key & 0xffffffff).to_u32()); key.add((x.key >> 32).to_u32()) } }
-                if s.things[k].parts.plant is .Some(p) {
+                if s.all.scatter.of(k) is .Some { if m.sown.get_view(s.things[k].id) is .Some(x) { key.add((x.key & 0xffffffff).to_u32()); key.add((x.key >> 32).to_u32()) } }
+                if s.all.plant.of(k) is .Some(p) {
                     key.add_text(name_of(p))
                     for v in [places[k].x_axis, places[k].y_axis, places[k].z_axis, places[k].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
                 }
@@ -82,11 +82,10 @@ fn Models.bed_of(m: Models, s: Scene, places: Vec<math.Mat4>, i: u64, w: core.Wa
     let half_z = like.width * 0.5 * n.abs() + like.length * 0.5 * c.abs()
     let moves: Vec<bool> = Vec.filled(s.things.len(), false)
     for k in 0..s.things.len() {
-        let t: view Thing = s.things[k]
-        moves[k] = goes(t.parts) || if s.parent(k) is .Some(up) { moves[up] } else { false }
+        moves[k] = s.all.goes(k) || if s.parent(k) is .Some(up) { moves[up] } else { false }
         if moves[k] || !places[k].is_finite() { continue }
-        if t.parts.scatter is .Some || t.parts.plant is .Some { for p in m.posts(t, places[k]) { stand_in(p, k.to_u32(), like, across, along, mut hits) } }
-        let .Some(mesh) = t.parts.mesh else { continue }
+        if s.all.scatter.of(k) is .Some || s.all.plant.of(k) is .Some { for p in m.posts(s, k, places[k]) { stand_in(p, k.to_u32(), like, across, along, mut hits) } }
+        let .Some(mesh) = s.all.mesh.of(k) else { continue }
         if !mesh.visible { continue }
         let box = m.box(mesh.model)
         if box.is_empty() { continue }

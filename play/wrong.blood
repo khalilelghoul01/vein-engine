@@ -15,75 +15,77 @@ pub fn problems(s: stage.Scene, m: mirror.Mirror, code: bool) -> Vec<core.Proble
     let brittle = code
     let groups: Vec<str> = []
     let layers: Vec<str> = []
-    for t in s.things {
-        words_of(s.doc, t, mut sent, mut heard, mut keys)
+    for t_at in 0..s.things.len() {
+        let t: view stage.Thing = s.things[t_at]
+        words_of(s.doc, t, s.all, t_at, mut sent, mut heard, mut keys)
         if !names.contains(t.name) { names.push(t.name.clone()) }
-        if t.parts.player is .Some { players += 1; frail = t.parts.health is .Some }
-        if t.parts.shooter is .Some(k) { if k.when == .Press { shoots = true } }
-        if t.parts.player is .None && (t.parts.health is .Some || t.parts.breakable is .Some) { brittle = true }
-        if t.parts.city is .Some || t.parts.crowd is .Some { brittle = true }
-        if t.parts.body is .Some(b) { groups.push(b.group.trim().clone()) }
-        if t.parts.layer is .Some(l) { layers.push(l.name.trim().clone()) }
+        if s.all.player.of(t_at) is .Some { players += 1; frail = s.all.health.of(t_at) is .Some }
+        if s.all.shooter.of(t_at) is .Some(k) { if k.when == .Press { shoots = true } }
+        if s.all.player.of(t_at) is .None && (s.all.health.of(t_at) is .Some || s.all.breakable.of(t_at) is .Some) { brittle = true }
+        if s.all.city.of(t_at) is .Some || s.all.crowd.of(t_at) is .Some { brittle = true }
+        if s.all.body.of(t_at) is .Some(b) { groups.push(b.group.trim().clone()) }
+        if s.all.layer.of(t_at) is .Some(l) { layers.push(l.name.trim().clone()) }
     }
-    for k in s.kits { for t in k.things { if t.parts.layer is .Some(l) { layers.push(l.name.trim().clone()) } } }
-    for k in s.kits { for t in k.things { words_of(k.name, t, mut sent, mut heard, mut keys); if t.parts.health is .Some || t.parts.breakable is .Some { brittle = true }; if t.parts.body is .Some(b) { groups.push(b.group.trim().clone()) } } }
+    for k in s.kits { for l in k.all.layer.rows { layers.push(l.name.trim().clone()) } }
+    for k in s.kits { for t_at in 0..k.things.len() { let t: view stage.Thing = k.things[t_at]; words_of(k.name, t, k.all, t_at, mut sent, mut heard, mut keys); if k.all.health.of(t_at) is .Some || k.all.breakable.of(t_at) is .Some { brittle = true }; if k.all.body.of(t_at) is .Some(b) { groups.push(b.group.trim().clone()) } } }
     // Suggestions for a group have the two words that always work.
     groups.push("player")
     groups.push("all")
     // Not every hour has to mean something to somebody.
     let hours: Vec<str> = []
     let days: u64 = 0
-    for t in s.things { if t.parts.daytime is .Some(k) {
+    for r in 0..s.all.daytime.len() {
+        let (k, t): (view core.Daytime, view stage.Thing) = (s.all.daytime.rows[r], s.things[s.all.daytime.who[r].to_u64()])
         days += 1
         if days == 1 { hours = hours_of(k) }
         if days == 2 { out.push(core.Problem { at: place_of(s.doc, t, "Daytime"), reason: "is the second one in this scene, and only the first counts", fix: "Remove one of them" }) }
-    } }
+    }
     if !code {
         for (word, at) in sent { if word.len() > 0 && !(heard.any { w => w.0 == word }) { out.push(core.Problem { at: at.clone(), reason: "sends the signal `${word}`, and nothing waits for it", fix: guess(word, heard) }) } }
         for (word, at) in heard { if word.len() > 0 && !hours.contains(word) && !(sent.any { w => w.0 == word }) { out.push(core.Problem { at: at.clone(), reason: "waits for the signal `${word}`, and nothing sends it", fix: guess(word, sent) }) } }
     }
     let scenes = m.scenes()
-    for t in s.things {
-        let p: view stage.Parts = t.parts
+    for t_at in 0..s.things.len() {
+        let t: view stage.Thing = s.things[t_at]
         let named: Vec<(str, str)> = []
-        if p.follow is .Some(k) { named.push(("Follow.target", k.target.clone())) }
-        if p.look_at is .Some(k) { named.push(("LookAt.target", k.target.clone())) }
-        if p.portal is .Some(k) { named.push(("Portal.to", k.to.clone())); if k.to.len() == 0 { out.push(core.Problem { at: place_of(s.doc, t, "Portal.to"), reason: "leads nowhere", fix: "Give the name of the entity to arrive at" }) } }
-        if p.joint is .Some(k) { named.push(("Joint.to", k.to.clone())) }
+        if s.all.follow.of(t_at) is .Some(k) { named.push(("Follow.target", k.target.clone())) }
+        if s.all.look_at.of(t_at) is .Some(k) { named.push(("LookAt.target", k.target.clone())) }
+        if s.all.portal.of(t_at) is .Some(k) { named.push(("Portal.to", k.to.clone())); if k.to.len() == 0 { out.push(core.Problem { at: place_of(s.doc, t, "Portal.to"), reason: "leads nowhere", fix: "Give the name of the entity to arrive at" }) } }
+        if s.all.joint.of(t_at) is .Some(k) { named.push(("Joint.to", k.to.clone())) }
         for (field, name) in named { if name.len() > 0 && !names.contains(name) { out.push(core.Problem { at: place_of(s.doc, t, field), reason: "there is nothing called `${name}` in this scene", fix: core.suggest(name, names) }) } }
         let next: Vec<(str, str)> = []
-        if p.goal is .Some(k) { if k.next.len() > 0 { next.push(("Goal.next", k.next.clone())) } }
-        if p.passage is .Some(k) { next.push(("Passage.scene", k.scene.clone())) }
+        if s.all.goal.of(t_at) is .Some(k) { if k.next.len() > 0 { next.push(("Goal.next", k.next.clone())) } }
+        if s.all.passage.of(t_at) is .Some(k) { next.push(("Passage.scene", k.scene.clone())) }
         for (field, name) in next { if !scenes.contains(name) { out.push(core.Problem { at: place_of(s.doc, t, field), reason: if name.len() == 0 { "leads to no scene" } else { "there is no scene `${name}`" }, fix: core.suggest(name, scenes) }) } }
-        if p.prompt is .Some(k) { if bit_of_key(k.key) == F && shoots { out.push(core.Problem { at: place_of(s.doc, t, "Prompt.key"), reason: "F shoots as well, and does not while this Prompt shows", fix: "Use another letter, or shoot with the mouse near it" }) } }
-        if p.spawner is .Some(k) { if s.kit(k.prefab) is .None { out.push(core.Problem { at: place_of(s.doc, t, "Spawner.prefab"), reason: if k.prefab.len() == 0 { "makes nothing" } else { "there is no prefab `${k.prefab}`" }, fix: core.suggest(k.prefab, m.prefabs()) }) } }
-        if p.passage is .Some(k) {
+        if s.all.prompt.of(t_at) is .Some(k) { if bit_of_key(k.key) == F && shoots { out.push(core.Problem { at: place_of(s.doc, t, "Prompt.key"), reason: "F shoots as well, and does not while this Prompt shows", fix: "Use another letter, or shoot with the mouse near it" }) } }
+        if s.all.spawner.of(t_at) is .Some(k) { if s.kit(k.prefab) is .None { out.push(core.Problem { at: place_of(s.doc, t, "Spawner.prefab"), reason: if k.prefab.len() == 0 { "makes nothing" } else { "there is no prefab `${k.prefab}`" }, fix: core.suggest(k.prefab, m.prefabs()) }) } }
+        if s.all.passage.of(t_at) is .Some(k) {
             if k.arrive.len() > 0 && scenes.contains(k.scene) && !m.tree.exists(k.scene, k.arrive) && m.tree.named(k.scene, k.arrive).len() == 0 {
                 let there: Vec<str> = m.tree.ids(k.scene).map { id => m.tree.name(k.scene, id) }
                 out.push(core.Problem { at: place_of(s.doc, t, "Passage.arrive"), reason: "there is nothing called `${k.arrive}` in ${k.scene}", fix: core.suggest(k.arrive, there) })
             }
         }
-        if p.switch is .Some(k) { if k.needs.len() > 0 && !keys.contains(k.needs) && !code && !(key_elsewhere(m, scenes, s.doc, k.needs)) { out.push(core.Problem { at: place_of(s.doc, t, "Switch.needs"), reason: "no Pickup has the key `${k.needs}`, so it never works", fix: core.suggest(k.needs, keys) }) } }
-        let mute = (if p.mover is .Some(k) { k.starts == .Signal && k.signal.len() == 0 } else { false }) || (if p.swing is .Some(k) { k.starts == .Signal && k.signal.len() == 0 } else { false }) || (if p.shooter is .Some(k) { k.when == .Signal && k.signal.len() == 0 } else { false })
+        if s.all.switch.of(t_at) is .Some(k) { if k.needs.len() > 0 && !keys.contains(k.needs) && !code && !(key_elsewhere(m, scenes, s.doc, k.needs)) { out.push(core.Problem { at: place_of(s.doc, t, "Switch.needs"), reason: "no Pickup has the key `${k.needs}`, so it never works", fix: core.suggest(k.needs, keys) }) } }
+        let mute = (if s.all.mover.of(t_at) is .Some(k) { k.starts == .Signal && k.signal.len() == 0 } else { false }) || (if s.all.swing.of(t_at) is .Some(k) { k.starts == .Signal && k.signal.len() == 0 } else { false }) || (if s.all.shooter.of(t_at) is .Some(k) { k.when == .Signal && k.signal.len() == 0 } else { false })
         if mute { out.push(core.Problem { at: place_of(s.doc, t, "signal"), reason: "starts with a signal, but names none", fix: "Write the word it waits for, as in the Switch that sends it" }) }
-        if p.ray is .Some(k) {
+        if s.all.ray.of(t_at) is .Some(k) {
             let word = k.sees.trim()
             if word != "player" && word != "all" && !code && !groups.contains(word) { out.push(core.Problem { at: place_of(s.doc, t, "Ray.sees"), reason: "no Body has the group `${word}`, so it never notices anything", fix: core.suggest(word, groups) }) }
             if k.harm > 0.0 && word == "player" && players > 0 && !frail { out.push(core.Problem { at: place_of(s.doc, t, "Ray.harm"), reason: "takes Health from the player, who has none", fix: "Add a Health to the Player" }) }
         }
-        if p.vehicle is .Some(k) {
+        if s.all.vehicle.of(t_at) is .Some(k) {
             if !rolls(k.kind) { out.push(core.Problem { at: place_of(s.doc, t, "Vehicle.kind"), reason: "boats, planes and helicopters cannot be driven yet. It lies there as any other thing", fix: "Use `car`, `bike` or `tank`" }) }
             let who = std.text.lower(k.driver.trim())
             if who == "itself" { out.push(core.Problem { at: place_of(s.doc, t, "Vehicle.driver"), reason: "does not drive by itself yet. It waits for the player", fix: "Use `nobody`, or `player` to begin the game in it" }) }
             else if who != "" && who != "nobody" && who != "player" { out.push(core.Problem { at: place_of(s.doc, t, "Vehicle.driver"), reason: "`${k.driver}` is nobody who can drive", fix: "Use `nobody` or `player`" }) }
             if k.wheels.trim().len() > 0 && s.find(t.id) is .Some(i) { if wheels_of(s, i, k).len() == 0 { out.push(core.Problem { at: place_of(s.doc, t, "Vehicle.wheels"), reason: "nothing under it is called `${k.wheels}`, so it rolls on wheels that nobody sees", fix: "Name what stands under it, with spaces between, or leave it empty" }) } }
         }
-        if p.crowd is .Some(k) {
-            if k.count < 1.0 { out.push(core.Problem { at: place_of(s.doc, t, "Crowd.count"), reason: "is ${k.count}, so nobody comes", fix: "Give it a number of people, such as 100" }) }
+        if s.all.crowd.of(t_at) is .Some(k) {
+            if k.count < 1.0 && k.count != 0.0 { out.push(core.Problem { at: place_of(s.doc, t, "Crowd.count"), reason: "is ${k.count}, so nobody comes", fix: "Give it a number of people, such as 100" }) }
             for name in k.models { if doc.is_prefab(name) { out.push(core.Problem { at: place_of(s.doc, t, "Crowd.models"), reason: "`${name}` is a prefab, and a Crowd takes only models with the bones of a person yet", fix: "Name a model, or leave it empty for the built-in people" }) } }
         }
-        if p.holdable is .Some && !falling(p) { out.push(core.Problem { at: place_of(s.doc, t, "Holdable"), reason: "works only with a Body that falls", fix: "Add a Body with `kind` at `falling`" }) }
-        if p.joint is .Some(k) {
+        if s.all.holdable.has(t_at) && !falling(s.all, t_at) { out.push(core.Problem { at: place_of(s.doc, t, "Holdable"), reason: "works only with a Body that falls", fix: "Add a Body with `kind` at `falling`" }) }
+        if s.all.joint.of(t_at) is .Some(k) {
             let two = k.kind == .Rope || k.kind == .Spring
             if !(falls_with(s, t.name) || (k.to.len() > 0 && falls_with(s, k.to))) { out.push(core.Problem { at: place_of(s.doc, t, "Joint"), reason: "holds two things of which neither falls", fix: "Add a Body with `kind` at `falling`" }) }
             else if k.to.len() > 0 && k.to == t.name { out.push(core.Problem { at: place_of(s.doc, t, "Joint.to"), reason: "holds it to itself", fix: "Name another entity, or leave it empty for the world" }) }
@@ -92,21 +94,21 @@ pub fn problems(s: stage.Scene, m: mirror.Mirror, code: bool) -> Vec<core.Proble
             if k.from > k.until { out.push(core.Problem { at: place_of(s.doc, t, "Joint.from"), reason: "is more than `until`, so it has no end at all", fix: "Swap the two" }) }
             if k.motor != 0.0 && k.kind != .Hinge && k.kind != .Slider { out.push(core.Problem { at: place_of(s.doc, t, "Joint.motor"), reason: "drives only a hinge or a slider", fix: "Use one of those, or 0" }) }
         }
-        if p.blast is .Some(k) {
-            if p.player is .Some { out.push(core.Problem { at: place_of(s.doc, t, "Blast"), reason: "is on the Player, who would only hurt and throw itself", fix: "Put it on something else" }) }
+        if s.all.blast.of(t_at) is .Some(k) {
+            if s.all.player.has(t_at) { out.push(core.Problem { at: place_of(s.doc, t, "Blast"), reason: "is on the Player, who would only hurt and throw itself", fix: "Put it on something else" }) }
             if k.reach <= 0.0 { out.push(core.Problem { at: place_of(s.doc, t, "Blast.reach"), reason: "is ${k.reach}, so it reaches nothing", fix: "Give it some metres, such as 5" }) }
-            if k.signal.len() == 0 && k.after <= 0.0 && p.mesh is .None && p.body is .None { out.push(core.Problem { at: place_of(s.doc, t, "Blast"), reason: "waits until something hits it, and there is nothing that could be hit", fix: "Give it a Mesh, a `signal`, or seconds in `after`" }) }
+            if k.signal.len() == 0 && k.after <= 0.0 && s.all.mesh.of(t_at) is .None && s.all.body.of(t_at) is .None { out.push(core.Problem { at: place_of(s.doc, t, "Blast"), reason: "waits until something hits it, and there is nothing that could be hit", fix: "Give it a Mesh, a `signal`, or seconds in `after`" }) }
         }
-        if p.map is .Some(k) { for (field, reason, fix) in stage.map_problems(k, { name => m.tree.live(name) }) { out.push(core.Problem { at: place_of(s.doc, t, field), reason: reason.clone(), fix: fix.clone() }) } }
-        if p.camera is .Some(k) { for w in std.text.split(k.layers, " ") { if w.len() > 0 && !code && !layers.contains(w) { out.push(core.Problem { at: place_of(s.doc, t, "Camera.layers"), reason: "nothing is on a layer called `${w}`", fix: core.suggest(w, layers) }) } } }
-        if p.countdown is .Some(k) {
+        if s.all.map.of(t_at) is .Some(k) { for (field, reason, fix) in stage.map_problems(k, { name => m.tree.live(name) }) { out.push(core.Problem { at: place_of(s.doc, t, field), reason: reason.clone(), fix: fix.clone() }) } }
+        if s.all.camera.of(t_at) is .Some(k) { for w in std.text.split(k.layers, " ") { if w.len() > 0 && !code && !layers.contains(w) { out.push(core.Problem { at: place_of(s.doc, t, "Camera.layers"), reason: "nothing is on a layer called `${w}`", fix: core.suggest(w, layers) }) } } }
+        if s.all.countdown.of(t_at) is .Some(k) {
             if k.then == .Signal && k.sends.trim().len() == 0 { out.push(core.Problem { at: place_of(s.doc, t, "Countdown.sends"), reason: "is empty, so nothing happens at the end", fix: "Write the signal it sends, or use `lose` or `win`" }) }
             if k.then != .Signal && k.sends.trim().len() > 0 { out.push(core.Problem { at: place_of(s.doc, t, "Countdown.then"), reason: "is not `signal`, so `${k.sends}` is never sent", fix: "Set `then` to `signal`, or empty `sends`" }) }
         }
-        if p.shooter is .Some(k) {
+        if s.all.shooter.of(t_at) is .Some(k) {
             if k.harm > 0.0 && !brittle && (k.when == .Press || !frail) { out.push(core.Problem { at: place_of(s.doc, t, "Shooter.harm"), reason: "nothing it could shoot has a Health, so its shots only push", fix: if k.when == .Press { "Give a Health to what should break" } else { "Add a Health to the Player, or to what it should break" } }) }
         }
-        if p.shooter is .Some(k) { if k.when == .Press && !(under_player(s, t.id)) { out.push(core.Problem { at: place_of(s.doc, t, "Shooter.when"), reason: "the shoot key is for the player, and this is not on the Player", fix: "Use `sees`, `always` or `signal`, or put it on the Player" }) } }
+        if s.all.shooter.of(t_at) is .Some(k) { if k.when == .Press && !(under_player(s, t.id)) { out.push(core.Problem { at: place_of(s.doc, t, "Shooter.when"), reason: "the shoot key is for the player, and this is not on the Player", fix: "Use `sees`, `always` or `signal`, or put it on the Player" }) } }
     }
     if players > 1 { out.push(core.Problem { at: s.doc.clone(), reason: "has ${players} entities with a Player, and only the first is played" }) }
     out
@@ -132,18 +134,18 @@ priv fn key_elsewhere(m: mirror.Mirror, scenes: Vec<str>, here: str, word: str) 
     false
 }
 
-priv fn falling(p: stage.Parts) -> bool { p.vehicle is .Some || (if p.body is .Some(b) { b.kind == .Falling } else { false }) }
+priv fn falling(c: stage.Columns, i: u64) -> bool { c.vehicle.has(i) || (if c.body.of(i) is .Some(b) { b.kind == .Falling } else { false }) }
 
 /// Whether the entity of this name falls, or something it is a part of.
 priv fn falls_with(s: stage.Scene, name: str) -> bool {
     let at = s.things.find_index({ t => t.name == name })
-    while at is .Some(i) { if falling(s.things[i].parts) { return true }; at = s.parent(i) }
+    while at is .Some(i) { if falling(s.all, i) { return true }; at = s.parent(i) }
     false
 }
 
 priv fn under_player(s: stage.Scene, id: str) -> bool {
     let at = s.find(id)
-    while at is .Some(i) { if s.things[i].parts.player is .Some { return true }; at = s.parent(i) }
+    while at is .Some(i) { if s.all.player.of(i) is .Some { return true }; at = s.parent(i) }
     false
 }
 
@@ -157,32 +159,31 @@ priv fn guess(word: str, others: Vec<(str, str)>) -> str {
 priv fn place_of(d: str, t: stage.Thing, what: str) -> str { "${if t.name == t.id { t.name } else { "${t.name} (${t.id})" }} ${what} in ${d}" }
 
 /// Every signal an entity sends and waits for, and the keys that can be collected.
-priv fn words_of(d: str, t: stage.Thing, mut sent: Vec<(str, str)>, mut heard: Vec<(str, str)>, mut keys: Vec<str>) {
-    let p: view stage.Parts = t.parts
-    if p.switch is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Switch.sends"))) }
-    if p.goal is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Goal.sends"))) }
-    if p.prompt is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Prompt.sends"))) }
-    if p.button is .Some(k) { if k.does == .Signal { sent.push((k.sends.clone(), place_of(d, t, "Button.sends"))) } }
-    if p.breakable is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Breakable.sends"))); heard.push((k.signal.clone(), place_of(d, t, "Breakable.signal"))) }
-    if p.countdown is .Some(k) { if k.then == .Signal { sent.push((k.sends.clone(), place_of(d, t, "Countdown.sends"))) }; heard.push((k.signal.clone(), place_of(d, t, "Countdown.signal"))) }
-    if p.animation is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Animation.sends"))); heard.push((k.signal.clone(), place_of(d, t, "Animation.signal"))) }
-    if p.cutscene is .Some(k) {
+priv fn words_of(d: str, t: stage.Thing, c: stage.Columns, i: u64, mut sent: Vec<(str, str)>, mut heard: Vec<(str, str)>, mut keys: Vec<str>) {
+    if c.switch.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Switch.sends"))) }
+    if c.goal.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Goal.sends"))) }
+    if c.prompt.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Prompt.sends"))) }
+    if c.button.of(i) is .Some(k) { if k.does == .Signal { sent.push((k.sends.clone(), place_of(d, t, "Button.sends"))) } }
+    if c.breakable.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Breakable.sends"))); heard.push((k.signal.clone(), place_of(d, t, "Breakable.signal"))) }
+    if c.countdown.of(i) is .Some(k) { if k.then == .Signal { sent.push((k.sends.clone(), place_of(d, t, "Countdown.sends"))) }; heard.push((k.signal.clone(), place_of(d, t, "Countdown.signal"))) }
+    if c.animation.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Animation.sends"))); heard.push((k.signal.clone(), place_of(d, t, "Animation.signal"))) }
+    if c.cutscene.of(i) is .Some(k) {
         sent.push((k.sends.clone(), place_of(d, t, "Cutscene.sends")))
         for x in k.shots { sent.push((x.sends.clone(), place_of(d, t, "Cutscene.shots"))) }
         heard.push((k.signal.clone(), place_of(d, t, "Cutscene.signal")))
     }
-    if p.mover is .Some(k) { if k.starts == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Mover.signal"))) } }
-    if p.swing is .Some(k) { if k.starts == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Swing.signal"))) } }
-    if p.shooter is .Some(k) { if k.when == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Shooter.signal"))) } }
-    if p.sound is .Some(k) { if k.when == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Sound.signal"))) } }
-    if p.path is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Path.signal"))) }
-    if p.spawner is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Spawner.signal"))) }
-    if p.passage is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Passage.signal"))) }
-    if p.particles is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Particles.signal"))) }
-    if p.panel is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Panel.signal"))) }
-    if p.swarm is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Swarm.signal"))) }
-    if p.save is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Save.signal"))) }
-    if p.blast is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Blast.signal"))) }
-    if p.ray is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Ray.sends"))); sent.push((k.leaves.clone(), place_of(d, t, "Ray.leaves"))); heard.push((k.signal.clone(), place_of(d, t, "Ray.signal"))) }
-    if p.pickup is .Some(k) { if k.key.len() > 0 && !keys.contains(k.key) { keys.push(k.key.clone()) } }
+    if c.mover.of(i) is .Some(k) { if k.starts == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Mover.signal"))) } }
+    if c.swing.of(i) is .Some(k) { if k.starts == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Swing.signal"))) } }
+    if c.shooter.of(i) is .Some(k) { if k.when == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Shooter.signal"))) } }
+    if c.sound.of(i) is .Some(k) { if k.when == .Signal { heard.push((k.signal.clone(), place_of(d, t, "Sound.signal"))) } }
+    if c.path.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Path.signal"))) }
+    if c.spawner.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Spawner.signal"))) }
+    if c.passage.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Passage.signal"))) }
+    if c.particles.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Particles.signal"))) }
+    if c.panel.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Panel.signal"))) }
+    if c.swarm.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Swarm.signal"))) }
+    if c.save.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Save.signal"))) }
+    if c.blast.of(i) is .Some(k) { heard.push((k.signal.clone(), place_of(d, t, "Blast.signal"))) }
+    if c.ray.of(i) is .Some(k) { sent.push((k.sends.clone(), place_of(d, t, "Ray.sends"))); sent.push((k.leaves.clone(), place_of(d, t, "Ray.leaves"))); heard.push((k.signal.clone(), place_of(d, t, "Ray.signal"))) }
+    if c.pickup.of(i) is .Some(k) { if k.key.len() > 0 && !keys.contains(k.key) { keys.push(k.key.clone()) } }
 }

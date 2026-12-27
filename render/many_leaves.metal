@@ -44,7 +44,7 @@ kernel void many_crown(uint group [[threadgroup_position_in_grid]], uint k [[thr
     const uint2 e = crowns[group];
     const uint slot = e.x & 0xffffff, view = e.y;
     const ManySeen s = seen[slot];
-    device const ManySwarm &m = swarms[s.who & 255];
+    device const ManySwarm &m = swarms[s.who & 511];
     device const ManyView &v = views[view];
     device const ManyCell *all = cells + (m.crown.x - 1) * MANY_CROWN;
     const bool twigs = k >= MANY_CELLS_EACH;
@@ -53,7 +53,8 @@ kernel void many_crown(uint group [[threadgroup_position_in_grid]], uint k [[thr
     const float size = s.size, r = c.r * size + m.foot.w * 0.06 * m.ball.w * size;
     const float3 middle = float3(s.place) + many_spin(float4(short4(s.turn)) / 32767, float3(c.middle)) * size;
     const float4 row = float4(v.clip[0].w, v.clip[1].w, v.clip[2].w, v.clip[3].w);
-    const float per = v.lens.x / max(dot(row, float4(middle, 1)) - r * length(row.xyz), 0.1);
+    // Leaves are chosen for the finished picture, of which fewer pixels may be drawn: `lens.y` is how many.
+    const float per = v.lens.x / (view == 0 ? v.lens.y : 1) / max(dot(row, float4(middle, 1)) - r * length(row.xyz), 0.1);
     for (uint i = 0; i < v.how.x; i++) if (dot(v.sides[i], float4(middle, 1)) < -r) return;
     if (view == 0 && a.size.w & 1 && many_hidden(past, pyramid, middle - float3(half3(s.moved)), r)) return;
     if (v.how.y == 1 && !many_looked_for(v, middle, r, lit)) return;
@@ -138,7 +139,7 @@ static float3 many_leaf_at(ManyBatch b, ManySeen s, ManyLeaf l, device const Man
 }
 // `there`: false for those of a batch that has fewer leaves.
 #define LEAF_OF const ManyBatch b = batches[copy]; const uint n = id >> 5, kind = b.list % MANY_KINDS; const bool there = n < (b.how & 31); \
-    const ManySeen s = seen[b.slot]; device const ManySwarm &m = swarms[s.who & 255]; const ManyLeaf l = leaves[b.first + (there ? n : 0)]; device const float *p = shapes + (kind * 32 + (id & 31)) * 5
+    const ManySeen s = seen[b.slot]; device const ManySwarm &m = swarms[s.who & 511]; const ManyLeaf l = leaves[b.first + (there ? n : 0)]; device const float *p = shapes + (kind * 32 + (id & 31)) * 5
 constant float4 MANY_AWAY = float4(2, 2, 2, 1);              // a corner that is not needed
 
 // There are millions of corners, so each carries next to nothing: a pixel looks up itself which leaf it shows and how that one lies.
@@ -153,7 +154,7 @@ vertex ManyLeafOut vs_many_leaf(LEAF_ARGS, constant Globals &g [[buffer(0)]]) {
 fragment Thing fs_many_leaf(ManyLeafOut i [[stage_in]], LEAF_MAPS) {
     const uint slot = i.slot & 0xffffff;
     const ManySeen s = seen[slot];
-    device const ManySwarm &q = swarms[s.who & 255];
+    device const ManySwarm &q = swarms[s.who & 511];
     const ManyLeaf l = leaves[i.leaf];
     const float4 turn = float4(short4(s.turn)) / 32767;
     float3 n = many_spin(turn, many_spin(float4(short4(l.turn)) / 32767, normalize(float3(-1.2 * float(i.uv.z), 0, 1))));

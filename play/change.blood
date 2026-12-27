@@ -31,7 +31,7 @@ fn Game.begin_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
             }
         }
         "Body" => {
-            let .Some(b) = s.things[i].parts.body else { return }
+            let .Some(b) = s.all.body.of(i) else { return }
             if g.role[i] != .Rides || b.kind != .Falling { return }
             let (of, part) = g.lump_of(s, i, b.shape)
             g.let_go_of(s, i)
@@ -42,7 +42,7 @@ fn Game.begin_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
             g.let_fall(n, part, pose_of(g.now[of]), b)
         }
         "Vehicle" => {
-            let .Some(v) = s.things[i].parts.vehicle else { return }
+            let .Some(v) = s.all.vehicle.of(i) else { return }
             if g.role[i] is .Hunts { .. } | .Played | .Driven { .. } || g.wagon_of(i) is .Some { return }
             g.let_go_of(s, i)
             g.let_move(s, i)
@@ -56,12 +56,12 @@ fn Game.begin_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
             let box = math.Aabb.EMPTY
             for k in g.belongs(s, i) { box = join(box, g.box_of(s, k, from)) }
             let w = g.wagons.len() - 1
-            let b = g.wagon_body(s, w, s.things[i].parts.body.clone() ?? core.Body {})
+            let b = g.wagon_body(s, w, s.all.body.get(i) ?? core.Body {})
             g.let_fall(n, fitted(b.shape, g.wagon_box(w, box)), from, b)
             g.put_on_wheels(s, w)
         }
         "Health" => {
-            if s.things[i].parts.health is .Some(h) { g.life[i] = h.points }
+            if s.all.health.of(i) is .Some(h) { g.life[i] = h.points }
             for n in i..s.end(i) { if g.frail[n] == NONE || g.frail[n] < me { g.frail[n] = me } }
         }
         "Ray" => g.add_beam(s, i)
@@ -70,7 +70,7 @@ fn Game.begin_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
             if !(s.kits.any({ k => k.name.starts_with(stage.SHOT) })) { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "Shooter has to be there from the beginning, or in a prefab: given later, there are no shots ready for it" }) }
         }
         "Joint" => {
-            if g.ties.find_index({ t => t.of == i }) is .Some(n) { g.ties[n].broke = false; if s.things[i].parts.joint is .Some(k) { g.ties[n].to = g.hook_of(s, i, k.to) } } else { g.add_tie(s, i) }
+            if g.ties.find_index({ t => t.of == i }) is .Some(n) { g.ties[n].broke = false; if s.all.joint.of(i) is .Some(k) { g.ties[n].to = g.hook_of(s, i, k.to) } } else { g.add_tie(s, i) }
             // From now on, and not from where it stood in the scene.
             if g.ties.find_index({ t => t.of == i }) is .Some(n) { g.ties[n].late = true; g.tie_here(s, n) }
         }
@@ -86,26 +86,25 @@ fn Game.begin_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
         "Prompt" => g.add_question(s, i)
         "Animation" => g.load_reel(s, i, true)
         "Cutscene" => g.add_plot(i)
-        "Spawner" => { if !g.nests.any({ x => x.of == i }) { g.nests.push(Nest { of: i, kit: kit_of(s, s.things[i]) }) } }
+        "Spawner" => { if !g.nests.any({ x => x.of == i }) { g.nests.push(Nest { of: i, kit: kit_of(s, s.all, i) }) } }
         _ => ()
     }
     if component == "Harm" { g.minds = true }
-    if !is_prize(s.things[i].parts) { return }
+    if !is_prize(s.all, i) { return }
     for n in i..s.end(i) { if g.prize[n] == NONE || g.prize[n] < me { g.prize[n] = me } }
-    let p: view stage.Parts = s.things[i].parts
     if component == "Goal" { g.has_goal = true; if !g.goals.contains(i) { g.goals.push(i) } }
     if component == "Passage" { g.has_goal = true; if !g.exits.any({ w => w.of == i }) { g.exits.push(Exit { of: i }) } }
     if component == "Launcher" { g.minds = true; if !g.pads.any({ x => x.of == i }) { g.pads.push(Site { of: i, box: g.box_seen(s, i) }) } }
     if component == "Switch" {
-        if p.switch is .Some(k) { if k.when == .Weight { g.minds = true } }
+        if s.all.switch.of(i) is .Some(k) { if k.when == .Weight { g.minds = true } }
         if !g.knobs.any({ x => x.of == i }) { g.knobs.push(Knob { of: i, box: g.box_below(s, i) }) }
     }
     if component == "Portal" && !g.doors.any({ d => d.of == i }) {
         g.minds = true
-        if p.portal is .Some(k) { g.doors.push(Door { of: i, to: s.things.find_index({ t => t.name == k.to }), low: math.Vec3.ZERO, middle: math.Vec3.ZERO }) }
+        if s.all.portal.of(i) is .Some(k) { g.doors.push(Door { of: i, to: s.things.find_index({ t => t.name == k.to }), low: math.Vec3.ZERO, middle: math.Vec3.ZERO }) }
     }
     // Something without anything to touch counts as a small ball.
-    if g.solid[i] == NONE && g.role[i] == .Rides && s.things[i].parts.mesh is .None && s.things[i].parts.sprite is .None { g.put_in(Part { shape: .Ball(0.5) }, i, i, .None, true, g.moves[i]) }
+    if g.solid[i] == NONE && g.role[i] == .Rides && s.all.mesh.of(i) is .None && s.all.sprite.of(i) is .None { g.put_in(Part { shape: .Ball(0.5) }, i, i, .None, true, g.moves[i]) }
 }
 
 /// The component is not there any more. What only its values made happen has stopped by itself.
@@ -125,14 +124,14 @@ fn Game.end_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
             // Nobody finds it any more.
             g.wagons[w].of = GONE
             g.wagons[w].count = 0
-            if !(if s.things[i].parts.body is .Some(b) { b.kind == .Falling } else { false }) { g.stand_still(mut s, i) }
+            if !(if s.all.body.of(i) is .Some(b) { b.kind == .Falling } else { false }) { g.stand_still(mut s, i) }
         }
         "Soft" => g.drop_soft(i)
-        "Chaser" | "Follow" | "Creature" => { if g.role[i] is .Hunts { .. } { if s.things[i].parts.chaser is .None && s.things[i].parts.follow is .None && s.things[i].parts.creature is .None { g.stand_still(mut s, i) } } }
+        "Chaser" | "Follow" | "Creature" => { if g.role[i] is .Hunts { .. } { if s.all.chaser.of(i) is .None && s.all.follow.of(i) is .None && s.all.creature.of(i) is .None { g.stand_still(mut s, i) } } }
         "Health" => { let up = if s.parent(i) is .Some(u) { g.frail[u] } else { NONE }; for n in i..s.end(i) { if g.frail[n] == i.to_u32() { g.frail[n] = up } } }
         _ => ()
     }
-    if is_prize(s.things[i].parts) { return }
+    if is_prize(s.all, i) { return }
     let up = if s.parent(i) is .Some(u) { g.prize[u] } else { NONE }
     for n in i..s.end(i) { if g.prize[n] == i.to_u32() { g.prize[n] = up } }
 }
@@ -140,7 +139,7 @@ fn Game.end_part(mut g: Game, mut s: stage.Scene, i: u64, component: str) {
 /// From now on it stands where it is, and is moved by nobody but code.
 priv fn Game.stand_still(mut g: Game, mut s: stage.Scene, i: u64) {
     let (of, part) = g.lump_of(s, i, .Auto)
-    let body = s.things[i].parts.body.clone()
+    let body = s.all.body.get(i)
     g.let_go_of(s, i)
     g.role[i] = .Rides
     let above = if s.parent(i) is .Some(u) { g.now[u].try_inverse() ?? math.Mat4.IDENTITY } else { math.Mat4.IDENTITY }
@@ -171,9 +170,9 @@ priv fn Game.let_go_of(mut g: Game, s: stage.Scene, i: u64) {
 /// One form around everything that is seen of it, and whose pose it is seen from.
 priv fn Game.lump_of(g: Game, s: stage.Scene, i: u64, shape: core.BodyShape) -> (u64, Part) {
     let seen: Vec<u64> = []
-    for n in g.belongs(s, i) { if shows(s.things[n].parts) { seen.push(n) } }
+    for n in g.belongs(s, i) { if shows(s.all, n) { seen.push(n) } }
     if seen.len() == 1 && (shape == .Auto || shape == .Exact) {
-        if s.things[seen[0]].parts.mesh is .Some(m) { if plain(m.model, g.now[seen[0]]) is .Some(form) { return (seen[0], Part { shape: form }) } }
+        if s.all.mesh.of(seen[0]) is .Some(m) { if plain(m.model, g.now[seen[0]]) is .Some(form) { return (seen[0], Part { shape: form }) } }
     }
     if seen.len() == 0 { return (i, Part { shape: .Ball(0.1) }) }
     let box = math.Aabb.EMPTY
@@ -183,15 +182,15 @@ priv fn Game.lump_of(g: Game, s: stage.Scene, i: u64, shape: core.BodyShape) -> 
 }
 
 /// Whether there is something to see that has a size: a mesh or a flat picture.
-fn shows(p: stage.Parts) -> bool { p.sprite is .Some || (if p.mesh is .Some(m) { m.visible } else { false }) }
+fn shows(c: stage.Columns, i: u64) -> bool { c.sprite.has(i) || (if c.mesh.of(i) is .Some(m) { m.visible } else { false }) }
 
 /// Around the mesh and the flat picture of one thing, seen from `p`.
 fn Game.box_of(g: Game, s: stage.Scene, n: u64, p: Pose) -> math.Aabb {
     let out = math.Aabb.EMPTY
-    if s.things[n].parts.sprite is .Some(k) {
-        for c in stage.corners(stage.card_of(s.things[n].parts, g.cards.get_cloned(k.image) ?? 1.0)) { out = out.expand(p.from(g.now[n].transform_point3(c))) }
+    if s.all.sprite.of(n) is .Some(k) {
+        for c in stage.corners(stage.card_of(s.all, n, g.cards.get_cloned(k.image) ?? 1.0)) { out = out.expand(p.from(g.now[n].transform_point3(c))) }
     }
-    let .Some(m) = s.things[n].parts.mesh else { return out }
+    let .Some(m) = s.all.mesh.of(n) else { return out }
     let box = if g.models.get_cloned(m.model) is .Some((_, b)) { b } else { math.Aabb.new(math.Vec3.splat(-0.5), math.Vec3.splat(0.5)) }
     for c in stage.corners(box) { out = out.expand(p.from(g.now[n].transform_point3(c))) }
     out
@@ -200,7 +199,7 @@ fn Game.box_of(g: Game, s: stage.Scene, n: u64, p: Pose) -> math.Aabb {
 /// Around everything that is seen of `i` and what is under it, in the world. Without anything, its place.
 priv fn Game.box_below(g: Game, s: stage.Scene, i: u64) -> math.Aabb {
     let out = math.Aabb.EMPTY
-    for n in i..s.end(i) { if shows(s.things[n].parts) { out = join(out, g.box_of(s, n, Pose {})) } }
+    for n in i..s.end(i) { if shows(s.all, n) { out = join(out, g.box_of(s, n, Pose {})) } }
     if out.is_empty() { math.Aabb.EMPTY.expand(stage.origin(g.now[i])) } else { out }
 }
 

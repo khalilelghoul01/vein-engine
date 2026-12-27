@@ -1,0 +1,53 @@
+namespace render
+
+/// The camera goes past a fence of thin posts, 24 pictures long, then stands still if it is told to. The last picture.
+priv fn going_past(film: Film, rest: u32, mut found: Upscaler) -> Vec<u8> needs { Native } fails { Error } {
+    let r = Renderer.open()?
+    let cube = r.put(asset.shape("cube") ?? asset.Model {})?
+    let floor = Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(0.0, -0.5, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(40.0, 1.0, 40.0))), color: [0.4, 0.4, 0.4], tag: 1 }
+    let boxes: Vec<Item> = [floor]
+    for n in 0u32..60 { boxes.push(Item { model: cube, world: math.Mat4.from_translation(math.Vec3.new(n.to_f32() * 0.13 - 3.9, 0.9, 0.0)).mul(math.Mat4.from_scale(math.Vec3.new(0.03, 1.8, 0.03))), color: if n % 2 == 0 { [0.9, 0.2, 0.1] } else { [0.9, 0.9, 0.9] }, tag: 2 }) }
+    for n in 0u32..24 + rest {
+        let f = square_of(cube, [], boxes)
+        let eye = math.Vec3.new(std.num.min(n, 23).to_f32() * 0.04 - 0.5, 1.6, 6.0)
+        f.eye = eye
+        f.view_from = math.Mat4.look_at_rh(eye, eye.add(math.Vec3.new(0.0, -0.1, -1.0)), math.Vec3.Y)
+        f.film = film
+        f.film.passed = 1.0 / 60.0
+        let _ = r.live(f, 640, 400)?
+        r.live_done()?
+    }
+    found = r.upscaler()
+    let out: Vec<u8> = []
+    let _ = r.live_picture(mut out)?
+    r.close()
+    out
+}
+
+priv fn apart(a: Vec<u8>, b: Vec<u8>) -> f32 { let sum: u64 = 0; for i in 0..a.len() { let (x, y) = (a[i].to_u32(), b[i].to_u32()); sum += (if x > y { x - y } else { y - x }).to_u64() }; sum.to_f32() / a.len().to_f32() }
+
+priv fn as_every_pixel() -> str needs { Native } fails { Error } {
+    let found = Upscaler.None
+    let own = going_past(Film { detail: 1.0, upscales: false }, 0, mut found)?
+    if found != .None { return "it was used although nobody wanted it" }
+    // With the movement the wrong way round it is 1.8 and 3.7 instead of 0.8 and 1.9.
+    for share in [1.0f32, 0.6667, 0.5] {
+        let got = going_past(Film { detail: share }, 0, mut found)?
+        if found == .Lost || found == .Coming { return "MetalFX is there but was not used" }
+        if apart(own, got) > (if share == 1.0 { 1.3 } else { 2.6 }) { return "with ${share} of the pixels the picture is another: ${apart(own, got)}" }
+    }
+    // What stands still is the same picture, whoever put it together while it moved.
+    let a = going_past(Film { detail: 1.0, upscales: false }, 60, mut found)?
+    let b = going_past(Film { detail: 0.5 }, 60, mut found)?
+    if apart(a, b) > 2.2 { return "standing still, the pictures are ${apart(a, b)} apart" }
+    ""
+}
+
+test "an upscaled picture is the one that every pixel makes, also when it comes to rest" {
+    provide { Native } {
+        let r = Renderer.open() catch { _ => return }
+        r.close()
+        let wrong = as_every_pixel() catch { Error { reason } => reason }
+        assert wrong == ""
+    }
+}

@@ -1,0 +1,165 @@
+/// Entities, components and systems: how the engine keeps a great many things, and how a game does.
+///
+/// An entity is a number. What it is like stands in components, and all components of one kind lie close together in a column, whoever has them.
+/// So a system that moves everything with a speed walks through two columns and touches nothing else, on all cores when that is worth it.
+namespace ecs
+
+/// How many rows one core takes at a time. A column with fewer rows is not worth a second core.
+pub const PART: u64 = 2048
+
+/// All components of one kind. Row n belongs to entity `who[n]`.
+///
+/// Rows have no gaps: when one goes, the last one takes its place. Asking an entity for its row takes as long with ten rows as with a million.
+pub struct Column<T> {
+    pub rows: Vec<T> = []
+    pub who: Vec<u32> = []
+    /// For each entity 1 more than its row, and 0 for none. As long as the highest entity that ever had a row.
+    at: Vec<u32> = []
+    /// Goes up whenever something in it may have changed.
+    pub turn: u32 = 1
+}
+
+pub fn Column.new<T>() -> Column<T> { Column<T> { rows: [], who: [], at: [], turn: 1 } }
+
+pub fn Column.len<T>(c: Column<T>) -> u64 { c.who.len() }
+
+/// The row of an entity.
+@inline
+pub fn Column.row<T>(c: Column<T>, of: u64) -> Option<u64> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(k.to_u64() - 1) }
+}
+
+@inline
+pub fn Column.has<T>(c: Column<T>, of: u64) -> bool { of < c.at.len() && c.at[of] != 0 }
+
+/// What an entity has of this kind.
+@inline
+pub fn Column.of<T>(c: Column<T>, of: u64) -> Option<view T> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(c.rows[k.to_u64() - 1]) }
+}
+
+/// The same as a value of one's own.
+pub fn Column.get<T: std.Clone>(c: Column<T>, of: u64) -> Option<T> {
+    if of >= c.at.len() { return .None }
+    let k = c.at[of]
+    if k == 0 { .None } else { .Some(c.rows[k.to_u64() - 1].clone()) }
+}
+
+/// The entity of the first row.
+pub fn Column.first<T>(c: Column<T>) -> Option<u64> { if c.who.len() > 0 { .Some(c.who[0].to_u64()) } else { .None } }
+
+/// The first entity whose component is like that.
+pub fn Column.find<T>(c: Column<T>, f: |T, u64| -> bool) -> Option<u64> {
+    for r in 0..c.rows.len() { if f(c.rows[r], c.who[r].to_u64()) { return .Some(c.who[r].to_u64()) } }
+    .None
+}
+
+/// Gives it to an entity, in place of what it had.
+pub fn Column.put<T>(mut c: Column<T>, of: u64, move value: T) {
+    c.turn += 1
+    if c.row(of) is .Some(r) { c.rows[r] = value; return }
+    while c.at.len() <= of { c.at.push(0) }
+    c.rows.push(value)
+    c.who.push(of.to_u32())
+    c.at[of] = c.rows.len().to_u32()
+}
+
+/// Changes what an entity has. False when it has none.
+pub fn Column.change<T>(mut c: Column<T>, of: u64, f: |mut T| -> ()) -> bool {
+    let .Some(r) = c.row(of) else { return false }
+    c.turn += 1
+    f(mut c.rows[r])
+    true
+}
+
+/// Takes it away. False when there was none.
+pub fn Column.lose<T>(mut c: Column<T>, of: u64) -> bool {
+    let .Some(r) = c.row(of) else { return false }
+    c.turn += 1
+    let last = c.rows.len() - 1
+    let _ = try c.rows.swap_remove(r)
+    let _ = try c.who.swap_remove(r)
+    c.at[of] = 0
+    if r != last { c.at[c.who[r].to_u64()] = (r + 1).to_u32() }
+    true
+}
+
+pub fn Column.clear<T>(mut c: Column<T>) { c.rows.clear(); c.who.clear(); c.at.clear(); c.turn += 1 }
+
+/// Gives entity `first + n` a copy of what entity n has in `from`.
+pub fn Column.copy_all<T: std.Clone>(mut c: Column<T>, from: Column<T>, first: u64) {
+    for r in 0..from.rows.len() { c.put(first + from.who[r].to_u64(), from.rows[r].clone()) }
+}
+
+/// Whether entity `i` has the same as entity `j` of `other`.
+pub fn Column.same<T: std.Eq>(c: Column<T>, i: u64, other: Column<T>, j: u64) -> bool {
+    match c.of(i) {
+        .Some(a) => if other.of(j) is .Some(b) { a == b } else { false }
+        .None => !other.has(j)
+    }
+}
+
+/// Gives entity `i` what entity `j` of `from` has, also when that is nothing.
+pub fn Column.copy_one<T: std.Clone>(mut c: Column<T>, i: u64, from: Column<T>, j: u64) {
+    if from.get(j) is .Some(v) { c.put(i, v) } else { let _ = c.lose(i) }
+}
+
+/// Takes it from every entity from `first` to before `end`.
+pub fn Column.bare<T>(mut c: Column<T>, first: u64, end: u64) {
+    if c.rows.len() == 0 { return }
+    for of in first..std.num.min(end, c.at.len()) { let _ = c.lose(of) }
+}
+
+/// The first row whose entity comes before the one in the row in front of it, if any: rows that came one after the other are in order.
+fn Column.mixed<T>(c: Column<T>) -> bool {
+    for r in 1..std.num.max(c.who.len(), 1) { if c.who[r] < c.who[r - 1] { return true } }
+    false
+}
+
+/// Puts the rows in the order of their entities, as they are until one of them goes. Then two columns are read from front to back together.
+pub fn Column.tidy<T>(mut c: Column<T>) {
+    if !c.mixed() { return }
+    c.turn += 1
+    let to: u64 = 0
+    for of in 0..c.at.len() {
+        if c.at[of] == 0 { continue }
+        let r = c.at[of].to_u64() - 1
+        if r != to {
+            c.rows.swap(r, to)
+            c.who.swap(r, to)
+            c.at[c.who[r].to_u64()] = (r + 1).to_u32()
+            c.at[of] = (to + 1).to_u32()
+        }
+        to += 1
+    }
+}
+
+/// How much memory it takes, without what its rows point to.
+pub fn Column.bytes<T>(c: Column<T>) -> u64 { c.rows.cap() * std.mem.size_of<T>() + (c.who.cap() + c.at.cap()) * 4 }
+
+test "a column gives, takes and finds, and its rows have no gaps" {
+    let c: Column<str> = Column.new()
+    for i in 0..10 { c.put(i * 3, "e${i * 3}") }
+    assert c.len() == 10 && c.of(9) is .Some(_) && c.of(10) is .None && c.of(1000) is .None
+    assert c.lose(0) && !c.lose(0) && c.lose(27) && c.lose(12)
+    assert c.len() == 7
+    for r in 0..c.rows.len() { assert c.rows[r] == "e${c.who[r]}" && c.row(c.who[r].to_u64()) == Option.Some(r) }
+    c.put(12, "back")
+    c.put(12, "again")
+    assert c.len() == 8 && c.get(12) == Option.Some("again")
+    c.tidy()
+    for r in 1..c.who.len() { assert c.who[r] > c.who[r - 1] }
+    for r in 0..c.rows.len() { assert c.row(c.who[r].to_u64()) == Option.Some(r) }
+    assert c.change(3) { mut v => v = "new" }
+    assert c.get(3) == Option.Some("new") && !c.change(4) { mut v => v = "none" }
+    let d: Column<str> = Column.new()
+    d.put(1, "x")
+    d.copy_all(c, 100)
+    assert d.len() == 9 && d.get(112) == Option.Some("again")
+    d.bare(100, 113)
+    assert d.of(112) is .None && d.of(1) is .Some(_) && d.of(115) is .Some(_)
+}

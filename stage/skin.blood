@@ -13,37 +13,22 @@ pub struct Skin {
     pub hair: Vec<bool> = []
     /// A picture on it says how light falls, so the ways of its corners matter.
     pub bumps: bool
+    /// No picture lies on it.
+    pub plain: bool = false
     /// Its joints and movements, when it has any.
     pub figure: Option<bone.Figure> = .None
     /// What was only guessed when its bones were found.
     pub guessed: Vec<str> = []
-    /// Coarser forms of a figure, the finer first.
-    pub thinner: Vec<Thinner> = []
     /// What the renderer calls it, 0 when it does not know it.
     pub sent: u32 = 0
     /// Something in a scene bends with it. A body that only stands there is not worth sending.
     bends: bool = true
-    /// Its coarser forms, when somebody made them already.
-    thin: Option<Vec<asset.Thin>> = .None
-}
-
-/// A coarser form of a figure, as the renderer knows it.
-pub struct Thinner { pub parts: Vec<(u32, u32)>, pub sent: u32 }
-
-/// Which form of it to draw when it takes `share` of the height of the picture: what the renderer calls it, and its parts.
-pub fn Skin.for_share(k: Skin, share: f32) -> (u32, Vec<(u32, u32)>) {
-    let n: u64 = if share > 0.33 { 0 } else if share > 0.10 { 1 } else { 2 }
-    if n > 0 && k.thinner.len() > 0 {
-        let t: view Thinner = k.thinner[std.num.min(n, k.thinner.len()) - 1]
-        if t.sent != 0 { return (t.sent, t.parts.clone()) }
-    }
-    (k.sent, k.parts.clone())
 }
 
 /// What the skin of a thing is called: its model, and with a Rig also which bones it is given.
-pub fn skin_name(t: Thing) -> str {
-    let .Some(mesh) = t.parts.mesh.clone() else { return "" }
-    let .Some(r) = t.parts.rig.clone() else { return mesh.model }
+pub fn skin_name(c: Columns, i: u64) -> str {
+    let .Some(mesh) = c.mesh.of(i) else { return "" }
+    let .Some(r) = c.rig.of(i) else { return mesh.model.clone() }
     let name = "${mesh.model}\n${r.like}"
     for b in r.bones { name = "${name} ${b.name} ${b.on} ${b.at.x} ${b.at.y} ${b.at.z}" }
     name
@@ -56,25 +41,25 @@ pub fn Models.skin(m: Models, name: str) -> Option<view Skin> { m.whole.get_view
 fn Models.shed(mut m: Models, model: str) {
     let gone: Vec<str> = []
     for name in m.whole.keys_view() { if name == model || name.starts_with("${model}\n") { gone.push(name.clone()) } }
-    for name in gone { if m.whole.remove(name) is .Some(k) { if k.sent != 0 { m.bald.push(k.sent) }; for t in k.thinner { if t.sent != 0 { m.bald.push(t.sent) } } } }
+    for name in gone { if m.whole.remove(name) is .Some(k) { if k.sent != 0 { m.bald.push(k.sent) } } }
 }
 
-fn Models.keep_skin(mut m: Models, t: Thing) needs { std.sys.Host } {
-    let .Some(mesh) = t.parts.mesh.clone() else { return }
-    let name = skin_name(t)
+fn Models.keep_skin(mut m: Models, c: Columns, i: u64) needs { std.sys.Host } {
+    let .Some(mesh) = c.mesh.of(i) else { return }
+    let name = skin_name(c, i)
     if asset.is_body(mesh.model) { if name == mesh.model || !m.whole.contains(name) { m.body_skin(mesh.model, name) }; return }
     if m.whole.contains(name) { return }
     if m.known.get_view(mesh.model) is .Some(f) { if f.problem is .Some { return } } else { return }
     let model = asset.shape(mesh.model) ?? (try asset.load(m.root, mesh.model)).ok() ?? asset.Model {}
     let guessed: Vec<str> = []
-    if t.parts.rig is .Some(rig) {
+    if c.rig.of(i) is .Some(rig) {
         if model.figure is .None && rig.like == .Person {
             let set: Vec<(str, math.Vec3)> = Vec.from_fn(rig.bones.len(), { k => let b = rig.bones[k].clone(); (b.name, math.Vec3.new(b.at.x, b.at.y, b.at.z)) })
             if bone.found(model.vertices, model.indices, set) is .Some(f) { model.figure = .Some(f.figure.clone()); guessed = f.guessed.clone() }
         }
     }
     let bumps = model.materials.any { x => x.normal_map is .Some }
-    m.whole.insert(name.clone(), Skin { vertices: model.vertices.clone(), corners: model.indices.clone(), parts: model.parts.map { p => (p.first, p.count) }, hair: model.parts.map { p => model.materials[p.material.to_u64()].name == "Hair" }, bumps, figure: model.figure.clone(), guessed })
+    m.whole.insert(name.clone(), Skin { vertices: model.vertices.clone(), corners: model.indices.clone(), parts: model.parts.map { p => (p.first, p.count) }, hair: model.parts.map { p => model.materials[p.material.to_u64()].name == "Hair" }, bumps, plain: asset.is_plain(model), figure: model.figure.clone(), guessed })
 }
 
 /// Gives figures to the renderer, and takes back those whose file changed.
@@ -87,9 +72,8 @@ fn Models.send_skins(mut m: Models, mut r: render.Renderer) needs { render.Nativ
     for name in names {
         let .Some(k) = m.whole.remove(name) else { continue }
         if k.figure is .Some(f) {
-            k.sent = r.skin(if f.plain.len() > 0 { f.plain } else { k.vertices }, k.corners, f.on, f.by)?
-            let thin = match std.mem.replace(mut k.thin, .None) { .Some(x) => x, .None => asset.thin_forms(k.vertices, k.corners, k.parts, k.hair, f) }
-            for t in thin { k.thinner.push(Thinner { parts: t.parts.clone(), sent: r.skin(t.vertices, t.indices, t.on, t.by)? }) }
+            k.sent = r.skin(render.Figure { vertices: if f.plain.len() > 0 { f.plain.clone() } else { k.vertices.clone() }, corners: k.corners.clone(), parts: k.parts.clone(), hair: k.hair.clone(), on: f.on.clone(), by: f.by.clone(),
+                curled: f.curled(), plain: k.plain })?
         }
         m.whole.insert(name.clone(), k)
     }

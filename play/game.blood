@@ -122,7 +122,7 @@ pub struct Game {
     /// Its own copy of the scene. Empty only in the middle of a step.
     copy: stage.Scene
     /// The entities as the project had them last, to see which ones a person changes while it plays.
-    given: Vec<stage.Parts> = []
+    given: stage.Columns = stage.Columns {}
     /// Where everything was one step ago and is now, one per entity of the scene, in the world.
     before: Vec<math.Mat4> = []  // Saved, or worked out by one `settle`
     now: Vec<math.Mat4> = []  // Saved
@@ -222,6 +222,7 @@ pub struct Game {
     /// Signals that were sent in this step, and in the one before.
     sent: Vec<str> = []  // Saved: heard in the next step
     heard: Vec<str> = []  // Not saved: every step begins with what was sent in the one before
+    by_code: Vec<str> = []  // Not saved: those of them that the code of the game sent, for the rest of its code
     knobs: Vec<Knob> = []  // Saved: `down` and `done`
     /// Every Prompt, the thing that asks now, what the use key could do before this step, and the letters that were down in it.
     questions: Vec<Question> = []  // Saved: `done` and `clicked`. A key that was half held begins again.
@@ -276,11 +277,22 @@ pub struct Game {
     free_cuts: Vec<u32> = []
     bombs: Vec<Bomb> = []  // Saved
     /// Cities and Crowds, see town.blood.
+    /// What the game's own code shows at many places.
+    herds: Vec<Herd> = []
     quarters: Vec<Quarter> = []  // Saved
     /// The player takes a car of the town in this step.
     grabs: bool = false  // Not saved: over with the step
     /// How much the picture shakes. No step looks at it, so it is not saved.
     jolt: f32 = 0.0
+    /// How fast time goes, until which step. Whoever runs the game asks `Game.pace`. Not saved.
+    slowed: f32 = 1.0
+    slow_until: u64 = 0
+    /// What the Bars ask for, and the newest numbers that the game's code has for them. Not saved: the code tells them again.
+    wants: Vec<face.Want> = []
+    counted: Vec<(u32, str, f32)> = []
+    /// How far behind the player the camera stands, and how far over its head it looks from. Both glide when the Player says something else.
+    tether: f32 = BEHIND
+    lifted: f32 = 0.0
     blows: Vec<Blow> = []  // Not saved
     /// What is left of what broke, how many pieces there are, how many came in this step, whose light goes out, and what is cut finer next.
     wrecks: Vec<Wreck> = []  // Not saved: after loading it is gone
@@ -388,6 +400,8 @@ const STRIDE: f32 = 0.8
 pub fn Game.start(s: stage.Scene, models: stage.Models) -> Game {
     let g = build(s, models)
     g.tell(s, g.played, News { what: "started" })
+    // What building it took is not needed while it runs.
+    if s.things.len() > 200 { let _ = std.mem.trim_heap() }
     g
 }
 
@@ -395,13 +409,17 @@ pub fn Game.start(s: stage.Scene, models: stage.Models) -> Game {
 pub fn Game.scene(g: Game) -> view stage.Scene { g.copy }
 
 /// How long the game has been going on, also in the scenes before this one.
+/// How fast time goes now: 1, or less in a slow moment. Whoever runs the game makes that many fewer steps in a second.
+pub fn Game.pace(g: Game) -> f32 { if g.steps < g.slow_until { g.slowed } else { 1.0 } }
 pub fn Game.seconds(g: Game) -> f32 { g.age().to_f32() / RATE.to_f32() }
 /// Where the player's feet are, and which way it looks, length 1.
 pub fn Game.player(g: Game) -> (math.Vec3, math.Vec3) { (g.walker.feet, g.gaze()) }
 pub fn Game.on_ground(g: Game) -> bool { g.walker.on_ground }
 
 /// Where it looks: through its eyes in first person and from behind, else to where its body is turned.
-fn Game.gaze(g: Game) -> math.Vec3 { way_of(if g.look.boom > BEHIND + 0.5 { g.facing } else { g.look.yaw }, if g.look.boom > BEHIND + 0.5 { 0.0 } else { g.look.pitch }) }
+fn Game.gaze(g: Game) -> math.Vec3 { way_of(if g.from_afar() { g.facing } else { g.look.yaw }, if g.from_afar() { 0.0 } else { g.look.pitch }) }
+/// Seen from above or from the side, and not from its eyes or its back.
+fn Game.from_afar(g: Game) -> bool { g.look.boom > g.tether + 0.5 }
 
 /// The direction of two angles in degrees, length 1.
 fn way_of(yaw: f32, pitch: f32) -> math.Vec3 { stage.spin(core.Vec3 { x: pitch, y: yaw }).mul_vec3(math.Vec3.NEG_Z) }
@@ -439,14 +457,20 @@ fn Game.hears(g: Game, word: str) -> bool { word.len() > 0 && g.heard.contains(w
 /// One step of 1/60 second. After it is won or lost, things keep moving and the player stands still.
 pub fn Game.step(mut g: Game, i: Input) {
     let s = std.mem.replace(mut g.copy, stage.Scene.new(""))
-    g.advance(mut s, i)
+    let input = g.before(mut s, i)
+    g.world.step(DT)
+    g.after(mut s, input)
     g.copy = move s
 }
 
-/// The same, and notes how long it took.
-pub fn Game.timed(mut g: Game, i: Input) needs { std.sys.Clock } {
+/// The same with the physics on all cores, and notes how long it took. It comes out the same to the last bit.
+pub fn Game.timed(mut g: Game, i: Input) needs { std.sys.Clock, std.tasks.Tasks } {
     let from = std.sys.Clock.now()
-    g.step(i)
+    let s = std.mem.replace(mut g.copy, stage.Scene.new(""))
+    let input = g.before(mut s, i)
+    g.world.step_on_cores(DT)
+    g.after(mut s, input)
+    g.copy = move s
     g.took = (std.sys.Clock.now() - from) / 1000
 }
 
@@ -465,7 +489,8 @@ pub fn Game.say(mut g: Game, of: Option<u32>, level: Level, text: str) {
     g.copy = move s
 }
 
-fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
+/// Everything up to the physics. Answers what the player may do in this step.
+fn Game.before(mut g: Game, mut s: stage.Scene, i: Input) -> Input {
     g.steps += 1
     let i = g.trigger(s, i)
     g.input = i
@@ -475,6 +500,7 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
     if g.anew_told { g.anew = false; g.anew_told = false }
     std.mem.swap(mut g.heard, mut g.sent)
     g.sent.clear()
+    g.by_code.clear()
     for n in g.moving { if g.stirred[n] { g.before[n] = g.now[n]; g.stirred[n] = false } }
     g.earlier = g.look
     if g.jolt > 0.0 { g.jolt = if g.jolt > 0.02 { g.jolt * 0.92 } else { 0.0 } }
@@ -490,6 +516,7 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
     if g.says is .Some(w) { if g.steps > w.until { g.says = .None } }
     if g.ties.len() > 0 { g.mind_ties(s) }
     let who = g.who(s)
+    if g.played is .Some && who.height != g.walker.height { g.grow_to(who.height) }
     let input = if g.state == .Playing && g.film is .None { i } else { Input {} }
     if g.drivers.len() > 0 {
         for n in 0..g.drivers.len() { g.drive(s, n) }
@@ -504,7 +531,11 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
     if g.seat is .Some { g.drive_on(s, who, input) } else { g.walk(s, who, input) }
     if g.carries is .Some || g.leaving.len() > 0 { g.carry_it() }
     g.mind_softs(s)
-    g.world.step(DT)
+    input
+}
+
+/// Everything that follows from where things are now.
+fn Game.after(mut g: Game, mut s: stage.Scene, input: Input) {
     if g.ties.len() > 0 { g.see_ties(s) }
     g.read_fallers(s)
     if g.wagons.len() > 0 { g.turn_wheels(); g.sit() }
@@ -535,20 +566,19 @@ fn Game.advance(mut g: Game, mut s: stage.Scene, i: Input) {
 
 fn Game.drive(mut g: Game, s: stage.Scene, n: u64) {
     let d = g.drivers[n]
-    let p: view stage.Parts = s.things[d.of].parts
     let still = if g.role[d.of] is .Driven { n: k } { k == n } else { false }
     if g.gone[d.of] || !still { return }
-    if p.spin is .Some(k) {
+    if s.all.spin.of(d.of) is .Some(k) {
         let turn = math.Vec3.new(k.turn.x, k.turn.y, k.turn.z)
         let speed = turn.length()
         if speed > 0.0 { d.turned = math.Quat.from_axis_angle(turn.scale(1.0 / speed), speed * TURN * DT).mul(d.turned).normalize_or_identity() }
     }
     let went = d.go.along + d.sway.along
     let on = d.on
-    if p.mover is .Some(m) { advance(mut d.go, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
-    if p.swing is .Some(m) { advance(mut d.sway, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
+    if s.all.mover.of(d.of) is .Some(m) { advance(mut d.go, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
+    if s.all.swing.of(d.of) is .Some(m) { advance(mut d.sway, m.repeat, m.starts, m.seconds, m.pause, m.starts == .Near && g.nears(d.of, d.box), g.hears(m.signal)) }
     let trail = d.trail
-    if p.path is .Some || p.look_at is .Some { g.aim(s, mut d) }
+    if s.all.path.of(d.of) is .Some || s.all.look_at.of(d.of) is .Some { g.aim(s, mut d) }
     d.on = d.go.along + d.sway.along != went || d.trail.far != trail.far || d.trail.from != trail.from
     if d.on != on { g.whisper(if d.on { "moves" } else { "stops" }, d.of, stage.origin(g.now[d.of]), 1.0) }
     g.drivers[n] = d
@@ -558,17 +588,16 @@ fn Game.drive(mut g: Game, s: stage.Scene, n: u64) {
 /// Its place beside its parent, after how far it has come and how it is turned.
 fn Game.place_driver(mut g: Game, s: stage.Scene, n: u64) {
     let d = g.drivers[n]
-    let p: view stage.Parts = s.things[d.of].parts
     let new = s.things[d.of].local
-    if p.path is .Some || p.look_at is .Some {
+    if s.all.path.of(d.of) is .Some || s.all.look_at.of(d.of) is .Some {
         let (size, _) = sides(new)
-        let by = if p.path is .Some(k) { d.trail.place(k).0.mul(d.measure) } else { math.Vec3.ZERO }
+        let by = if s.all.path.of(d.of) is .Some(k) { d.trail.place(k).0.mul(d.measure) } else { math.Vec3.ZERO }
         new = math.Mat4.from_scale_rotation_translation(size, d.aim, stage.origin(new).add(by))
     }
-    if p.spin is .Some || p.swing is .Some {
+    if s.all.spin.of(d.of) is .Some || s.all.swing.of(d.of) is .Some {
         let at = stage.origin(new)
         let turn = d.turned
-        if p.swing is .Some(m) {
+        if s.all.swing.of(d.of) is .Some(m) {
             // Around its own directions, in its own place, so that a door turns on its hinge however it stands.
             let own = pose_of(new).turn
             let f = d.sway.part(m.repeat)
@@ -576,7 +605,7 @@ fn Game.place_driver(mut g: Game, s: stage.Scene, n: u64) {
         }
         new = math.Mat4.from_translation(at).mul(math.Mat4.from_quat(turn)).mul(math.Mat4.from_translation(at.neg())).mul(new)
     }
-    if p.mover is .Some(m) { new = math.Mat4.from_translation(math.Vec3.new(m.by.x, m.by.y, m.by.z).scale(d.go.part(m.repeat)).mul(d.measure)).mul(new) }
+    if s.all.mover.of(d.of) is .Some(m) { new = math.Mat4.from_translation(math.Vec3.new(m.by.x, m.by.y, m.by.z).scale(d.go.part(m.repeat)).mul(d.measure)).mul(new) }
     g.drivers[n].changed = new != d.local
     g.drivers[n].local = new
 }
@@ -710,9 +739,9 @@ fn Game.read_fallers(mut g: Game, s: stage.Scene) {
 /// Runs after the player.
 fn Game.hunt(mut g: Game, s: stage.Scene, n: u64) {
     let h = g.hunters[n].clone()
-    if !g.hunts(h) || s.things[h.of].parts.creature is .Some { return }
-    if s.things[h.of].parts.chaser is .None { if s.things[h.of].parts.follow is .Some(k) { g.tag_along(s, n, k); return } }
-    let c = s.things[h.of].parts.chaser ?? core.Chaser {}
+    if !g.hunts(h) || s.all.creature.of(h.of) is .Some { return }
+    if s.all.chaser.of(h.of) is .None { if s.all.follow.of(h.of) is .Some(k) { g.tag_along(s, n, k); return } }
+    let c = s.all.chaser.get(h.of) ?? core.Chaser {}
     let to = g.walker.feet.sub(h.walker.feet)
     let level = math.Vec3.new(to.x, 0.0, to.z)
     let near = to.length() < c.sees && g.state == .Playing
@@ -849,11 +878,27 @@ fn Game.walk(mut g: Game, s: stage.Scene, who: core.Player, i: Input) {
 
 // Seeing.
 
+fn tether_of(who: core.Player) -> f32 { if who.distance > 0.0 { std.num.clamp(who.distance, 0.8, 60.0) } else { BEHIND } }
+fn over_of(who: core.Player) -> f32 { if who.view == .Behind { std.num.clamp(who.over, -2.0, 30.0) } else { 0.0 } }
+
+/// The player becomes as tall as this within a few steps, as far as there is room where it stands.
+fn Game.grow_to(mut g: Game, height: f32) {
+    let want = std.num.clamp(height, 0.2, 20.0)
+    let d = want - g.walker.height
+    if d == 0.0 { return }
+    let new = if d.abs() < 0.02 { want } else { g.walker.height + d * 0.3 }
+    let radius = std.num.clamp(g.walker.radius * new / g.walker.height, 0.05, 2.0)
+    if d > 0.0 && !g.world.room(g.walker.feet.add(math.Vec3.Y.scale(0.02)), radius, new) { return }
+    g.walker.height = new
+    g.walker.radius = radius
+    g.walker.step = std.num.min(0.35, new * 0.3)
+}
+
 fn boom_of(v: core.PlayerView) -> f32 { match v { .First => 0.0, .Behind => BEHIND, .Above => ABOVE / 0.81915, .Side => ASIDE } }
 
 /// The point the camera looks from in first person, and looks at otherwise.
 fn Game.head(g: Game, k: Sight) -> math.Vec3 {
-    let out = k.feet.add(k.aside).add(math.Vec3.Y.scale(g.walker.height * 0.93 + k.lag))
+    let out = k.feet.add(k.aside).add(math.Vec3.Y.scale(g.walker.height * 0.93 + g.lifted + k.lag))
     // Everything that is looked at and shot at goes by the middle of the picture, so it begins here as well.
     if k.over == 0.0 { out } else { out.add(right_of(k.yaw).scale(k.over)) }
 }
@@ -915,6 +960,8 @@ fn Game.lean(mut g: Game, s: stage.Scene, who: core.Player) {
 /// Keeps the camera free to see. When something is behind the player it goes up and looks over the head, rather than into it, and it comes
 /// back when there is room again. It always glides, and only the player turns it to the side.
 fn Game.watch(mut g: Game, who: core.Player) {
+    g.tether += (tether_of(who) - g.tether) * 0.1
+    g.lifted += (over_of(who) - g.lifted) * 0.1
     let most = g.boom_most(who.view)
     if who.view is .First | .Side { g.look.boom = most; g.look.rise = 0.0; return }
     let best: f32 = 0.0
@@ -967,24 +1014,24 @@ fn Game.hide(mut g: Game, s: stage.Scene, v: core.PlayerView) {
     if !near { return }
     let held: u64 = 0
     for i in p..s.end(p) {
-        if s.things[i].parts.camera is .Some { held = std.num.max(held, s.end(i)) }
-        if i >= held && (s.things[i].parts.mesh is .Some || s.things[i].parts.sprite is .Some) { g.hidden.push(i) }
+        if s.all.camera.of(i) is .Some { held = std.num.max(held, s.end(i)) }
+        if i >= held && (s.all.mesh.of(i) is .Some || s.all.sprite.of(i) is .Some) { g.hidden.push(i) }
     }
 }
 
 /// The camera that the player carries.
 fn Game.own_camera(g: Game, s: stage.Scene) -> Option<core.Camera> {
     let .Some(p) = g.played else { return .None }
-    for i in p..s.end(p) { if s.things[i].parts.camera is .Some(own) { if own.active { return .Some(own.clone()) } } }
+    for i in p..s.end(p) { if s.all.camera.of(i) is .Some(own) { if own.active { return .Some(own.to_owned()) } } }
     .None
 }
 /// The lens in front of it, or on the player itself. Who only visits a scene without a player looks through the lens of its camera.
 fn Game.own_glass(g: Game, s: stage.Scene) -> Option<core.Lens> {
     let .Some(p) = g.played else {
-        for t in s.things { if t.parts.camera is .Some(c) { if c.active && c.onto.len() == 0 { return t.parts.lens.clone() } } }
+        for t_at in 0..s.things.len() { if s.all.camera.of(t_at) is .Some(c) { if c.active && c.onto.len() == 0 { return s.all.lens.get(t_at) } } }
         return .None
     }
-    for i in p..s.end(p) { if s.things[i].parts.lens is .Some(l) { return .Some(l.clone()) } }
+    for i in p..s.end(p) { if s.all.lens.of(i) is .Some(l) { return .Some(l.to_owned()) } }
     .None
 }
 /// Degrees it sees from top to bottom.
@@ -998,9 +1045,9 @@ pub fn Game.view(g: Game, between: f32, w: f32, h: f32) -> stage.View {
     let k = Sight { feet: a.feet.lerp(b.feet, t), aside: a.aside.lerp(b.aside, t), lag: a.lag + (b.lag - a.lag) * t, yaw: a.yaw + rest_of(b.yaw - a.yaw) * t, pitch: a.pitch + (b.pitch - a.pitch) * t, boom: a.boom + (b.boom - a.boom) * t, rise: a.rise + (b.rise - a.rise) * t, over: a.over + (b.over - a.over) * t }
     let v = g.who(s).view
     let c = core.Camera { fov: std.num.clamp(g.lens(s) + a.wide + (b.wide - a.wide) * t, 1.0, 170.0), near: 0.05 }
-    if g.own_camera(s) is .Some(own) { c.far = own.far; c.flat = own.flat; c.edges = own.edges; c.detail = own.detail; c.layers = own.layers.clone() }
+    if g.own_camera(s) is .Some(own) { c.far = own.far; c.flat = own.flat; c.edges = own.edges; c.upscaling = own.upscaling; c.detail = own.detail; c.layers = own.layers.clone() }
     // Whoever only visits a scene without a Player walks with eyes of their own, but the picture is made as its camera says.
-    if g.played is .None { for t in s.things { if t.parts.camera is .Some(own) { if own.active && own.onto.len() == 0 { c.edges = own.edges; c.detail = own.detail; break } } } }
+    if g.played is .None { for own in s.all.camera.rows { if own.active && own.onto.len() == 0 { c.edges = own.edges; c.upscaling = own.upscaling; c.detail = own.detail; break } } }
     let glass = g.own_glass(s)
     let tilt = tilt_of_view(v, k)
     let eye = g.head(k).sub(way_of(k.yaw, tilt).scale(k.boom))
@@ -1009,5 +1056,6 @@ pub fn Game.view(g: Game, between: f32, w: f32, h: f32) -> stage.View {
     let (by, turned) = stage.hand(lens.glass, g.seconds() + t / RATE.to_f32())
     let out = stage.camera_through(math.Mat4.from_rotation_translation(lens.turn.mul(turned), lens.place.add(lens.turn.mul_vec3(by))), lens.kind, lens.glass, w, h, s.focus_of(lens.glass, places))
     out.seconds = (g.steps.to_f64() - 1.0 + t.to_f64()) / RATE.to_f64()
+    out.filmed = if g.film is .Some(f) { f.shown > 0 } else { false }
     out
 }

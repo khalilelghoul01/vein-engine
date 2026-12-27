@@ -32,8 +32,8 @@ fn site_of(s: stage.Scene, models: stage.Models, places: Vec<math.Mat4>, i: u64)
     let p = pose_of(places[i])
     let box = math.Aabb.EMPTY
     for n in i..s.end(i) {
-        if s.things[n].parts.mesh is .Some(m) { box = join(box, around(models, m.model, places[n], p)) }
-        box = join(box, card_around(models, s.things[n].parts, places[n], p))
+        if s.all.mesh.of(n) is .Some(m) { box = join(box, around(models, m.model, places[n], p)) }
+        box = join(box, card_around(models, s.all, n, places[n], p))
     }
     if box.is_empty() { box = math.Aabb.new(math.Vec3.splat(-0.25), math.Vec3.splat(0.25)) }
     Site { of: i, box }
@@ -57,11 +57,10 @@ fn Game.height_of(g: Game, x: Site) -> f32 {
 fn Game.find_spots(mut g: Game, s: stage.Scene, models: stage.Models) {
     let places = g.now.clone()
     for i in 0..s.things.len() {
-        let p: view stage.Parts = s.things[i].parts
-        if p.launcher is .Some { g.pads.push(site_of(s, models, places, i)); g.minds = true }
-        if p.ladder is .Some { g.ladders.push(site_of(s, models, places, i)) }
-        if p.sign is .Some { g.boards.push(Board { spot: site_of(s, models, places, i) }) }
-        if p.portal is .Some(k) {
+        if s.all.launcher.of(i) is .Some { g.pads.push(site_of(s, models, places, i)); g.minds = true }
+        if s.all.ladder.of(i) is .Some { g.ladders.push(site_of(s, models, places, i)) }
+        if s.all.sign.of(i) is .Some { g.boards.push(Board { spot: site_of(s, models, places, i) }) }
+        if s.all.portal.of(i) is .Some(k) {
             g.minds = true
             let to: Option<u64> = if k.to.len() == 0 { .None } else { s.things.find_index { t => t.name == k.to } }
             let (low, middle) = if to is .Some(n) { arrival(s, models, places, n) } else { (math.Vec3.ZERO, math.Vec3.ZERO) }
@@ -97,7 +96,7 @@ fn Game.blow(mut g: Game, s: stage.Scene) {
     for n in 0..g.airs.len() {
         let of = g.airs[n].of
         if g.gone[of] { continue }
-        let new = if s.things[of].parts.zone is .Some(k) {
+        let new = if s.all.zone.of(of) is .Some(k) {
             physics.Field { push: pose_of(g.now[of]).turn.mul_vec3(math.Vec3.new(k.push.x, k.push.y, k.push.z)), gravity: k.gravity, slows: std.num.clamp(k.slows, 0.0, 1.0) }
         } else { physics.Field {} }
         let old = g.airs[n].field
@@ -115,7 +114,7 @@ fn Game.water(g: Game, s: stage.Scene) -> Option<u64> {
     let chest = g.walker.feet.add(math.Vec3.Y.scale(g.walker.height * 0.6))
     for a in g.airs {
         if g.gone[a.of] { continue }
-        let swims = if s.things[a.of].parts.zone is .Some(k) { k.swim } else { false }
+        let swims = if s.all.zone.of(a.of) is .Some(k) { k.swim } else { false }
         if !swims { continue }
         let p = pose_of(g.now[a.of]).from(chest)
         if p == p.clamp(a.box.min, a.box.max) { return .Some(a.of) }
@@ -156,7 +155,7 @@ priv fn Game.climb(mut g: Game, s: stage.Scene, i: Input, way: math.Vec3, up: f3
     for n in 0..g.ladders.len() {
         let of = g.ladders[n].of
         if g.gone[of] { continue }
-        let .Some(k) = s.things[of].parts.ladder else { continue }
+        let .Some(k) = s.all.ladder.of(of) else { continue }
         let middle = me.add(math.Vec3.Y.scale(g.walker.height * 0.4))
         let near = g.nearest(g.ladders[n], middle)
         let to = flat(near.sub(middle))
@@ -191,11 +190,11 @@ priv fn Game.climb(mut g: Game, s: stage.Scene, i: Input, way: math.Vec3, up: f3
 
 /// A Launcher throws whoever comes onto it from above. One with a ghost for a Body throws whoever is in it.
 fn Game.launch(mut g: Game, s: stage.Scene, pad: u64, who: u64) {
-    let .Some(k) = s.things[pad].parts.launcher else { return }
+    let .Some(k) = s.all.launcher.of(pad) else { return }
     let now = g.steps
     g.tossed.retain { t => now - t.1 < 12 }
     if g.tossed.any({ t => t.0 == who }) { return }
-    let through = if s.things[pad].parts.body is .Some(b) { b.kind == .Ghost } else { false }
+    let through = if s.all.body.of(pad) is .Some(b) { b.kind == .Ghost } else { false }
     let feet = match g.role[who] {
         .Played => g.walker.feet.y
         .Hunts { n } => g.hunters[n].walker.feet.y
@@ -266,8 +265,8 @@ fn Game.pass_on(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>) {
             let goes = g.role[who] is .Falls { .. } | .Hunts { .. }
             if g.prize[by] == NONE || !goes || g.gone[who] { continue }
             let of = g.prize[by].to_u64()
-            if s.things[of].parts.launcher is .Some { g.launch(s, of, who) }
-            if s.things[of].parts.portal is .Some { g.go_through(s, of, who) }
+            if s.all.launcher.of(of) is .Some { g.launch(s, of, who) }
+            if s.all.portal.of(of) is .Some { g.go_through(s, of, who) }
         }
     }
 }
@@ -286,14 +285,14 @@ fn Game.read_signs(mut g: Game, s: stage.Scene, turns: bool) {
     for n in 0..g.boards.len() {
         let of = g.boards[n].spot.of
         let far = me.distance(g.nearest(g.boards[n].spot, me)) - g.walker.radius
-        let near = if g.gone[of] || g.state != .Playing { false } else if s.things[of].parts.sign is .Some(k) { far <= k.near } else { false }
+        let near = if g.gone[of] || g.state != .Playing { false } else if s.all.sign.of(of) is .Some(k) { far <= k.near } else { false }
         if !near { g.boards[n].page = 0; g.boards[n].shut = false; g.boards[n].open = false; continue }
         if best is .Some((least, _)) { if far >= least { continue } }
         best = .Some((far, n))
     }
     let .Some((_, n)) = best else { return }
     let of = g.boards[n].spot.of
-    let .Some(k) = s.things[of].parts.sign else { return }
+    let .Some(k) = s.all.sign.of(of) else { return }
     // What code says goes first.
     if g.says is .Some(w) { if w.sign == NOBODY && g.steps <= w.until { return } }
     let all = pages(k.text)

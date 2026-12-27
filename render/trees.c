@@ -284,7 +284,7 @@ static bool solids(Gpu *g, const float *instances, const uint32_t *which, uint32
         b->solids = SDL_malloc(room * sizeof(Solid) * 2); b->boxes = SDL_malloc(room * 24); b->order = SDL_malloc(room * 4); b->top = SDL_malloc(room * sizeof(TreeNode));
         b->things = things; b->table = SDL_malloc(b->table_n * 4);
         if (!b->solids || !b->boxes || !b->order || !b->top || !things || !b->table) { solids_free(b); return fail("memory"); }
-        b->room = room; b->solids_n = before; b->refits = 8;
+        b->room = room; b->solids_n = before; b->refits = 240;
     }
     Solid *raw = b->solids + b->room;
     Thing *now = b->things + b->room;
@@ -333,9 +333,15 @@ static bool solids(Gpu *g, const float *instances, const uint32_t *which, uint32
     const bool models = b->version != g->version;
     b->version = g->version;
     compare(b, made, models);
-    /* While things move the tree keeps its form for a few pictures. Not for `draw`: which of two things in the same place a ray meets must not depend on the past. */
-    if (g->o->live && !models && made > 1 && made == b->solids_n && b->refits < 8) { tree_refit(b->boxes, b->order, b->top, b->top_n); b->refits++; }
-    else { b->top_n = tree_build(b->boxes, made, 1, b->order, b->top); b->refits = 0; }
+    /* While things move the tree keeps its form for as long as rays pass through it nearly as well as on the day it was made. Not for `draw`: which of two things in the
+       same place a ray meets must not depend on the past. */
+    bool keeps = g->o->live && !models && made > 1 && made == b->solids_n && b->refits < 240;
+    if (keeps) {
+        tree_refit(b->boxes, b->order, b->top, b->top_n);
+        b->refits++;
+        keeps = tree_worth(b->top, b->top_n) <= b->worth * 1.15f;
+    }
+    if (!keeps) { b->top_n = tree_build(b->boxes, made, 1, b->order, b->top); b->worth = tree_worth(b->top, b->top_n); b->refits = 0; }
     b->solids_n = made;
     for (uint32_t i = 0; i < made; i++) { b->solids[i] = raw[b->order[i]]; b->table[b->order[i]] = i; }
     for (uint32_t i = 0; i < b->shines_n; i++) b->shines[i].solid = b->table[b->shines[i].solid];

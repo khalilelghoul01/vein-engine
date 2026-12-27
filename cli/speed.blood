@@ -1,0 +1,64 @@
+/// `engine speed`: what a picture of a scene costs, part by part.
+namespace terminal
+
+const HELP_SPEED: str = """
+    engine speed [scene=NAME] [size=1920x1080] [seconds=4] [turn=15] [forward=0] [upscaling=quality]
+
+    Plays a scene without a window and says what a picture of it costs: how long the graphics card and the processor worked for every part of it, how
+    many times something was drawn, and how many triangles that were. Every pixel is drawn, which a window only does while there is time for it, unless
+    the scene's camera or `upscaling` says otherwise: off, full, quality, balanced or performance.
+
+      engine speed                        the first scene, 1920 x 1080, while the view turns slowly
+      engine speed scene=forest forward=1 this scene, while the player walks on
+      engine speed turn=0                 a picture that stands still
+      engine speed upscaling=performance  half as many pixels each way, made into the full picture
+
+    What the graphics card does at the same time is shared out, so that all parts together are the whole picture. Close other programs that draw a lot:
+    what they take from the graphics card is counted here too. In the editor the same table is under the beetle, Costs.
+    """
+
+fn speed(line: Line, rest: Vec<str>) -> u8 needs { std.tasks.Tasks, std.sys.Host, render.Native } fails { words.Misuse, Quiet } {
+    let args = code.SpeedArgs {}
+    for (key, value) in words.pairs(rest.view_of(), "engine speed scene=forest")? {
+        match key {
+            "scene" => { args.scene = value.clone() }
+            "size" => { args.size = value.clone() }
+            "seconds" => { args.seconds = number_for(value, key)? }
+            "turn" => { args.turn = number_for(value, key)? }
+            "forward" => { args.forward = number_for(value, key)? }
+            "upscaling" => { args.upscaling = value.clone() }
+            _ => fail words.Misuse { text: "`speed` has no option called `${key}`. ${core.suggest(key, ["scene", "size", "seconds", "turn", "forward", "upscaling"].to_vec())}" }
+        }
+    }
+    try {
+        let c = client.Connection.new(find(line)?, author(line), "human")
+        defer c.close()
+        let m = mirror.Mirror.new()
+        m.refresh(mut c)?
+        let s = code.speed(m, c.root, args)?
+        if line.json { print("${std.json.encode(s)}\n")?; return 0 }
+        let page = words.Page { color: wants_color(1) }
+        say_speed(mut page, s)
+        print(page.text)?
+        0
+    } catch {
+        core.Refused { problems } => refused(line, problems, [])?
+        Quiet { code } => fail Quiet { code }
+    }
+}
+
+fn number_for(value: str, name: str) -> f32 fails { words.Misuse } { std.num.parse_f32(value) catch { _ => fail words.Misuse { text: "`${name}` is a number such as 2.5, not `${value}`." } } }
+
+fn say_speed(mut p: words.Page, s: code.Speed) {
+    p.line("${p.bold(s.scene)}, ${s.width} x ${s.height}, ${s.things} entities")
+    p.line("${p.bold("${s.pictures.round().to_u64()} pictures a second")}: ${render.ms(s.card)} ms for the graphics card, ${render.ms(s.own)} ms for the processor. The slowest hundredth took ${render.ms(s.slowest)} ms")
+    p.line(if s.drawn < 0.995 { "${(s.drawn * 100.0).round().to_u64()} of 100 pixels drawn each way, ${if s.upscaled { "upscaled by MetalFX" } else { "the rest made by the engine itself" }}" } else { "Every pixel drawn${if s.upscaled { ", edges smoothed by MetalFX" } else { "" }}" })
+    p.line("${s.memory} MB of memory, ${s.card_memory} MB of it for the graphics card")
+    p.gap()
+    let rows: Vec<Vec<str>> = [["", "graphics card", "processor", "draws", "triangles"].to_vec().map { x => x.clone() }]
+    for c in s.parts {
+        if c.card < 0.005 && c.own < 0.005 { continue }
+        rows.push([c.name.clone(), render.ms(c.card), render.ms(c.own), render.many(c.draws), render.many(c.triangles)])
+    }
+    p.table(rows, [])
+}

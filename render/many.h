@@ -25,6 +25,7 @@ typedef struct {
     SDL_GPUSampler *any;
     bool live;
     SDL_GPUComputePipeline *folk;                           /* the kernel of crowd.c, or NULL when no picture had people yet */
+    float share;                                             /* how many of the pixels of the finished picture `w` by `h` are, each way: forms are chosen for that one */
     float air;                                               /* so many metres of fog can have shafts of the sun in them, 0 without */
 } ManyFor;
 /* The ground that swarms stand on, seen from above: gpu.c draws it, as it has the models. For k = 0, 1, ... until `many_land` says no: when `many_land_kept` finds

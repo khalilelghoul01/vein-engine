@@ -27,19 +27,6 @@ pub struct Bent {
     pub state: u64 = 0
 }
 
-/// Takes over a model that bones move: its corners before any of them does, and what they hang on, as `bone.Figure.on` and `by`.
-pub fn Renderer.skin(mut r: Renderer, vertices: Vec<f32>, corners: Vec<u32>, on: Vec<u32>, by: Vec<u32>) -> u32 needs { Native } fails { Error } {
-    let id = Native.skin(r.gpu, vertices, corners, on, by)
-    if id == 0 { fail problem() }
-    id
-}
-
-pub fn Renderer.drop_skin(mut r: Renderer, id: u32) needs { Native } {
-    for b in r.bends { if b.skin == id { r.unbend(b.model) } }
-    r.bends.retain { b => b.skin != id }
-    Native.skin_free(r.gpu, id)
-}
-
 /// The mesh of one, and when a frame had it last.
 @derive(Copy)
 priv struct Bend { key: u64, model: u32, last: u64, skin: u32, state: u64 = 0 }
@@ -102,12 +89,14 @@ priv fn Renderer.bend_one(mut r: Renderer, b: Bent, near: u64, of: u32, tint: [f
             r.bends[k].last = r.turn
             // Only its materials may be others.
             let had = r.models.replace(n.to_u64() - 1, .None) ?? .None
-            if had is .Some(h) { r.models[n.to_u64() - 1] = .Some(Held { pieces, whole, glows, ..h }) }
+            let (pieces, steps, _) = r.forms_of(b.skin, move pieces, b.rows)
+            if had is .Some(h) { r.models[n.to_u64() - 1] = .Some(Held { pieces, steps, whole, glows, restless: true, ..h }) }
             return n
         }
     }
     let box = Vec.filled<f32>(6, 0.0)
-    let mesh = if b.skin != 0 { Native.pose(r.gpu, old, b.skin, b.rows) } else { Native.bend(r.gpu, old, b.vertices, b.corners, mut box) }
+    let (pieces, steps, sent) = r.forms_of(b.skin, move pieces, b.rows)
+    let mesh = if b.skin != 0 { Native.pose(r.gpu, old, sent, b.rows) } else { Native.bend(r.gpu, old, b.vertices, b.corners, mut box) }
     if mesh == 0 { fail problem() }
     if old == 0 && b.stays && b.skin == 0 {
         let parts: Vec<u32> = []
@@ -117,7 +106,7 @@ priv fn Renderer.bend_one(mut r: Renderer, b: Bent, near: u64, of: u32, tint: [f
     let (low, high) = if b.skin != 0 { (b.low, b.high) } else { (math.Vec3.new(box[0], box[1], box[2]), math.Vec3.new(box[3], box[4], box[5])) }
     let h_count: u32 = 0
     for q in pieces { h_count = std.num.max(h_count, q.first + q.count) }
-    let made = Held { mesh, count: if b.skin != 0 { h_count } else { b.corners.len().to_u32() }, pieces, whole, glows, fine: .None, forms: [], materials: [], pictures: [], middle: low.add(high).scale(0.5), half: high.sub(low).scale(0.5) }
+    let made = Held { mesh, count: if b.skin != 0 { h_count } else { b.corners.len().to_u32() }, pieces, whole, glows, fine: .None, steps, restless: true, materials: [], pictures: [], middle: low.add(high).scale(0.5), half: high.sub(low).scale(0.5) }
     if at is .Some(k) {
         r.bends[k].last = r.turn
         r.bends[k].skin = b.skin
@@ -141,7 +130,7 @@ priv fn Renderer.inside(mut r: Renderer, c: [f32; 3], tint: [f32; 3]) -> u32 nee
     material
 }
 
-priv fn Renderer.unbend(mut r: Renderer, n: u32) needs { Native } {
+fn Renderer.unbend(mut r: Renderer, n: u32) needs { Native } {
     let h = r.models.replace(n.to_u64() - 1, .None) ?? .None
     if h is .Some(x) { r.release(x) }
     r.spare.push(n)

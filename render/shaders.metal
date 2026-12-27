@@ -99,8 +99,11 @@ static float3 leaf_by(thread const Shaded &s, float3 flat_n, float3 l) {
 
 // The pictures that light comes from, wherever they are bound.
 struct LightMaps { depth2d_array<float> sun, lamps; texture2d<float> around, brdf, soft, sharp, far; sampler compare, clamp; };
-struct Point { float3 world, n, flat_n, color, glow, through; float rough, metal, open; bool leaf, cloth; };       // through: what a leaf lets through, `leaf` when it is one, and cloth is one too
+struct Point { float3 world, n, flat_n, color, glow, through; float rough, metal, open; bool leaf, cloth, earth; };       // through: what a leaf lets through, `leaf` when it is one, and cloth is one too
 
+// Turf, soil and sand are blades and crumbs with gaps between them, and what the sky would shine on their tops is lost in there: without this a dark lawn has a grey veil. Rock among
+// them and wet ground are smoother and keep their shine.
+static float loose_shine(float rough) { return mix(1.0, 0.25, smoothstep(0.84, 0.94, rough)); }
 // Where rough things mirror from, on the whole.
 static float3 lobe(float3 r, float3 n, float a) { return normalize(mix(r, n, a * a * 0.5)); }
 
@@ -122,6 +125,7 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
     s.nv = clamp(dot(n, v), 1e-3, 1.0);
     s.diffuse = p.color * (1 - p.metal);
     s.f0 = mix(float3(0.04), p.color, p.metal);
+    const float loose = p.earth ? loose_shine(rough) : 1;
     float2 ab = t.brdf.sample(t.clamp, table_at(g, t.brdf, float2(s.nv, rough)), level(0)).xy;
     s.more = 1 + s.f0 * (1 / max(ab.x + ab.y, 0.05) - 1);
     float deep = -(g.view * float4(p.world, 1)).z, open = shaded ? shades[7] : 1;
@@ -133,6 +137,7 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
         float3 to = -lamps[k].dir.xyz;
         if (lamps[k].extra.y >= 0 && (p.leaf || dot(n, to) > 0)) lit = shaded ? shades[0] : sun_shadow(g, shadows, t.sun, t.compare, p.world, p.flat_n);
         float3 sun = p.leaf && !p.cloth ? leaf_by(s, p.flat_n, to) * lit : lit_by(s, to, 0.004) * lit;
+        if (p.earth) sun = mix(s.diffuse * max(dot(n, to), 0.0) * lit, sun, loose);
         if (day.straight < 1) sun = mix(s.diffuse * ((0.5 + 0.5 * n.y) * max(to.y, 0.0)), sun, day.straight) * day.left;
         light += sun * lamps[k].color.rgb;
         if (p.leaf) light += p.through * lamps[k].color.rgb * day.left * (through_leaf(p.flat_n, v, to) * lit);
@@ -148,10 +153,12 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
                 Lamp l = lamps[g.counts.x + k];
                 float3 to; float d;
                 float fade = lamp_reach(l, p.world, to, d);
-                if (fade <= 0 || dot(n, to) <= 0) continue;
+                if (fade <= 0 || (dot(n, to) <= 0 && !p.leaf)) continue;
                 if (l.extra.z > 0.5 && shaded) fade *= shades[int(l.extra.z)];
                 else if (l.extra.y >= 0) fade *= lamp_shadow(shadows, t.lamps, t.compare, l, p.world, p.flat_n, to, d);
-                light += (p.leaf && !p.cloth ? leaf_by(s, p.flat_n, to) : lit_by(s, to, 0.002)) * l.color.rgb * water_lamp(g, d) * fade;
+                float3 falls = p.leaf && !p.cloth ? leaf_by(s, p.flat_n, to) : lit_by(s, to, 0.002);
+                if (p.leaf) falls += p.through * through_leaf(p.flat_n, v, to);
+                light += falls * l.color.rgb * water_lamp(g, d) * fade;
             }
         }
     }
@@ -174,19 +181,20 @@ static float3 light_on(thread const Point &p, float2 pixel, constant Globals &g,
         float3 sky = sky_light_on(g, n, sky_color(g, t.around.sample(t.clamp, float2(n.y * 0.5 + 0.5, 32.5 / 33), level(0)).rgb));
         soft = mix(mix(float3(luma(sky)), sky, 0.6), soft, c.soft.a);
         if (p.leaf) behind = mix(sky_light_on(g, -n, sky_color(g, t.around.sample(t.clamp, float2(n.y * -0.5 + 0.5, 32.5 / 33), level(0)).rgb)), behind, c.soft.a);
-        mirror = mix(sky_color(g, t.around.sample(t.clamp, float2(r.y * 0.5 + 0.5, (rough * 31 + 0.5) / 33), level(0)).rgb), mirror, c.soft.a);
+        const float3 above = (g.counts.w & 3) == OVER_PICTURE ? pictured_rough(g, r, rough) : sky_color(g, t.around.sample(t.clamp, float2(r.y * 0.5 + 0.5, (rough * 31 + 0.5) / 33), level(0)).rgb);
+        mirror = mix(above, mirror, c.soft.a);
     }
     mirror = mix(mirror, mirrored.rgb, mirrored.a);
     float gap = saturate(pow(s.nv + open, exp2(-16 * a - 1)) - 1 + open) * saturate(1 + 1.2 * dot(reflect(-v, n), p.flat_n));
     if (p.leaf && !p.cloth) gap *= mix(1.0, 0.25, dry_leaf(rough));       // a leaf mirrors other leaves, hardly ever the sky
     // Light that bounces between coloured surfaces keeps the dark places from turning grey.
     float3 bounce = max(float3(open), ((open * (2.0404 * s.diffuse - 0.3324) + (-4.7951 * s.diffuse + 0.6417)) * open + (2.7552 * s.diffuse + 0.6903)) * open);
-    light += (soft * s.diffuse * (1 - (s.f0 * ab.x + ab.y)) * bounce + mirror * (s.f0 * ab.x + ab.y) * s.more * gap) * day.left;
+    light += (soft * s.diffuse * (1 - (s.f0 * ab.x + ab.y)) * bounce + mirror * (s.f0 * ab.x + ab.y) * s.more * (gap * loose)) * day.left;
 
     if (p.leaf) light += behind * p.through * open * day.left;
 
     light += p.glow * glow_by(g);
-    if (g.horizon.w > 0) light = mix(light, haze_color(g, -v), fogged(g, distance(g.eye.xyz, p.world)));
+    light = through_air(g, light, -v, distance(g.eye.xyz, p.world));
     light = min(max(light, 0), 500);
     return light / (1 + max3(light));                        // squeezed, so that edges stay smooth next to bright light
 }
@@ -231,7 +239,8 @@ static Point point_at(constant Globals &g, texture2d<float> ways, texture2d<floa
     p.n = unfold(w.xy); p.flat_n = unfold(w.zw);
     p.color = b.rgb * b.rgb; p.rough = rough_at(g, ways, base, int2(at));
     p.cloth = (k >> 20 & 63) == CLOTH; p.leaf = (k >> 20 & 63) == LEAF || (k >> 20 & 63) == IN_CROWN || p.cloth;
-    p.metal = p.leaf ? 0 : float(k >> 20 & 63) / 63; p.open = float(k >> 26) / 63;
+    p.earth = (k >> 20 & 63) == LOOSE;
+    p.metal = p.leaf || p.earth ? 0 : float(k >> 20 & 63) / 63; p.open = float(k >> 26) / 63;
     p.glow = glow.read(at).rgb; p.through = 0;
     if (p.leaf) { p.through = p.glow; p.glow = 0; }
     return p;
@@ -354,7 +363,7 @@ fragment float4 fs_through(Surface i [[stage_in]], bool front [[front_facing]], 
     p.n = relief(i, p.flat_n, m, t.normal, t.wrap, g.shift.z);
     float3 orm = t.orm.sample(t.wrap, i.uv, bias(g.shift.z)).rgb;
     p.color = base.rgb; p.rough = calmer(roughness(i, m, orm.g), dot(dfdx(p.n), dfdx(p.n)) + dot(dfdy(p.n), dfdy(p.n)));
-    p.metal = saturate(max(m.surface.x * orm.b, i.params.x)); p.open = orm.r; p.leaf = p.cloth = false; p.through = 0;
+    p.metal = saturate(max(m.surface.x * orm.b, i.params.x)); p.open = orm.r; p.leaf = p.cloth = p.earth = false; p.through = 0;
     p.glow = m.glow.rgb * t.glow.sample(t.wrap, i.uv, bias(g.shift.z)).rgb + base.rgb * i.params.z;
     // The less there is of it, the smoother it gets: glass, not gauze.
     if (i.params.w < 1) p.rough *= mix(0.12, 1.0, saturate(i.params.w * 2 - 1));
@@ -620,6 +629,7 @@ struct QuickIn {
     texture2d<float> soft [[texture(4)]];
     texture2d<float> sharp [[texture(5)]];
     texture2d<float> far [[texture(6)]];
+    texture2d<uint> what [[texture(7)]];
     sampler s [[sampler(2)]];
     sampler clamp [[sampler(3)]];
 };
@@ -633,7 +643,7 @@ template <bool LAMPS> static Quick quick_at(float2 at, constant Globals &g, cons
     float3 seen = seen_from(g, p, z), n = unfold(w.zw), world = world_at(g, seen);
     float out[7] = { 1, 1, 1, 1, 1, 1, 1 };
     float wide = 1e9;
-    if (LAMPS) shades_at<6, 8>(g, lamps, shadows, m.atlas, m.s, t, 2, by, world, n, pattern(g, h), out, wide);
+    if (LAMPS) shades_at<6, 8>(g, lamps, shadows, m.atlas, m.s, t, 2, by, world, n, m.what.read(uint2(p)).r >> 20 & 63, pattern(g, h), out, wide);
     Quick o = { float4(out[4], out[5], out[6], 0.5 * open_at<1, 6>(g, t, h, 2, by, seen, normalize((g.view * float4(n, 0)).xyz))), float4(0), float4(0), float4(out[0], out[1], out[2], out[3]) };
     if (g.field.x > 0) {
         float3 fine = unfold(w.xy), v = normalize(g.eye.xyz - world * g.eye.w);
@@ -700,7 +710,7 @@ struct Settle {
     float4x4 last_clip;                                      // of the last picture, not moved
     float4 rows, last_rows;                                  // from depth to metres
     float4 size;                                             // of the finished picture
-    float4 last_size;                                        // pixels of the last picture, and the same divided by the size of its texture
+    float4 last_size;                                        // pixels of the last picture. z: 1 when the memo says what shows as in its file. w: as how many pictures the past counts when it came from upscale.m, else 0
     float4 how;                                              // x: 1 when nothing moved, so all counts the same. y: the most that the past may count. z: 1 when there is a past. w: 1 when objects moved
 };
 struct Move { float4 rows[3]; };                             // from where an object is to where it was

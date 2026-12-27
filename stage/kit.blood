@@ -3,7 +3,7 @@
 namespace stage
 
 /// One prefab as things, the first one on top of the others. Empty when there is no such prefab.
-pub struct Kit { pub name: str, pub things: Vec<Thing> = [] }
+pub struct Kit { pub name: str, pub things: Vec<Thing> = [], pub all: Columns = Columns {} }
 
 /// Which prefabs game code may ask for, besides those that a Spawner of the scene names.
 pub fn Scene.want(mut s: Scene, m: mirror.Mirror, names: Vec<str>) {
@@ -16,10 +16,10 @@ pub fn Scene.kit(s: Scene, name: str) -> Option<u64> { s.kits.find_index { k => 
 
 /// Whether a Spawner names a prefab that is not there yet, or a Shooter has shots that look like no other.
 fn Scene.lacks(s: Scene) -> bool {
-    for t in s.things {
-        if t.parts.spawner is .Some(p) { if p.prefab.len() > 0 && !s.stocked(p.prefab) { return true } }
-        if t.parts.shooter is .Some(p) { if !s.stocked(shot_look(p).name()) { return true } }
-        if t.parts.city is .Some && !s.stocked(car_kit(0)) { return true }
+    for t_at in 0..s.things.len() {
+        if s.all.spawner.of(t_at) is .Some(p) { if p.prefab.len() > 0 && !s.stocked(p.prefab) { return true } }
+        if s.all.shooter.of(t_at) is .Some(p) { if !s.stocked(shot_look(p).name()) { return true } }
+        if s.all.city.of(t_at) is .Some && !s.stocked(car_kit(0)) { return true }
     }
     false
 }
@@ -48,7 +48,7 @@ fn Scene.stocked(s: Scene, name: str) -> bool { s.kits.any { k => k.name == name
 /// Reads every prefab that may be asked for, and those that they ask for themselves.
 fn Scene.stock(mut s: Scene, t: doc.Tree) {
     let names = s.wants.clone()
-    named_in(s.things, mut names)
+    named_in(s.all, mut names)
     s.kits = []
     let n: u64 = 0
     while n < names.len() {
@@ -56,27 +56,29 @@ fn Scene.stock(mut s: Scene, t: doc.Tree) {
         if doc.is_prefab(kit.name) && t.live(kit.name) {
             let one = Scene.new(kit.name)
             one.read_things(t)
-            named_in(one.things, mut names)
+            named_in(one.all, mut names)
             // A copy is one thing with everything under it. What else lies beside the first one belongs to nobody.
-            if one.things.len() > 0 { one.things.truncate(one.end(0)); kit.things = move one.things }
+            if one.things.len() > 0 { let end = one.end(0); one.all.bare(end, one.things.len()); one.things.truncate(end); kit.things = move one.things; kit.all = move one.all }
         }
         s.kits.push(move kit)
         n += 1
     }
     // One can get into every car of a town.
-    if s.things.any({ x => x.parts.city is .Some }) { for k in 0..town.CAR_KINDS { s.kits.push(Kit { name: car_kit(k), things: car_things(k) }) } }
+    if s.all.city.len() > 0 { for k in 0..town.CAR_KINDS { s.kits.push(car_things(k)) } }
     let looks: Vec<ShotLook> = []
-    for i in s.things { if i.parts.shooter is .Some(k) { looks.push(shot_look(k)) } }
-    for i in s.kits { for t in i.things { if t.parts.shooter is .Some(k) { looks.push(shot_look(k)) } } }
+    for k in s.all.shooter.rows { looks.push(shot_look(k)) }
+    for i in s.kits { for k in i.all.shooter.rows { looks.push(shot_look(k)) } }
     for l in looks {
         if s.stocked(l.name()) { continue }
         let parts = l.parts()
-        s.kits.push(Kit { name: l.name(), things: [Thing { id: "shot", name: "Shot", local: local_of(parts), parts, parent: NONE, end: 1 }] })
+        let one = Kit { name: l.name(), things: [Thing { id: "shot", name: "Shot", local: local_of(parts), parent: NONE, end: 1 }] }
+        one.all.give(0, move parts)
+        s.kits.push(move one)
     }
 }
 
-fn named_in(things: Vec<Thing>, mut names: Vec<str>) {
-    for t in things { if t.parts.spawner is .Some(p) { if p.prefab.len() > 0 && !names.contains(p.prefab) { names.push(p.prefab.clone()) } } }
+fn named_in(c: Columns, mut names: Vec<str>) {
+    for p in c.spawner.rows { if p.prefab.len() > 0 && !names.contains(p.prefab) { names.push(p.prefab.clone()) } }
 }
 
 /// Puts another copy of a kit at the end of the scene, and says where its first thing is. Its id is `~` with its number, and those of the others
@@ -92,6 +94,9 @@ pub fn Scene.add_copy(mut s: Scene, kit: u64) -> u64 {
         t.end += shift
         s.things.push(move t)
     }
+    let from = std.mem.replace(mut s.kits[kit].all, Columns {})
+    s.all.copy_all(from, first)
+    s.kits[kit].all = move from
     first
 }
 
@@ -100,8 +105,11 @@ pub fn Scene.make_room(mut s: Scene, more: u64) { s.things.reserve(more) }
 
 /// Makes the copy at `first` as good as new, so that it can come back as another one.
 pub fn Scene.renew(mut s: Scene, kit: u64, first: u64) {
+    s.all.bare(first, first + s.kits[kit].things.len())
+    let from = std.mem.replace(mut s.kits[kit].all, Columns {})
+    s.all.copy_all(from, first)
+    s.kits[kit].all = move from
     for i in 0..s.kits[kit].things.len() {
-        s.things[first + i].parts = s.kits[kit].things[i].parts.clone()
         s.things[first + i].name = s.kits[kit].things[i].name.clone()
         s.things[first + i].local = s.kits[kit].things[i].local
     }
@@ -119,9 +127,10 @@ fn Scene.find_made(s: Scene, id: str) -> Option<u64> {
 pub fn Scene.add_thing(mut s: Scene, id: str, name: str, move parts: Parts) -> u64 {
     let n = s.things.len()
     s.at.insert(id.clone(), n.to_u32())
-    s.things.push(Thing { id: id.clone(), name: name.clone(), local: local_of(parts), parts: move parts, parent: NONE, end: n.to_u32() + 1 })
+    s.things.push(Thing { id: id.clone(), name: name.clone(), local: local_of(parts), parent: NONE, end: n.to_u32() + 1 })
+    s.all.give(n, move parts)
     n
 }
 
 /// Leaves only the first `count` things.
-pub fn Scene.cut(mut s: Scene, count: u64) { s.things.truncate(count) }
+pub fn Scene.cut(mut s: Scene, count: u64) { s.all.bare(count, s.things.len()); s.holds.bare(count, s.things.len()); s.things.truncate(count) }

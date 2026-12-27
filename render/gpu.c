@@ -14,7 +14,9 @@
    `draw` does look and settle four times and has no past: no `move`. The window does each once. Textures may be larger than what is drawn into them. */
 #include <SDL3/SDL.h>
 #include <stdint.h>
+#include <stdio.h>
 #include <string.h>
+#include "clock.h"
 #include "trace.h"
 #include "beside.h"
 #include "detail.h"
@@ -24,6 +26,7 @@
 #include "flock.h"
 #include "dust.h"
 #include "surface.h"
+#include "upscale.h"
 #include "film.h"
 #include "pictures.h"
 
@@ -77,13 +80,13 @@ enum { HDR = SDL_GPU_TEXTUREFORMAT_R16G16B16A16_FLOAT, LDR = SDL_GPU_TEXTUREFORM
 
 /* Which way a part is drawn: the low bits of a draw record. */
 enum { CUT = 1, TWO_SIDED = 2, MIRRORED = 4, DETAIL = 8, MANY = 16, KINDS = 32 };     /* DETAIL: a heavy model in clusters, see detail.h. MANY: a swarm, see many.h */
-enum { DOT = 4, DISC = 5, GRASS = 6, LEAF = 8, TWIG = 10, CARD = 12, FOLK = 9, FOLK_HOLES = 4 };                       /* with MANY: not a part of a model */
+enum { DOT = 4, DISC = 5, GRASS = 6, LEAF = 8, TWIG = 10, CARD = 12, BARK = 14, FOLK = 9, FOLK_HOLES = 4 };                       /* with MANY: not a part of a model */
 
 /* `tree` is for following rays through it; it starts at `nodes` and `triangles` in the buffers that hold all trees. */
 typedef struct { SDL_GPUBuffer *base, *holds, *indices; uint32_t count, corners; } Skin;   /* what figures share, see skin.c */
 /* A part of a model that glows, for the light it throws on others: how bright, its whole area, the sum of its triangles as arrows as long as their area, and the box around it. */
 typedef struct { float light[3], area, way[3], low[3], high[3]; } Glowing;
-typedef struct { SDL_GPUBuffer *vertices, *indices; uint32_t vertex_count, index_count, room, base; Tree tree; uint32_t nodes, triangles; bool placed, sent, glows; struct Bent *bent;
+typedef struct { SDL_GPUBuffer *vertices, *indices; uint32_t vertex_count, index_count, base; Tree tree; uint32_t nodes, triangles; bool placed, sent, glows; struct Bent *bent;
     Beside *making; uint32_t stamp; Glowing glowing[2]; } Mesh;                             /* `stamp`: no other model and no other form of this one ever has the same, see `stamp` in trees.c. `sent`: its tree has been. `making`: it, while it is not there */
 /* `small`: the picture at most 64 pixels wide, as linear colours, to know a triangle's colour without the graphics card. */
 /* `uses`: how many asked for it, 0 for one that is not shared. `first`, `second`: two different numbers made from its pixels, by which an equal one is found. */
@@ -92,15 +95,15 @@ typedef struct { float numbers[12]; uint32_t maps[4], look, stamp; bool used; } 
 typedef struct { void *at; uint32_t count, room; size_t size; } List;
 /* Maps of clouds in one texture, up to two and a coarse one: what each was made from, which is shown, which is being made (one more than its number, 0 is none), how many pieces
    of that are there, and for how many pictures it has been fading in. And a picture of a sky, laid out like one. See sky.c. */
-typedef struct { SDL_GPUTexture *is; float of[3][4]; int shown, making, done, faded; } SkyMaps;
-typedef struct { SDL_GPUTexture *is; } SkyPicture;
+typedef struct { SDL_GPUTexture *is; float of[3][4]; int shown, making, done, faded, unused, rows; } SkyMaps;
+typedef struct { SDL_GPUTexture *is; float light[9][4]; } SkyPicture;               /* `light`: see `sky_parted` in sky.c */
 typedef struct { SDL_GPUBuffer *buffer; uint32_t room; } Store;
 
 enum { INSTANCES, ORDER, TAGS, LAMPS, SHADOWS, MASKS, LINES, SOLIDS, TOP, LIGHTS, WAYS, JOBS, MOVES, STORES };
 
 /* Light that has bounced: probes in up to six grids around the camera, filled by rays in trace.metal. All of it follows from the scene alone. */
 enum { GRIDS = 6, SHINES = 256, PROBES_X = 16, PROBES_Y = 8, PROBES_Z = 16, PROBES = PROBES_X * PROBES_Y * PROBES_Z, BOUNCES = 4, FINE = 1024, FEW = 1 << 16, PROBE_SIDE = 8, PROBE_FAR_SIDE = 16, MOST_LIGHTS = 64 };
-typedef struct { float level[GRIDS][4]; uint32_t field[4]; int32_t turned[GRIDS][4]; float shift[4], share[4]; uint32_t many[4]; float wet[8], lamplight[4]; } Field;    /* the end of Globals in common.metal */
+typedef struct { float level[GRIDS][4]; uint32_t field[4]; int32_t turned[GRIDS][4]; float shift[4], share[4]; uint32_t many[4]; float wet[8], lamplight[4], pictured[9][4]; } Field;    /* the end of Globals in common.metal */
 typedef struct { float inverse[12]; uint32_t nodes, triangles, flags; float glow; float color[4]; uint32_t free_glow[2], free_all[2]; } Solid;
 typedef struct { float at[3], round, light[3]; uint32_t solid; float way[3], flat, half[3], area; } Shine;    /* a thing that lights its surroundings, see trace.metal */
 typedef struct { uint64_t look; float box[6]; bool same; } Thing;     /* a thing as the last picture had it, to find out what is another */
@@ -121,7 +124,7 @@ typedef struct {
     uint32_t picture, hurried, later[GRIDS * PROBES], later_n;       /* how many of the jobs do without FINE rays, and which probes are to get them soon */
     Field field;
     float ways[(384 + FINE + FINE / 2) * 4]; uint32_t ways_n;
-    Solid *solids; float *boxes; uint32_t *order, *table; TreeNode *top; Thing *things; uint32_t room, table_n, solids_n, top_n, refits;
+    Solid *solids; float *boxes; uint32_t *order, *table; TreeNode *top; Thing *things; uint32_t room, table_n, solids_n, top_n, refits; float worth;
     float glow;                                             /* what everything that glows by itself is multiplied with, see `Frame.glow` */
     Shine *shines; bool *at_lamp; uint32_t shines_room, shines_n, shown_n;      /* all things that glow. Those that matter most stand in front in the buffer, behind the lamps: `lit_by` */
     float lit_by[(MOST_LIGHTS + SHINES) * 16], shown_from[3];
@@ -155,8 +158,13 @@ typedef struct {
 
 typedef struct {
     SDL_GPUTexture *sun, *lamps;
-    bool big[2];                                            /* they have their full size */
+    uint32_t big[2];                                        /* how many there is room for, 0 while there is none */
     uint64_t shown[SUN_VIEWS + LAMP_VIEWS], where[SUN_VIEWS + LAMP_VIEWS];    /* what each picture shows, and from where, see shadow_look */
+    /* Of a picture in which something moves, what stands still in it, alone: then only what moves is drawn anew. `still`: what `kept` shows. `met`: what stood
+       still there the last time. */
+    SDL_GPUTexture *kept[SUN_VIEWS + LAMP_VIEWS];
+    uint64_t still[SUN_VIEWS + LAMP_VIEWS], met[SUN_VIEWS + LAMP_VIEWS];
+    uint32_t idle[SUN_VIEWS + LAMP_VIEWS], restless[SUN_VIEWS + LAMP_VIEWS];    /* how many pictures it was of no use, and how many times one after another something else stood still there */
 } Shadows;
 
 /* What a view whose pictures follow each other knows of those before. */
@@ -182,6 +190,7 @@ typedef struct Own {
     Past past;
     struct AirView *air;                                    /* the fog in front of it, see air.c */
     bool live;                                              /* its pictures follow each other; without it each is made as if there was none before */
+    uint32_t unused;                                        /* pictures of the window since the last one of this view */
     struct FlatPast *flats;                                 /* where its flat pictures were, see flat.c */
     DropsView *drops;
     WaterView *water; SDL_GPUTexture *wet;                  /* for a view with water in it: the depth of the last look with the water, or NULL */
@@ -201,6 +210,7 @@ typedef struct {
     Sheet *old;                                             /* of another size; freed when the window has let go of them */
     int shown, shown_before;                                /* what was handed out last, or -1 */
     uint64_t numbers, counted;                              /* pictures begun; the last one whose counters were read */
+    bool hurry;                                              /* no time for upscaling */
     SDL_AtomicInt lately[LATELY];                           /* the last few times that `took` had while things moved */
     bool moving[SHEETS]; uint32_t lately_at;
     SDL_Thread *watch; SDL_Semaphore *work; SDL_AtomicInt end, took; /* tells when a picture is done, and how many microseconds that took */
@@ -211,8 +221,8 @@ typedef struct {
 typedef struct {
     SDL_GPUDevice *device;
     List meshes, pictures, materials, skies;
-    SDL_GPUTransferBuffer *upload, *download;
-    uint32_t upload_size, download_size;
+    SDL_GPUTransferBuffer *upload, *download, *loads;         /* `loads`: for models and pictures, there while some come */
+    uint32_t upload_size, download_size, loads_size, loads_rest;
     struct { SDL_GPUTransferBuffer *memory; SDL_GPUFence *fence; uint32_t room; size_t size; } asked;  /* the picture that is fetched later */
     SDL_GPUSampler *wrap, *clamp, *compare;
     SDL_GPUTexture *white, *flat, *around, *brdf;
@@ -277,6 +287,7 @@ static void flat_shadow(Frame *f, SDL_GPURenderPass *r, uint32_t atlas);
 static void custom_close(Gpu *g);
 static void bent_free(Gpu *g, struct Bent *b);               /* in bent.c */
 static bool bent_borrows(const struct Bent *b);              /* its corners and indices belong to others, see skin.c */
+static uint32_t bent_indices(const struct Bent *b, uint32_t all);   /* so many of its indices are for this picture, from the first one */
 
 static char problem[400];
 
@@ -342,6 +353,7 @@ static SDL_GPUTexture *shadow_pictures(Gpu *g, uint32_t size, uint32_t n) {
 
 static bool transfer(Gpu *g, SDL_GPUTransferBuffer **b, uint32_t *have, uint64_t need, SDL_GPUTransferBufferUsage use) {
     if (need > UINT32_MAX / 2) return fail("too much data for one picture");
+    if (b == &g->loads) g->loads_rest = 0;
     if (*b && *have >= need) return true;
     if (*b) SDL_ReleaseGPUTransferBuffer(g->device, *b);
     uint32_t size = (uint32_t)(need + need / 4 + 65536);
@@ -471,10 +483,10 @@ static bool pipelines(Gpu *g, bool detail) {
         KERNEL(g->reflect_smooth, "cs_mirror_smooth", 1, 4, 0, 1, 8, 8, 2);
         MAKE(g->lit, .vs = "vs_full", .fs = "fs_lit", .fs_uniforms = 1, .fs_buffers = 3, .fs_textures = 16, .no_depth = true, .color = HDR);
         MAKE(g->sunny, .vs = "vs_full", .fs = "fs_sun", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 4, .no_depth = true, .color = PAIR);
-        MAKE(g->quick, .vs = "vs_full", .fs = "fs_quick", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 7, .no_depth = true, .color = PLAIN, .more = { HDR, HDR, PLAIN });
-        MAKE(g->quick_sun, .vs = "vs_full", .fs = "fs_quick_sun", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 7, .no_depth = true, .color = PLAIN, .more = { HDR, HDR });
+        MAKE(g->quick, .vs = "vs_full", .fs = "fs_quick", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 8, .no_depth = true, .color = PLAIN, .more = { HDR, HDR, PLAIN });
+        MAKE(g->quick_sun, .vs = "vs_full", .fs = "fs_quick_sun", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 8, .no_depth = true, .color = PLAIN, .more = { HDR, HDR });
         MAKE(g->lit_quick, .vs = "vs_full", .fs = "fs_lit_quick", .fs_uniforms = 1, .fs_buffers = 3, .fs_textures = 16, .no_depth = true, .color = HDR);
-        MAKE(g->shades, .vs = "vs_full", .fs = "fs_shades", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 3, .no_depth = true, .color = PLAIN, .more = { PLAIN });
+        MAKE(g->shades, .vs = "vs_full", .fs = "fs_shades", .fs_uniforms = 1, .fs_buffers = 2, .fs_textures = 4, .no_depth = true, .color = PLAIN, .more = { PLAIN });
         MAKE(g->handle, .vs = "vs_thin", .fs = "fs_handle", .vs_uniforms = 1, .vs_buffers = 3, .fs_uniforms = 1, .mesh = true, .many = true, .blend = true, .color = LDR,
              .compare = SAME, .depth_write = true);
         MAKE(g->handle_tag, .vs = "vs_thin", .fs = "fs_tag", .vs_uniforms = 1, .vs_buffers = 3, .mesh = true, .color = WHAT, .compare = SAME, .depth_write = true);
@@ -530,6 +542,9 @@ static bool many_pipelines(Gpu *g) {
             MAKE(g->shadow_many[lamp][k], MEMBERS, .vs = grass ? "vs_many_grass_shade" : !dot ? "vs_shade_many" : cut ? "vs_many_disc_shade" : "vs_many_dot_shade", .fs = !cut ? "fs_depth" : dot ? "fs_many_disc_shade" : "fs_depth_cut",
                  .fs_uniforms = !dot && cut, .fs_textures = !dot && cut, .compare = LESS, .depth_write = true, .bias = 1, .slope = 1.2f, .clamp = !lamp, .cull = cull, .points = dot);
     }
+    /* The trunks of trees, as the camera sees them: they fade where they would hide the player. */
+    MAKE(g->thing[MANY | BARK], MEMBERS, .vs = "vs_many_bark", .fs = "fs_many_bark", .fs_uniforms = 2, .fs_textures = 4, .color = HDR, .more = { PLAIN, WHAT, SPILL }, .compare = LESS, .depth_write = true, .cull = 1);
+    MAKE(g->tag[MANY | BARK], MEMBERS, .vs = "vs_thin_many", .fs = "fs_tag", .color = WHAT, .compare = LESS, .depth_write = true, .cull = 1);
     MAKE(g->thing[MANY | CARD], MEMBERS, .vs = "vs_many_card", .fs = "fs_many_card", .fs_uniforms = 1, .fs_textures = 2, .color = HDR, .more = { PLAIN, WHAT, SPILL }, .compare = LESS, .depth_write = true);
     MAKE(g->tag[MANY | CARD], MEMBERS, .vs = "vs_many_card_tag", .fs = "fs_many_card_tag", .fs_textures = 1, .color = WHAT, .compare = LESS, .depth_write = true);
 #define LEAVES .vs_uniforms = 1, .vs_buffers = MANY_SLOT + 5
@@ -598,6 +613,7 @@ uint64_t render_open(void) {
     if (!g) return fail("memory");
     uint64_t handle = (uint64_t)(uintptr_t)g;
     g->times = SDL_getenv("RENDER_TIMES") != NULL;
+    clock_draws = SDL_getenv("RENDER_DRAWS") != NULL;
     g->o = g->own;
     g->meshes.size = sizeof(Mesh); g->pictures.size = sizeof(Picture); g->materials.size = sizeof(Material); g->skies.size = sizeof(SkyPicture);
     g->device = SDL_CreateGPUDevice(SDL_GPU_SHADERFORMAT_MSL, SDL_getenv("RENDER_DEBUG") != NULL, NULL);
@@ -638,7 +654,13 @@ Detail **render_detail_of(uint64_t handle) {
 }
 
 /* What the numbers of `shadow_look` stand for changed. */
-static void shadows_old(Gpu *g) { for (int k = 0; k < 3; k++) memset(g->shadows[k].shown, 0, sizeof g->shadows[k].shown); }
+static void drop(Gpu *g, SDL_GPUTexture **t) { if (*t) SDL_ReleaseGPUTexture(g->device, *t); *t = NULL; }
+static void shadow_old(Shadows *o) { memset(o->shown, 0, sizeof o->shown); memset(o->still, 0, sizeof o->still); memset(o->met, 0, sizeof o->met); }
+static void shadows_old(Gpu *g) { for (int k = 0; k < 3; k++) shadow_old(&g->shadows[k]); }
+static void shadows_drop(Gpu *g, Shadows *o) {
+    drop(g, &o->sun); drop(g, &o->lamps);
+    for (int k = 0; k < SUN_VIEWS + LAMP_VIEWS; k++) drop(g, &o->kept[k]);
+}
 
 Flocks *render_flock_of(uint64_t handle) {
     Gpu *g = (Gpu *)(uintptr_t)handle;
@@ -688,30 +710,29 @@ Drops *render_drops_of(uint64_t handle, bool make) {
     return g->drops;
 }
 
-/* `room`: how many more indices will come behind these, see `render_mesh_more`. */
-uint32_t render_mesh(uint64_t handle, const float *v, size_t vn, const uint32_t *ix, size_t in, uint32_t room) {
+uint32_t render_mesh(uint64_t handle, const float *v, size_t vn, const uint32_t *ix, size_t in) {
     Gpu *g = (Gpu *)(uintptr_t)handle;
     problem[0] = 0;
     if (vn == 0 || in == 0 || vn % 12 || in % 3) return fail("a mesh needs 12 numbers per vertex and 3 indices per triangle");
-    if (vn > (1u << 28) || in > (1u << 28) || room > (1u << 28)) return fail("the mesh is too big");
+    if (vn > (1u << 28) || in > (1u << 28)) return fail("the mesh is too big");
     uint32_t count = (uint32_t)(vn / 12), vs = (uint32_t)(vn * 4), is = (uint32_t)(in * 4);
     for (size_t k = 0; k < in; k++) if (ix[k] >= count) return fail("an index points past the vertices");
-    Mesh m = { .vertex_count = count, .index_count = (uint32_t)in, .room = room };
-    if (!transfer(g, &g->upload, &g->upload_size, (uint64_t)vs + is, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
+    Mesh m = { .vertex_count = count, .index_count = (uint32_t)in };
+    if (!transfer(g, &g->loads, &g->loads_size, (uint64_t)vs + is, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
     m.vertices = SDL_CreateGPUBuffer(g->device, &(SDL_GPUBufferCreateInfo){ .usage = SDL_GPU_BUFFERUSAGE_VERTEX, .size = vs });
-    m.indices = SDL_CreateGPUBuffer(g->device, &(SDL_GPUBufferCreateInfo){ .usage = SDL_GPU_BUFFERUSAGE_INDEX, .size = is + room * 4 });
-    char *at = m.vertices && m.indices ? SDL_MapGPUTransferBuffer(g->device, g->upload, true) : NULL;
+    m.indices = SDL_CreateGPUBuffer(g->device, &(SDL_GPUBufferCreateInfo){ .usage = SDL_GPU_BUFFERUSAGE_INDEX, .size = is });
+    char *at = m.vertices && m.indices ? SDL_MapGPUTransferBuffer(g->device, g->loads, true) : NULL;
     SDL_GPUCommandBuffer *c = NULL;
     if (at) {
         memcpy(at, v, vs); memcpy(at + vs, ix, is);
-        SDL_UnmapGPUTransferBuffer(g->device, g->upload);
+        SDL_UnmapGPUTransferBuffer(g->device, g->loads);
         c = SDL_AcquireGPUCommandBuffer(g->device);
     }
     uint32_t id = 0;
     if (c) {
         SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->upload, 0 }, &(SDL_GPUBufferRegion){ m.vertices, 0, vs }, false);
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->upload, vs }, &(SDL_GPUBufferRegion){ m.indices, 0, is }, false);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->loads, 0 }, &(SDL_GPUBufferRegion){ m.vertices, 0, vs }, false);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->loads, vs }, &(SDL_GPUBufferRegion){ m.indices, 0, is }, false);
         SDL_EndGPUCopyPass(p);
         if (submit(c)) id = list_add(&g->meshes, &m);
     }
@@ -721,29 +742,6 @@ uint32_t render_mesh(uint64_t handle, const float *v, size_t vn, const uint32_t 
         if (m.indices) SDL_ReleaseGPUBuffer(g->device, m.indices);
     }
     return id;
-}
-
-/* More indices behind those that the mesh has, for forms that came later. Nothing draws from there before this, so pictures that are on their way go on. */
-uint32_t render_mesh_more(uint64_t handle, uint32_t id, const uint32_t *ix, size_t in) {
-    Gpu *g = (Gpu *)(uintptr_t)handle;
-    problem[0] = 0;
-    Mesh *m = mesh_at(g, id);
-    if (!m || m->bent || !m->indices || in == 0 || in > m->room) return fail("the forms of a mesh");
-    for (size_t k = 0; k < in; k++) if (ix[k] >= m->vertex_count) return fail("an index points past the vertices");
-    const uint32_t size = (uint32_t)(in * 4);
-    if (!transfer(g, &g->upload, &g->upload_size, size, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
-    void *at = SDL_MapGPUTransferBuffer(g->device, g->upload, true);
-    if (!at) return fail("mesh");
-    memcpy(at, ix, size);
-    SDL_UnmapGPUTransferBuffer(g->device, g->upload);
-    SDL_GPUCommandBuffer *c = SDL_AcquireGPUCommandBuffer(g->device);
-    if (!c) return fail("mesh");
-    SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->upload, 0 }, &(SDL_GPUBufferRegion){ m->indices, m->index_count * 4, size }, false);
-    SDL_EndGPUCopyPass(p);
-    if (!submit(c)) return fail("mesh");
-    m->index_count += (uint32_t)in; m->room -= (uint32_t)in;
-    return 1;
 }
 
 static void shrink(Picture *p, const uint8_t *rgba, uint32_t w, uint32_t h) {
@@ -788,20 +786,20 @@ uint32_t render_picture(uint64_t handle, const uint8_t *rgba, size_t n, uint32_t
     }
     uint32_t levels = 1;
     for (uint32_t s = w > h ? w : h; s > 1; s >>= 1) levels++;
-    if (!transfer(g, &g->upload, &g->upload_size, n, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
+    if (!transfer(g, &g->loads, &g->loads_size, n, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
     SDL_GPUTexture *t = texture(g, srgb ? SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM_SRGB : SDL_GPU_TEXTUREFORMAT_R8G8B8A8_UNORM, w, h, levels,
         SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
-    void *at = t ? SDL_MapGPUTransferBuffer(g->device, g->upload, true) : NULL;
+    void *at = t ? SDL_MapGPUTransferBuffer(g->device, g->loads, true) : NULL;
     SDL_GPUCommandBuffer *c = NULL;
     if (at) {
         memcpy(at, rgba, n);
-        SDL_UnmapGPUTransferBuffer(g->device, g->upload);
+        SDL_UnmapGPUTransferBuffer(g->device, g->loads);
         c = SDL_AcquireGPUCommandBuffer(g->device);
     }
     uint32_t id = 0;
     if (c) {
         SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
-        SDL_UploadToGPUTexture(p, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = g->upload }, &(SDL_GPUTextureRegion){ .texture = t, .w = w, .h = h, .d = 1 }, false);
+        SDL_UploadToGPUTexture(p, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = g->loads }, &(SDL_GPUTextureRegion){ .texture = t, .w = w, .h = h, .d = 1 }, false);
         SDL_EndGPUCopyPass(p);
         if (levels > 1) SDL_GenerateMipmapsForGPUTexture(c, t);
         Picture made = { .texture = t, .uses = 1, .wide = w, .high = h, .srgb = !!srgb, .first = first, .second = second };
@@ -865,7 +863,7 @@ uint32_t render_solid(uint64_t handle, uint32_t id, const float *v, size_t vn, c
         const bool cloud = parts[p + 3] == 2;                /* see in_cloud in trace.metal */
         if ((parts[p + 3] && !cloud) || (uint64_t)parts[p] + parts[p + 1] > in) continue;
         const Material *a = list_at(&g->materials, parts[p + 2]);
-        const Picture *color = a ? list_at(&g->pictures, a->maps[0]) : NULL, *glow = a ? list_at(&g->pictures, a->maps[3]) : NULL;
+        const Picture *color = a ? list_at(&g->pictures, a->maps[0]) : NULL, *glow = a ? list_at(&g->pictures, a->maps[3]) : NULL;   /* or of rock, see `land` in soft.metal */
         const float plain[12] = { 1, 1, 1, 1 }, *n = a ? a->numbers : plain;
         bool shines = n[4] + n[5] + n[6] > 0;
         m->glows |= shines;
@@ -882,6 +880,14 @@ uint32_t render_solid(uint64_t handle, uint32_t id, const float *v, size_t vn, c
                 small_color(color, tu, tv, one);
                 for (int i = 0; i < 4; i++) c[i] += one[i] * n[i] / (float)looked;
                 if (shines) { small_color(glow, tu, tv, one); for (int i = 0; i < 3; i++) e[i] += one[i] * n[4 + i] / (float)looked; }
+            }
+            if (n[4] < 0) {
+                const float p[3] = { q[1][0] - q[0][0], q[1][1] - q[0][1], q[1][2] - q[0][2] }, r[3] = { q[2][0] - q[0][0], q[2][1] - q[0][1], q[2][2] - q[0][2] };
+                const float x = p[1] * r[2] - p[2] * r[1], y = p[2] * r[0] - p[0] * r[2], z = p[0] * r[1] - p[1] * r[0];
+                const float bare = SDL_clamp((SDL_sqrtf(x * x + z * z) / SDL_max(SDL_fabsf(y), 1e-9f) - 0.6f) / 0.42f, 0.f, 1.f);
+                float one[4];
+                small_color(glow, q[0][6], q[0][7], one);
+                for (int i = 0; i < 3; i++) c[i] += (one[i] * -n[4 + i] - c[i]) * bare;
             }
             if (!cloud && n[7] > 0 && c[3] < n[7] * 0.7f) continue;    /* mostly a hole */
             uint32_t packed = (n[11] > 0 ? 1u << 24 : 0) | (cloud ? TREE_CLOUD : 0) | (t * 3 < parts[p] + parts[p + 4] ? 1u << 25 : 0);
@@ -949,7 +955,9 @@ static void triangles_of(void *gpu, uint32_t mesh, uint32_t out[2]) {
 static bool body_of(void *gpu, uint32_t mesh, DustBody *out) {
     const Mesh *m = mesh_at(gpu, mesh);
     if (!m || !m->bent || !m->vertices || !m->indices || m->index_count < 3) return false;
-    *out = (DustBody){ m->vertices, m->indices, m->index_count, m->base };
+    const uint32_t some = bent_indices(m->bent, m->index_count);
+    if (some < 3) return false;
+    *out = (DustBody){ m->vertices, m->indices, some, m->base };
     return true;
 }
 
@@ -963,8 +971,10 @@ typedef struct {
 } Ranges;
 typedef struct Draw { uint32_t kind, mesh, first, count, material, order, copies, unused; } Draw;
 /* `atlas`: 0 for the sun, 1 for lamps. `layer`: which picture there. `looker`: its number for detail.c, counted from 1. */
-typedef struct { uint32_t atlas, layer, side, looker, draws, draws_n; } ShadowView;
-#define GIVEN (3 * 64 + 9 * 16)                               /* of the globals, what Blood sends */
+/* What throws a shadow in one picture, from `Plan.cast`: the first `still_n` draws are of things that stand still. The two lookers: what looks for clusters, from 1. */
+typedef struct { uint32_t atlas, layer, side, looker, draws, draws_n, still_looker, still_n; } ShadowView;
+enum { VIEW_WORDS = sizeof(ShadowView) / 4 };
+#define GIVEN (3 * 64 + 10 * 16)                               /* of the globals, what Blood sends */
 #define GLOBALS (GIVEN + sizeof(Field))
 
 typedef struct Frame {
@@ -974,6 +984,8 @@ typedef struct Frame {
     const Draw *draws; uint32_t draws_n;
     uint32_t order_n, instances_n;
     DetailTurn turn;
+    const SkyPicture *pictured;                             /* the picture of a sky that this one has over it, or NULL */
+    float share;                                             /* how many of the pixels of the finished picture are drawn, each way */
     SDL_GPUTexture *sky; bool draft;                        /* what lies over the sky, or NULL; and whether the rough one is good enough */
     float now[GLOBALS / 4], came[GLOBALS / 4];              /* what the two above point to */
 } Frame;
@@ -1004,6 +1016,7 @@ static bool sends_end(bool away) {
 /* With RENDER_TIMES set, says what each part of a picture costs. They then run one after another, so all together takes longer than usual. */
 static bool part(Frame *f, const char *what) {
     static uint64_t last;
+    if (clock_on) clock_part(what ? what : "handing over");
     if (!f->g->times) return true;
     if (!sends_end(false) || !submit(f->c)) return false;
     SDL_WaitForGPUIdle(f->g->device);
@@ -1016,7 +1029,6 @@ static bool part(Frame *f, const char *what) {
 
 typedef struct { const void *at; size_t bytes; } Bytes;
 
-static void drop(Gpu *g, SDL_GPUTexture **t) { if (*t) SDL_ReleaseGPUTexture(g->device, *t); *t = NULL; }
 
 static void film_drop(Gpu *g, FilmTargets *t);
 static void drop_targets(Gpu *g) {
@@ -1069,6 +1081,7 @@ static void draws(Frame *f, SDL_GPURenderPass *r, SDL_GPUGraphicsPipeline **p, u
         if (many ? !g->many || f->turn == DETAIL_SECOND : detail ? !g->detail || !(mask & DETAIL) : !m || f->turn == DETAIL_SECOND || d->copies == 0 || d->count == 0 || (uint64_t)d->first + d->count > m->index_count || (uint64_t)d->order + d->copies > f->order_n) continue;
         SDL_GPUGraphicsPipeline *usual = p[many ? d->kind & (KINDS - 1) : d->kind & mask], *want = usual;
         const uint32_t look = custom_of(g, d->material);
+        if (look && many && (d->kind & (KINDS - 1)) == (MANY | BARK)) want = usual = p[MANY];
         if (look) want = custom_pipeline(g, look, usual);
         if (want != pipe) {
             SDL_BindGPUGraphicsPipeline(r, want); pipe = want; material = 0;
@@ -1098,6 +1111,7 @@ static void draws(Frame *f, SDL_GPURenderPass *r, SDL_GPUGraphicsPipeline **p, u
             material = d->material;
         }
         if (want != usual) custom_bind(g, look, r, d, p == g->through);
+        if (clock_draws) clock_draw(d->kind, d->mesh);
         if (many) many_draw(g->many, r, d->mesh, d->first, d->count);
         else if (detail) detail_draw(g->detail, r, d->first, f->turn);
         else SDL_DrawGPUIndexedPrimitives(r, d->count, d->copies, d->first, (int32_t)m->base, d->order);
@@ -1120,7 +1134,7 @@ static bool upload(Gpu *g, SDL_GPUCommandBuffer *c, const Bytes *data) {
     off = 0;
     for (int k = 0; k < STORES; k++) if (data[k].bytes) {
         uint32_t n = (uint32_t)data[k].bytes;
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->upload, off }, &(SDL_GPUBufferRegion){ g->o->stores[k].buffer, 0, n }, true);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->upload, off }, &(SDL_GPUBufferRegion){ g->o->stores[k].buffer, 0, n }, false);
         off += n;
     }
     render_sent(p);
@@ -1129,12 +1143,23 @@ static bool upload(Gpu *g, SDL_GPUCommandBuffer *c, const Bytes *data) {
 
 /* ---- light that has bounced ---- */
 
+/* One number for all of `data`, going on from `h`. Four numbers side by side for much of it, as one alone has to wait for itself. What is read is copied first: read as another
+   type in place, the compiler may read it before it was written. */
 static uint64_t mix(uint64_t h, const void *data, size_t n) {
-    for (size_t k = 0; k < n / 4; k++) {
-        uint32_t w;                                          /* copied: read as another type in place, the compiler may read it before it was written */
-        memcpy(&w, (const char *)data + k * 4, 4);
-        h = (h ^ w) * 0x9E3779B97F4A7C15ull; h ^= h >> 29;
+    const char *at = data;
+    const uint64_t by = 0x9E3779B97F4A7C15ull;
+    if (n >= 64) {
+        uint64_t q[4] = { h, h ^ 0xD1B54A32D192ED03ull, h ^ 0x8CB92BA72F3D8DD7ull, h ^ 0xAAAAAAAAAAAAAAABull };
+        for (; n >= 32; n -= 32, at += 32) {
+            uint64_t w[4];
+            memcpy(w, at, 32);
+            for (int k = 0; k < 4; k++) { q[k] = (q[k] ^ w[k]) * by; q[k] ^= q[k] >> 29; }
+        }
+        for (int k = 1; k < 4; k++) { h = (q[0] ^ q[k]) * by; q[0] = h ^ h >> 29; }
+        h = q[0];
     }
+    for (; n >= 8; n -= 8, at += 8) { uint64_t w; memcpy(&w, at, 8); h = (h ^ w) * by; h ^= h >> 29; }
+    if (n >= 4) { uint32_t w; memcpy(&w, at, 4); h = (h ^ w) * by; h ^= h >> 29; }
     return h;
 }
 
@@ -1172,9 +1197,9 @@ static void place_grids(Field *f, int32_t cell[GRIDS][3], const float *low, cons
     f->field[0] = n; f->field[2] = n == 1 ? 256 : n == 2 ? 192 : 128;     /* rays per probe: about as much work for every scene */
 }
 
-static SDL_GPUComputePass *computing(Frame *f, SDL_GPUComputePipeline *p, SDL_GPUTexture *t0, SDL_GPUTexture *t1, SDL_GPUBuffer *out, bool all, SDL_GPUBuffer *const *in, uint32_t n) {
-    SDL_GPUStorageTextureReadWriteBinding t[2] = { { .texture = t0, .cycle = all }, { .texture = t1, .cycle = all } };
-    SDL_GPUStorageBufferReadWriteBinding b = { .buffer = out, .cycle = true };
+static SDL_GPUComputePass *computing(Frame *f, SDL_GPUComputePipeline *p, SDL_GPUTexture *t0, SDL_GPUTexture *t1, SDL_GPUBuffer *out, SDL_GPUBuffer *const *in, uint32_t n) {
+    SDL_GPUStorageTextureReadWriteBinding t[2] = { { .texture = t0, .cycle = false }, { .texture = t1, .cycle = false } };
+    SDL_GPUStorageBufferReadWriteBinding b = { .buffer = out, .cycle = false };
     SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, t, (t0 != NULL) + (t1 != NULL), &b, out != NULL);
     if (!c) { fail("computing"); return NULL; }
     SDL_BindGPUComputePipeline(c, p);
@@ -1237,8 +1262,8 @@ static bool bounced(Frame *f, bool live, const uint32_t *which, const float *lig
         if (b->anew) b->made_for = 0;
     }
     h = mix(h, lights, (size_t)lights_n * 64);
-    h = mix(h, f->plain + 56, 48);                           /* the sky's three colours */
-    const uint64_t lit = mix(mix(0x1234567, lights, (size_t)lights_n * 64), f->plain + 56, 48);
+    h = mix(mix(h, f->plain + 56, 48), f->plain + 71, 4);    /* the sky's three colours, and how much it lights */
+    const uint64_t lit = mix(mix(mix(0x1234567, lights, (size_t)lights_n * 64), f->plain + 56, 48), f->plain + 71, 4);
     b->slowly = slowly(b, lights, lights_n, f->plain + 56) && lit != b->lit;
     b->moves &= lit == b->lit;
     b->lit = lit;
@@ -1287,9 +1312,11 @@ static bool bounced(Frame *f, bool live, const uint32_t *which, const float *lig
            fewer are enough. Once it stands still the others follow. */
         /* A lamp that was switched on should light the room at once. When the light changes in one picture after another, more would only cost more. */
         b->restless = scene ? SDL_min(b->restless + 1, 16u) : b->restless / 2;
+        /* When nothing moves there is time, and the sooner all is done the sooner nothing has to be drawn any more. */
+        const bool resting = live && g->o->past.quiet > 8;
         b->changing = scene;
         if (scene) { b->lit_left = b->moves ? b->lit_left : all; b->mild = b->moves ? 30 : 0; } else if (b->mild) b->mild--;
-        uint32_t room = SDL_min(b->moves ? most / 8 : b->slowly ? most / 4 : b->restless > 8 ? most * 3 / 8 : scene || b->lit_left ? most : most / (b->mild ? 4 : 2), all - b->jobs_n);
+        uint32_t room = SDL_min(b->moves ? most / 8 : b->slowly ? most / 4 : b->restless > 8 ? most * 3 / 8 : scene || b->lit_left || resting ? most : most / (b->mild ? 4 : 2), all - b->jobs_n);
         if (b->moves) (void)around(b, &want, b->moved, &b->close, near, most / 4, near);
         if (b->kept_left) b->kept_left -= around(b, &want, b->kept, &b->kept_next, near, most / (b->moves ? 8 : 4), SDL_min(b->kept_left, near));
         b->lit_left -= SDL_min(b->lit_left, room);
@@ -1335,7 +1362,7 @@ static bool bounced(Frame *f, bool live, const uint32_t *which, const float *lig
     }
     uint64_t now = 0x1234567;                                /* the scene alone, without where the grids are */
     now = mix(b->objects, lights, (size_t)lights_n * 64);
-    b->scene = mix(now, f->plain + 56, 48);
+    b->scene = mix(mix(now, f->plain + 56, 48), f->plain + 71, 4);
     if (b->ways_n != want.field[2]) {
         b->ways_n = want.field[2];
         for (uint32_t k = 0; k < b->ways_n + FINE + FINE / 2; k++) {      /* three sets, each even over the ball by itself */
@@ -1392,11 +1419,11 @@ static bool fill_probes(Frame *f) {
     const SDL_GPUTextureSamplerBinding pictures[2] = { { g->o->shadows->sun, g->compare }, { g->o->shadows->lamps, g->compare } };
     /* The pictures of the sun follow the camera, and what `draw` draws may not depend on what was drawn before. */
     push_pictures(f, g->o->live);
-    if (!(c = computing(f, g->trace, NULL, NULL, b->hits, true, scene, 7))) return false;
+    if (!(c = computing(f, g->trace, NULL, NULL, b->hits, scene, 7))) return false;
     SDL_BindGPUComputeSamplers(c, 0, pictures, 2);
     SDL_DispatchGPUCompute(c, each / 32, b->jobs_n, 1);
     SDL_EndGPUComputePass(c);
-    if (!(c = computing(f, g->distance, b->far, NULL, NULL, all, hits, 3))) return false;
+    if (!(c = computing(f, g->distance, b->far, NULL, NULL, hits, 3))) return false;
     SDL_DispatchGPUCompute(c, b->jobs_n, 1, 1);
     SDL_EndGPUComputePass(c);
     b->picture = (b->picture + 1) & 0x1fff;
@@ -1404,7 +1431,7 @@ static bool fill_probes(Frame *f) {
     field->field[3] = b->hurried | few;
     SDL_PushGPUComputeUniformData(f->c, 0, globals, GLOBALS);
     push_pictures(f, g->o->live);
-    if (!(c = computing(f, g->first, b->first_soft, b->first_sharp, NULL, all, scene, 8))) return false;
+    if (!(c = computing(f, g->first, b->first_soft, b->first_sharp, NULL, scene, 8))) return false;
     SDL_BindGPUComputeSamplers(c, 0, pictures, 2);
     SDL_DispatchGPUCompute(c, b->jobs_n, 1, 1);
     SDL_EndGPUComputePass(c);
@@ -1413,12 +1440,12 @@ static bool fill_probes(Frame *f) {
         field->field[3] = all ? k : 1;
         SDL_PushGPUComputeUniformData(f->c, 0, globals, GLOBALS);
         if (field->field[3]) {
-            if (!(c = computing(f, g->bounce, NULL, NULL, b->light, true, hits, 3))) return false;
+            if (!(c = computing(f, g->bounce, NULL, NULL, b->light, hits, 3))) return false;
             SDL_BindGPUComputeSamplers(c, 0, (SDL_GPUTextureSamplerBinding[2]){ { b->soft, g->clamp }, { b->far, g->clamp } }, 2);
             SDL_DispatchGPUCompute(c, each / 32, b->jobs_n, 1);
             SDL_EndGPUComputePass(c);
         }
-        if (!(c = computing(f, g->gather, b->soft, b->sharp, NULL, all, light, 3))) return false;
+        if (!(c = computing(f, g->gather, b->soft, b->sharp, NULL, light, 3))) return false;
         SDL_BindGPUComputeSamplers(c, 0, (SDL_GPUTextureSamplerBinding[2]){ { b->first_soft, g->clamp }, { b->first_sharp, g->clamp } }, 2);
         SDL_DispatchGPUCompute(c, b->jobs_n, 1, 1);
         SDL_EndGPUComputePass(c);
@@ -1426,31 +1453,54 @@ static bool fill_probes(Frame *f) {
     return true;
 }
 
-static bool shadow_view(Frame *f, const ShadowView *v, const float *clip) {
+/* `from`, `n`: which of its draws. `to`: another picture than its own. `more`: over what is there already. `flats`: with the flat things. */
+static bool shadow_view(Frame *f, const ShadowView *v, const float *clip, uint32_t from, uint32_t n, SDL_GPUTexture *to, bool more, bool flats) {
     SDL_GPUGraphicsPipeline *shadow[KINDS] = { 0 };
     for (int k = 0; k < 2; k++) { shadow[k] = f->g->shadow[v->atlas * 2 + k]; shadow[DETAIL + k] = f->g->shadow_detail[v->atlas * 2 + k]; }
     memcpy(shadow + MANY, f->g->shadow_many[v->atlas], sizeof f->g->shadow_many[v->atlas]);
-    SDL_GPUDepthStencilTargetInfo d = { .texture = v->atlas ? f->g->o->shadows->lamps : f->g->o->shadows->sun, .clear_depth = 1, .load_op = SDL_GPU_LOADOP_CLEAR,
-        .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .layer = (uint8_t)v->layer };
+    SDL_GPUDepthStencilTargetInfo d = { .texture = to ? to : v->atlas ? f->g->o->shadows->lamps : f->g->o->shadows->sun, .clear_depth = 1, .load_op = more ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
+        .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .layer = to ? 0 : (uint8_t)v->layer };
     SDL_GPURenderPass *r = SDL_BeginGPURenderPass(f->c, NULL, 0, &d);
     if (!r) return fail("shadows");
     bind_vertex_stores(f, r);
     view(r, 0, 0, v->side, v->side);
     SDL_PushGPUVertexUniformData(f->c, 0, clip, 96);
-    draws(f, r, shadow, CUT | DETAIL, v->draws, v->draws_n, 1);
-    flat_shadow(f, r, v->atlas);
+    draws(f, r, shadow, CUT | DETAIL, from, n, 1);
+    if (flats) flat_shadow(f, r, v->atlas);
     SDL_EndGPURenderPass(r);
+    return true;
+}
+
+/* Which of the shadow pictures are made, a bit for each: all that are, those that begin with what is kept, and those whose kept part is made too. */
+typedef struct { uint32_t wanted, laid, made; } ShadowWork;
+
+static bool shadow_views(Frame *f, const ShadowView *v, const float *places, uint32_t n, ShadowWork work) {
+    Shadows *o = f->g->o->shadows;
+#define AT(k) (v[k].atlas * SUN_VIEWS + v[k].layer)
+    for (uint32_t k = 0; k < n; k++) if (work.made >> k & 1 && !shadow_view(f, v + k, places + (size_t)k * 24, v[k].draws, v[k].still_n, o->kept[AT(k)], false, false)) return false;
+    if (work.laid) {
+        SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(f->c);
+        if (!p) return fail("shadows");
+        for (uint32_t k = 0; k < n; k++) if (work.laid >> k & 1) SDL_CopyGPUTextureToTexture(p, &(SDL_GPUTextureLocation){ .texture = o->kept[AT(k)] },
+            &(SDL_GPUTextureLocation){ .texture = v[k].atlas ? o->lamps : o->sun, .layer = v[k].layer }, v[k].side, v[k].side, 1, false);
+        SDL_EndGPUCopyPass(p);
+    }
+#undef AT
+    for (uint32_t k = 0; k < n; k++) if (work.wanted >> k & 1) {
+        const uint32_t past = work.laid >> k & 1 ? v[k].still_n : 0;
+        if (!shadow_view(f, v + k, places + (size_t)k * 24, v[k].draws + past, v[k].draws_n - past, NULL, past > 0, true)) return false;
+    }
     return true;
 }
 
 static SDL_GPUColorTargetInfo colour(SDL_GPUTexture *many, SDL_GPUTexture *one) {
     return (SDL_GPUColorTargetInfo){ .texture = many, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = one ? SDL_GPU_STOREOP_RESOLVE : SDL_GPU_STOREOP_STORE,
-        .resolve_texture = one, .cycle = true, .cycle_resolve_texture = one != NULL };
+        .resolve_texture = one, .cycle = false, .cycle_resolve_texture = false };
 }
 static SDL_GPUDepthStencilTargetInfo depth(SDL_GPUTexture *t, bool load, bool keep) {
     return (SDL_GPUDepthStencilTargetInfo){ .texture = t, .clear_depth = 1, .load_op = load ? SDL_GPU_LOADOP_LOAD : SDL_GPU_LOADOP_CLEAR,
         .store_op = keep ? SDL_GPU_STOREOP_STORE : SDL_GPU_STOREOP_DONT_CARE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE,
-        .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = !load };
+        .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = false };
 }
 
 typedef struct { SDL_GPUTexture *to[4]; uint32_t w, h; SDL_GPUGraphicsPipeline *how; const SDL_GPUTextureSamplerBinding *in; uint32_t in_n; SDL_GPUBuffer *const *buffers; uint32_t buffers_n; bool add; void (*then)(Frame *f, SDL_GPURenderPass *r); } Whole;
@@ -1507,7 +1557,7 @@ static bool reflections(Frame *f, uint32_t w, uint32_t h, SDL_GPUTextureSamplerB
     const SDL_GPUTextureSamplerBinding what = { t->what, g->clamp }, sun = { g->o->shadows->sun, g->compare }, views = { g->o->shadows->lamps, g->compare };
     SDL_PushGPUComputeUniformData(f->c, 0, f->globals, GLOBALS);
     for (uint32_t k = 0; k < 2; k++) {
-        SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, NULL, 0, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = sorted, .cycle = k == 0 }, 1);
+        SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, NULL, 0, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = sorted, .cycle = false }, 1);
         if (!c) return fail("computing");
         SDL_BindGPUComputePipeline(c, k ? g->tiles : g->tiles_none);
         if (k) SDL_BindGPUComputeSamplers(c, 0, (SDL_GPUTextureSamplerBinding[2]){ base, what }, 2);
@@ -1525,7 +1575,7 @@ static bool reflections(Frame *f, uint32_t w, uint32_t h, SDL_GPUTextureSamplerB
     for (uint32_t k = 0; k < 4; k++) {                       /* for smooth things, for rough ones, and those spread out twice */
         SDL_PushGPUComputeUniformData(f->c, 0, f->globals, GLOBALS);
         SDL_GPUTexture *to = k == 0 ? t->mirror_fine : t->mirror[(k - 1) & 1];
-        SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, &(SDL_GPUStorageTextureReadWriteBinding){ .texture = to, .cycle = k == 0 }, 1, NULL, 0);
+        SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, &(SDL_GPUStorageTextureReadWriteBinding){ .texture = to, .cycle = false }, 1, NULL, 0);
         if (!c) return fail("computing");
         SDL_BindGPUComputePipeline(c, k == 0 ? g->reflect_fine : k == 1 ? g->reflect : g->reflect_smooth);
         SDL_BindGPUComputeStorageBuffers(c, 0, k < 2 ? scene : &sorted, k < 2 ? 6 : 1);
@@ -1594,13 +1644,13 @@ static bool look(Frame *f, const Ranges *n, uint32_t w, uint32_t h, bool first) 
     if (quick) {
         const uint32_t hw = (w + 1) / 2, hh = (h + 1) / 2;
         if (!WHOLE({ t->small }, hw, hh, g->small, IN(depths))
-            || (lamps_seen ? !WHOLE({ t->shade[1], t->soft, t->sharp, t->shade[0] }, hw, hh, g->quick, IN(small, ways, atlas, base, soft, sharp, far), .buffers = lamps, .buffers_n = 2)
+            || (lamps_seen ? !WHOLE({ t->shade[1], t->soft, t->sharp, t->shade[0] }, hw, hh, g->quick, IN(small, ways, atlas, base, soft, sharp, far, { t->what, g->clamp }), .buffers = lamps, .buffers_n = 2)
                 || !WHOLE({ t->shade[2], t->shade[3] }, hw, hh, g->quick_smooth, IN(small, ways, { t->shade[0], g->clamp }, { t->shade[1], g->clamp }, { t->sharp, g->clamp }))
-                : !WHOLE({ t->shade[1], t->soft, t->sharp }, hw, hh, g->quick_sun, IN(small, ways, atlas, base, soft, sharp, far), .buffers = lamps, .buffers_n = 2)
+                : !WHOLE({ t->shade[1], t->soft, t->sharp }, hw, hh, g->quick_sun, IN(small, ways, atlas, base, soft, sharp, far, { t->what, g->clamp }), .buffers = lamps, .buffers_n = 2)
                 || !WHOLE({ t->shade[3] }, hw, hh, g->quick_open, IN(small, ways, { t->shade[1], g->clamp })))
             || !part(f, "quick shades")) return false;
     } else if (!WHOLE({ t->open }, w, h, g->open, IN(depths)) || !part(f, "corners")
-        || !WHOLE({ t->shade[0], t->shade[1] }, w, h, g->shades, IN(depths, ways, atlas), .buffers = lamps, .buffers_n = 2)
+        || !WHOLE({ t->shade[0], t->shade[1] }, w, h, g->shades, IN(depths, ways, atlas, { t->what, g->clamp }), .buffers = lamps, .buffers_n = 2)
         || !WHOLE({ t->shade[2], t->shade[3] }, w, h, g->shades_smooth, IN(depths, ways, { t->shade[0], g->clamp }, { t->shade[1], g->clamp }, { t->open, g->clamp }))
         || !part(f, "soft shadows")) return false;
 
@@ -1823,17 +1873,16 @@ static bool fits(const Given *a, uint32_t w, uint32_t h) {
     if (w == 0 || h == 0 || w > MAX_SIDE || h > MAX_SIDE) return fail("the picture's size is not possible");
     const Ranges *n = (const Ranges *)a->ranges;
     if (a->globals_n * 4 != GIVEN || a->which_n != a->tags_n || a->lights_n % 16 || a->instances_n % 28 || a->tags_n != a->instances_n / 28 || a->draws_n % 8 || a->ranges_n != sizeof *n / 4
-        || a->lamps_n % 16 || a->shadows_n % 24 || a->views_n % 6 || a->views_n / 6 > a->shadows_n / 24 || a->views_n / 6 > SUN_VIEWS + LAMP_VIEWS || n->seen_draws > a->draws_n / 8 || n->seen_order > a->order_n || a->lines_n % 12
+        || a->lamps_n % 16 || a->shadows_n % 24 || a->views_n % VIEW_WORDS || a->views_n / VIEW_WORDS > a->shadows_n / 24 || a->views_n / VIEW_WORDS > SUN_VIEWS + LAMP_VIEWS || n->seen_draws > a->draws_n / 8 || n->seen_order > a->order_n || a->lines_n % 12
         || (size_t)n->lines_n + n->top_lines_n != a->lines_n / 12) return fail("the frame's lists do not fit together");
     for (size_t k = 0; k < a->order_n; k++) if ((a->order[k] & 0x3fffffff) >= a->tags_n) return fail("the frame's lists do not fit together");
     return true;
 }
 
 /* What a shadow picture will show, as a number: its place, and all that casts into it. */
-static uint64_t shadow_look(const Frame *f, const Given *a, const ShadowView *v, const float *place, bool *swarm) {
-    uint64_t h = mix(1, place, 96);
+static uint64_t shadow_look(const Frame *f, const Given *a, uint32_t from, uint32_t many, uint32_t looker, uint64_t h, bool *swarm) {
     uint32_t list = UINT32_MAX;                              /* lists of heavy models are counted from the first of this view */
-    for (uint32_t d = v->draws; d < v->draws + v->draws_n && d < f->draws_n; d++) {
+    for (uint32_t d = from; d < from + many && d < f->draws_n; d++) {
         const Draw *x = &f->draws[d];
         h = custom_number(f->g, h, x, 1, true);
         const Material *worn = x->material ? list_at(&f->g->materials, x->material) : NULL;
@@ -1850,9 +1899,9 @@ static uint64_t shadow_look(const Frame *f, const Given *a, const ShadowView *v,
         if (m && m->bent) h = mix(h, &m->bent->look, 8);
         for (uint32_t c = x->order; c < x->order + x->copies && c < a->order_n; c++) h = mix(h, a->instances + (size_t)(a->order[c] & 0x3fffffff) * 28, 48);
     }
-    if (list != UINT32_MAX && v->looker && f->g->detail) {
+    if (list != UINT32_MAX && looker && f->g->detail) {
         const uint32_t *jobs; const float *numbers;
-        const uint32_t n = detail_asked(f->g->detail, v->looker - 1, &jobs, &numbers);
+        const uint32_t n = detail_asked(f->g->detail, looker - 1, &jobs, &numbers);
         if (numbers) h = mix(h, numbers, 36 * 4);
         for (uint32_t k = 0; k < n; k++) {
             const uint32_t *j = jobs + k * 4, item = j[0] & 0x3fffffff;
@@ -1860,7 +1909,6 @@ static uint64_t shadow_look(const Frame *f, const Given *a, const ShadowView *v,
             if (item < a->instances_n / 28) h = mix(h, a->instances + (size_t)item * 28, 48);
         }
     }
-    h = flat_shade(f->g, h, place);
     return h ? h : 1;
 }
 
@@ -1901,35 +1949,50 @@ static bool swarm_turn(uint32_t turn, uint32_t atlas, uint32_t k, bool moved) {
     return !turn || turn % every == (k < SUN_VIEWS - 1u ? every / 2 - 1 : every - 1);
 }
 
-static bool shadows_wanted(Frame *f, const Given *a, uint32_t turn, uint32_t *wanted) {
+static bool shadows_wanted(Frame *f, const Given *a, uint32_t turn, ShadowWork *work) {
     Shadows *o = f->g->o->shadows;
     const ShadowView *v = (const ShadowView *)a->views;
-    const uint32_t n = (uint32_t)(a->views_n / 6);
+    const uint32_t n = (uint32_t)(a->views_n / VIEW_WORDS);
     bool one = false;                                        /* one of the sun's is drawn in any case, as it moved: the wind in the others waits */
     for (uint32_t k = 0; turn && k < n; k++) one |= !v[k].atlas && v[k].layer < SUN_VIEWS && o->shown[v[k].layer] && o->where[v[k].layer] != mix(1, a->shadows + k * 24, 96);
-    *wanted = 0;
+    uint32_t need[2] = { 0 };
+    for (uint32_t k = 0; k < n; k++) if (v[k].atlas <= 1) need[v[k].atlas] = SDL_max(need[v[k].atlas], v[k].atlas ? (v[k].layer / 4 + 1) * 4 : v[k].layer + 1);
     for (uint32_t k = 0; k < n; k++) {
         const uint32_t atlas = v[k].atlas, size = atlas ? LAMP_SIZE : SUN_SIZE, count = atlas ? LAMP_VIEWS : SUN_VIEWS;
         if (atlas > 1 || v[k].layer >= count || v[k].side != size) return fail("the frame's lists do not fit together");
         SDL_GPUTexture **t = atlas ? &o->lamps : &o->sun;
         const uint32_t at = atlas * SUN_VIEWS + v[k].layer;
-        if (!o->big[atlas]) {                                /* made when a scene first needs them */
-            SDL_GPUTexture *big = shadow_pictures(f->g, size, count);
+        if (o->big[atlas] < need[atlas]) {                   /* only as many as a scene needs: each of the sun takes 17 megabytes */
+            SDL_GPUTexture *big = shadow_pictures(f->g, size, need[atlas]);
             if (!big) return fail("no memory for shadows");
             SDL_ReleaseGPUTexture(f->g->device, *t);
             *t = big;
-            o->big[atlas] = true;
+            o->big[atlas] = need[atlas];
             memset(o->shown + atlas * SUN_VIEWS, 0, count * sizeof o->shown[0]);
         }
         bool swarm = false;
-        const uint64_t look = shadow_look(f, a, &v[k], a->shadows + k * 24, &swarm), where = mix(1, a->shadows + k * 24, 96);
+        const uint32_t still_n = SDL_min(v[k].still_n, v[k].draws_n);
+        const uint64_t where = mix(1, a->shadows + k * 24, 96), still = shadow_look(f, a, v[k].draws, still_n, v[k].still_looker, where, &swarm);
+        const uint64_t rest = flat_shade(f->g, shadow_look(f, a, v[k].draws + still_n, v[k].draws_n - still_n, v[k].looker, 1, &swarm), a->shadows + k * 24), look = mix(still, &rest, 8);
+        const bool before = still == o->met[at];
+        o->met[at] = still;
+        o->restless[at] = before ? 0 : o->restless[at] + 1;
+        if (o->kept[at] && ++o->idle[at] > 600) { drop(f->g, &o->kept[at]); o->still[at] = 0; }
         const bool same = look == o->shown[at], there = o->shown[at] && o->where[at] == where;
         if (same ? !(swarm && (atlas || !one) && swarm_turn(turn, atlas, k, false)) : there && !atlas && (swarm ? !swarm_turn(turn, atlas, k, true) : turn && k >= 3 && (turn + k) % (1u << SDL_min(k - 2, 3u)))) {
-            if (v[k].looker && f->g->detail) detail_leave(f->g->detail, v[k].looker - 1);
+            if (f->g->detail) { if (v[k].looker) detail_leave(f->g->detail, v[k].looker - 1); if (v[k].still_looker) detail_leave(f->g->detail, v[k].still_looker - 1); }
             continue;
         }
         o->shown[at] = look; o->where[at] = where;
-        *wanted |= 1u << k;
+        work->wanted |= 1u << k;
+        if (clock_draws) fprintf(stderr, "shade\t%u\t%u\t%u\tdraws %u still %u\t%s%s%s swarm %d\n", turn, atlas, v[k].layer, v[k].draws_n, still_n, there ? "" : "moved ", before ? "" : "other ", o->kept[at] && o->still[at] == still ? "kept" : "", swarm);
+        /* Something moves there. All else is kept, unless it turns out to be another in every picture. */
+        if (!turn || !still_n || (still_n == v[k].draws_n && rest == 1)) continue;
+        if (o->kept[at] && o->still[at] == still) { if (v[k].still_looker && f->g->detail) detail_leave(f->g->detail, v[k].still_looker - 1); }
+        else if (o->restless[at] < 3 && (o->kept[at] || (o->kept[at] = shadow_pictures(f->g, size, 1)))) { o->still[at] = still; work->made |= 1u << k; }
+        else continue;
+        o->idle[at] = 0;
+        work->laid |= 1u << k;
     }
     return true;
 }
@@ -1940,7 +2003,7 @@ static bool same_lamp(const float *a, const float *b) { return !SDL_memcmp(a, b,
 /* All that comes before the first look: the lists, the light in the room, the heavy models, the shadow pictures. */
 static bool prepare(Frame *f, const Given *a, float *plain, Bytes *data, uint32_t w, uint32_t h, bool ids, uint32_t turn) {
     Gpu *g = f->g;
-    uint32_t wanted = 0;
+    ShadowWork work = { 0 };
     Own *o = g->o;
     data[INSTANCES] = (Bytes){ a->instances, a->instances_n * 4 }; data[ORDER] = (Bytes){ a->order, a->order_n * 4 }; data[TAGS] = (Bytes){ a->tags, a->tags_n * 4 };
     for (uint32_t k = 0; k < MOST_LIGHTS; k++) {
@@ -1954,9 +2017,10 @@ static bool prepare(Frame *f, const Given *a, float *plain, Bytes *data, uint32_
     if (!part(f, NULL) || (!ids && (!sky_over(f, plain) || !part(f, "clouds"))) || !custom_begin(g, f->c) || !flat_send(f, o->live && !ids)) return false;
     if (!ids && !o->lender && !bounced(f, o->live, a->which, a->lights, (uint32_t)(a->lights_n / 16), a->instances, (uint32_t)a->tags_n, data)) return false;
     memcpy(plain + GIVEN / 4, &lit(o)->b.field, sizeof(Field));
+    sky_shines(f, plain);
     if (!upload(g, f->c, data) || !bent_send(f) || !skin_send(f)) return false;
-    if (!ids && !shadows_wanted(f, a, turn, &wanted)) return false;
-    if (g->detail && !detail_cull(g->detail, f->c, o->stores[INSTANCES].buffer, plain, w, h, true)) return fail("detailed models");
+    if (!ids && !shadows_wanted(f, a, turn, &work)) return false;
+    if (g->detail && (!part(f, "sent") || !detail_cull(g->detail, f->c, o->stores[INSTANCES].buffer, plain, w, h, true) || !part(f, "clusters"))) return fail("detailed models");
     if (dust_number(g->dust) && (!dust_go(g->dust, f->c, &(DustWorld){ { lit(o)->b.solids_n ? lit(o)->stores[SOLIDS].buffer : NULL, lit(o)->stores[TOP].buffer, g->nodes, g->triangles }, triangles_of, body_of, g },
             o == &g->own[1] ? DUST_WINDOW : o == &g->own[0] ? DUST_ALONE : DUST_BESIDE) || !part(f, "particles go"))) return fail("particles");
     if (many_number(g->many)) {
@@ -1967,7 +2031,7 @@ static bool prepare(Frame *f, const Given *a, float *plain, Bytes *data, uint32_
         if (live && !many_step(g->many, f->c)) return fail("swarms");
         if (!flock_go(g->flocks, f->c, g->many, &(FlockWorld){ { o->b.solids_n ? o->stores[SOLIDS].buffer : NULL, o->stores[TOP].buffer, g->nodes, g->triangles } }, live) || !part(f, "flocks")) return fail("flocks");
         if (dust_number(g->dust) && !dust_pieces(g->dust, f->c, g->many)) return fail("particles");
-        if (!many_find(g->many, f->c, &(ManyFor){ plain, a->shadows, ids ? 0 : (uint32_t)(a->views_n / 6), wanted, w, h, past ? t->near[t->now ^ 1] : NULL, o->past.clip, o->past.iw, o->past.ih, g->clamp, live, g->folk, air_deep(g) }))
+        if (!many_find(g->many, f->c, &(ManyFor){ plain, a->shadows, ids ? 0 : (uint32_t)(a->views_n / VIEW_WORDS), work.wanted, w, h, past ? t->near[t->now ^ 1] : NULL, o->past.clip, o->past.iw, o->past.ih, g->clamp, live, g->folk, f->share, air_deep(g) }))
             return fail("swarms");
         memcpy(((Field *)(plain + GIVEN / 4))->many, (uint32_t[3]){ (uint32_t)a->tags_n, many_room(g->many), many_sways(g->many) }, 12);
         if (!part(f, "swarms")) return false;
@@ -1976,7 +2040,7 @@ static bool prepare(Frame *f, const Given *a, float *plain, Bytes *data, uint32_
     if (ids) return true;
     if (drops_number(g->drops) && (!drops_go(g->drops, f->c, (SDL_GPUBuffer *[4]){ lit(o)->b.solids_n ? lit(o)->stores[SOLIDS].buffer : NULL, lit(o)->stores[TOP].buffer, g->nodes, g->triangles }, o->live)
         || !part(f, "liquids go"))) return fail("liquids");
-    for (uint32_t k = 0; k < a->views_n / 6; k++) if (wanted >> k & 1 && !shadow_view(f, (const ShadowView *)a->views + k, a->shadows + (size_t)k * 24)) return false;
+    if (!shadow_views(f, (const ShadowView *)a->views, a->shadows, (uint32_t)(a->views_n / VIEW_WORDS), work)) return false;
     if (!part(f, "shadows")) return false;
     /* After the shadow pictures, as the rays look into them. */
     return o->lender || (fill_probes(f) && part(f, "probes"));
@@ -1987,7 +2051,7 @@ static void forget(Gpu *g) {
     Bounced *b = &g->o->b;
     b->made_for = b->objects = b->scene = 0;
     b->ways_n = b->left = b->later_n = 0;
-    memset(g->o->shadows->shown, 0, sizeof g->o->shadows->shown);
+    shadow_old(g->o->shadows);
     g->o->past.w = 0;
     trees_forget(g);
     sky_forget(g);
@@ -2062,6 +2126,7 @@ static bool from_nothing(Frame *f, const Given *a, uint32_t w, uint32_t h, int w
     const float share = way == DRAFT && (uint64_t)w * h > 400000 ? 0.7f : 1;
     const uint32_t iw = SDL_max((uint32_t)((float)w * share + 0.5f), 1u), ih = SDL_max((uint32_t)((float)h * share + 0.5f), 1u);
     f->draft = way == DRAFT;
+    f->share = (float)ih / (float)h;
     if (!prepare(f, a, f->came, data, iw, ih, way == IDS, 0)) return false;
     if (way == IDS) return tags(f, n, w, h);
     t->now = 0;                                              /* a picture does not depend on the one before, not even on which memory it used */
@@ -2171,6 +2236,7 @@ static bool from_past(Frame *f, const Given *a, uint32_t w, uint32_t h, float sh
     const uint32_t turn = l->turns % 64 + 1;
     const bool again = l->still >= ENOUGH && past;           /* the same picture once more, only for another eye */
     if (!again) t->now ^= 1;
+    f->share = (float)ih / (float)h;
     if (!prepare(f, a, f->came, data, iw, ih, false, l->still ? 0 : turn)) return false;
     const bool many = f->g->film.edges == EDGES_BEST;        /* many pictures make one: each looks from a slightly different place, and its patterns differ */
     moved(f->came, f->now, iw, ih, w, many ? spread(turn, 2) : 0, many ? spread(turn, 3) : 0, many ? (float)turn * 0.618034f : 0);
@@ -2194,6 +2260,7 @@ static bool from_past(Frame *f, const Given *a, uint32_t w, uint32_t h, float sh
    not sent off yet. False: they are cancelled. */
 static bool view_once(Gpu *g, Own *o, const Given *a, uint32_t w, uint32_t h, int way, float share, Frame *f) {
     g->o = o;
+    g->o->unused = 0;
     if (!fit(g, w, h) || !begin(f, g, a)) return false;
     if ((way != WINDOW || sends_begin(g, f->c)) && (way == WINDOW ? from_past(f, a, w, h, share) : from_nothing(f, a, w, h, way))) return true;
     sends_end(true);
@@ -2244,6 +2311,7 @@ uint32_t render_step(uint64_t handle, GIVEN_ARGS) {
     if (!fits(&a, 1, 1)) return 0;
     if (!many_number(g->many)) return 1;
     g->o = &g->own[0];
+    g->o->unused = 0;
     Frame f;
     if (!begin(&f, g, &a)) return 0;
     Bytes data[STORES] = { [INSTANCES] = { a.instances, a.instances_n * 4 }, [ORDER] = { a.order, a.order_n * 4 }, [TAGS] = { a.tags, a.tags_n * 4 } };
@@ -2379,7 +2447,7 @@ static int newest(const Live *l) {
 }
 
 /* Fewer pixels when the graphics card needs too long, more when there is time. */
-static void steer(Live *l, bool still) {
+static void steer(Live *l, bool still, bool upscaled) {
     if (still) return;
     if (l->wait) { l->wait--; return; }
     /* The middle of the last few: when another program keeps the graphics card for one picture, this one need not get less sharp. */
@@ -2394,8 +2462,8 @@ static void steer(Live *l, bool still) {
     float want = l->share * SDL_sqrtf((float)l->pace / (float)took);
     if (took > l->pace * 12 / 10 || (took < l->pace * 8 / 10 && l->share < 1)) {
         want = SDL_clamp(want, l->share * 0.7f, l->share * 1.1f);
-        /* Below three quarters each way it looks soft: so far down only when a picture would not be ready in time for the next one, not to save. */
-        const float sharp = 0.75f, there = (float)took * sharp * sharp / (l->share * l->share);
+        /* Below three quarters each way it looks soft, and with upscaling below two thirds: so far down only when a picture would not be ready in time for the next one, not to save. */
+        const float sharp = upscaled ? 0.66f : 0.75f, there = (float)took * sharp * sharp / (l->share * l->share);
         want = SDL_roundf(SDL_clamp(want, there < (float)l->pace * 1.35f ? sharp : 0.5f, 1.0f) * 32) / 32;
         if (want != l->share) { l->share = want; l->wait = LATELY + 1; }     /* two are on their way with the old share */
     }
@@ -2406,8 +2474,14 @@ void render_pace(uint64_t handle, uint32_t microseconds) { ((Gpu *)(uintptr_t)ha
 /* The next picture for a window: starts one, and tells which finished one to show. `out`: the texture, its size, 1 when it will not
    change any more, how long the graphics card took in microseconds, and the thousandths of the pixels that were drawn, each way,
    and 1 while things move. `straight`: it goes to the window in window.c at once instead, and the texture is 1 when it did, or 0 when there was nothing to draw. */
+static void still_rests(Gpu *g);
 static uint32_t live_next(Gpu *g, uint32_t w, uint32_t h, const Given *a, bool straight, uint64_t *out) {
+    if (clock_on) clock_begin();
     trees_made(g, false);
+    /* What models and pictures came through is as large as the largest of them, several times. Nothing came for a while: it is given back. */
+    if (g->loads && ++g->loads_rest > 60) { SDL_ReleaseGPUTransferBuffer(g->device, g->loads); g->loads = NULL; g->loads_size = 0; }
+    if (g->clouds[0].is && ++g->clouds[0].unused > 240) { drop(g, &g->clouds[0].is); g->clouds[0] = (SkyMaps){ 0 }; }        /* the sky of pictures by themselves, when there were none for a while */
+    if (++g->own[0].unused == 600) still_rests(g);
     Live *l = &g->live;
     Own *o = &g->own[1];
     Past *p = &o->past;
@@ -2441,7 +2515,9 @@ static uint32_t live_next(Gpu *g, uint32_t w, uint32_t h, const Given *a, bool s
         }
 
         const bool moving = p->still < 2;
-        steer(l, p->still > 0);
+        steer(l, p->still > 0, o->t.film.up_last);
+        /* In a large picture upscaling takes longer than fs_settle does. Where a picture would not be ready in time anyway it is left out, unless a share was asked for. */
+        if (g->film.detail > 0 || (uint64_t)w * h < 2500000 || l->share > 0.7f) l->hurry = false; else if (l->share < 0.6f) l->hurry = true;
         Frame f;
         if (!view_once(g, o, a, w, h, WINDOW, g->film.detail > 0 ? SDL_clamp(g->film.detail, 0.5f, 1.0f) : l->share, &f)) return 0;
         /* What is read back comes before the picture is handed over, as the next one waits for whatever is copied last. */
@@ -2455,10 +2531,12 @@ static uint32_t live_next(Gpu *g, uint32_t w, uint32_t h, const Given *a, bool s
                 &(SDL_GPUTextureTransferInfo){ .transfer_buffer = s->memory, .pixels_per_row = s->row, .rows_per_layer = h });
             SDL_EndGPUCopyPass(copy);
         }
+        if (clock_on) { clock_part("handing out"); clock_ends(); }
         l->moving[at] = moving;
         l->sent[at] = SDL_GetTicksNS();
         l->fence[at] = sends_end(false) ? SDL_SubmitGPUCommandBufferAndAcquireFence(f.c) : NULL;
         if (!l->fence[at]) { forget(g); return fail("submit"); }
+        if (clock_on) clock_part("sending it");
         l->number[at] = ++l->numbers;
         SDL_SetAtomicInt(&l->state[at], 1);
         SDL_SignalSemaphore(l->work);
@@ -2488,11 +2566,19 @@ uint32_t render_live_done(uint64_t handle) {
     Live *l = &((Gpu *)(uintptr_t)handle)->live;
     problem[0] = 0;
     custom_wait((Gpu *)(uintptr_t)handle);
+    upscale_wait(((Gpu *)(uintptr_t)handle)->own[1].t.film.up);
     while (waiting(l)) SDL_DelayNS(100000);
     const int show = newest(l);
     if (show < 0) return fail("there is no live picture yet");
     if (show != l->shown) { l->shown_before = l->shown; l->shown = show; }
     return 1;
+}
+
+/* Whether the window's pictures are upscaled, see upscale.m: UPSCALE_COMING until the first one is shown, and UPSCALE_NONE where that cannot be, or is not wanted. */
+uint32_t render_live_upscaled(uint64_t handle) {
+    const FilmTargets *m = &((Gpu *)(uintptr_t)handle)->own[1].t.film;
+    const int is = m->up_w ? upscale_state(m->up) : UPSCALE_NONE;
+    return (uint32_t)(is == UPSCALE_THERE && m->up_run < BESIDE ? UPSCALE_COMING : is);
 }
 
 /* Is there anything for `render_live` to do: a newer picture than the one shown, or room to begin another? */
@@ -2550,6 +2636,18 @@ static void own_close(Gpu *g, Own *o) {
     flat_past_close(o);
     o->water = NULL;
 }
+/* A window goes on and nobody asked for a picture by itself for a while: what those need is over a hundred megabytes, and is there again with the next one. */
+static void still_rests(Gpu *g) {
+    Own *o = &g->own[0], *now = g->o;
+    if (!o->past.w && !o->t.out && !o->b.light) return;
+    own_close(g, o);
+    Shadows *s = o->shadows;
+    *o = (Own){ 0 };
+    shadows_drop(g, s);
+    *s = (Shadows){ .sun = shadow_pictures(g, 1, 1), .lamps = shadow_pictures(g, 1, 1) };
+    own_open(g, o, s, false);
+    g->o = now;
+}
 
 #include "onto.c"
 #include "sheet.c"
@@ -2580,6 +2678,7 @@ void render_close(uint64_t handle) {
         for (uint32_t k = 1; k <= g->meshes.count; k++) render_free(handle, 0, k);
         for (uint32_t k = 1; k <= g->pictures.count; k++) { ((Picture *)list_at(&g->pictures, k))->uses = 0; render_free(handle, 1, k); }
         if (g->upload) SDL_ReleaseGPUTransferBuffer(g->device, g->upload);
+        if (g->loads) SDL_ReleaseGPUTransferBuffer(g->device, g->loads);
         if (g->download) SDL_ReleaseGPUTransferBuffer(g->device, g->download);
         if (g->asked.fence) SDL_ReleaseGPUFence(g->device, g->asked.fence);
         if (g->asked.memory) SDL_ReleaseGPUTransferBuffer(g->device, g->asked.memory);
@@ -2590,7 +2689,7 @@ void render_close(uint64_t handle) {
         for (int n = 0; n < 2; n++) own_close(g, &g->own[n]);
         water_close(g->water);
         drops_close(g->drops);
-        for (int k = 0; k < 3; k++) { drop(g, &g->shadows[k].sun); drop(g, &g->shadows[k].lamps); }
+        for (int k = 0; k < 3; k++) shadows_drop(g, &g->shadows[k]);
         if (g->nodes) SDL_ReleaseGPUBuffer(g->device, g->nodes);
         if (g->triangles) SDL_ReleaseGPUBuffer(g->device, g->triangles);
         for (int k = 0; k < 2; k++) SDL_free(g->places[k].gaps);

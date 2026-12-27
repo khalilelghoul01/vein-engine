@@ -11,7 +11,43 @@ static float3 relief(Surface i, float3 n, constant Material &m, texture2d<float>
     if (m.surface.z <= 0 || dot(i.tangent.xyz, i.tangent.xyz) <= 1e-12) return n;
     float3 x = normalize(i.tangent.xyz - n * dot(n, i.tangent.xyz)), y = cross(n, x) * i.tangent.w;
     float3 q = t.sample(s, i.uv, bias(finer)).xyz * 2 - 1;
+    q.xy *= m.surface.z;
     return normalize(x * q.x + y * q.y + n * max(q.z, 0.05));
+}
+// A relief that is finer than a pixel is gone from the smaller pictures, but not from the thing: it is rougher then. How much shorter the average of many directions is than one of
+// them says how far apart they are (after "Frequency domain normal map filtering", Han and others, 2007).
+static float flattened(Surface i, constant Material &m, texture2d<float> t, sampler s, float finer, float rough) {
+    if (m.surface.z <= 0 || t.get_width() < 4) return rough;
+    const float r2 = saturate(length_squared(t.sample(s, i.uv, bias(finer)).xyz * 2 - 1)), r = sqrt(r2), a = rough * rough;
+    return sqrt(sqrt(saturate(a * a + min(2 * m.surface.z * max(1 - r2 - 0.02, 0.0) / max(r * (3 - r2), 0.1), 0.35))));
+}
+// Where the eye meets a surface with a picture of its height, in the alpha of `orm`: as if the lower parts lay behind the plane that is drawn, so that stones hide the joints behind them.
+// The way the picture lies on the surface comes from the neighbours of the pixel. Far away, where the steps are finer than a pixel, nothing is left to do.
+static float2 sunk(Surface i, constant Globals &g, constant Material &m, texture2d<float> orm, sampler s) {
+    const float deep = -m.surface.w;
+    const float2 ux = dfdx(i.uv), uy = dfdy(i.uv);
+    const float3 px = dfdx(i.world), py = dfdy(i.world);
+    if (deep <= 0) return i.uv;
+    const float2 size = float2(orm.get_width(), orm.get_height());
+    const float finest = max(0.5 * log2(max(max(length_squared(ux * size), length_squared(uy * size)), 1e-8)) + g.shift.z, 0.0), fade = saturate((log2(size.x * deep) + 1 - finest) * 0.7);
+    if (fade <= 0) return i.uv;
+    const float3 n = normalize(cross(px, py)), v = normalize(g.eye.xyz - i.world * g.eye.w), a = cross(py, n), b = cross(n, px), flat_v = v - n * dot(v, n);
+    const float area = dot(px, a);
+    if (abs(area) < 1e-12) return i.uv;
+    const float2 along = (ux * dot(flat_v, a) + uy * dot(flat_v, b)) / area;                     // how the picture goes on towards the eye, per metre
+    const float slant = length(flat_v), way = length(along);
+    if (way < 1e-6 || slant < 1e-3) return i.uv;
+    const float2 whole = -along / way * (slant / max(abs(dot(v, n)), 0.22)) * deep * fade;        // from the plane down to the ground of it
+    const float steps = clamp(length(whole * size) * exp2(-finest) * 0.6, 4.0, 28.0), by = 1 / ceil(steps);
+    float at = 0, over = 0, was = 0;
+    for (int k = 0; k < 28; k++) {
+        const float low = 1 - orm.sample(s, i.uv + whole * at, level(finest)).a;                  // how far down the surface is here
+        over = low - at;
+        if (over <= 0 || at >= 1) break;
+        was = over; at += by;
+    }
+    if (at > 0 && over < 0) at -= by * over / (over - was);
+    return i.uv + whole * saturate(at);
 }
 // Soft noise in space: how it changes, and w: how much, from -1 to 1.
 static float4 uneven(float3 p) {
@@ -36,8 +72,8 @@ static void worn(Surface i, thread float3 &color, thread float3 &n, thread float
     float tone = broad.w * 0.045, dull = broad.w * 0.14;
     float3 climb = 0;                                         // how the height changes, along the directions of `p`
     if (hands > 0) { const float4 q = uneven(p * 7 + 5.1) * hands; tone += q.w * 0.03; dull += q.w * 0.10; climb += q.xyz * 0.005; }
-    if (rubs > 0) { const float4 q = uneven(p * 30 + 9.7) * rubs; tone += q.w * 0.015; climb += q.xyz * 0.032; }
-    if (grains > 0) { const float4 q = uneven(p * 95) * grains; tone += q.w * 0.03; climb += q.xyz * 0.07; }
+    if (rubs > 0) { const float4 q = uneven(p * 30 + 9.7) * rubs; tone += q.w * 0.015; climb += q.xyz * 0.018; }
+    if (grains > 0) { const float4 q = uneven(p * 95) * grains; tone += q.w * 0.03; climb += q.xyz * 0.04; }
     color *= 1 + tone * (1 + 0.5 * smoothstep(0.6, 0.9, n.y));
     const float3 a = cross(py, n), b = cross(n, px);
     const float d = dot(px, a);
@@ -98,7 +134,7 @@ static Thing thing(Surface i, bool front, bool cut, bool plain, constant Globals
     if (m.surface.w > 0 && !front) n = -n;
     fine = relief(i, n, m, normal, s, g.shift.z);
     base *= i.color;
-    float rough = roughness(i, m, more.g);
+    float rough = flattened(i, m, normal, s, g.shift.z, roughness(i, m, more.g));
     uint metal = uint(saturate(max(m.surface.x * more.b, i.params.x)) * 63 + 0.5);
     if (plain && !cut && m.surface.z <= 0 && g.eye.w > 0 && any(i.own != 0) && !(metal >= 32 && rough < 0.2)) worn(i, base, fine, rough);
     uint open = uint(saturate(more.r) * 63 + 0.5);
@@ -110,11 +146,47 @@ static Thing thing(Surface i, bool front, bool cut, bool plain, constant Globals
     } else if (i.params.w > 1 && metal < 32 && max3(own) <= 0) {
         metal = CLOTH;
         own = base * (i.params.w - 1);
-    } else if (metal >= IN_CROWN) metal = 63;
+    } else if (metal >= LOOSE) metal = 63;
     return { float4(fold(fine), fold(n)), float4(sqrt(saturate(base)), rough),
         min(i.item + 1, 0xfffffu) | metal << 20 | open << 26, float4(min(own, 500.0), 1) };
 }
-fragment Thing fs_thing(THING_ARGS) { return thing(i, front, false, color.get_width() < 2 && orm.get_width() < 2, g, m, (color.sample(s, i.uv, bias(g.shift.z)) * m.color).rgb, normal, orm, glow, s); }
+// The ground of a land: turf, earth or sand where it is level, and rock where it is steep. Which of them a pixel shows depends on the slope there, on patches of some metres and on the
+// blades themselves, so rock comes through between them. Rock is laid on from the side it faces, or its picture would be stretched on a wall. A picture that repeats often within the
+// view shows it: from far the same one counts four times larger, and patches of tens of metres are a little lighter and darker.
+static Thing land(Surface i, constant Globals &g, constant Material &m, texture2d<float> turf, texture2d<float> turf_relief, texture2d<float> stone_relief, texture2d<float> stone, sampler s) {
+    constexpr float EACH = 0.4;                               // pictures in a metre
+    const float3 n = normalize(i.normal), px = dfdx(i.world), py = dfdy(i.world), at = i.world * EACH;
+    const float finer = exp2(g.shift.z), pixel = max(length(px), length(py)), far = smoothstep(0.02, 0.22, pixel);
+    const float4 broad = uneven(i.world * 0.021 + 3.7), some = uneven(i.world * 0.19), few = uneven(i.world * 0.53 + 11.3) * saturate(2 - pixel);
+    float3 color = turf.sample(s, i.uv, bias(g.shift.z)).rgb;
+    const float light = dot(color, float3(0.3, 0.6, 0.1));
+    if (far > 0) color = mix(color, turf.sample(s, float2(0.8 * i.uv.x + 0.6 * i.uv.y, 0.8 * i.uv.y - 0.6 * i.uv.x) * 0.23, bias(g.shift.z)).rgb, 0.65 * far);
+    color *= m.color.rgb * (1 + 0.22 * broad.w + 0.16 * some.w * (1 - 0.5 * far));
+    float3 fine = relief(i, n, m, turf_relief, s, g.shift.z);
+    const float steep = length(n.xz) / max(n.y, 0.05) + 0.16 * some.w + 0.10 * few.w + 0.10 * broad.w;
+    const float bare = smoothstep(0.32, 0.68, saturate((steep - 0.60) / 0.42) + (light - 0.15) * 0.7 * (1 - far));
+    float rough = 0.95;
+    if (bare > 0.003) {
+        float3 by = pow(abs(n), 5.0); by /= by.x + by.y + by.z;
+        const float3 dx = px * EACH * finer, dy = py * EACH * finer;
+        float3 rock = 0, lean = 0, wide = 0;
+        for (int k = 0; k < 3; k++) {
+            if (by[k] < 0.04) continue;
+            const float2 p = k == 0 ? float2(at.z, -at.y) : k == 1 ? at.xz : float2(at.x, -at.y), ax = k == 0 ? float2(dx.z, -dx.y) : k == 1 ? dx.xz : float2(dx.x, -dx.y),
+                ay = k == 0 ? float2(dy.z, -dy.y) : k == 1 ? dy.xz : float2(dy.x, -dy.y);
+            rock += by[k] * stone.sample(s, p, gradient2d(ax, ay)).rgb;
+            wide += by[k] * stone.sample(s, p * 0.19 + 0.31, gradient2d(ax * 0.19, ay * 0.19)).rgb;
+            const float2 q = (stone_relief.sample(s, p, gradient2d(ax, ay)).xy * 2 - 1) + (stone_relief.sample(s, p * 0.19 + 0.31, gradient2d(ax * 0.19, ay * 0.19)).xy * 2 - 1) * 0.8;
+            lean += by[k] * (k == 0 ? float3(0, q.y, q.x) : k == 1 ? float3(q.x, 0, -q.y) : float3(q.x, q.y, 0));
+        }
+        rock = mix(rock, wide, 0.35 + 0.5 * far) * -m.glow.rgb * (1 + 0.25 * broad.w + 0.3 * some.w + 0.2 * few.w);
+        color = mix(color, rock, bare);
+        fine = normalize(mix(fine, normalize(n + lean), bare));
+        rough = mix(rough, 0.86, bare);
+    }
+    return { float4(fold(fine), fold(n)), float4(sqrt(saturate(color * i.color)), rough), min(i.item + 1, 0xfffffu) | LOOSE << 20 | 63u << 26, float4(0, 0, 0, 1) };
+}
+fragment Thing fs_thing(THING_ARGS) { if (m.glow.x < 0) return land(i, g, m, color, normal, orm, glow, s); i.uv = sunk(i, g, m, orm, s); return thing(i, front, false, color.get_width() < 2 && orm.get_width() < 2, g, m, (color.sample(s, i.uv, bias(g.shift.z)) * m.color).rgb, normal, orm, glow, s); }
 fragment Thing fs_thing_cut(THING_ARGS) {
     float4 c = color.sample(s, i.uv, bias(g.shift.z)) * m.color;
     if (m.glow.w > 0 && cut_away(c.a, m.glow.w, i.uv, float2(color.get_width(), color.get_height()), i.at.xy, g)) discard_fragment();
@@ -209,6 +281,15 @@ static bool sun_picture(constant Shadow &m, float3 p, float3 n, float3 to, float
     return true;
 }
 
+// Where look `k` of `looks` goes that searches close by: the first at the place itself, for what touches it, the others outwards in equal ratios as far as `beside`. What stands
+// so near that it covers the sun from here, but from nowhere beside, would be missed by a disc of even looks, and its shadow would begin half a metre behind it.
+static float2 close_look(uint k, uint looks, float2 turned, float texel, float beside) {
+    if (k == 0) return 0;
+    const float2 o = on_disc(k, turned);
+    const float first = 1.5 * texel;
+    return o * (first * pow(max(beside / first, 1.0), float(k - 1) / float(max(looks - 2, 1u))) / max(length(o), 1e-6));
+}
+
 // How far away the things that stand in the sun's way may be for their soft edge: as far as they throw one that is seen as such.
 constant float SUN_FAR = 130;
 
@@ -237,8 +318,7 @@ template <uint LOOKS, uint TAPS, bool MORE> static float sun_seen(constant Globa
         const float beside = max(2.5 * v.texel, wide_most * 0.14);
         float sum = 0, hits = 0, dark = 0, room = lean_room * v.texel / v.deep;
         LOOP for (uint k = 0; k < LOOKS; k++) {              // close by, denser in the middle, so that thin things are not missed
-            float2 o = on_disc(k, close_turned);
-            o *= length(o) * beside;
+            const float2 o = close_look(k, LOOKS, close_turned, v.texel, beside);
             const float3 a = v.q + v.dx * o.x + v.dy * o.y;
             const float4 z = t.gather(EXACT, clamp(float2(a.x, -a.y) * 0.5 + 0.5, pixel, 1 - pixel), v.layer), h = (a.z - z) * v.deep, hit = float4(z < a.z - room), good = hit * float4(h * size > length(o) - 2.5 * v.texel);
             sum += dot(good, h); hits += dot(good, float4(1)); dark += dot(hit, float4(1));
@@ -256,6 +336,7 @@ template <uint LOOKS, uint TAPS, bool MORE> static float sun_seen(constant Globa
             sum += dot(good, h); hits += dot(good, float4(1)); dark += dot(hit, float4(1));
         }
         float open = dark < 4 * (2 * LOOKS - 1);
+        if (hits == 0 && dark > 0) { hits = 1; sum = 0; }    // something is there, but between the looks that count: the narrow filter tells
         if (hits > 0 && open > 0) {
             const float wide = min(sum / hits * size, wide_most);
             if (wide < 2.5 * v.texel) {
@@ -461,12 +542,32 @@ template <uint LOOKS, uint TAPS> static float lamp_soft(constant Shadow *all, de
     return open / TAPS;
 }
 
+// A lamp in a crown or in grass, as `leaves_sun`: the leaves around it dim its light, and what stands farther off throws its shadow as everywhere.
+template <uint LOOKS> static float lamp_leaves(constant Shadow *all, depth2d_array<float> t, thread const Lamp &l, float3 p, float3 to, float d, float turn, bool field) {
+    float3 x, y;
+    across(to, x, y);
+    const float texel = all[int(l.extra.y)].info.x * d, size = t.get_width(), edge = 1.0 / size, near = min(l.place.w * 0.04, 0.4), scale = (l.place.w - near) / l.place.w,
+        steep = field ? min(1.3 * max(to.y, 0.15), 1.0) : 1, most = field ? 0.9 : 6;
+    const float2 turned = disc_turned(LOOKS, turn) * ((field ? 0.03 : 0.10) + 1.5 * texel);
+    float sum = 0;
+    uint layer = 0;
+    LOOP for (uint k = 0; k < LOOKS; k++) {
+        const float2 o = on_disc(k, turned);
+        const float4 a = in_lamp(all, l, p + x * o.x + y * o.y, edge, layer);
+        if (a.z < 0) { sum += 1; continue; }
+        const float4 behind = max(a.w - near / max(1 - t.gather(EXACT, a.xy, layer) * scale, 1e-5) - 0.5 * texel, 0.0);
+        sum += dot(select(field ? through_field(behind * steep) : through_crown(behind), float4(0), behind > most + 2 * texel), float4(0.25));
+    }
+    return sum / LOOKS;
+}
+
 struct Shades { float4 a [[color(0)]]; float4 b [[color(1)]]; };         // nothing, lamps 1 to 3; lamps 4 to 6, and how open the place is
 
+static bool is_leaf(texture2d<uint> what, int2 p) { const uint k = what.read(uint2(p)).r >> 20 & 63; return k == LEAF || k == CLOTH || k == IN_CROWN; }
 // The lamps, as fs_sun has the sun. `wide`: how wide the narrowest soft edge here is, in metres.
-template <uint LOOKS, uint TAPS, typename T> static void shades_at(constant Globals &g, constant Lamp *lamps, constant Shadow *shadows, depth2d_array<float> atlas, sampler s, T near, int step, int2 by, float3 at, float3 n, float turn,
+template <uint LOOKS, uint TAPS, typename T> static void shades_at(constant Globals &g, constant Lamp *lamps, constant Shadow *shadows, depth2d_array<float> atlas, sampler s, T near, int step, int2 by, float3 at, float3 n, uint kind, float turn,
                       thread float *out, thread float &wide) {
-    const float3 off = n * (2 * g.unproject[1][1] * g.size.w * (g.eye.w > 0 ? max(-(g.view * float4(at, 1)).z, 1e-3) : 1));     // a pixel, as for the sun
+    const float pixel = 2 * g.unproject[1][1] * g.size.w * (g.eye.w > 0 ? max(-(g.view * float4(at, 1)).z, 1e-3) : 1);     // as for the sun
     uint left = 6;
     for (uint k = 0; k < g.counts.y && left > 0; k++) {
         Lamp l = lamps[g.counts.x + k];
@@ -474,19 +575,21 @@ template <uint LOOKS, uint TAPS, typename T> static void shades_at(constant Glob
         left--;
         float3 to; float d;
         if (lamp_reach(l, at, to, d) <= 0) continue;
-        float light = lamp_soft<LOOKS, TAPS>(shadows, atlas, s, l, at + off, n, to, d, turn, wide);
-        if (light > 0) light *= touch<LOOKS - 2>(g, near, step, by, at, n, to, clamp(15 * shadows[int(l.extra.y)].info.x * d, 0.05, 0.25), turn);
+        if (kind == LEAF || kind == IN_CROWN) { out[int(l.extra.z)] = lamp_leaves<LOOKS / 2>(shadows, atlas, l, at, to, d, turn, kind == LEAF); continue; }
+        const float3 m = kind == CLOTH && dot(n, to) < 0 ? -n : n;       // light falls through cloth, so its back counts as well
+        float light = lamp_soft<LOOKS, TAPS>(shadows, atlas, s, l, at + m * pixel, m, to, d, turn, wide);
+        if (light > 0) light *= touch<LOOKS - 2>(g, near, step, by, at, m, to, clamp(15 * shadows[int(l.extra.y)].info.x * d, 0.05, 0.25), turn);
         out[int(l.extra.z)] = light;
     }
 }
 fragment Shades fs_shades(Full i [[stage_in]], constant Globals &g [[buffer(0)]], constant Lamp *lamps [[buffer(1)]], constant Shadow *shadows [[buffer(2)]],
-                          depth2d<float> t [[texture(0)]], texture2d<float> ways [[texture(1)]], depth2d_array<float> atlas [[texture(2)]], sampler s [[sampler(2)]]) {
+                          depth2d<float> t [[texture(0)]], texture2d<float> ways [[texture(1)]], depth2d_array<float> atlas [[texture(2)]], texture2d<uint> what [[texture(3)]], sampler s [[sampler(2)]]) {
     int2 p = int2(i.at.xy);
     float z = t.read(uint2(p));
     if (z >= 1) return { float4(1), float4(1) };
     float out[7] = { 1, 1, 1, 1, 1, 1, 1 };
     float wide = 1e9;
-    shades_at<10, 14>(g, lamps, shadows, atlas, s, t, 1, int2(0), world_at(g, seen_from(g, p, z)), unfold(ways.read(uint2(p)).zw), pattern(g, p), out, wide);
+    shades_at<10, 14>(g, lamps, shadows, atlas, s, t, 1, int2(0), world_at(g, seen_from(g, p, z)), unfold(ways.read(uint2(p)).zw), what.read(uint2(p)).r >> 20 & 63, pattern(g, p), out, wide);
     return { float4(out[0], out[1], out[2], out[3]), float4(out[4], out[5], out[6], 1) };
 }
 // The average over one 4 by 4 pattern, only of pixels of the same surface.
@@ -540,7 +643,7 @@ template <typename P, typename S> static float4 struck(constant Globals &g, Worl
     ProbeMaps m = { soft, soft, far, s };
     Arriving more = probe_light(g, m, place, hn, hn, hn, false);
     float3 light = color * (lamps_shown(g, w, pictures, lamps, place, hn, 0.003 + f.t * 2e-4) + more.soft.rgb * more.soft.a) + (unpack_glow(q.glow) + own * h.glow) * glow_by(g);
-    light = mix(light, haze_color(g, d), fogged(g, f.t));
+    light = through_air(g, light, d, f.t);
     return float4(min(light, 60.0), f.t);
 }
 static float4 struck(constant Globals &g, World w, const device Lamp *lamps, depth2d<float> t, texture2d<float> base, texture2d<float> soft, texture2d<float> far, sampler s, float3 o, float3 d, float most = 1e4) {
@@ -577,7 +680,6 @@ kernel void cs_tiles(uint3 id [[thread_position_in_grid]], uint3 tile [[threadgr
     if (all & 1) atomic_store_explicit(out + 8 + atomic_fetch_add_explicit(out, 4, memory_order_relaxed) / 4, at, memory_order_relaxed);
     if (all & 2) atomic_store_explicit(out + 8 + many + atomic_fetch_add_explicit(out + 4, 1, memory_order_relaxed), at, memory_order_relaxed);
 }
-static bool is_leaf(texture2d<uint> what, int2 p) { const uint k = what.read(uint2(p)).r >> 20 & 63; return k == LEAF || k == CLOTH || k == IN_CROWN; }
 static int2 tile_at(const device uint *tiles, uint k) { return int2(tiles[8 + k] & 0xffff, tiles[8 + k] >> 16); }
 static uint tiles_behind(constant Globals &g) { return (uint(g.size.x) + TILE - 1) / TILE * ((uint(g.size.y) + TILE - 1) / TILE); }
 

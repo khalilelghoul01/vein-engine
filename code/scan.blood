@@ -23,6 +23,8 @@ struct Scan {
     components: Vec<Found> = []
     /// `start` and `step` of the whole game, one entry for each namespace that has them.
     whole: Vec<Found> = []
+    /// Structs with `@derive(ecs.World)`. There is one of each, for as long as the scene plays.
+    worlds: Vec<Found> = []
     tests: u64 = 0
     /// Prefabs that the code asks for by name.
     prefabs: Vec<str> = []
@@ -167,12 +169,13 @@ fn spot_of(f: Source, at: u64) -> str {
     "${f.path}:${line}:${column}"
 }
 
-/// A `@derive(game.Component)` with the struct below it.
+/// A `@derive(game.Component)` or `@derive(ecs.World)` with the struct below it.
 fn read_line(f: Source, bare: str, at: u64, line: str, space: str, types: core.Types, mut out: Scan) {
     let t = std.text.trim(line)
     // The tests of a plugin are for whoever makes it.
     if t.starts_with("test ") { if doc.plugin_of(f.path).len() == 0 { out.tests += 1 }; return }
-    if !t.starts_with("@derive(") || !std.text.contains(t, "game.Component") { return }
+    let world = std.text.contains(t, "ecs.World")
+    if !t.starts_with("@derive(") || !(world || std.text.contains(t, "game.Component")) { return }
     let i = at + (line.len() - std.text.trim_start(line).len())
     // Over this and other attributes, to the struct.
     loop {
@@ -187,6 +190,11 @@ fn read_line(f: Source, bare: str, at: u64, line: str, space: str, types: core.T
     i = after_space(bare, i + 6)
     let name = word_at(bare, i)
     if name.len() == 0 { return }
+    if world {
+        // One inside a function or a test is nobody's business.
+        if line.starts_with("@") { out.worlds.push(Found { name: "${space}.${name}", title: name, path: f.path.clone() }) }
+        return
+    }
     if types.find(name) is .Some(_) {
         out.problems.push(core.Problem { at: spot_of(f, i), reason: "the engine has a component called `${name}` already", fix: "Give yours another name" })
         return
@@ -214,7 +222,8 @@ fn find_functions(f: Source, bare: str, space: str, mut out: Scan) {
         if end < bare.len() && bare.byte(end) == '.' { of = first.clone(); what = word_at(bare, end + 1); end += 1 + what.len() }
         if (what != "start" && what != "step") || end >= bare.len() || bare.byte(end) != '(' { continue }
         let known = out.components.find_index { c => c.name == "${space}.${of}" }
-        if of.len() > 0 && known is .None {
+        let world = out.worlds.find_index { c => c.name == "${space}.${of}" }
+        if of.len() > 0 && known is .None && world is .None {
             // A struct with a function of that name that is no component is nobody's business, but usually the derive was forgotten.
             if std.text.contains(bare, "struct ${of} ") { out.problems.push(core.Problem { at: spot_of(f, at), reason: "`${of}` is not a component, so its `${what}` would never run", fix: "Write `@derive(game.Component)` above `struct ${of}`" }) }
             continue
@@ -229,17 +238,19 @@ fn find_functions(f: Source, bare: str, space: str, mut out: Scan) {
             if p.len() == 0 { continue }
             let change = p.starts_with("mut ")
             let kind = match try std.text.find(p, ":") { .Ok(k) => std.text.trim(p[k + 1..p.len()]).clone(), .Err(_) => "" }
-            if kind == "game.Entity" && of.len() > 0 { takes.push(.Who) }
+            if kind == "game.Entity" && known is .Some { takes.push(.Who) }
             else if kind == "game.Scene" { takes.push(.Scene { change }) }
             else if of.len() > 0 && (kind == of || kind == "${space}.${of}") { takes.push(.Own { change }) }
             else { good = false }
         }
         if !good {
-            let shape = if of.len() > 0 { "fn ${of}.${what}(mut me: ${of}, who: game.Entity, mut s: game.Scene)" } else { "fn ${what}(mut s: game.Scene)" }
+            let shape = if world is .Some { "fn ${of}.${what}(mut w: ${of}, mut s: game.Scene)" } else if of.len() > 0 { "fn ${of}.${what}(mut me: ${of}, who: game.Entity, mut s: game.Scene)" } else { "fn ${what}(mut s: game.Scene)" }
             out.problems.push(core.Problem { at: spot_of(f, at), reason: "the engine calls this function and does not know what to give it", fix: "Write it as `${shape}`. What it does not need may be left out" })
             continue
         }
-        if known is .Some(k) {
+        if world is .Some(k) {
+            if what == "start" { out.worlds[k].start = .Some(takes) } else { out.worlds[k].step = .Some(takes) }
+        } else if known is .Some(k) {
             if what == "start" { out.components[k].start = .Some(takes) } else { out.components[k].step = .Some(takes) }
         } else {
             let k = match out.whole.find_index({ w => w.name == space }) { .Some(k) => k, .None => { out.whole.push(Found { name: space.clone() }); out.whole.len() - 1 } }
@@ -276,32 +287,47 @@ fn main_text(s: Scan) -> str {
     for c in s.components { if c.start is .Some(t) { turns.push("    game.starts<${c.name}>(mut s) { ${given(t)} => ${call(c, "start", t)} }\n") } }
     for w in s.whole { if w.step is .Some(t) { turns.push("    game.whole(mut s, false) { mut s => ${call(w, "step", t)} }\n") } }
     for c in s.components { if c.step is .Some(t) { turns.push("    game.steps<${c.name}>(mut s) { ${given(t)} => ${call(c, "step", t)} }\n") } }
+    let (made, held, given): (str, str, str) = ("", "", "")
+    // A world lives in the program itself: it is far too large to go back and forth as a component does.
+    for n in 0..s.worlds.len() {
+        let w = s.worlds[n].clone()
+        made.push("    let world_${n} = ${w.name} {}\n    let begun_${n} = false\n")
+        held.push(", mut world_${n}: ${w.name}, mut begun_${n}: bool")
+        given.push(", mut world_${n}, mut begun_${n}")
+        let begins = if w.start is .Some(t) { "; if game.worldly(mut s) { ${call(w, "start", t, "world_${n}")}; game.worldly_done(mut s, \"${w.title}.start\") }" } else { "" }
+        turns.push("    if !begun_${n} || (game.first(s) && game.opens(s)) { begun_${n} = true; world_${n} = ${w.name} {}${begins} }\n")
+        if w.step is .Some(t) { turns.push("    if game.worldly(mut s) { ${call(w, "step", t, "world_${n}")}; game.worldly_done(mut s, \"${w.title}.step\") }\n") }
+    }
+    let cores = if s.worlds.len() > 0 { "std.tasks.Tasks, " } else { "" }
     """
     /// Written by the engine with every build. It calls the code of the game once per step.
     namespace code.engine_run
 
     pub fn main() needs { std.sys.Stdio, std.sys.Clock } {
+    ${if s.worlds.len() > 0 { "    provide { std.tasks.PoolTasks } { run() }\n" } else { "    run()\n" }}}
+
+    fn run() needs { ${cores}std.sys.Stdio, std.sys.Clock } {
         let s = game.world()
-    ${knows}    game.ready(mut s, [${std.text.join(about, ", ")}])
+    ${knows}${made}    game.ready(mut s, [${std.text.join(about, ", ")}])
         while game.next(mut s) {
             game.begin(mut s)
-            turn(mut s)
-            while game.asks(mut s) { turn(mut s) }
+            turn(mut s${given})
+            while game.asks(mut s) { turn(mut s${given}) }
             game.finish(mut s)
         }
     }
 
-    fn turn(mut s: game.Scene) {
+    fn turn(mut s: game.Scene${held})${if s.worlds.len() > 0 { " needs { std.tasks.Tasks }" } else { "" }} {
     ${turns}}
     """
 }
 
 fn given(_t: Vec<Take>) -> str { "mut v, who, mut s" }
 
-fn call(c: Found, what: str, takes: Vec<Take>) -> str {
+fn call(c: Found, what: str, takes: Vec<Take>, own: str = "v") -> str {
     let args: Vec<str> = []
     for t in takes {
-        args.push(match t { .Own { change } => if change { "mut v" } else { "v" }, .Who => "who", .Scene { change } => if change { "mut s" } else { "s" } })
+        args.push(match t { .Own { change } => if change { "mut ${own}" } else { own.clone() }, .Who => "who", .Scene { change } => if change { "mut s" } else { "s" } })
     }
     "${c.name}.${what}(${std.text.join(args, ", ")})"
 }

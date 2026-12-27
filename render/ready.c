@@ -129,6 +129,9 @@ uint32_t render_ready(uint64_t handle) {
     return is_ready(g, FOR_PICTURE) && (!g->many || is_ready(g, FOR_SWARMS)) && (!many_folks(g->many) || is_ready(g, FOR_FOLKS)) && (!g->detail || is_ready(g, FOR_DETAIL));
 }
 
+/* Whether models can be drawn in clusters without waiting for the shaders. */
+uint32_t render_detail_ready(uint64_t handle) { return is_ready((Gpu *)(uintptr_t)handle, FOR_DETAIL); }
+
 static bool flocks_ready(Gpu *g) { return (g->ready->flocks = flock_open(g->device, SHADERS, sizeof SHADERS - 1)) != NULL; }
 static bool water_ready(Gpu *g) { return (g->ready->water = water_open(g->device, SHADERS, sizeof SHADERS - 1)) != NULL; }
 static bool dust_ready(Gpu *g) { return (g->ready->dust = dust_open(g->device)) != NULL; }

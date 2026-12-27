@@ -1,0 +1,67 @@
+/// What the code of a game shows at many places, with `s.show`: the game keeps where each one was a step ago, sets it on the ground and lets people walk as fast as they move.
+namespace play
+
+struct Herd {
+    of: u64
+    now: Vec<stage.Stood> = []
+    was: Vec<stage.Stood> = []
+    /// The step in which the places came.
+    step: u64 = 0
+    /// For each number its place in `was`, plus 1.
+    known: Vec<u32> = []
+}
+
+/// Numbers up to here are found again in the next step.
+const MOST_KEYS: u64 = 1 << 21
+
+fn Game.show_at(mut g: Game, of: u64, move spots: Vec<stage.Placed>, ground: bool) {
+    // From now on it stands at these places and no longer at its own: nobody bumps into it there, and it is no ground.
+    let k = match g.herds.find_index({ h => h.of == of }) { .Some(k) => k, .None => { g.drop_solids(of); g.herds.push(Herd { of }); g.herds.len() - 1 } }
+    let h = std.mem.replace(mut g.herds[k], Herd { of })
+    h.was = std.mem.take(mut h.now)
+    h.step = g.steps
+    let same = h.was.len() == spots.len()
+    if same { for i in 0..spots.len() { if h.was[i].spot.key != spots[i].key { same = false; break } } }
+    if !same {
+        for x in mut h.known { x = 0 }
+        for i in 0..h.was.len() {
+            let key = h.was[i].spot.key.to_u64()
+            if key >= MOST_KEYS { continue }
+            while h.known.len() <= key { h.known.push(0) }
+            h.known[key] = (i + 1).to_u32()
+        }
+    }
+    h.now.reserve(spots.len())
+    for i in 0..spots.len() {
+        let a = stage.Stood { spot: spots[i] }
+        a.was = if same { (i + 1).to_u32() } else if a.spot.key.to_u64() < h.known.len() { h.known[a.spot.key.to_u64()] } else { 0 }
+        let up = a.spot.at.y
+        if a.was > 0 {
+            let b = h.was[a.was.to_u64() - 1]
+            let (x, z) = (a.spot.at.x - b.spot.at.x, a.spot.at.z - b.spot.at.z)
+            let far = std.f32.sqrt(x * x + z * z)
+            if ground {
+                // Somebody who stands costs no look at the ground.
+                a.spot.at.y = if far < 0.0005 { b.spot.at.y } else { g.floor_under(a.spot.at.x, a.spot.at.z, b.spot.at.y - up + 1.2).max(b.spot.at.y - up - 0.4) + up }
+            }
+            // Farther than a car goes in a step: it was put there.
+            if far > 1.5 { a.was = 0 } else { a.speed = b.speed + (far / DT - b.speed) * 0.3; a.step = (b.step + town.pace(a.speed) * DT) % 1.0 }
+        } else if ground { a.spot.at.y = g.floor_under(a.spot.at.x, a.spot.at.z, 1000.0) + up }
+        h.now.push(a)
+    }
+    g.herds[k] = move h
+}
+
+fn Game.floor_under(g: Game, x: f32, z: f32, from: f32) -> f32 {
+    if g.world.cast(math.Vec3.new(x, from, z), math.Vec3.NEG_Y, 3000.0, []) is .Some(hit) { hit.point.y } else { 0.0 }
+}
+
+fn Game.show_herds(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
+    for h in g.herds {
+        if g.gone[h.of] { continue }
+        m.show_herd(g.copy, h.of, h.now, h.was, (if g.steps <= h.step + 1 { between } else { 1.0 }), (g.steps.to_f64() - 1.0 + between.to_f64()) * DT.to_f64(), mut f)
+    }
+}
+
+/// How many the code shows now.
+pub fn Game.shown_by_code(g: Game) -> u64 { let n: u64 = 0; for h in g.herds { n += h.now.len() }; n }

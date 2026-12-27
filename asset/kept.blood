@@ -2,12 +2,12 @@
 /// reading it again a hundredth of one. Always safe to delete.
 ///
 /// There is one file for each name, `body-NAME.body`: `BLDBODY1`, a checksum of all that follows, which program made it, how long the rest is, and that
-/// rest compressed: the name, the model as in the cache of models, then what can be touched and the coarser forms. A program that is newer makes its own
+/// rest compressed: the name, the model as in the cache of models, then what can be touched. A program that is newer makes its own
 /// and puts it in the place of the old one. A person takes about 6 MB, so a project keeps no more than `MOST` altogether.
 namespace asset
 
 /// Changes when this file's layout does. What a body looks like is in the date of the program.
-priv const KEPT: u64 = 2
+priv const KEPT: u64 = 3
 /// Bodies that no longer fit are made at every start, as all of them were before.
 priv const MOST: u64 = 268_435_456
 
@@ -68,16 +68,6 @@ priv fn body_bytes(b: Body, by: (u64, u64)) -> Vec<u8> {
     out.push_bytes(model)
     push_floats(mut out, b.points)
     push_words(mut out, b.corners)
-    out.push_u64_le(b.thin.len())
-    for t in b.thin {
-        push_floats(mut out, t.vertices)
-        push_words(mut out, t.indices)
-        out.push_u64_le(t.parts.len())
-        for p in t.parts { out.push_u32_le(p.0); out.push_u32_le(p.1) }
-        push_words(mut out, t.on)
-        push_words(mut out, t.by)
-        out.push_u64_le(t.skin)
-    }
     let file: Vec<u8> = []
     file.push_bytes(b"BLDBODY1")
     file.push_u64_le(0)
@@ -102,22 +92,8 @@ priv fn body_in(bytes: Vec<u8>, name: str, by: (u64, u64)) -> Option<Body> {
     let model = unpack(r.take(long)?.to_vec())?
     let (points, corners) = (floats(mut r)?, words(mut r)?)
     if !all_there(corners, points.len() / 3) { return .None }
-    let thin: Vec<Thin> = []
-    let count = r.u64_le()?
-    if count > 16 { return .None }
-    for _ in 0..count {
-        let t = Thin { vertices: floats(mut r)?, indices: words(mut r)? }
-        let some = r.u64_le()?
-        if some > r.remaining() / 8 { return .None }
-        for _ in 0..some { t.parts.push((r.u32_le()?, r.u32_le()?)) }
-        t.on = words(mut r)?
-        t.by = words(mut r)?
-        t.skin = r.u64_le()?
-        if !all_there(t.indices, t.vertices.len() / STRIDE) || t.parts.any({ p => p.0.to_u64() + p.1.to_u64() > t.indices.len() }) { return .None }
-        thin.push(move t)
-    }
     if r.remaining() != 0 { return .None }
-    .Some(Body { name: name.clone(), model: move model, points, corners, thin })
+    .Some(Body { name: name.clone(), model: move model, points, corners })
 }
 
 priv fn all_there(list: Vec<u32>, count: u64) -> bool { list.all { n => n.to_u64() < count } }

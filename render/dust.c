@@ -278,8 +278,8 @@ static bool upload(Dust *d, SDL_GPUCommandBuffer *c, const Layer *layers, uint32
     SDL_UnmapGPUTransferBuffer(d->device, d->send);
     SDL_GPUCopyPass *p = render_sends(c);
     if (!p) return false;
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, 0 }, &(SDL_GPUBufferRegion){ d->buffers[LAYERS], 0, a }, true);
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, a }, &(SDL_GPUBufferRegion){ d->buffers[CHUNKS], 0, b }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, 0 }, &(SDL_GPUBufferRegion){ d->buffers[LAYERS], 0, a }, false);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ d->send, a }, &(SDL_GPUBufferRegion){ d->buffers[CHUNKS], 0, b }, false);
     render_sent(p);
     return true;
 }

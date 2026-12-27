@@ -8,7 +8,7 @@ namespace face
 pub struct Change { pub of: u32, pub component: str, pub field: str, pub value: str, pub fresh: bool = false }
 
 fn placed(s: stage.Scene, of: u32, p: core.Vec3) -> Change {
-    Change { of, component: "Transform", field: "position", value: std.json.encode(p), fresh: s.things[of.to_u64()].parts.transform is .None }
+    Change { of, component: "Transform", field: "position", value: std.json.encode(p), fresh: s.all.transform.of(of.to_u64()) is .None }
 }
 
 /// Nearer than this to a corner, to the middle or to an edge it goes there, in hundredths.
@@ -20,21 +20,20 @@ pub fn dragged(s: stage.Scene, v: stage.View, l: List, of: u32, dx: f32, dy: f32
     let out: Vec<Change> = []
     let .Some(a) = l.area(of) else { return out }
     let u = unit(v.w, v.h)
-    let p: view stage.Parts = s.things[of.to_u64()].parts
     let to = Area { x: a.x + dx, y: a.y + dy, w: a.w, h: a.h }
     // The nearest panel around it.
     let above: Option<u64> = s.parent(of.to_u64())
-    while above is .Some(n) { if s.things[n].parts.panel is .Some { break }; above = s.parent(n) }
+    while above is .Some(n) { if s.all.panel.of(n) is .Some { break }; above = s.parent(n) }
     let around = Area { w: v.w, h: v.h }
     let inside = false
     if above is .Some(n) {
-        let .Some(k) = s.things[n].parts.panel else { return out }
+        let .Some(k) = s.all.panel.of(n) else { return out }
         let .Some(b) = l.area(n.to_u32()) else { return out }
         if k.order != .Free { return reordered(s, l, n, of, k.order == .Row, to) }
         around = b.grown(-k.space * u)
         inside = true
     }
-    if p.panel is .Some(k) {
+    if s.all.panel.of(of.to_u64()) is .Some(k) {
         if k.place == .Over { out.push(Change { of, component: "Panel", field: "shift", value: std.json.encode(core.Vec3 { x: short(k.shift.x + dx / u), y: short(k.shift.y - dy / u), z: 0.0 }) }); return out }
         let at = corner_near(to, around)
         let (hx, hy) = if inside { let (x, y) = held(at, a.w, a.h, around.w, around.h, 0.0, 0.0); (around.x + x, around.y + y) } else { anchor(k, at, a.w, a.h, v, u) }
@@ -43,7 +42,7 @@ pub fn dragged(s: stage.Scene, v: stage.View, l: List, of: u32, dx: f32, dy: f32
         out.push(Change { of, component: "Panel", field: "shift", value: std.json.encode(core.Vec3 { x: if x.abs() < SNAP { 0.0 } else { short(x) }, y: if y.abs() < SNAP { 0.0 } else { short(y) }, z: 0.0 }) })
         return out
     }
-    if p.minimap is .Some(k) {
+    if s.all.minimap.of(of.to_u64()) is .Some(k) {
         let at = corner_near(to, around)
         if at != k.at { out.push(Change { of, component: "Minimap", field: "at", value: std.json.encode(at) }) }
         return out
@@ -91,7 +90,7 @@ fn reordered(s: stage.Scene, l: List, panel: u64, of: u32, row: bool, to: Area) 
         // Only those that lie in this panel and in no other between.
         if n.to_u64() <= panel || n.to_u64() >= s.end(panel) || (all.any { x => x.1 == n }) { continue }
         let up = s.parent(n.to_u64())
-        while up is .Some(m) { if s.things[m].parts.panel is .Some { break }; up = s.parent(m) }
+        while up is .Some(m) { if s.all.panel.of(m) is .Some { break }; up = s.parent(m) }
         if up != Option.Some(panel) { continue }
         before.push((middle(a, row), n))
         all.push((middle(if n == of { to } else { a }, row), n))

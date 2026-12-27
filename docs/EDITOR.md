@@ -36,6 +36,23 @@ The + over the list has a group "Nature": hills, a mountain valley, forest, mead
 
 `engine describe` lists every component, and `engine describe Water` explains one with all its fields.
 
+## Light and camera
+
+A low sun makes the best pictures and the most faults. What to do about each:
+
+| What is wrong | What helps |
+|---|---|
+| What lies in the shade is black | `Sky.light` at 2 or 3: more soft light, and the sky itself stays as it is |
+| The whole picture has one colour | A `Finish` with less of it. The box of a `Finish` counts for the camera, and the last one in the list wins, so keep the boxes of films small |
+| A dark strip lies on the land or on a lake | It is the shadow of something far away that is cut off. `Mesh.shadow` off, for example for mountains at the horizon |
+| The end of the land shows as a line from high up | A `Fog` with a `top` higher than the camera, or a wider `Terrain` |
+| Everything is lit alike and flat | An HDR picture in `Sky.picture`: its light comes from where it is bright. Or a lower sun |
+| Far mountains look near | `Sky.clear` lower: 25,000 m is a clear day, 8,000 a hazy one |
+| Grass or flowers hide a small player | `Player.over` looks from higher up. High plants bend aside for the camera by themselves |
+| Trees stand between the camera and the player | Nothing to do: their trunks fade there, and they never push the camera away. Walls and rocks do |
+
+In a film low plants lie down before the lens, and signs, bars and prompts fade away until it is over. A `Panel` that has a `signal` stays: that is how words and credits come into a film. To see a film quickly, `engine play film=look.mp4 frames=2` records two pictures a second.
+
 ## Find faults
 
 Cmd J opens the console. The game writes there what happens, with warnings for what cannot work, and you can type. `help` lists everything. The most useful:
@@ -46,6 +63,7 @@ Cmd J opens the console. The game writes there what happens, with warnings for w
 | `Sun.intensity = 3` | Change one |
 | `ray Player Door`, `ray Player down` | See what is between two things, drawn in the view |
 | `show shapes`, `rays`, `numbers`, `names`, `ways`, `speeds` | See what things really bump into, pictures per second and so on. The ladybug at the top has the same as switches |
+| `show costs` | What each part of the picture costs right now, on the graphics card and the processor, and the memory |
 | `speed 0.25`, `step 10`, `pause` | Slow motion, single steps |
 | `watch Player.position` | Keep a value in sight |
 

@@ -66,12 +66,12 @@ struct Actor {
 /// Finds everything that has joints and a wish.
 fn Game.cast_figures(mut g: Game, s: stage.Scene, models: stage.Models) {
     for i in 0..s.things.len() {
-        if s.things[i].parts.animated is .None { continue }
-        if s.things[i].parts.mesh is .None { continue }
-        let name = stage.skin_name(s.things[i])
+        if s.all.animated.of(i) is .None { continue }
+        if s.all.mesh.of(i) is .None { continue }
+        let name = stage.skin_name(s.all, i)
         let .Some(k) = models.skin(name) else { continue }
         let .Some(f) = k.figure.clone() else {
-            g.tell(s, .Some(i), News { what: "said", level: .Warning, text: if s.things[i].parts.rig is .Some { "No bones were found in this model. Its inside must be closed, and it must stand upright with its arms away from the body" } else { "This has no bones that could move. Add a Rig, or choose a model with a skeleton" } })
+            g.tell(s, .Some(i), News { what: "said", level: .Warning, text: if s.all.rig.of(i) is .Some { "No bones were found in this model. Its inside must be closed, and it must stand upright with its arms away from the body" } else { "This has no bones that could move. Add a Rig, or choose a model with a skeleton" } })
             continue
         }
         let n = g.figures.find_index { x => x.model == name }
@@ -81,7 +81,7 @@ fn Game.cast_figures(mut g: Game, s: stage.Scene, models: stage.Models) {
         g.come_on(Actor { of: i, cast: cast.to_u32(), place: stage.origin(g.now[i]), yaw: yaw_of(g.now[i]), time: own_time(s, i) })
     }
     for i in 0..s.things.len() {
-        let .Some(w) = s.things[i].parts.worn.clone() else { continue }
+        let .Some(w) = s.all.worn.get(i) else { continue }
         let figure = wearer(s, i)
         let n = if figure is .Some(f) { g.actors.find_index { x => x.of == f } } else { Option<u64>.None }
         let .Some(n) = n else { g.tell(s, .Some(i), News { what: "said", level: .Warning, text: "There is no figure with bones and Animated here that could wear it" }); continue }
@@ -98,9 +98,9 @@ fn Game.cast_figures(mut g: Game, s: stage.Scene, models: stage.Models) {
 
 /// The form of a figure for bumping into it: a pill around somebody upright, a box around an animal. Its exact skin would be that of somebody who
 /// holds the arms out and never moves, and takes long to prepare for a crowd. None for what has no bones.
-fn standing(t: stage.Thing, m: stage.Models, at: math.Mat4) -> Option<Part> {
-    let .Some(mesh) = t.parts.mesh.clone() else { return .None }
-    let .Some(k) = m.skin(stage.skin_name(t)) else { return .None }
+fn standing(all: stage.Columns, i: u64, m: stage.Models, at: math.Mat4) -> Option<Part> {
+    let .Some(mesh) = all.mesh.of(i) else { return .None }
+    let .Some(k) = m.skin(stage.skin_name(all, i)) else { return .None }
     if k.figure is .None { return .None }
     let own = m.box(mesh.model)
     let p = pose_of(at)
@@ -116,7 +116,7 @@ fn standing(t: stage.Thing, m: stage.Models, at: math.Mat4) -> Option<Part> {
 fn wearer(s: stage.Scene, i: u64) -> Option<u64> {
     let up = s.parent(i)
     while up is .Some(p) {
-        for k in p..s.end(p) { if s.things[k].parts.animated is .Some && s.things[k].parts.mesh is .Some { return .Some(k) } }
+        for k in p..s.end(p) { if s.all.animated.of(k) is .Some && s.all.mesh.of(k) is .Some { return .Some(k) } }
         up = s.parent(p)
     }
     .None
@@ -134,7 +134,7 @@ fn Game.wear(mut g: Game, s: stage.Scene) {
         if g.gone[w.of] || g.gone[w.figure] { continue }
         if whose != w.figure {
             let .Some(n) = g.actors.find_index({ x => x.of == w.figure }) else { continue }
-            let clip = if s.things[w.figure].parts.animated is .Some(k) { k.clip.clone() } else { "auto" }
+            let clip = if s.all.animated.of(w.figure) is .Some(k) { k.clip.clone() } else { "auto" }
             let c: view Cast = g.figures[g.actors[n].cast.to_u64()]
             worlds = c.figure.worlds(g.actors[n].pose(c, clip, 1.0))
             whose = w.figure
@@ -169,7 +169,7 @@ priv fn own_time(s: stage.Scene, i: u64) -> f32 {
     let of = i
     let up = s.parent(i)
     while up is .Some(p) {
-        if s.things[p].parts.animated is .Some && s.things[p].parts.mesh is .Some { of = p }
+        if s.all.animated.of(p) is .Some && s.all.mesh.of(p) is .Some { of = p }
         up = s.parent(p)
     }
     (of % 97).to_f32() * 0.37
@@ -205,7 +205,7 @@ fn Game.act(mut g: Game, s: stage.Scene) {
     for n in 0..g.actors.len() {
         let a = g.actors[n]
         if g.gone[a.of] { continue }
-        let .Some(wish) = s.things[a.of].parts.animated.clone() else { continue }
+        let .Some(wish) = s.all.animated.get(a.of) else { continue }
         let place = stage.origin(g.now[a.of])
         let yaw = yaw_of(g.now[a.of])
         let size = std.num.max(g.now[a.of].y_axis.length(), 1.0e-4)
@@ -369,31 +369,28 @@ fn Game.enact(g: Game, s: stage.Scene, m: stage.Models, between: f32, mut f: ren
         let a = g.actors[n]
         if a.of + 1 != tag { continue }
         let c: view Cast = g.figures[a.cast.to_u64()]
-        let clip = if s.things[a.of].parts.animated is .Some(w) { w.clip.clone() } else { "auto" }
+        let clip = if s.all.animated.of(a.of) is .Some(w) { w.clip.clone() } else { "auto" }
         let at = f.items[k].world
-        let share = share_of(f, at, c.tall)
         let quick: Option<Vec<f32>> = .None
         if c.swift is .Some(w) { if a.bearing(c, clip, between) is .Some(r) { quick = .Some(w.rows(r, at)) } }
-        f.bent.push(if move quick is .Some(rows) { c.seen(m, FIGURE + a.of, share, rows) } else { c.bent(m, FIGURE + a.of, at, share, c.figure.worlds(a.pose(c, clip, between))) })
+        f.bent.push(if move quick is .Some(rows) { c.seen(m, FIGURE + a.of, rows) } else { c.bent(m, FIGURE + a.of, at, c.figure.worlds(a.pose(c, clip, between))) })
         f.items[k].bent = f.bent.len().to_u32()
         f.items[k].world = math.Mat4.IDENTITY
     }
 }
 
 /// Such a figure for the picture, with its joints at `worlds` in the model, which stands at `at`.
-/// `share` is how much of the height of the picture it takes.
-priv fn Cast.bent(c: Cast, m: stage.Models, key: u64, at: math.Mat4, share: f32, move worlds: Vec<math.Mat4>) -> render.Bent {
+priv fn Cast.bent(c: Cast, m: stage.Models, key: u64, at: math.Mat4, move worlds: Vec<math.Mat4>) -> render.Bent {
     for w in mut worlds { w = at.mul(w) }
-    c.seen(m, key, share, c.figure.rows(worlds))
+    c.seen(m, key, c.figure.rows(worlds))
 }
 
 /// The same with its bones as the graphics card gets them.
-priv fn Cast.seen(c: Cast, m: stage.Models, key: u64, share: f32, move rows: Vec<f32>) -> render.Bent {
+priv fn Cast.seen(c: Cast, m: stage.Models, key: u64, move rows: Vec<f32>) -> render.Bent {
     if m.skin(c.model) is .Some(x) {
-        let (sent, parts) = x.for_share(share)
-        if sent != 0 {
-            let box = c.figure.box_of(rows, c.around)
-            return render.Bent { key, skin: sent, parts: move parts, low: box.0, high: box.1, rows: move rows }
+        let box = c.figure.box_of(rows, c.around)
+        if x.sent != 0 {
+            return render.Bent { key, skin: x.sent, parts: x.parts.clone(), low: box.0, high: box.1, rows: move rows }
         }
     }
     // Where no window has the skin: in pictures for agents, and in tests.
@@ -402,16 +399,8 @@ priv fn Cast.seen(c: Cast, m: stage.Models, key: u64, share: f32, move rows: Vec
     look
 }
 
-/// How much of the height of the picture something takes that is so tall in its own measure.
-priv fn share_of(f: render.Frame, at: math.Mat4, tall: f32) -> f32 {
-    let far = std.num.max(stage.origin(at).distance(f.eye), 0.01)
-    // Without perspective the last number of the third row is 0, and distance does not matter.
-    let flat = f.projection.z_axis.w == 0.0
-    at.y_axis.length() * tall * f.projection.y_axis.y.abs() * 0.5 / if flat { 1.0 } else { far }
-}
-
 /// Whether somebody in it moves by joints.
-pub fn has_figures(s: stage.Scene) -> bool { s.things.any { t => t.parts.animated is .Some && t.parts.mesh is .Some } }
+pub fn has_figures(s: stage.Scene) -> bool { s.all.animated.find { _: core.Animated, i => s.all.mesh.has(i) } is .Some }
 
 /// How the figures of a scene stand while nobody plays, `second` seconds after its beginning. `early` is the same scene one step of the game before.
 pub fn pose_figures(early: stage.Scene, mut s: stage.Scene, m: stage.Models, second: f32) { pose_all(early.places([]), mut s, m, second) }
@@ -424,11 +413,11 @@ priv fn pose_all(was: Vec<math.Mat4>, mut s: stage.Scene, m: stage.Models, secon
     let casts: Vec<Cast> = []
     let posed: Vec<stage.Posed> = []
     let bones: Vec<(u64, u64, Vec<math.Mat4>)> = []
-    let worn = s.things.any { t => t.parts.worn is .Some }
+    let worn = s.all.worn.len() > 0
     for i in 0..s.things.len() {
-        let .Some(wish) = s.things[i].parts.animated.clone() else { continue }
-        if s.things[i].parts.mesh is .None { continue }
-        let name = stage.skin_name(s.things[i])
+        let .Some(wish) = s.all.animated.get(i) else { continue }
+        if s.all.mesh.of(i) is .None { continue }
+        let name = stage.skin_name(s.all, i)
         let .Some(k) = m.skin(name) else { continue }
         let .Some(f) = k.figure.clone() else { continue }
         let known = casts.find_index { x => x.model == name }
@@ -448,17 +437,17 @@ priv fn pose_all(was: Vec<math.Mat4>, mut s: stage.Scene, m: stage.Models, secon
         a.was = a.step
         let worlds = c.figure.worlds(a.pose(c, wish.clip, 1.0))
         if worn { bones.push((i, n, worlds.clone())) }
-        posed.push(stage.Posed { of: i, at: now[i], skin: name, bent: c.bent(m, FIGURE + i, now[i], 1.0, move worlds) })
+        posed.push(stage.Posed { of: i, at: now[i], skin: name, bent: c.bent(m, FIGURE + i, now[i], move worlds) })
     }
     s.posed = move posed
+    s.holds.clear()
     if !worn { return }
     for i in 0..s.things.len() {
-        let .Some(w) = s.things[i].parts.worn.clone() else { continue }
-        s.things[i].hold = math.Mat4.IDENTITY
+        let .Some(w) = s.all.worn.get(i) else { continue }
         let (Option.Some(figure), Option.Some(p)) = (wearer(s, i), s.parent(i)) else { continue }
         let .Some(k) = bones.find_index({ x => x.0 == figure }) else { continue }
         let .Some(grip) = casts[bones[k].1].figure.grip(w.on) else { continue }
-        s.things[i].hold = (now[p].try_inverse() ?? math.Mat4.IDENTITY).mul(now[figure]).mul(grip.place(bones[k].2))
+        s.holds.put(i, (now[p].try_inverse() ?? math.Mat4.IDENTITY).mul(now[figure]).mul(grip.place(bones[k].2)))
     }
 }
 

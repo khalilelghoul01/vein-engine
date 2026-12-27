@@ -62,7 +62,7 @@ pub const MOST_SOWN: f32 = 1000000.0
 /// Makes the places of every Scatter that has none yet, or whose surroundings changed.
 fn Models.sow(mut m: Models, s: Scene) needs { std.sys.Host } {
     let any = false
-    for i in 0..s.things.len() { if s.things[i].parts.scatter is .Some(k) { any = true; for name in names_in(k.model) { m.bring(name) } } }
+    for i in 0..s.things.len() { if s.all.scatter.of(i) is .Some(k) { any = true; for name in names_in(k.model) { m.bring(name) } } }
     if !any && m.sown.len() == 0 { return }
     let ids: Vec<str> = []
     let fields: Vec<Field> = []
@@ -71,7 +71,7 @@ fn Models.sow(mut m: Models, s: Scene) needs { std.sys.Host } {
     let trunks = if any { trunks_in(s, places) } else { [] }
     for i in 0..s.things.len() {
         let t: view Thing = s.things[i]
-        let .Some(k) = t.parts.scatter else { continue }
+        let .Some(k) = s.all.scatter.of(i) else { continue }
         ids.push(t.id.clone())
         let at = origin(places[i])
         let key = Key { a: (around & 0xffffffff).to_u32(), b: (around >> 32).to_u32() }
@@ -100,6 +100,8 @@ fn Models.sow(mut m: Models, s: Scene) needs { std.sys.Host } {
         made.make_room(trunks, k)
         m.sown.insert(t.id.clone(), move made)
     }
+    // The ground that was asked for last stays, for whoever moves one Scatter about. The others would only fill the memory.
+    if m.fields.len() > 1 { try { let last = m.fields.pop()?; m.fields = [move last] } catch { std.NotFound { .. } => () } }
     // Scatters that are gone.
     let gone: Vec<str> = []
     for id in m.sown.keys_view() { if m.sown.get_view(id) is .Some(x) { if x.scene == s.doc && !ids.contains(id) { gone.push(id.clone()) } } }
@@ -181,7 +183,7 @@ fn Sown.settle(mut x: Sown, k: core.Scatter, land: Land, seedlings: Map<str, See
 /// lies in their shade. On anything else than turf grass is as green as it is.
 fn Scene.greener(s: Scene, soil: str) -> [f32; 3] {
     let .Some(i) = s.find(soil) else { return [1.0, 1.0, 1.0] }
-    let .Some(t) = s.things[i].parts.terrain else { return [1.0, 1.0, 1.0] }
+    let .Some(t) = s.all.terrain.of(i) else { return [1.0, 1.0, 1.0] }
     if !is_turf(t) { return [1.0, 1.0, 1.0] }
     let c = linear(t.grass)
     let out: [f32; 3] = [1.0, 1.0, 1.0]
@@ -274,7 +276,7 @@ fn Models.field(mut m: Models, s: Scene, places: Vec<math.Mat4>, around: u64, k:
     let clear = std.num.clamp(k.clear, 0.0, 100.0)
     let piece = Piece { x0: 1.0e30, z0: 1.0e30, x1: -1.0e30, z1: -1.0e30 }
     for i in 0..s.things.len() {
-        let .Some(q) = s.things[i].parts.scatter else { continue }
+        let .Some(q) = s.all.scatter.of(i) else { continue }
         if q.on != k.on || q.clear != k.clear { continue }
         let far: f32 = 8.0
         while far < q.around && far < 30000.0 { far *= 2.0 }
@@ -290,21 +292,22 @@ fn Models.field(mut m: Models, s: Scene, places: Vec<math.Mat4>, around: u64, k:
     let same = m.fields.find_index { f => f.on == k.on }
     if same is .Some(n) { if m.fields[n].clear == clear || m.fields.len() >= 4 { m.fields[n] = f; return n } }
     if m.fields.len() >= 8 { m.fields[0] = f; return 0 }
-    m.fields.push(f)
+    m.fields.push(move f)
     m.fields.len() - 1
 }
 
-/// Changes when anything does that a Scatter could stand on or be stopped by.
+/// Changes when anything does that a Scatter could stand on or be stopped by. In a game that is only what came, went or got another form: actors of a
+/// film walk and doors open all the time, and sowing a valley anew takes a second.
 fn Models.surroundings_key(m: Models, s: Scene, places: Vec<math.Mat4>) -> u64 {
     let key = Key { a: m.reads, b: 0 }
     for i in 0..s.things.len() {
-        let p: view Parts = s.things[i].parts
-        if p.mesh is .None && p.water is .None { continue }
-        if goes(p) { continue }
-        if p.mesh is .Some(x) { if !x.visible { continue }; key.add_text(x.model); if is_slow(x.model) { key.add_text(m.shown_as(x.model)) } }
-        if p.water is .Some(w) { key.add(w.width.to_bits()); key.add(w.length.to_bits()) }
-        for v in [places[i].x_axis, places[i].y_axis, places[i].z_axis, places[i].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
+        if s.all.mesh.of(i) is .None && s.all.water.of(i) is .None { continue }
+        if s.all.goes(i) { continue }
+        if s.all.mesh.of(i) is .Some(x) { if !x.visible && !s.played { continue }; key.add_text(x.model); if is_slow(x.model) { key.add_text(m.shown_as(x.model)) } }
+        if s.all.water.of(i) is .Some(w) { key.add(w.width.to_bits()); key.add(w.length.to_bits()) }
         key.add_text(s.things[i].name)
+        if s.played { continue }
+        for v in [places[i].x_axis, places[i].y_axis, places[i].z_axis, places[i].w_axis] { key.add(v.x.to_bits()); key.add(v.y.to_bits()); key.add(v.z.to_bits()) }
     }
     key.done()
 }
@@ -342,8 +345,8 @@ fn Models.send_sown(mut m: Models, mut r: render.Renderer) needs { render.Native
     } }
 }
 
-/// Puts the members of a Scatter into a picture. `who` and `tall`: the player, that grass bends away from.
-fn Models.show_sown(m: Models, s: Scene, id: str, k: core.Scatter, at: math.Vec3, tag: u32, seconds: f64, who: math.Vec4, tall: f32, mut f: render.Frame) {
+/// Puts the members of a Scatter into a picture. `who` and `tall`: the player, that grass bends away from, or with `filmed` a point before the lens.
+fn Models.show_sown(m: Models, s: Scene, id: str, k: core.Scatter, at: math.Vec3, tag: u32, seconds: f64, who: math.Vec4, tall: f32, filmed: bool, mut f: render.Frame) {
     let .Some(x) = m.sown.get_view(id) else { return }
     let color = linear(k.color)
     for row in x.rows {
@@ -352,18 +355,18 @@ fn Models.show_sown(m: Models, s: Scene, id: str, k: core.Scatter, at: math.Vec3
         let c = if q.problem is .Some { PINK } else { match q.of { .Plant(p) => grow.tint(p.kind, color), .Grass | .Meadow => times(color, s.greener(x.soil)), .Model => color } }
         f.many.push(render.Many {
             model: q.id, planted: row.planted, place: at, scale: std.num.max(k.scale, 0.0), differs: k.differs, color: c, other: c
-            wind: k.wind, player: who, tall, seed: seed_of(k.seed), time: seconds, tag
+            wind: k.wind, player: who, tall, filmed, seed: seed_of(k.seed), time: seconds, tag
         })
     }
 }
 
 /// The middle of the player and how wide it is, and half its height. All 0 without one.
 fn Models.walker_in(m: Models, s: Scene, places: Vec<math.Mat4>) -> (math.Vec4, f32) {
-    let .Some(i) = s.things.find_index { t => t.parts.player is .Some } else { return (math.Vec4.ZERO, 0.0) }
-    let who = s.things[i].parts.player ?? core.Player {}
+    let .Some(i) = s.all.player.first() else { return (math.Vec4.ZERO, 0.0) }
+    let who = s.all.player.get(i) ?? core.Player {}
     let half = std.num.clamp(who.height, 0.2, 20.0) * 0.5
     let feet = origin(places[i])
-    if s.things[i].parts.mesh is .Some(mesh) {
+    if s.all.mesh.of(i) is .Some(mesh) {
         let b = math.Aabb.EMPTY
         for c in corners(m.box(mesh.model)) { b = b.expand(places[i].transform_point3(c)) }
         if !b.is_empty() { feet = math.Vec3.new(b.center().x, b.min.y, b.center().z) }

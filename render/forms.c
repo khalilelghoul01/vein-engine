@@ -1,12 +1,11 @@
-/* Coarser forms of usual models, for things that are small in a picture: a ball of 7,600 triangles that is 30 pixels wide looks the same with 400.
-   They use the corners of the model itself, so they are only more indices behind its own. What makes them is asset/detail.c, which also says
-   how far each piece is from the original at most.
+/* Usual models in clusters, as heavy ones are: then a picture has only as many triangles of each as are worth it from where it is seen, and none of what stands
+   behind something else, see detail.c. What cuts them is asset/detail.c, which also says how far each piece is from the original at most.
 
-   That takes some milliseconds for a model, so it is done beside the picture: `render_forms_begin` copies what it needs and comes back at once. A window
-   draws the model whole until its forms are there, a single picture waits for them. */
+   That takes some milliseconds for a model, and a tenth of a second for the ground of a land, so it is done beside the picture: `render_forms_begin` copies what
+   it needs and comes back at once. A window draws the model whole until its clusters are there, a single picture waits for them. */
+#include "detail.h"
+#include <math.h>
 #include <pthread.h>
-#include <stdbool.h>
-#include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -15,17 +14,19 @@ uint64_t asset_detail_size(uint64_t made, uint32_t what);
 void asset_detail_take(uint64_t made, uint32_t what, uint32_t *out, size_t n);
 void asset_detail_free(uint64_t made);
 
-enum { CLUSTER = 16, GROUP = 12, FORMS = 3 };                /* CLUSTER and GROUP as in asset/detail.blood */
+enum { CLUSTER = 16, GROUP = 12, STRIDE = 12 };              /* CLUSTER and GROUP as in asset/detail.blood */
+enum { VERTICES, TRIANGLES, CLUSTERS, GROUPS, LISTS };
 
-typedef struct { uint32_t *vertices, *triangles, *clusters, *groups; uint64_t size[4]; } Made;
-
-/* One model whose forms are made, until somebody takes them. */
+/* One model that is cut, until somebody takes what came out. */
 typedef struct Job {
     struct Job *next;
     uint32_t ticket;
     enum { WAITS, WORKS, DONE } state;
     float *v; uint32_t *ix, *parts; size_t vn, in, pn;
-    uint32_t *table, *indices, count, forms;                 /* what came out */
+    bool plain;                                              /* it wears no picture */
+    uint32_t *lists[LISTS]; size_t size[LISTS];              /* what came out, all empty when it cannot be cut */
+    void *packed;                                            /* its corners as the graphics card has them */
+    void (*run)(void *), (*end)(void *); void *of;           /* something else to do, see `render_aside` */
 } Job;
 enum { HELPERS = 3 };
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;     /* of all that follows */
@@ -35,84 +36,42 @@ static uint32_t last_ticket;
 static int helpers;
 void render_hurry(bool much);
 
-static float number(uint32_t bits) { float f; memcpy(&f, &bits, 4); return f; }
-
-/* The clusters that are drawn when an error of `most` is allowed: calls their triangles together, and says how far off the worst is. */
-static uint32_t pick(const Made *m, float most, float *worst, uint8_t *used) {
-    uint32_t n = 0;
-    *worst = 0;
-    if (used) memset(used, 0, m->size[2] / CLUSTER);
-    for (uint64_t g = 0; g + GROUP <= m->size[3]; g += GROUP) {
-        if (number(m->groups[g + 8]) <= most) continue;
-        for (uint32_t k = 0; k < m->groups[g + 10]; k++) {
-            const uint32_t c = m->groups[g + 9] + k, *at = m->clusters + (size_t)c * CLUSTER;
-            const float e = number(at[8]);
-            if (e > most) continue;
-            if (e > *worst) *worst = e;
-            n += at[12] % 65536;
-            if (used) used[c] = 1;
-        }
+static bool fits(const Job *j) {
+    const size_t clusters = j->size[CLUSTERS] / CLUSTER, vertices = j->vn / STRIDE, parts = j->pn / 2;
+    if (!clusters) return false;
+    for (size_t k = 0; k < j->size[VERTICES]; k++) if (j->lists[VERTICES][k] >= vertices) return false;
+    for (size_t c = 0; c < clusters; c++) {
+        const uint32_t *a = j->lists[CLUSTERS] + c * CLUSTER, own = a[12] / 65536;
+        if ((uint64_t)a[11] + a[12] % 65536 > j->size[TRIANGLES] || (uint64_t)a[10] + own > j->size[VERTICES] || a[13] >= parts) return false;
+        for (uint32_t t = a[11]; t < a[11] + a[12] % 65536; t++) for (int k = 0; k < 3; k++) if ((j->lists[TRIANGLES][t] >> (k * 8) & 255) >= own) return false;
     }
-    return n;
-}
-
-static bool fits(const Made *m, size_t vertices, size_t parts) {
-    const uint64_t clusters = m->size[2] / CLUSTER;
-    for (uint64_t k = 0; k < m->size[0]; k++) if (m->vertices[k] >= vertices) return false;
-    for (uint64_t c = 0; c < clusters; c++) {
-        const uint32_t *a = m->clusters + c * CLUSTER, own = a[12] / 65536;
-        if ((uint64_t)a[11] + a[12] % 65536 > m->size[1] || (uint64_t)a[10] + own > m->size[0] || a[13] >= parts) return false;
-        for (uint32_t t = a[11]; t < a[11] + a[12] % 65536; t++) for (int k = 0; k < 3; k++) if ((m->triangles[t] >> (k * 8) & 255) >= own) return false;
-    }
-    for (uint64_t g = 0; g + GROUP <= m->size[3]; g += GROUP) if ((uint64_t)m->groups[g + 9] + m->groups[g + 10] > clusters) return false;
+    for (size_t g = 0; g + GROUP <= j->size[GROUPS]; g += GROUP) if ((uint64_t)j->lists[GROUPS][g + 9] + j->lists[GROUPS][g + 10] > clusters) return false;
     return true;
 }
 
-/* Finds up to three forms, each with about a third of the triangles of the one before. The table has for every form how far it is off at most, as the
-   bits of a float, then for every part the first index, counted from the first new one, and how many. */
 static void work_out(Job *j) {
-    const size_t pn = j->pn, each = 1 + pn;
-    const uint64_t made = asset_detail_make(j->v, j->vn, j->ix, j->in, j->parts, pn);
+    if (j->run) { j->run(j->of); return; }
+    /* How far a picture slides over the surface counts as an error too, so without pictures there must be nothing that could slide. */
+    float *v = j->v;
+    if (j->plain && (v = malloc(j->vn * 4))) {
+        memcpy(v, j->v, j->vn * 4);
+        for (size_t k = 0; k + STRIDE <= j->vn; k += STRIDE) v[k + 6] = v[k + 7] = 0;
+    }
+    const uint64_t made = v ? asset_detail_make(v, j->vn, j->ix, j->in, j->parts, j->pn) : 0;
+    if (v != j->v) free(v);
     if (!made) return;
-    Made m = { 0 };
-    uint32_t **list[4] = { &m.vertices, &m.triangles, &m.clusters, &m.groups }, full = 0;
     bool ok = true;
-    for (uint32_t k = 0; k < 4; k++) {
-        m.size[k] = asset_detail_size(made, k);
-        *list[k] = malloc((size_t)m.size[k] * 4 + 4);
-        if (*list[k]) asset_detail_take(made, k, *list[k], (size_t)m.size[k]); else ok = false;
+    for (uint32_t k = 0; k < LISTS; k++) {
+        j->size[k] = (size_t)asset_detail_size(made, k);
+        j->lists[k] = malloc(j->size[k] * 4 + 4);
+        if (j->lists[k]) asset_detail_take(made, k, j->lists[k], j->size[k]); else ok = false;
     }
     asset_detail_free(made);
-    for (size_t p = 0; p < pn / 2; p++) full += j->parts[p * 2 + 1] / 3;
-    uint8_t *used = malloc((size_t)(m.size[2] / CLUSTER) + 1);
-    j->indices = malloc((size_t)full * 3 * 4 + 4);           /* a third, a ninth and so on together are less than half */
-    ok = ok && used && j->indices && fits(&m, j->vn / 12, pn / 2);
-    uint32_t before = full;
-    for (uint32_t want = full / 3; ok && j->forms < FORMS && want >= 8; want = before / 3) {
-        float low = 0, high = 1e-6f, worst;
-        while (pick(&m, high, &worst, NULL) > want && high < 1e6f) { low = high; high *= 2; }
-        for (int k = 0; k < 20; k++) { float middle = (low + high) / 2; if (pick(&m, middle, &worst, NULL) > want) low = middle; else high = middle; }
-        const uint32_t n = pick(&m, high, &worst, used);
-        if (n == 0 || n > want || j->count + n * 3 > full * 3) break;         /* it does not get any coarser */
-        uint32_t *row = j->table + j->forms * each;
-        memcpy(row, &worst, 4);
-        for (uint32_t p = 0; p < pn / 2; p++) {
-            row[1 + p * 2] = j->count;
-            for (uint64_t c = 0; c < m.size[2] / CLUSTER; c++) {
-                const uint32_t *a = m.clusters + c * CLUSTER;
-                if (!used[c] || a[13] != p) continue;
-                for (uint32_t t = a[11]; t < a[11] + a[12] % 65536; t++) for (int k = 0; k < 3; k++) j->indices[j->count++] = m.vertices[a[10] + (m.triangles[t] >> (k * 8) & 255)];
-            }
-            row[2 + p * 2] = j->count - row[1 + p * 2];
-        }
-        j->forms++;
-        before = n;
-    }
-    for (int k = 0; k < 4; k++) free(*list[k]);
-    free(used);
+    if (ok && fits(j) && (j->packed = malloc(j->size[VERTICES] * DETAIL_CORNER))) { detail_pack(j->v, j->lists[VERTICES], j->size[VERTICES], j->packed); return; }
+    for (uint32_t k = 0; k < LISTS; k++) { free(j->lists[k]); j->lists[k] = NULL; j->size[k] = 0; }
 }
 
-static void job_free(Job *j) { free(j->v); free(j->ix); free(j->parts); free(j->table); free(j->indices); free(j); }
+static void job_free(Job *j) { if (j->end) j->end(j->of); free(j->v); free(j->ix); free(j->parts); free(j->packed); for (int k = 0; k < LISTS; k++) free(j->lists[k]); free(j); }
 
 static void *helping(void *unused) {
     (void)unused;
@@ -125,7 +84,7 @@ static void *helping(void *unused) {
         j->state = WORKS;
         pthread_mutex_unlock(&lock);
         work_out(j);
-        free(j->v); free(j->ix); j->v = NULL; j->ix = NULL;
+        free(j->v); free(j->ix); j->v = NULL; j->ix = NULL;           /* `packed` has what is needed of them */
         pthread_mutex_lock(&lock);
         j->state = DONE;
         pthread_cond_broadcast(&news);
@@ -135,14 +94,8 @@ static void *helping(void *unused) {
     return NULL;
 }
 
-/* `parts`: first index and number of indices of each part. The answer is a ticket for `render_forms_ended`, or 0 when there will be no forms. */
-uint32_t render_forms_begin(const float *v, size_t vn, const uint32_t *ix, size_t in, const uint32_t *parts, size_t pn) {
-    if (!vn || !in || pn < 2) return 0;
-    Job *j = calloc(1, sizeof *j);
-    if (!j) return 0;
-    *j = (Job){ .v = malloc(vn * 4), .ix = malloc(in * 4), .parts = malloc(pn * 4), .table = calloc((1 + pn) * FORMS, 4), .vn = vn, .in = in, .pn = pn };
-    if (!j->v || !j->ix || !j->parts || !j->table) { job_free(j); return 0; }
-    memcpy(j->v, v, vn * 4); memcpy(j->ix, ix, in * 4); memcpy(j->parts, parts, pn * 4);
+/* Puts it behind the others, and answers with its ticket. */
+static uint32_t ask(Job *j) {
     pthread_mutex_lock(&lock);
     if (!++last_ticket) ++last_ticket;
     const uint32_t ticket = j->ticket = last_ticket;
@@ -165,29 +118,70 @@ uint32_t render_forms_begin(const float *v, size_t vn, const uint32_t *ix, size_
     return ticket;
 }
 
-/* 1 when the forms of `ticket` are there, or never will be. `wait`: it does not answer before. `table`: as above, with room for three forms, `count`: how many
-   new indices there are, and how many forms. Then `render_forms_take` gives the indices, once. */
-uint32_t render_forms_ended(uint32_t ticket, uint32_t wait, uint32_t *table, size_t tn, uint32_t *count, size_t cn) {
-    if (cn != 2) return 1;
-    count[0] = count[1] = 0;
+/* Lets a helper call `run(of)`. The answer is a ticket for `render_forms_ended`, `render_aside_done` and `render_forms_drop`, which ends it with `end(of)`. */
+uint32_t render_aside(void (*run)(void *), void (*end)(void *), void *of) {
+    Job *j = calloc(1, sizeof *j);
+    if (!j) { end(of); return 0; }
+    j->run = run; j->end = end; j->of = of;
+    return ask(j);
+}
+
+/* `parts`: first index and number of indices of each part. `plain`: 1 when it wears no picture. The answer is a ticket for `render_forms_ended`, or 0 when it stays whole. */
+uint32_t render_forms_begin(const float *v, size_t vn, const uint32_t *ix, size_t in, const uint32_t *parts, size_t pn, uint32_t plain) {
+    if (!vn || !in || pn < 2) return 0;
+    Job *j = calloc(1, sizeof *j);
+    if (!j) return 0;
+    *j = (Job){ .v = malloc(vn * 4), .ix = malloc(in * 4), .parts = malloc(pn * 4), .vn = vn, .in = in, .pn = pn, .plain = plain != 0 };
+    if (!j->v || !j->ix || !j->parts) { job_free(j); return 0; }
+    memcpy(j->v, v, vn * 4); memcpy(j->ix, ix, in * 4); memcpy(j->parts, parts, pn * 4);
+    return ask(j);
+}
+
+static Job *job_of(uint32_t ticket) { Job *j = jobs; while (j && j->ticket != ticket) j = j->next; return j; }
+
+/* 1 when the clusters of `ticket` are there, or never will be. `wait`: it does not answer before. `count`: how many corners, triangles, and numbers of clusters
+   and of groups there are. Then `render_forms_list` and `render_detail_from` may be asked, and `render_forms_drop` ends it. */
+uint32_t render_forms_ended(uint32_t ticket, uint32_t wait, uint32_t *count, size_t cn) {
+    if (cn != LISTS) return 1;
     pthread_mutex_lock(&lock);
-    Job *j = jobs;
-    while (j && j->ticket != ticket) j = j->next;
+    Job *j = job_of(ticket);
     while (j && wait && j->state != DONE) pthread_cond_wait(&news, &lock);
     const bool ended = !j || j->state == DONE;
-    if (j && ended && tn == (1 + j->pn) * FORMS) { memcpy(table, j->table, tn * 4); count[0] = j->count; count[1] = j->forms; }
+    for (int k = 0; k < LISTS; k++) count[k] = j && ended ? (uint32_t)j->size[k] : 0;
     pthread_mutex_unlock(&lock);
     return ended;
 }
 
-void render_forms_take(uint32_t ticket, uint32_t *out, size_t n) {
+/* Nobody else touches a job that is done. */
+static Job *job_done(uint32_t ticket) {
+    pthread_mutex_lock(&lock);
+    Job *j = job_of(ticket);
+    if (j && j->state != DONE) j = NULL;
+    pthread_mutex_unlock(&lock);
+    return j;
+}
+
+void *render_aside_done(uint32_t ticket) { const Job *j = job_done(ticket); return j ? j->of : NULL; }
+
+/* `what`: 2 for the clusters, 3 for the groups. */
+void render_forms_list(uint32_t ticket, uint32_t what, uint32_t *out, size_t n) {
+    const Job *j = job_done(ticket);
+    if (j && what < LISTS && n && n == j->size[what]) memcpy(out, j->lists[what], n * 4);
+}
+
+/* As `render_detail_put`, with what came out. */
+uint32_t render_detail_from(uint64_t gpu, uint32_t ticket, const uint32_t *two_sided, size_t sn, uint32_t *first_group, size_t fn) {
+    const Job *j = job_done(ticket);
+    if (!j || !j->packed || fn != 1) return 0;
+    return detail_send(gpu, &(DetailLists){ j->packed, j->lists[TRIANGLES], j->lists[CLUSTERS], j->lists[GROUPS], two_sided, j->size[VERTICES], j->size[TRIANGLES], j->size[CLUSTERS], j->size[GROUPS], sn }, first_group);
+}
+
+void render_forms_drop(uint32_t ticket) {
     pthread_mutex_lock(&lock);
     Job **at = &jobs;
     while (*at && (*at)->ticket != ticket) at = &(*at)->next;
     Job *j = *at;
     if (j && j->state == DONE) *at = j->next; else j = NULL;
     pthread_mutex_unlock(&lock);
-    if (!j) return;
-    if (n == j->count && n) memcpy(out, j->indices, n * 4);
-    job_free(j);
+    if (j) job_free(j);
 }

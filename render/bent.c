@@ -13,6 +13,9 @@ typedef struct Bent {
     bool fresh, torn, moves;                                 /* `now` or `corners` still have to be sent; it is not where it was in the last picture */
     /* A figure has a skin instead of corners of its own, see skin.c. Its bones now and in the window's last picture, twelve numbers each. */
     uint32_t skin, holds; float *rows, *rows_was; bool due, opens;
+    /* How many of its corners the views of this picture need, from the first one, and up to which index: 0 when nobody sees it. Which indices the camera sees. How many
+       corners were moved last, and how many there is a place for. */
+    uint32_t reach, last_index, seen, seen_n, moved, place;
 } Bent;
 
 static void bent_free(Gpu *g, Bent *b) {
@@ -127,7 +130,7 @@ static bool bent_send(Frame *f) {
                 { b->fresh, b->now, m->vertex_count * 48, m->vertices }, { b->torn, b->corners, m->index_count * 4, m->indices } };
             for (int i = 0; i < 3; i++) if (all[i].wanted) {
                 if (!turn) memcpy(at + off, all[i].data, all[i].size);
-                else SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->bending, off }, &(SDL_GPUBufferRegion){ all[i].to, 0, all[i].size }, true);
+                else SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->bending, off }, &(SDL_GPUBufferRegion){ all[i].to, 0, all[i].size }, false);
                 off += all[i].size;
             }
             if (!turn) continue;
@@ -169,7 +172,7 @@ static bool bent_moves(Frame *f, const Settle *k, uint32_t iw, uint32_t ih) {
     SDL_GPUBuffer *bound = NULL, *corners = NULL;
     for (uint32_t n = 1; n <= g->meshes.count; n++) {
         const Mesh *m = mesh_at(g, n);
-        if (!m || !m->bent || !m->bent->moves || !m->index_count) continue;
+        if (!m || !m->bent || !m->bent->moves || !m->index_count || (m->bent->skin && !m->bent->seen_n)) continue;
         if (!r) {
             if (!bent_open(g)) return false;
             push(f, f->globals);
@@ -186,7 +189,7 @@ static bool bent_moves(Frame *f, const Settle *k, uint32_t iw, uint32_t ih) {
         if (m->vertices != bound) SDL_BindGPUVertexBuffers(r, 0, (SDL_GPUBufferBinding[2]){ { m->vertices, 0 }, { m->bent->skin ? g->bodies_were : m->bent->before, 0 } }, 2);
         if (m->indices != corners) SDL_BindGPUIndexBuffer(r, &(SDL_GPUBufferBinding){ m->indices, 0 }, SDL_GPU_INDEXELEMENTSIZE_32BIT);
         bound = m->vertices; corners = m->indices;
-        SDL_DrawGPUIndexedPrimitives(r, m->index_count, 1, 0, (int32_t)m->base, 0);
+        SDL_DrawGPUIndexedPrimitives(r, m->bent->skin ? m->bent->seen_n : m->index_count, 1, m->bent->skin ? m->bent->seen : 0, (int32_t)m->base, 0);
     }
     if (r) SDL_EndGPURenderPass(r);
     return true;

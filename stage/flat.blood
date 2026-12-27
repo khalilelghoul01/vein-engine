@@ -63,11 +63,9 @@ fn Prints.shape_of(p: Prints, name: str) -> f32 { if p.of(name) is .Some(k) { k.
 
 fn Prints.has_holes(p: Prints, name: str) -> bool { if p.of(name) is .Some(k) { k.holes } else { false } }
 
-fn Prints.want_all(mut p: Prints, things: Vec<Thing>) needs { std.sys.Host } {
-    for t in things {
-        if t.parts.sprite is .Some(k) { p.want(k.image, .Card) }
-        if t.parts.finish is .Some(k) { if ready_look(k.colors) is .None { p.want(k.colors, .Card) } }
-    }
+fn Prints.want_all(mut p: Prints, c: Columns) needs { std.sys.Host } {
+    for k in c.sprite.rows { p.want(k.image, .Card) }
+    for k in c.finish.rows { if ready_look(k.colors) is .None { p.want(k.colors, .Card) } }
 }
 
 fn read_print(root: str, name: str) -> Print needs { std.sys.Host } {
@@ -136,10 +134,10 @@ fn size_of_card(k: core.Sprite, wide: f32) -> (f32, f32) {
 fn Models.card_size(m: Models, k: core.Sprite) -> (f32, f32) { size_of_card(k, m.wide_of(k.image)) }
 
 /// The box in which a sprite is touched, in its own measure: half as deep as its shorter side. Empty for what has none.
-pub fn card_of(p: Parts, wide: f32) -> math.Aabb {
-    let .Some(k) = p.sprite else { return math.Aabb.EMPTY }
+pub fn card_of(c: Columns, i: u64, wide: f32) -> math.Aabb {
+    let .Some(k) = c.sprite.of(i) else { return math.Aabb.EMPTY }
     let (w, h) = size_of_card(k, wide)
-    let low = if p.stands() { 0.0 } else { h * -0.5 }
+    let low = if c.stands(i) { 0.0 } else { h * -0.5 }
     let deep = std.num.min(w, h) * 0.25
     math.Aabb.new(math.Vec3.new(w * -0.5, low, -deep), math.Vec3.new(w * 0.5, low + h, deep))
 }
@@ -147,21 +145,21 @@ pub fn card_of(p: Parts, wide: f32) -> math.Aabb {
 fn frames_of(k: core.Sprite) -> u32 { std.num.clamp(if k.frames >= 1.0 { k.frames } else { 1.0 }, 1.0, 4096.0).to_u32() }
 
 /// The box around what shows flat of an entity, in its own measure. None when there is nothing flat.
-fn Models.card_box(m: Models, p: Parts) -> Option<math.Aabb> {
+fn Models.card_box(m: Models, c: Columns, i: u64) -> Option<math.Aabb> {
     let out: Option<math.Aabb> = .None
-    if p.sprite is .Some(k) {
+    if c.sprite.of(i) is .Some(k) {
         let (wide, high) = m.card_size(k)
-        let low = if p.stands() { 0.0 } else { high * -0.5 }
+        let low = if c.stands(i) { 0.0 } else { high * -0.5 }
         out = .Some(math.Aabb.new(math.Vec3.new(wide * -0.5, low, -0.005), math.Vec3.new(wide * 0.5, low + high, 0.005)))
     }
-    if p.text is .Some(k) { if k.place == .World { let b = m.words_box(k); out = .Some(if out is .Some(x) { x.expand(b.min).expand(b.max) } else { b }) } }
+    if c.text.of(i) is .Some(k) { if k.place == .World { let b = m.words_box(k); out = .Some(if out is .Some(x) { x.expand(b.min).expand(b.max) } else { b }) } }
     out
 }
 
 /// The box around the model or the flat picture of an entity, in its own measure. None when it shows neither.
-pub fn Models.box_seen(m: Models, p: Parts) -> Option<math.Aabb> {
-    let card = m.card_box(p)
-    let .Some(mesh) = p.mesh else { return card }
+pub fn Models.box_seen(m: Models, c: Columns, i: u64) -> Option<math.Aabb> {
+    let card = m.card_box(c, i)
+    let .Some(mesh) = c.mesh.of(i) else { return card }
     if !mesh.visible { return card }
     let own = m.box(mesh.model)
     .Some(if card is .Some(b) { own.expand(b.min).expand(b.max) } else { own })
@@ -169,15 +167,13 @@ pub fn Models.box_seen(m: Models, p: Parts) -> Option<math.Aabb> {
 
 /// The Player or Creature whose sprite this is: itself, or the one right over it.
 pub fn Scene.walker_of(s: Scene, i: u64) -> Option<u64> {
-    if s.things[i].goes() { return .Some(i) }
+    if s.all.stands(i) { return .Some(i) }
     let .Some(p) = s.parent(i) else { return .None }
-    if s.things[p].goes() { .Some(p) } else { .None }
+    if s.all.stands(p) { .Some(p) } else { .None }
 }
 
-fn Thing.goes(t: Thing) -> bool { t.parts.stands() }
-
 /// Those who walk have their feet where they are, and so has their sprite.
-fn Parts.stands(p: Parts) -> bool { p.player is .Some || p.creature is .Some }
+fn Columns.stands(c: Columns, i: u64) -> bool { c.player.has(i) || c.creature.has(i) }
 
 /// Puts a sprite into the picture.
 fn Models.show_sprite(m: Models, k: core.Sprite, stands: bool, walks: bool, place: math.Mat4, tag: u32, mark: u32, v: View, mut frame: render.Frame) {
@@ -221,7 +217,7 @@ const REPEATS: f32 = 256.0
 fn Scene.drift(s: Scene, places: Vec<math.Mat4>, v: View) -> Option<Vec<math.Mat4>> {
     if !v.through { return .None }
     let any = false
-    for t in s.things { if t.parts.parallax is .Some(k) { if k.by != 0.0 { any = true; break } } }
+    for k in s.all.parallax.rows { if k.by != 0.0 { any = true; break } }
     if !any { return .None }
     let home = s.home()
     let way = v.eye.sub(home)
@@ -229,7 +225,7 @@ fn Scene.drift(s: Scene, places: Vec<math.Mat4>, v: View) -> Option<Vec<math.Mat
     if v.flat { way = way.sub(v.forward.scale(way.dot(v.forward))) }
     let out = places.clone()
     for i in 0..s.things.len() {
-        let .Some(k) = s.things[i].parts.parallax else { continue }
+        let .Some(k) = s.all.parallax.of(i) else { continue }
         if !k.by.is_finite() || !way.is_finite() { continue }
         let by = way.scale(k.by)
         for n in i..s.end(i) { out[n].w_axis.x += by.x; out[n].w_axis.y += by.y; out[n].w_axis.z += by.z }
@@ -239,8 +235,8 @@ fn Scene.drift(s: Scene, places: Vec<math.Mat4>, v: View) -> Option<Vec<math.Mat
 
 /// Where the project has the camera: the first one in use, else the player, else the middle.
 fn Scene.home(s: Scene) -> math.Vec3 {
-    let of = s.things.find_index { t => if t.parts.camera is .Some(c) { c.active && c.onto.len() == 0 } else { false } }
-    if of is .None { of = s.things.find_index { t => t.parts.player is .Some } }
+    let of = s.all.camera.find { c, _: u64 => c.active && c.onto.len() == 0 }
+    if of is .None { of = s.all.player.first() }
     let .Some(i) = of else { return math.Vec3.ZERO }
     let place = s.things[i].local
     let up = s.parent(i)

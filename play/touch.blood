@@ -13,11 +13,11 @@ struct Knob {
 }
 
 /// What does something when the player, or anything else, touches it.
-fn is_prize(p: stage.Parts) -> bool { lets_in(p) || p.switch is .Some || p.launcher is .Some }
+fn is_prize(c: stage.Columns, i: u64) -> bool { lets_in(c, i) || c.switch.has(i) || c.launcher.has(i) }
 
 /// Those of them that nobody bumps into, unless they have a Body that says so.
-fn lets_in(p: stage.Parts) -> bool {
-    p.pickup is .Some || p.goal is .Some || p.hazard is .Some || p.harm is .Some || p.checkpoint is .Some || p.portal is .Some || p.passage is .Some
+fn lets_in(c: stage.Columns, i: u64) -> bool {
+    c.pickup.has(i) || c.goal.has(i) || c.hazard.has(i) || c.harm.has(i) || c.checkpoint.has(i) || c.portal.has(i) || c.passage.has(i)
 }
 
 /// The entity behind a number of the world of physics.
@@ -73,8 +73,8 @@ fn Game.judge(mut g: Game, s: stage.Scene, i: Input) {
         let up: Option<u64> = .Some(i)
         while up is .Some(n) {
             if g.role[n] is .Driven { n: d } {
-                if s.things[n].parts.mover is .Some(m) { if m.starts == .Touch { g.drivers[d].go.begun = true } }
-                if s.things[n].parts.swing is .Some(m) { if m.starts == .Touch { g.drivers[d].sway.begun = true } }
+                if s.all.mover.of(n) is .Some(m) { if m.starts == .Touch { g.drivers[d].go.begun = true } }
+                if s.all.swing.of(n) is .Some(m) { if m.starts == .Touch { g.drivers[d].sway.begun = true } }
             }
             up = s.parent(n)
         }
@@ -110,9 +110,8 @@ fn Game.judge(mut g: Game, s: stage.Scene, i: Input) {
 
 /// The player is at something that does something.
 fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
-    let p: view stage.Parts = s.things[prize].parts
     let name = s.things[prize].name.clone()
-    if p.pickup is .Some(k) {
+    if s.all.pickup.of(prize) is .Some(k) {
         if g.gone[prize] { return }
         g.points += k.points
         if k.key.len() > 0 && !g.keys.contains(k.key) { g.keys.push(k.key.clone()) }
@@ -124,7 +123,7 @@ fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
         let nest: Option<u64> = if prize < g.base { .None } else { g.copies[g.part_of[prize - g.base].to_u64()].by }
         let counts = if nest is .Some(n) {
             let of = g.nests[n].of
-            of < g.base && (if s.things[of].parts.spawner is .Some(x) { x.total > 0.0 } else { false })
+            of < g.base && (if s.all.spawner.of(of) is .Some(x) { x.total > 0.0 } else { false })
         } else { prize < g.base }
         if counts && g.to_find > 0 { g.to_find -= 1 }
         if counts { if nest is .Some(n) { g.nests[n].found += 1 } else { g.found.push(prize) } }
@@ -132,9 +131,9 @@ fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
         if g.state != .Playing { return }
     }
     // What the player sits in is thrown by itself: see `pass_on`.
-    if p.launcher is .Some && g.seat is .None { if g.played is .Some(me) { g.launch(s, prize, me) } }
-    if p.portal is .Some && g.seat is .None { if g.played is .Some(me) { g.go_through(s, prize, me); return } }
-    if p.checkpoint is .Some && g.back.of != Option.Some(prize) {
+    if s.all.launcher.of(prize) is .Some && g.seat is .None { if g.played is .Some(me) { g.launch(s, prize, me) } }
+    if s.all.portal.of(prize) is .Some && g.seat is .None { if g.played is .Some(me) { g.go_through(s, prize, me); return } }
+    if s.all.checkpoint.of(prize) is .Some && g.back.of != Option.Some(prize) {
         g.back = Back { of: .Some(prize), yaw: g.look.yaw }
         g.tell(s, .Some(prize), News { what: "checkpoint" })
     }
@@ -142,12 +141,12 @@ fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
     if g.back.of == Option.Some(prize) && (g.walker.on_ground || !g.back.stood) {
         if g.now[prize].try_inverse() is .Some(m) { g.back.at = m.transform_point3(g.walker.feet); g.back.stood = g.walker.on_ground }
     }
-    if p.hazard is .Some(k) {
+    if s.all.hazard.of(prize) is .Some(k) {
         if !hurt { g.harm += DT; hurt = true }
-        if g.harm > k.patience { g.perish(s, if p.chaser is .Some { "${name} caught you" } else { "You touched ${name}" }, .Some(prize)); return }
+        if g.harm > k.patience { g.perish(s, if s.all.chaser.of(prize) is .Some { "${name} caught you" } else { "You touched ${name}" }, .Some(prize)); return }
     }
-    if p.passage is .Some(k) { g.go_into(s, prize, k) }
-    if p.goal is .Some(k) && g.next is .None {
+    if s.all.passage.of(prize) is .Some(k) { g.go_into(s, prize, k) }
+    if s.all.goal.of(prize) is .Some(k) && g.next is .None {
         if g.toward(k.points) >= k.points {
             if k.next.len() > 0 && !g.stuck { g.leave(s, Onward { scene: k.next.clone() }, .Some(prize), "You reached ${name}"); return }
             g.end(s, .Won, "You reached ${name}", .Some(prize))
@@ -161,7 +160,7 @@ fn Game.meet(mut g: Game, s: stage.Scene, prize: u64, mut hurt: bool) {
 fn Game.reach_goals(mut g: Game, s: stage.Scene) {
     for i in g.goals.clone() {
         if g.reached.contains(i) { continue }
-        if s.things[i].parts.goal is .Some(k) { if k.sends.len() > 0 && g.toward(k.points) >= k.points { g.reached.push(i); g.call(s, k.sends, .Some(i)) } }
+        if s.all.goal.of(i) is .Some(k) { if k.sends.len() > 0 && g.toward(k.points) >= k.points { g.reached.push(i); g.call(s, k.sends, .Some(i)) } }
     }
 }
 
@@ -177,7 +176,7 @@ fn Game.try_knobs(mut g: Game, s: stage.Scene, pairs: Vec<(u64, u64)>, met: Vec<
     for n in 0..g.knobs.len() {
         let of = g.knobs[n].of
         if g.gone[of] { continue }
-        let .Some(k) = s.things[of].parts.switch else { continue }
+        let .Some(k) = s.all.switch.of(of) else { continue }
         let down = false
         match k.when {
             .Touch => { down = met.any { i => g.prize[i] == of.to_u32() } }
@@ -200,7 +199,7 @@ fn Game.alive(g: Game, i: u64) -> bool { g.role[i] is .Falls { .. } | .Hunts { .
 fn Game.press_knob(mut g: Game, s: stage.Scene, n: u64) {
     if g.knobs[n].done || g.state != .Playing { return }
     let of = g.knobs[n].of
-    let .Some(k) = s.things[of].parts.switch else { return }
+    let .Some(k) = s.all.switch.of(of) else { return }
     if k.needs.len() > 0 && !g.keys.contains(k.needs) { g.tell(s, .Some(of), News { what: "locked", word: k.needs.clone() }); return }
     g.knobs[n].done = k.once
     g.tell(s, .Some(of), News { what: "switched" })

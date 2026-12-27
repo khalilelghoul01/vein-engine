@@ -53,8 +53,8 @@ static float3 folk_color(uint c) {
 vertex ManyThing vs_folk(FOLK_CORNERS, constant Globals &g [[buffer(0)]]) {
     const uint slot = order[copy];
     const ManySeen s = seen[slot];
-    device const ManySwarm &m = swarms[s.who & 255];
-    const device FolkOne &f = folk[m.planted.z + (s.who >> 8)];
+    device const ManySwarm &m = swarms[s.who & 511];
+    const device FolkOne &f = folk[m.planted.z + (s.who >> 9)];
     const uint2 hold = holds[id];
     const SkinRows b = folk_rows(rows, f.rows, hold);
     const DetailLook l = looks[id];
@@ -73,7 +73,7 @@ vertex ManyThing vs_folk(FOLK_CORNERS, constant Globals &g [[buffer(0)]]) {
 
 static Thin folk_thin(uint id, ManySeen s, device const ManySwarm *swarms, const device float4 *rows, const device uint2 *holds, const device FolkOne *folk, device const packed_float3 *places,
                       device const DetailLook *looks, float4x4 clip) {
-    const device FolkOne &f = folk[swarms[s.who & 255].planted.z + (s.who >> 8)];
+    const device FolkOne &f = folk[swarms[s.who & 511].planted.z + (s.who >> 9)];
     Thin o;
     o.at = clip * float4(float3(s.place) + many_spin(float4(short4(s.turn)) / 32767, folk_at(folk_rows(rows, f.rows, holds[id]), float3(places[id]))) * float(s.size), 1);
     o.uv = looks[id].uv; o.normal = 0; o.color = 0; o.tag = f.tag;
@@ -87,7 +87,7 @@ vertex BentMoved vs_folk_move(uint id [[vertex_id]], uint copy [[instance_id]], 
                               const device float4 *rows [[buffer(2)]], const device uint2 *holds [[buffer(3)]], const device FolkOne *folk [[buffer(4)]], device const uint *order [[buffer(5)]],
                               device const ManySeen *seen [[buffer(6)]], device const ManySwarm *swarms [[buffer(7)]], device const packed_float3 *places [[buffer(8)]], device const DetailLook *looks [[buffer(9)]]) {
     const ManySeen s = seen[order[copy]];
-    const device FolkOne &f = folk[swarms[s.who & 255].planted.z + (s.who >> 8)];
+    const device FolkOne &f = folk[swarms[s.who & 511].planted.z + (s.who >> 9)];
     const float3 p = float3(places[id]);
     const float3 now = float3(s.place) + many_spin(float4(short4(s.turn)) / 32767, folk_at(folk_rows(rows, f.rows, holds[id]), p)) * float(s.size);
     float3 was = now;

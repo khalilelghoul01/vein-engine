@@ -335,7 +335,7 @@ static void describe(Waves *a, const float *s) {
 }
 
 static SDL_GPUComputePass *computing(SDL_GPUCommandBuffer *c, SDL_GPUComputePipeline *p, const SDL_GPUStorageTextureReadWriteBinding *t, uint32_t tn, SDL_GPUBuffer *out, SDL_GPUBuffer *in) {
-    SDL_GPUComputePass *r = SDL_BeginGPUComputePass(c, t, tn, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = out, .cycle = true }, out != NULL);
+    SDL_GPUComputePass *r = SDL_BeginGPUComputePass(c, t, tn, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = out, .cycle = false }, out != NULL);
     if (!r) { refuse("water"); return NULL; }
     SDL_BindGPUComputePipeline(r, p);
     if (in) SDL_BindGPUComputeStorageBuffers(r, 0, &in, 1);
@@ -485,7 +485,7 @@ static bool basins(Water *w, SDL_GPUCommandBuffer *c, Basins *b, bool live, cons
     if (all) {
         SDL_GPUCopyPass *p = render_sends(c);
         if (!p) return refuse("a pool");
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ w->carries, 0 }, &(SDL_GPUBufferRegion){ w->stirred, 0, all * STIR * 4 }, true);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ w->carries, 0 }, &(SDL_GPUBufferRegion){ w->stirred, 0, all * STIR * 4 }, false);
         render_sent(p);
     }
     b->now ^= 1;
@@ -822,8 +822,8 @@ SDL_GPUTexture *water_draw(Water *w, SDL_GPUCommandBuffer *c, WaterView **of, co
         if (!v->wet || !v->face || !v->far || !v->lit || !v->mirror || !v->since) { refuse("no memory for a picture of this size"); water_view_close(w, v); *of = NULL; return NULL; }
     }
     /* The depth is its own: what is under water stays known, both for the light and for finding out what is hidden. */
-    SDL_GPUColorTargetInfo ct[3] = { { .texture = v->face, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = v->far, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true }, { .texture = v->since, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = true } };
-    SDL_GPUDepthStencilTargetInfo dt = { .texture = v->wet, .clear_depth = 1, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = true };
+    SDL_GPUColorTargetInfo ct[3] = { { .texture = v->face, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = false }, { .texture = v->far, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = false }, { .texture = v->since, .load_op = SDL_GPU_LOADOP_CLEAR, .cycle = false } };
+    SDL_GPUDepthStencilTargetInfo dt = { .texture = v->wet, .clear_depth = 1, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = false };
     SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, ct, 3, &dt);
     if (!r) { refuse("water"); return NULL; }
     const SDL_GPUViewport view = { 0, 0, (float)f->w, (float)f->h, 0, 1 };
@@ -839,7 +839,7 @@ SDL_GPUTexture *water_draw(Water *w, SDL_GPUCommandBuffer *c, WaterView **of, co
     if (rays) for (uint32_t k = 0; k < n; k++) looks[k].mesh[3] |= RAYS;
     if (rays) {
         SDL_PushGPUComputeUniformData(c, 0, f->globals, (uint32_t)f->bytes); SDL_PushGPUComputeUniformData(c, 1, looks, n * (uint32_t)sizeof *looks);
-        SDL_GPUComputePass *p = computing(c, w->mirror, &(SDL_GPUStorageTextureReadWriteBinding){ .texture = v->mirror, .cycle = true }, 1, NULL, NULL);
+        SDL_GPUComputePass *p = computing(c, w->mirror, &(SDL_GPUStorageTextureReadWriteBinding){ .texture = v->mirror, .cycle = false }, 1, NULL, NULL);
         if (!p) return NULL;
         SDL_GPUTexture *any = m->sea.tilt ? m->sea.tilt : m->breeze.tilt;
         SDL_BindGPUComputeStorageBuffers(p, 0, f->scene, 5);
@@ -866,7 +866,7 @@ SDL_GPUTexture *water_draw(Water *w, SDL_GPUCommandBuffer *c, WaterView **of, co
         SDL_EndGPUComputePass(p);
         maps[15].texture = v->steps;
     }
-    SDL_GPUColorTargetInfo to = { .texture = v->lit, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = true };
+    SDL_GPUColorTargetInfo to = { .texture = v->lit, .load_op = SDL_GPU_LOADOP_DONT_CARE, .cycle = false };
     if (!(r = SDL_BeginGPURenderPass(c, &to, 1, NULL))) { refuse("water"); return NULL; }
     SDL_SetGPUViewport(r, &view); SDL_SetGPUScissor(r, &part);
     SDL_PushGPUFragmentUniformData(c, 0, f->globals, (uint32_t)f->bytes); SDL_PushGPUFragmentUniformData(c, 1, looks, n * (uint32_t)sizeof *looks);

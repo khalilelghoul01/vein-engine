@@ -1,8 +1,9 @@
-/// Heavy models: which of their clusters a view may need. The graphics card decides one by one, see detail.metal; here
+/// Models in clusters: which of them a view may need. The graphics card decides one by one, see detail.metal; here
 /// whole blocks of groups are left out that are too fine or too coarse for where the model stands.
 namespace render
 
-/// Groups that are looked through together: up to 64 next to each other, all of one round.
+/// Groups that are looked through together: up to 64 next to each other. Those of a round with few of them are together with the next round, so that a model of a few
+/// hundred triangles is a single question.
 @derive(Copy)
 priv struct Block { first: u32, count: u32, most: f32, least: f32 }
 
@@ -64,26 +65,29 @@ fn Renderer.fine(r: Renderer, m: asset.Model) -> Option<Fine> needs { Native } f
     let first: [u32; 1] = [0]
     let id = Native.detail_put(r.gpu, m.vertices, d.vertices, d.triangles, d.clusters, d.groups, sided, mut first)
     if id == 0 { fail problem() }
-    let out = Fine { id, blocks: [], count: m.parts.len().to_u32(), reach: 0.0 }
-    let middle = m.low.add(m.high).scale(0.5)
+    .Some(Fine.of(id, first[0], d.clusters, d.groups, m.parts.len().to_u32(), m.low.add(m.high).scale(0.5)))
+}
+
+/// `first`: where the groups are on the graphics card. `count`: the parts of the model.
+fn Fine.of(id: u32, first: u32, clusters: Vec<u32>, groups: Vec<u32>, count: u32, middle: math.Vec3) -> Fine {
+    let out = Fine { id, blocks: [], count, reach: 0.0 }
     let round: u32 = std.u32.MAX
-    for i in 0..d.groups.len() / asset.GROUP {
+    for i in 0..groups.len() / asset.GROUP {
         let g = i * asset.GROUP
-        if d.groups[g + 11] != round || out.blocks[out.blocks.len() - 1].count == 64 {
-            round = d.groups[g + 11]
-            out.blocks.push(Block { first: first[0] + i.to_u32(), count: 0, most: 0.0, least: asset.ENDLESS })
-        }
+        let had = if out.blocks.len() == 0 { 64u32 } else { out.blocks[out.blocks.len() - 1].count }
+        if had == 64 || groups[g + 11] != round && had >= 16 { out.blocks.push(Block { first: first + i.to_u32(), count: 0, most: 0.0, least: asset.ENDLESS }) }
+        round = groups[g + 11]
         let last = out.blocks.len() - 1
         out.blocks[last].count += 1
-        out.blocks[last].most = out.blocks[last].most.max(std.f32.from_bits(d.groups[g + 8]))
-        out.reach = out.reach.max(ball(d.groups, g, middle)).max(ball(d.groups, g + 4, middle))
-        let from = d.groups[g + 9].to_u64()
-        for c in from..from + d.groups[g + 10].to_u64() {
-            out.blocks[last].least = out.blocks[last].least.min(std.f32.from_bits(d.clusters[c * asset.CLUSTER + 8]))
-            out.reach = out.reach.max(ball(d.clusters, c * asset.CLUSTER + 4, middle))
+        out.blocks[last].most = out.blocks[last].most.max(std.f32.from_bits(groups[g + 8]))
+        out.reach = out.reach.max(ball(groups, g, middle)).max(ball(groups, g + 4, middle))
+        let from = groups[g + 9].to_u64()
+        for c in from..from + groups[g + 10].to_u64() {
+            out.blocks[last].least = out.blocks[last].least.min(std.f32.from_bits(clusters[c * asset.CLUSTER + 8]))
+            out.reach = out.reach.max(ball(clusters, c * asset.CLUSTER + 4, middle))
         }
     }
-    .Some(out)
+    out
 }
 
 /// How far from `middle` the ball at `at` reaches.
@@ -129,11 +133,16 @@ fn Plan.looker(mut p: Plan, l: Looker) -> u32 {
     n
 }
 
-/// Asks for the items `order[from..]` of one heavy model as seen by `l`, and returns the first of the lists they end up
-/// in: one per part, or a single one for all parts.
-fn Plan.ask(mut p: Plan, h: Held, d: Fine, l: Looker, view: u32, from: u64, together: bool) -> u32 {
+/// Asks for the items `order[from..]` of one heavy model as seen by `l`, and returns the first of the lists they end up in: one per part.
+fn Plan.lists(mut p: Plan, h: Held, d: Fine, l: Looker, view: u32, from: u64) -> u32 {
     let bin = p.bins
-    p.bins += if together { 1 } else { d.count }
+    p.bins += d.count
+    p.ask(h, d, l, view, from, bin, false)
+    bin
+}
+
+/// The same for the list `bin`, which stands for the first part, or, all `together`, for all of them.
+fn Plan.ask(mut p: Plan, h: Held, d: Fine, l: Looker, view: u32, from: u64, bin: u32, together: bool) {
     let one = if together { 0x80000000u32 } else { 0u32 }
     for k in from..p.order.len() {
         let item = p.order[k]
@@ -162,7 +171,6 @@ fn Plan.ask(mut p: Plan, h: Held, d: Fine, l: Looker, view: u32, from: u64, toge
             p.jobs.append_copy([item, b.first, bin, view | b.count << 8 | one])
         }
     }
-    bin
 }
 
 /// The draw records for what `ask` finds. They have the number of a list where others have their first index.

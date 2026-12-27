@@ -48,6 +48,9 @@ pub fn build_at(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gone:
     s.pictured(models, v, places, gone, marks)
 }
 
+/// So many metres before the lens of a film low plants give way.
+const BEFORE_LENS: f32 = 7.0
+
 fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gone: Vec<bool>, marks: Marks) -> Shown {
     let count = s.things.len()
     let frame = render.Frame { view_from: v.view_from, projection: v.projection, eye: v.eye, grid: marks.grid, time: v.seconds, items: Vec.with_capacity(count) }
@@ -55,6 +58,7 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
     let ids: Vec<str> = Vec.with_capacity(count)
     let boxes: Vec<math.Aabb> = Vec.with_capacity(count)
     let (who, tall) = models.walker_in(s, places)
+    let (by, wide) = if v.filmed { let p = v.eye.add(v.forward.scale(BEFORE_LENS)); (math.Vec4.new(p.x, p.y, p.z, 0.1), 0.0f32) } else { (who, tall) }
     let layers: Vec<Layered> = []
     let sheets: Vec<Sheet> = []
     for i in 0..count {
@@ -63,9 +67,9 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
         let around = math.Aabb.EMPTY
         while layers.len() > 0 { if layers[layers.len() - 1].end > i { break }; close_layer(mut layers, v, mut frame) }
         while sheets.len() > 0 { if sheets[sheets.len() - 1].end > i { break }; let _ = try sheets.pop() }
-        if v.through { if t.parts.parallax is .Some(k) { if k.repeat { layers.push(Layered { end: s.end(i), from: frame.flats.len() }) } } }
+        if v.through { if s.all.parallax.of(i) is .Some(k) { if k.repeat { layers.push(Layered { end: s.end(i), from: frame.flats.len() }) } } }
         if gone.len() > 0 { if gone[i] { boxes.push(around); continue } }
-        if t.parts.mesh is .Some(mesh) {
+        if s.all.mesh.of(i) is .Some(mesh) {
             if mesh.visible && models.shows(mesh.model) {
                 let item = render.Item { model: render.ModelId {}, world: places[i], tag: i.to_u32() + 1, mark: if marked.len() > 0 { marked[i] } else { 0 } }
                 let broken = true
@@ -88,38 +92,38 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
                 if item.opacity > 0.0 { frame.items.push(item) }
             }
         }
-        if t.parts.plant is .Some(p) {
+        if s.all.plant.of(i) is .Some(p) {
             around = models.plant_box(s, t.id, p)
             models.show_plant(s, t.id, p, places[i], i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v.seconds, mut frame)
         }
-        if t.parts.sprite is .Some(k) {
+        if s.all.sprite.of(i) is .Some(k) {
             let n = frame.flats.len()
-            models.show_sprite(k, t.goes(), s.walker_of(i) is .Some(_), places[i], i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v, mut frame)
+            models.show_sprite(k, s.all.stands(i), s.walker_of(i) is .Some(_), places[i], i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v, mut frame)
             // Tiles touch each other, and a smoothed edge would let through what is behind them.
-            if t.parent != NONE { if s.things[t.parent.to_u64()].parts.map is .Some(_) { let n = frame.flats.len() - 1; frame.flats[n].edges = false } }
-            if t.parts.parallax is .Some(_) && layers.len() > 0 { layers[layers.len() - 1].wide = frame.flats[frame.flats.len() - 1].right.length() }
+            if t.parent != NONE { if s.all.map.of(t.parent.to_u64()) is .Some(_) { let n = frame.flats.len() - 1; frame.flats[n].edges = false } }
+            if s.all.parallax.of(i) is .Some(_) && layers.len() > 0 { layers[layers.len() - 1].wide = frame.flats[frame.flats.len() - 1].right.length() }
             if sheets.len() > 0 { let at = frame.flats[n].middle; lie_on(mut frame, sheets[sheets.len() - 1].flat, n, at) }
             sheets.push(Sheet { end: s.end(i), flat: n })
         }
-        if t.parts.text is .Some(k) {
+        if s.all.text.of(i) is .Some(k) {
             let n = frame.flats.len()
             models.write(k, .None, places[i], i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v.right, v.up, mut frame)
             if sheets.len() > 0 { lie_on(mut frame, sheets[sheets.len() - 1].flat, n, origin(places[i])) }
         }
-        if models.card_box(t.parts) is .Some(b) { around = if around.is_empty() { b } else { around.expand(b.min).expand(b.max) } }
-        if t.parts.panel is .Some(k) { if k.place == .World { if s.is_board(i) { models.show_board(s, i, k, places[i], if marked.len() > 0 { marked[i] } else { 0 }, mut frame); if t.parts.mesh is .None { around = PLATE } } } }
+        if models.card_box(s.all, i) is .Some(b) { around = if around.is_empty() { b } else { around.expand(b.min).expand(b.max) } }
+        if s.all.panel.of(i) is .Some(k) { if k.place == .World { if s.is_board(i) { models.show_board(s, i, k, places[i], if marked.len() > 0 { marked[i] } else { 0 }, mut frame); if s.all.mesh.of(i) is .None { around = PLATE } } } }
         boxes.push(around)
-        if t.parts.light is .Some(l) { frame.lamps.push(render.Lamp { now: flame(l.flicker, v.seconds, i), ..lamp(l, places[i]) }) }
-        if t.parts.water is .Some(w) {
+        if s.all.light.of(i) is .Some(l) { frame.lamps.push(render.Lamp { now: flame(l.flicker, v.seconds, i), ..lamp(l, places[i]) }) }
+        if s.all.water.of(i) is .Some(w) {
             let one = water(w, places[i], i.to_u32() + 1, v.seconds)
             if w.kind == .River { one.run = models.run_id(t.id) }
             frame.waters.push(one)
         }
-        if t.parts.liquid is .Some(k) { frame.liquids.push(liquid(k, places[i], i.to_u32() + 1, v.seconds)) }
-        if t.parts.scatter is .Some(k) { models.show_sown(s, t.id, k, origin(places[i]), i.to_u32() + 1, v.seconds, who, tall, mut frame) }
-        if t.parts.city is .Some(k) { models.show_town(s, t.id, k, origin(places[i]), i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v, who, tall, mut frame) }
-        if t.parts.particles is .Some(k) { models.show_dust(k, places[i], i.to_u32() + 1, v.seconds + v.flow, mut frame) }
-        if t.parts.fog is .Some(k) { frame.air.push(fog(k, places[i], v.seconds)) }
+        if s.all.liquid.of(i) is .Some(k) { frame.liquids.push(liquid(k, places[i], i.to_u32() + 1, v.seconds)) }
+        if s.all.scatter.of(i) is .Some(k) { models.show_sown(s, t.id, k, origin(places[i]), i.to_u32() + 1, v.seconds, by, wide, v.filmed, mut frame) }
+        if s.all.city.of(i) is .Some(k) { models.show_town(s, t.id, k, origin(places[i]), i.to_u32() + 1, if marked.len() > 0 { marked[i] } else { 0 }, v, who, tall, mut frame) }
+        if s.all.particles.of(i) is .Some(k) { models.show_dust(k, places[i], i.to_u32() + 1, v.seconds + v.flow, mut frame) }
+        if s.all.fog.of(i) is .Some(k) { frame.air.push(fog(k, places[i], v.seconds)) }
     }
     while layers.len() > 0 { close_layer(mut layers, v, mut frame) }
     models.show_swarms(s, places, gone, marks.called, v.seconds, who, tall, mut frame)
@@ -131,8 +135,7 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
             if b.skin != 0 {
                 let place = frame.items[k].world
                 if models.skin(q.skin) is .Some(x) {
-                    let (sent, parts) = x.for_share(tall_in(frame, place, q.at, b))
-                    if sent != 0 { b.skin = sent; b.parts = parts }
+                    if x.sent != 0 { b.skin = x.sent; b.parts = x.parts.clone() }
                 }
                 // Somebody is dragging it.
                 if place != q.at { carried(mut b, place.mul(q.at.try_inverse() ?? math.Mat4.IDENTITY)) }
@@ -144,7 +147,8 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
     }
     if s.unseen(v) is .Some(out) { take_out(out, mut frame) }
     frame.around = surroundings(s, models)
-    if s.things.find_index({ t => t.parts.daytime is .Some(_) }) is .Some(i) { if s.things[i].parts.daytime is .Some(k) { at_hour(k, mut frame) } }
+    if frame.around.picture.n > 0 && s.all.daytime.len() == 0 { sun_of_picture(s, models, mut frame) }
+    if s.all.daytime.first() is .Some(i) { if s.all.daytime.of(i) is .Some(k) { at_hour(k, mut frame) } }
     frame.film = finished(s, v, places, models.prints)
     // From far away without perspective, everything would drown in it.
     if v.flat { frame.around.fog = 0.0 }
@@ -154,10 +158,20 @@ fn Scene.pictured(s: Scene, models: Models, v: View, places: Vec<math.Mat4>, gon
     shown
 }
 
-/// How much of the height of the picture a figure takes.
-priv fn tall_in(f: render.Frame, place: math.Mat4, was: math.Mat4, b: render.Bent) -> f32 {
-    let far = if f.projection.z_axis.w == 0.0 { 1.0 } else { std.num.max(origin(place).distance(f.eye), 0.01) }
-    (b.high.y - b.low.y) * place.y_axis.length() / std.num.max(was.y_axis.length(), 1.0e-6) * f.projection.y_axis.y.abs() * 0.5 / far
+/// The sun in the picture of a sky shines, and throws shadows, unless the scene has one of its own.
+fn sun_of_picture(s: Scene, m: Models, mut f: render.Frame) {
+    if f.lamps.any({ x => x.kind == .Sun }) { return }
+    for k in s.all.sky.rows {
+        let .Some(p) = m.domes.of(k.picture) else { continue }
+        if p.id != f.around.picture { continue }
+        let .Some(sun) = p.sun else { return }
+        // The picture is turned to the left, and so is what is in it.
+        let (c, t) = (std.f32.cos(f.around.turn), std.f32.sin(f.around.turn))
+        let way = math.Vec3.new(sun.way.x * c + sun.way.z * t, sun.way.y, sun.way.z * c - sun.way.x * t)
+        let by = std.num.max(f.around.strength, 0.0)
+        f.lamps.push(render.Lamp { kind: .Sun, direction: way.neg(), color: [sun.color[0] * by, sun.color[1] * by, sun.color[2] * by], shadows: true, size: p.wide })
+        return
+    }
 }
 
 /// Moves a figure with all its bones.
@@ -220,13 +234,13 @@ fn flame(much: f32, seconds: f64, which: u64) -> f32 {
 fn surroundings(s: Scene, m: Models) -> render.Surroundings {
     let sum: [f32; 3] = [0.0, 0.0, 0.0]
     let lights = false
-    for t in s.things {
-        if t.parts.sky is .Some(k) {
+    for t_at in 0..s.things.len() {
+        if s.all.sky.of(t_at) is .Some(k) {
             let turn = if k.turn.is_finite() { (k.turn % 360.0) * TURN } else { 0.0 }
-            let own = render.Surroundings { top: linear(k.top), horizon: linear(k.horizon), ground: linear(k.ground), strength: k.strength, fog: k.fog, clouds: k.clouds, turn }
+            let own = render.Surroundings { top: linear(k.top), horizon: linear(k.horizon), ground: linear(k.ground), strength: k.strength, light: k.light, fog: k.fog, fog_high: k.fog_high, clear: if k.clear.is_finite() { std.num.max(k.clear, 0.0) } else { 0.0 }, clouds: k.clouds, turn }
             return if m.domes.of(k.picture) is .Some(p) { render.Surroundings { top: p.top, horizon: p.horizon, ground: p.ground, picture: p.id, ..own } } else { own }
         }
-        if t.parts.light is .Some(l) {
+        if s.all.light.of(t_at) is .Some(l) {
             lights = true
             let c = linear(l.color)
             if l.kind == .Sun { for i in 0..3 { sum[i] += c[i] * std.num.max(l.intensity, 0.0) } }

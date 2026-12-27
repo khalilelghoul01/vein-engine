@@ -11,6 +11,7 @@ fn Editor.paint(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, mut fr
     }
     let w = (e.view_w * e.scale).round().to_u32()
     let h = (e.view_h * e.scale).round().to_u32()
+    if e.debug.costs != e.debug.counts { e.debug.counts = e.debug.costs; if !render.clock(e.debug.costs) && e.debug.costs { e.debug.costs = false; e.debug.counts = false; e.say("This graphics card cannot say what it costs", true) }; e.debug.table = render.Costs {} }
     // Asked for while the game is still in its place: the lines are mostly the game's.
     let lines = if e.run is .Some(_) { e.debug_lines() } else { [] }
     if move e.run.take() is .Some(run) {
@@ -20,6 +21,7 @@ fn Editor.paint(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, mut fr
         run.seen = run.game.cuts()
         shown.frame.lines.append_move(lines)
         e.show(mut sh, mut r, shown.frame, w, h)
+        e.count_costs()
         run.game.brushed(r.touched()); run.game.flocked(r.flocks())
         let between = if run.paused { 1.0 } else { run.left }
         let l = run.face.list(run.game.scene(), run.game.view(between, w.to_f32(), h.to_f32()), run.game.places(between), run.game.gone())
@@ -28,6 +30,7 @@ fn Editor.paint(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, mut fr
         return
     }
     let rests = e.paint_screens(mut r, mut front)
+    render.clock_mark("")
     if e.stale || !rests || flows {
         if e.stale { e.wide_due = e.now + 150_000_000 }
         e.stale = false
@@ -41,11 +44,20 @@ fn Editor.paint(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, mut fr
     }
     let frame = e.shown.frame.clone()
     frame.lines.append_move(e.debug_lines())
+    render.clock_mark("what there is")
     e.show(mut sh, mut r, frame, w, h)
+    e.count_costs()
     if !rests { e.settling = true }
     e.paint_front(mut sh, mut front, w, h)
     if e.click is .Some(_) { e.answer_click(mut r, w, h) }
 }
+
+fn Editor.count_costs(mut e: Editor) needs { render.Native } {
+    if e.debug.costs { if render.clock_told(COUNTED) is .Some(t) { e.debug.table = t; e.debug.table_at = e.now } }
+}
+
+/// After so many pictures the table of what they cost is new.
+const COUNTED: u32 = 40
 
 /// Hands the newest picture to the window. It stays on the graphics card all the way.
 fn Editor.show(mut e: Editor, mut sh: ui.Window, mut r: render.Renderer, f: render.Frame, w: u32, h: u32) needs { ui.WindowHost, ui.MacUnsafeHost, render.Native } {
@@ -124,7 +136,7 @@ fn Editor.frame_once(mut e: Editor) {
         // All of a wide land at once is far away in the haze. That one begins behind the player, near enough that no tree stands between.
         if std.f32.max(all.max.x - all.min.x, all.max.z - all.min.z) > 120.0 {
             for i in 0..e.scenery.things.len() {
-                if e.scenery.things[i].parts.player is .None || i >= e.shown.places.len() { continue }
+                if e.scenery.all.player.of(i) is .None || i >= e.shown.places.len() { continue }
                 let m = e.shown.places[i]
                 e.eye = stage.Eye { target: stage.origin(m).add(math.Vec3.new(0.0, 1.3, 0.0)), yaw: std.f32.atan2(m.z_axis.x, m.z_axis.z) * 180.0 / std.f32.PI, pitch: -13.0, distance: 5.5, ..e.eye }
                 return
@@ -169,4 +181,4 @@ fn Editor.flow_on(mut e: Editor) -> bool {
 }
 
 /// Something is moving, so the next picture should come at once.
-fn Editor.lively(e: Editor) -> bool { e.run is .Some(_) || e.time.plays || !(e.grab is .None) || e.glide is .Some(_) || e.click is .Some(_) || e.stale || e.settling || (e.shown.frame.dust.len() > 0 && !e.pad.away) }
+fn Editor.lively(e: Editor) -> bool { (if e.run is .Some(r) { !r.paused || r.once } else { false }) || e.time.plays || !(e.grab is .None) || e.glide is .Some(_) || e.click is .Some(_) || e.stale || e.settling || (e.shown.frame.dust.len() > 0 && !e.pad.away) }

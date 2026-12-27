@@ -612,8 +612,9 @@ kernel void dust_put(uint at [[threadgroup_position_in_grid]], uint k [[thread_i
     const DustSpeck s = specks[l.what.w + chunks[at].y + k];
     const DustNow n = dust_now(l, o, s);
     const float3 to = g.eye.xyz - n.at * g.eye.w;
-    const float far_away = g.eye.w > 0 ? length(to) : 0, gone = fogged(g, far_away);
+    const float far_away = g.eye.w > 0 ? length(to) : 0;
     const float3 away = g.eye.w > 0 ? to / max(far_away, 1e-4) : g.eye.xyz;
+    const float gone = fogged(g, -away, far_away);
     const float there = dust_there(l, n.share) * n.edge;
     // The fog in front of it: its light, and how much it leaves.
     const float4 in_picture = g.clip * float4(n.at, 1);
@@ -1144,7 +1145,7 @@ kernel void dust_shade(uint i [[thread_position_in_grid]], constant Globals &g [
     order[(flame ? thick : 0) + before] = i;
 
     device DustPuff &out = puffs[i];
-    const float gone = fogged(g, away);
+    const float gone = fogged(g, -front, away);
     const float4 in_picture = g.clip * float4(p, 1);
     const float2 uv = saturate(in_picture.xy / max(in_picture.w, 0.02) * float2(0.5, -0.5) + 0.5);
     const float4 fog = air_front(g, air, shadows, sun, air_sum, air_suns, uv, max(-(g.view * float4(p, 1)).z, 0.02), float(q.own) / 65536);
@@ -1310,7 +1311,7 @@ fragment DustOut fs_dust_shone(DustTile i [[stage_in]], float4 was [[color(0)]],
     if (max3(sum) < 1e-4) discard_fragment();
     const float3 c = base.read(p).rgb;
     const uint k = what.read(p).r >> 20 & 63;
-    return dust_over(was, sum * c * c * (k < 60 ? 1 - float(k) / 63 : 1) * (1 - fogged(g, own)), 0);
+    return dust_over(was, sum * c * c * (k < LOOSE ? 1 - float(k) / 63 : 1) * (1 - fogged(g, float3(0, 0, -1), own)), 0);
 }
 
 // Lays the smoke over the picture. At edges of things only those of the four nearest count that lie as deep.

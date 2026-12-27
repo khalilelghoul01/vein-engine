@@ -47,6 +47,8 @@ pub struct Many {
     /// The middle of the player and how wide the player is around it, or 0, and half the player's height. Members flee from there, and grass bends away.
     pub player: math.Vec4 = math.Vec4.ZERO
     pub tall: f32 = 0.9
+    /// A film is made of it: `player` is then a point some metres before the lens, and low plants on the way there lie down.
+    pub filmed: bool = false
     pub touch: Contact = .Nothing
     /// What they are like that move as a `.Flock`, `.Chase` or `.Flee`. None is any thing that moves with others.
     pub flock: Option<Flock> = .None
@@ -125,6 +127,7 @@ const GRASS: u32 = 6
 const LEAF: u32 = 8
 const TWIG: u32 = 10
 const CARD: u32 = 12
+const BARK: u32 = 14
 /// The form of a plant that is a flat picture.
 const CARD_FORM: u32 = 7
 /// In the draws of leaves, in place of where their first record is: then the view and which crown of the picture follow.
@@ -133,7 +136,7 @@ const FORMS: u64 = 8
 const SWARM: u64 = 128
 const DOT_LISTS: u64 = 64
 /// So many swarms one picture can show, as in many_own.h. One Scatter needs one for each form of its plants, and plants that stand alone one for each form and colour.
-pub const MOST_SWARMS: u64 = 256
+pub const MOST_SWARMS: u64 = 512
 
 /// Makes a model fit for swarms. `forms` come from `asset.forms_of(m)`, and `most` is how many members there will be at once in all
 /// swarms together: the memory for them is taken now, so that no picture has to wait for it. Call it before the first picture, for every
@@ -211,7 +214,8 @@ fn Renderer.stand(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
         for x in groups[g] {
             // From the first one of them, so that a single one that moves needs no new list.
             let at = x.place.sub(first.place)
-            packed.append_copy([at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), turned(x.yaw) | sized(x.size) << 16, (x.tag & 0xffffff) | 0xff000000])
+            let tip = (std.num.clamp(x.tip / (std.f32.PI * 2.0 / 3.0), 0.0, 1.0) * 4095.0).round().to_u32()
+            packed.append_copy([at.x.to_bits(), at.y.to_bits(), at.z.to_bits(), turned(x.yaw) | ((sized(x.size) & 0xfff0) | (15 - (tip & 15))) << 16, (x.tag & 0xffffff) | (255 - (tip >> 4)) << 24])
             members.push(Planted { place: at, rise: [x.yaw, x.size], number: x.tag & 0xffffff })
             largest = largest.max(x.size)
         }
@@ -342,7 +346,7 @@ fn Plan.swarms(mut p: Plan, f: Frame, models: Vec<Option<Held>>, planted: Vec<Op
             x.other[0], x.other[1], x.other[2], x.roughness,
             c.plain[0], c.plain[1], c.plain[2], x.glow,
             c.ball.x, c.ball.y, c.ball.z, c.ball.w,
-            c.down, c.thick, 0.0, std.f32.clamp(x.wind, 0.0, 1.0),
+            c.down, c.thick, if x.filmed { 1.0f32 } else { 0.0 }, std.f32.clamp(x.wind, 0.0, 1.0),
             x.player.x, x.player.y, x.player.z, x.player.w, 0.0, 0.0, 0.0, x.tall,
         ]
         for q in numbers { p.many.push(q.to_bits()) }
@@ -480,7 +484,9 @@ priv fn Plan.see_swarms(mut p: Plan, models: Vec<Option<Held>>, s: [math.Vec4; 6
             let first = (p.many_args.len() / 8).to_u32()
             for f in 0..c.errors.len() { p.many_args.append_copy([q.runs[f * 2 + 1], 0, q.runs[f * 2], 0, 0, p.many_lists + f.to_u32(), 0, 0]) }
             if c.grass { p.draws.append_copy([MANY | GRASS, c.id, first, c.errors.len().to_u32(), 0, 0, 1, 0]); continue }
-            p.draws.append_copy([MANY | q.kind, c.id, first, c.errors.len().to_u32(), q.material, 0, 1, 0])
+            // Trunks fade before the camera itself, and nowhere else.
+            let kind = if c.bark && view == 0 && q.kind == 0 { BARK } else { q.kind }
+            p.draws.append_copy([MANY | kind, c.id, first, c.errors.len().to_u32(), q.material, 0, 1, 0])
         }
         if c.card != 0 && view == 0 {
             p.draws.append_copy([MANY | CARD, c.id, (p.many_args.len() / 8).to_u32(), 1, 0, 0, 1, 0])
@@ -623,6 +629,7 @@ pub fn Renderer.touched(mut r: Renderer) -> Vec<Touch> needs { Native } {
 pub fn Renderer.step(mut r: Renderer, f: Frame) needs { Native } fails { Error } {
     if !r.many { return }
     r.plan.hold = false
+    r.plan.window = false
     r.lay(f, 1, 1, false)?
     let p = r.plan
     if Native.step(r.gpu, p.globals, p.instances, p.tags, p.order, p.draws, p.ranges,

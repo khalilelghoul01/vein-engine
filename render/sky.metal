@@ -38,6 +38,26 @@ static float cloud_noise(float2 p, int sizes) {
 // Light of streets and windows that the haze sends back: most of it low, where one looks through more air.
 static float3 lamplight(constant Globals &g, float y) { return g.lamplight.rgb * (y > 0 ? mix(1.7, 0.75, sqrt(y)) : 1.7 * exp(y * 6)); }
 
+constant uint OVER_CLOUDS = 1, OVER_PICTURE = 2;               // the two lowest bits of counts.w, see `sky_over` in sky.c
+
+// The soft light of the picture of a sky, as nine colours: what is even, what differs from side to side, and from quarter to quarter. The sun in it is taken out, that shines as a
+// lamp does. See `sky_parted` in sky.c, which also multiplied them with the constants of these functions.
+static float3 pictured_sum(constant Globals &g, float3 d, float3 bands) {
+    const float turned = g.pictured[0].w, side = g.pictured[1].w;
+    d = float3(d.x * turned - d.z * side, d.y, d.z * turned + d.x * side);
+    constant float4 *c = g.pictured;
+    return max(c[0].rgb * bands.x + (c[1].rgb * d.y + c[2].rgb * d.z + c[3].rgb * d.x) * bands.y
+        + (c[4].rgb * (d.x * d.y) + c[5].rgb * (d.y * d.z) + c[6].rgb * (3 * d.z * d.z - 1) + c[7].rgb * (d.x * d.z) + c[8].rgb * (d.x * d.x - d.y * d.y)) * bands.z, 0.0) * g.top.w;
+}
+// From one direction, a little softened, or there would be dark rings around what is bright. And from the whole half ball around n.
+static float3 pictured_light(constant Globals &g, float3 d) { return pictured_sum(g, d, float3(1, 0.85, 0.5)); }
+static float3 pictured_soft(constant Globals &g, float3 n) { return pictured_sum(g, n, float3(1, 2.0 / 3, 0.25)); }
+// What a rough mirror shows: the rougher, the more of the sides run into each other.
+static float3 pictured_rough(constant Globals &g, float3 r, float rough) {
+    const float a = rough * rough;
+    return pictured_sum(g, r, float3(1, max(exp(-a * a), 2.0 / 3) * 0.95, max(exp(-4 * a * a), 0.25) * 0.8));
+}
+
 // The light of the sun, but no more than `most` of it. All three colors get less together: each one cut off alone makes a yellow evening sun of an orange one.
 static float3 sun_light(constant Globals &g, float most) { return g.sun_color.rgb * min(1.0, most / max(max3(g.sun_color.rgb), 1e-4)); }
 // The light around the sun: a wide soft part and narrow ones. Around a low sun it is narrower and brighter, so that there is gold near it and blue above.
@@ -56,6 +76,7 @@ static float3 cloud_light(constant Globals &g, float glow) {
 // How much of what comes from above comes from clouds.
 static float cloud_share(constant Globals &g) { return (g.counts.w & 3) == 2 ? 0 : g.top.w < 0.35 ? g.top.w * 0.17 : 0.06 + (g.top.w - 0.35) * 0.55; }
 static float3 sky_light(constant Globals &g, float3 d) {
+    if ((g.counts.w & 3) == OVER_PICTURE) return pictured_light(g, d) + lamplight(g, d.y);
     float3 c = sky_color(g, sky_beside(g, sky_weights(d.y), d)) + lamplight(g, d.y);
     if (g.sun_dir.w <= 0) return c;
     float day = sky_day(g), k = saturate(dot(d, g.sun_dir.xyz) * 0.5 + 0.5), low = sun_low(g);
@@ -65,10 +86,11 @@ static float3 sky_light(constant Globals &g, float3 d) {
 }
 // The same from the whole half ball around n, for places that no probe is near. `c`: what the three colours of the sky give there.
 static float3 sky_light_on(constant Globals &g, float3 n, float3 c) {
+    if ((g.counts.w & 3) == OVER_PICTURE) return (pictured_soft(g, n) + g.lamplight.rgb * (0.55 + 0.45 * n.y)) * (g.sun_dir.w > 0 ? g.sun_dir.w : 1);
     c += g.lamplight.rgb * (0.55 + 0.45 * n.y);
     if (g.sun_dir.w <= 0) return c;
     float day = sky_day(g), up = 0.5 + 0.5 * n.y, k = 0.5 + 0.5 * dot(n, g.sun_dir.xyz);
-    return mix(c + sun_light(g, 1.5) * (0.045 * k * k * up * mix(0.45, 1.0, day)), cloud_light(g, 0.1), 0.92 * cloud_share(g) * day * up);
+    return g.sun_dir.w * mix(c + sun_light(g, 1.5) * (0.045 * k * k * up * mix(0.45, 1.0, day)), cloud_light(g, 0.1), 0.92 * cloud_share(g) * day * up);
 }
 // The colour of air a long way off, which far things fade into: that of the horizon, brighter towards the sun, with a little of
 // the sky above and of the ground below, so that it is never one flat colour.
@@ -79,8 +101,30 @@ static float3 haze_color(constant Globals &g, float3 d) {
     float3 tint = g.horizon.rgb / max(max3(g.horizon.rgb), 1e-3);
     return c + sun_light(g, 1.2) * tint * sun_glow(g, normalize(float3(d.x, d.y * 0.75, d.z))) * 0.16;
 }
-// How much of the light of a thing `far` metres away is lost in the air between.
-static float fogged(constant Globals &g, float far) { return g.horizon.w > 0 && g.eye.w > 0 ? 1 - exp2(-far / g.horizon.w) : 0; }
+
+// Metres of air as thick as at height 0 on a way of `far` metres that begins at the height of the eye and rises by `rise` per metre, when it gets thinner to a third every `high` metres.
+static float air_way(float y, float rise, float far, float high) {
+    const float x = rise * far / high;
+    return exp(clamp(-y / high, -20.0, 2.0)) * far * (abs(x) < 1e-3 ? 1 - 0.5 * x : (1 - exp(-clamp(x, -20.0, 20.0))) / x);
+}
+// What the air between the eye and a thing does to its light: how much of it is `left`, and what the air itself throws in from the sun and the sky. Air takes more of the blue than
+// of the red and is thin high up, the dust in it takes all alike and lies low, and fog lies as somebody wants. All of it ends in the colour of the horizon, so that nothing has an edge
+// against the sky.
+constant float3 AIR = float3(5.8e-6, 13.5e-6, 33.1e-6);
+static float3 air_left(constant Globals &g, float3 d, float far) {
+    float3 lost = 0;
+    if (g.air.x > 0 && g.wet[0].w <= 0) lost = AIR * (g.air.y * air_way(g.eye.y, d.y, far, 8000)) + g.air.x * air_way(g.eye.y, d.y, far, 1200);
+    if (g.horizon.w > 0) lost += 0.6931 / g.horizon.w * (g.air.z > 0 ? air_way(g.eye.y, d.y, far, g.air.z * 1.4427) : far);
+    return exp(-lost);
+}
+static bool airy(constant Globals &g, float far) { return g.eye.w > 0 && (g.horizon.w > 0 || (g.air.x > 0 && far > 8)); }
+// `d`: from the eye to the thing, length 1.
+static float3 through_air(constant Globals &g, float3 light, float3 d, float far) {
+    if (!airy(g, far)) return light;
+    return mix(haze_color(g, d), light, air_left(g, d, far));
+}
+// The same as one number, for what is thin itself: how much is lost.
+static float fogged(constant Globals &g, float3 d, float far) { return airy(g, far) ? 1 - air_left(g, d, far).g : 0; }
 
 // Stars: at most one in each cell of a grid on the ball, a few of them bright, none of them blinking.
 static float3 stars(float3 d, float pixel) {
@@ -98,7 +142,6 @@ static float3 stars(float3 d, float pixel) {
 
 // ---- what lies over it, see sky_map.metal
 
-constant uint OVER_CLOUDS = 1, OVER_PICTURE = 2;               // the two lowest bits of counts.w, see `sky_over` in sky.c
 constant float SKY_FOOT = 256, SKY_TABLE = 64, SKY_HIGH = 1024, QUICK_AT = 1024, QUICK_WIDE = 1024, QUICK_HIGH = 256;
 constexpr sampler ALL_AROUND(filter::linear, s_address::repeat, t_address::clamp_to_edge);
 
@@ -201,9 +244,15 @@ static float3 sky_seen(constant Globals &g, texture2d<float> map, float3 d, floa
         const float4 lit = clouds_lit(g, clouds_now(g, map, d), d);
         c = c * lit.a + lit.rgb;
     }
-    if (over == OVER_PICTURE) c = pictured_at(map, pictured_uv(d, g.sun_color.w)).rgb * g.top.w;
+    if (over == OVER_PICTURE) {
+        c = pictured_at(map, pictured_uv(d, g.sun_color.w)).rgb;
+        if (!fine && g.pictured[2].w > 0) c *= min(1.0, g.pictured[2].w / max(luma(c), 1e-4));       // its sun shines as a lamp does, and what mirrors would have it twice
+        c *= g.top.w;
+    }
     c += lamplight(g, d.y);
-    // Haze lies low: thick at the horizon, thinner higher up.
-    float low = hazy ? 1 - exp2(-24 / (max(abs(d.y), 0.004) * g.horizon.w + 6)) : over == OVER_PICTURE ? 0 : exp(-abs(d.y) * 18) * 0.35;
+    // Haze lies low: thinner higher up, and at the horizon nothing is seen through it, neither a cloud nor the end of the land, so that no line is left there.
+    // Under the horizon lies ground without an end, behind as much air as there is between.
+    if (d.y < 0 && !hazy && g.air.x > 0 && over != OVER_PICTURE) return through_air(g, c, d, max(g.eye.y, 2.0) / max(-d.y, 1e-4));
+    float low = hazy ? 1 - exp2(-24 / (abs(d.y) * g.horizon.w + 3)) : over == OVER_PICTURE ? 0 : max(exp(-abs(d.y) * 18) * 0.35, g.air.x > 0 ? exp(-abs(d.y) * 90) : 0.0);
     return mix(c, haze_color(g, d), saturate(low));
 }

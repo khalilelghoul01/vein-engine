@@ -478,7 +478,7 @@ static void custom_mean(Gpu *g, Worn *w, bool wait) {
         memcpy(numbers, w->numbers, sizeof numbers);
         numbers[0] = numbers[1] = 4;                         /* always the same time, so that a picture can be repeated */
         SDL_PushGPUComputeUniformData(c, 0, numbers, sizeof numbers);
-        SDL_GPUComputePass *p = SDL_BeginGPUComputePass(c, NULL, 0, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = w->means, .cycle = true }, 1);
+        SDL_GPUComputePass *p = SDL_BeginGPUComputePass(c, NULL, 0, &(SDL_GPUStorageBufferReadWriteBinding){ .buffer = w->means, .cycle = false }, 1);
         if (p) { SDL_BindGPUComputePipeline(p, pipe); SDL_DispatchGPUCompute(p, 1, 1, 1); SDL_EndGPUComputePass(p); }
         SDL_GPUCopyPass *copy = SDL_BeginGPUCopyPass(c);
         if (copy) { SDL_DownloadFromGPUBuffer(copy, &(SDL_GPUBufferRegion){ w->means, 0, size }, &(SDL_GPUTransferBufferLocation){ w->back, 0 }); SDL_EndGPUCopyPass(copy); }
@@ -551,7 +551,7 @@ static bool custom_begin(Gpu *g, SDL_GPUCommandBuffer *c) {
         w->numbers[1] = w->sent ? w->numbers[0] : u->time;   /* the time of the picture before, for `movement` */
         w->numbers[0] = u->time;
         memcpy(at + off, w->numbers, w->n * 4);
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ u->upload, off }, &(SDL_GPUBufferRegion){ w->buffer, 0, w->n * 4 }, true);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ u->upload, off }, &(SDL_GPUBufferRegion){ w->buffer, 0, w->n * 4 }, false);
         off += OWN_NUMBERS * 4;
         w->sent = true;
     }

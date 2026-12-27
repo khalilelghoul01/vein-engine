@@ -117,7 +117,7 @@ pub fn looking(m: mirror.Mirror, root: str, a: ObserveArgs, still: |mut Scene, M
     let s = Scene.of(m, name)
     let models = Models.new(root)
     models.read(s)
-    let then = if a.second is .Some || s.things.any({ t => t.parts.animated is .Some }) { still(mut s, models, w.to_f32(), h.to_f32()) } else { Still {} }
+    let then = if a.second is .Some || s.all.animated.len() > 0 { still(mut s, models, w.to_f32(), h.to_f32()) } else { Still {} }
     if then.wrong.len() > 0 { fail core.Refused { problems: then.wrong.clone() } }
     let (v, view, at) = if a.camera.len() > 0 { own_picture(s, a)? } else if then.view is .Some(x) { (x, then.name.clone(), x.eye.add(x.forward.scale(10.0))) } else { view_of(s, models, a, w.to_f32(), h.to_f32())? }
     if a.camera.len() > 0 { w = v.w.to_u32(); h = v.h.to_u32() }
@@ -166,14 +166,14 @@ fn own_picture(s: Scene, a: ObserveArgs) -> (View, str, math.Vec3) fails { core.
     if a.view.len() > 0 || a.from is .Some || a.at is .Some { fail core.Refused.one("camera", "it cannot be used together with `view`, `from` or `at`", "Leave them out: a camera's own picture has its own place and size") }
     let word = camera_word(a.camera) ?? a.camera.clone()
     let known: Vec<str> = s.camera_words()
-    for t in s.things { if t.parts.camera is .Some(c) { if t.id == word || t.name == word { if c.onto.len() > 0 { word = c.onto.clone(); break } } else { known.push(t.name.clone()) } } }
+    for t_at in 0..s.things.len() { let t: view Thing = s.things[t_at]; if s.all.camera.of(t_at) is .Some(c) { if t.id == word || t.name == word { if c.onto.len() > 0 { word = c.onto.clone(); break } } else { known.push(t.name.clone()) } } }
     let places = s.places([])
     let turns: Option<bool> = .None
-    for t in s.things { if t.parts.minimap is .Some(k) { if k.camera == word && turns is .None { turns = .Some(k.turns) } } }
+    for k in s.all.minimap.rows { if k.camera == word && turns is .None { turns = .Some(k.turns) } }
     let found = s.camera_onto(word, places, [], if turns is .Some { s.player_stands(places) } else { .None }, turns ?? false)
     if found is .None {
         // One without a word shows the game itself.
-        for i in 0..s.things.len() { if s.things[i].id == word || s.things[i].name == word { if s.things[i].parts.camera is .Some(c) { found = .Some((i, camera_view(places[i], c, 1280.0, 720.0), 0.0)); break } } }
+        for i in 0..s.things.len() { if s.things[i].id == word || s.things[i].name == word { if s.all.camera.of(i) is .Some(c) { found = .Some((i, camera_view(places[i], c, 1280.0, 720.0), 0.0)); break } } }
     }
     let .Some((i, v, _)) = found else { fail core.Refused.one("camera", if known.len() == 0 { "there is no camera in ${s.doc}" } else { "no camera in ${s.doc} is called `${a.camera}` or draws onto it" }, core.suggest(a.camera, known)) }
     (v, s.things[i].name.clone(), v.eye.add(v.forward.scale(10.0)))
@@ -201,13 +201,13 @@ fn view_of(s: Scene, models: Models, a: ObserveArgs, w: f32, h: f32) -> (View, s
     let box = all
     if side is .None && a.view != "all" {
         let i: Option<u64> = if a.view.len() == 0 || a.view == "camera" {
-            let c = s.things.find_index { t => t.parts.camera is .Some }
+            let c = s.all.camera.first()
             if c is .None && a.view.len() > 0 { fail core.Refused.one("view", "there is no camera in ${s.doc}", "Leave `view` out, or give `from` and `at`") }
             c
         } else { .Some(entity_of(s, a.view)?) }
         if i is .Some(n) {
-            if s.things[n].parts.camera is .Some(c) {
-                let glass = s.things[n].parts.lens.clone()
+            if s.all.camera.of(n) is .Some(c) {
+                let glass = s.all.lens.get(n)
                 let v = camera_through(shown.places[n], c, glass, w, h, s.focus_of(glass, shown.places))
                 return (v, s.things[n].name.clone(), v.eye.add(v.forward.scale(10.0)))
             }
@@ -292,7 +292,7 @@ fn groups_of(s: Scene, models: Models, v: View, mut out: Observed) -> Vec<Group>
     for i in 0..s.things.len() {
         let t: view Thing = s.things[i]
         if shown.boxes[i].is_empty() {
-            if t.parts.light is .Some || t.parts.camera is .Some { points.push(i) }
+            if s.all.light.of(i) is .Some || s.all.camera.of(i) is .Some { points.push(i) }
             continue
         }
         let id = whole(t.id)
@@ -309,7 +309,7 @@ fn groups_of(s: Scene, models: Models, v: View, mut out: Observed) -> Vec<Group>
         let t: view Thing = s.things[i]
         // Where a sun stands says nothing, and a lamp that belongs to a listed copy is found there.
         if all.contains(whole(t.id)) { continue }
-        let what = if t.parts.light is .Some(l) { match l.kind { .Sun => continue, .Point => "point light", .Spot => "spot light" } } else { "camera" }
+        let what = if s.all.light.of(i) is .Some(l) { match l.kind { .Sun => continue, .Point => "point light", .Spot => "spot light" } } else { "camera" }
         if v.place(origin(shown.places[i])) is .Some((x, y, _)) {
             if x >= 0.0 && y >= 0.0 && x < v.w && y < v.h && out.without_shape.len() < 30 { out.without_shape.push(Spot { name: t.name.clone(), id: t.id.clone(), what, x: x.to_i32(), y: y.to_i32() }) }
         }
@@ -333,7 +333,7 @@ fn plain_row(s: Scene, models: Models, places: Vec<math.Mat4>, v: View, g: Group
     let cut = false
     for i in g.members {
         // Of a plant only the box is known here, and flat pictures are one.
-        let whole: Option<math.Aabb> = if s.things[i].parts.plant is .Some(p) { .Some(models.plant_box(s, s.things[i].id, p)) } else { models.card_box(s.things[i].parts) }
+        let whole: Option<math.Aabb> = if s.all.plant.of(i) is .Some(p) { .Some(models.plant_box(s, s.things[i].id, p)) } else { models.card_box(s.all, i) }
         if whole is .Some(own) {
             let to = v.clip.mul(places[i])
             let ends: Vec<math.Vec4> = []
@@ -341,7 +341,7 @@ fn plain_row(s: Scene, models: Models, places: Vec<math.Mat4>, v: View, g: Group
             for (a, b) in EDGES { area.line(v, ends[a], ends[b]) }
             if area.x0 < 0.0 || area.y0 < 0.0 || area.x1 > v.w || area.y1 > v.h { cut = true }
         }
-        let .Some(mesh) = s.things[i].parts.mesh else { continue }
+        let .Some(mesh) = s.all.mesh.of(i) else { continue }
         let .Some(f) = models.held(mesh.model) else { continue }
         let to = v.clip.mul(places[i])
         let ends: Vec<math.Vec4> = Vec.with_capacity(f.points.len() / 3)

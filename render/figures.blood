@@ -1,0 +1,172 @@
+/// Figures with bones and their coarser forms. thin.c makes those beside the picture; until they are there a figure is drawn whole. Every view then takes the
+/// form that looks the same from there, so a wolf far away and a shadow of it cost little, and only the corners of the finest form that is needed are moved.
+namespace render
+
+/// A model that bones move, as `bone.Figure` has it: its corners before any of them does, `asset.STRIDE` numbers each, and what they hang on.
+pub struct Figure {
+    pub vertices: Vec<f32>
+    pub corners: Vec<u32>
+    /// Where each part begins in `corners`, and how many of them it has.
+    pub parts: Vec<(u32, u32)>
+    /// Which of them are strands of hair as `bone.fur` makes them. Empty: none.
+    pub hair: Vec<bool> = []
+    pub on: Vec<u32>
+    pub by: Vec<u32>
+    /// A pose in which every joint is bent, as `bone.Figure.curled` gives it. Without it there will be no coarser forms.
+    pub curled: Vec<f32> = []
+    /// No picture lies on it.
+    pub plain: bool = false
+}
+
+/// One form. `error`: how far it is from the whole figure at most, in its own metres. `reach`: how many of the corners it needs, always the first ones.
+priv struct Slim { error: f32, reach: u32, runs: Vec<(u32, u32)> }
+
+/// `id` is what whoever gave it calls it, `sent` what skin.c does.
+priv struct Known { id: u32, sent: u32, ticket: u32, forms: Vec<Slim> }
+
+/// One form of something that stands in the picture: `error` in the world's metres, and which of its pieces and corners.
+@derive(Copy)
+priv struct Step { error: f32, reach: u32, piece: u64, pieces: u64, first: u32, count: u32 }
+
+/// People whose forms are being made, see `Renderer.put_folk`.
+priv struct Awaited { ticket: u32, model: u64, holds: u32, poses: Vec<f32>, figure: Figure }
+
+fn Figure.ask(f: Figure) -> u32 needs { Native } {
+    let (parts, hair): (Vec<u32>, Vec<u32>) = ([], [])
+    for k in 0..f.parts.len() { parts.append_copy([f.parts[k].0, f.parts[k].1]); hair.push(if f.hair.get_cloned(k) ?? false { 1 } else { 0 }) }
+    if f.curled.len() == 0 { return 0 }
+    Native.thin_begin(f.vertices, f.corners, parts, hair, f.on, f.by, f.curled, if f.plain { 1 } else { 0 })
+}
+
+/// What came out for a ticket. Its numbers are those of `asset.STRIDE` per corner, as bits.
+priv struct Thinned { vertices: Vec<f32>, corners: Vec<u32>, on: Vec<u32>, by: Vec<u32>, forms: Vec<Slim> }
+
+fn thinned(ticket: u32, parts: u64) -> Thinned needs { Native } {
+    let vertices = Vec.filled<f32>(Native.thin_size(ticket, 0).to_u64(), 0.0)
+    Native.thin_corners(ticket, 0, mut vertices)
+    let out = Thinned { vertices, on: thin_list(ticket, 1), by: thin_list(ticket, 2), corners: thin_list(ticket, 3), forms: [] }
+    let rows = thin_list(ticket, 4)
+    let row = 2 + parts * 2
+    for f in 0..rows.len() / row {
+        let at = f * row
+        out.forms.push(Slim { error: std.f32.from_bits(rows[at]), reach: rows[at + 1], runs: Vec.from_fn(parts, { p => (rows[at + 2 + p * 2], rows[at + 3 + p * 2]) }) })
+    }
+    out
+}
+
+priv fn thin_list(ticket: u32, what: u32) -> Vec<u32> needs { Native } {
+    let out = Vec.filled<u32>(Native.thin_size(ticket, what).to_u64(), 0)
+    Native.thin_take(ticket, what, mut out)
+    out
+}
+
+/// Takes over a model that bones move. `Bent.skin` then names it.
+pub fn Renderer.skin(mut r: Renderer, f: Figure) -> u32 needs { Native } fails { Error } {
+    let sent = Native.skin(r.gpu, f.vertices, f.corners, f.on, f.by)
+    if sent == 0 { fail problem() }
+    let ticket = f.ask()
+    let whole = Slim { error: 0.0, reach: (f.vertices.len() / asset.STRIDE).to_u32(), runs: f.parts.clone() }
+    r.last_known += 1
+    r.known.push(Known { id: r.last_known, sent, ticket, forms: [whole] })
+    if ticket != 0 { r.asked_forms.push(ticket) }
+    r.last_known
+}
+
+pub fn Renderer.drop_skin(mut r: Renderer, id: u32) needs { Native } {
+    let .Some(at) = r.known.find_index({ k => k.id == id }) else { return }
+    r.unpose(id)
+    if (try r.known.remove(at)).ok() is .Some(k) { Native.skin_free(r.gpu, k.sent) }
+}
+
+/// Forgets the meshes of one skin.
+priv fn Renderer.unpose(mut r: Renderer, id: u32) needs { Native } {
+    for b in r.bends { if b.skin == id { r.unbend(b.model) } }
+    r.bends.retain { b => b.skin != id }
+}
+
+/// Makes a model fit for `Frame.folks` from one figure, and its coarser forms with it. `m` has the materials for its parts. `holds` and `poses` as for `Renderer.folk`.
+/// Nobody of it is seen until its forms are there, a moment later.
+pub fn Renderer.put_folk(mut r: Renderer, m: asset.Model, move f: Figure, holds: u32, move poses: Vec<f32>) -> ModelId needs { Native } fails { Error } {
+    // It is never drawn standing by itself, so its triangles need not be there twice.
+    let looks = asset.Model { vertices: m.vertices.slice(0, std.num.min(m.vertices.len(), 3 * asset.STRIDE)), indices: [0, 1, 2], parts: m.parts.map { p => asset.Part { first: 0, count: 3, ..p } }, materials: m.materials.clone(),
+        pictures: m.pictures.clone(), low: m.low, high: m.high }
+    let id = r.put(looks)?
+    let ticket = f.ask()
+    let c = Awaited { ticket, model: id.n.to_u64(), holds, poses, figure: f }
+    if ticket != 0 { r.asked_forms.push(ticket); r.awaited.push(move c) } else { r.arrive(move c, 0)? }
+    id
+}
+
+/// What came under a ticket belongs to a figure.
+fn Renderer.gain_figure(mut r: Renderer, ticket: u32) -> bool needs { Native } fails { Error } {
+    if r.awaited.find_index({ c => c.ticket == ticket }) is .Some(i) {
+        if (try r.awaited.remove(i)).ok() is .Some(c) { r.arrive(move c, ticket)? }
+        return true
+    }
+    let .Some(i) = r.known.find_index({ k => k.ticket == ticket }) else { return false }
+    r.known[i].ticket = 0
+    let t = thinned(ticket, r.known[i].forms[0].runs.len())
+    if t.forms.len() < 2 { return true }
+    let sent = Native.skin(r.gpu, t.vertices, t.corners, t.on, t.by)
+    if sent == 0 { fail problem() }
+    r.unpose(r.known[i].id)
+    Native.skin_free(r.gpu, r.known[i].sent)
+    r.known[i].sent = sent
+    r.known[i].forms = t.forms
+    true
+}
+
+priv fn Renderer.arrive(mut r: Renderer, move c: Awaited, ticket: u32) needs { Native } fails { Error } {
+    let t = if ticket != 0 { thinned(ticket, c.figure.parts.len()) } else { Thinned { vertices: [], corners: [], on: [], by: [], forms: [] } }
+    let parts: Vec<u32> = []
+    if t.forms.len() == 0 {
+        for p in c.figure.parts { parts.append_copy([p.0, p.1]) }
+        return r.make_crowd(ModelId { n: c.model.to_u32() }, c.figure.vertices, c.figure.corners, c.figure.on, c.figure.by, parts, [0.0], c.holds, c.poses)?
+    }
+    for f in t.forms { for (at, count) in f.runs { parts.append_copy([at, count]) } }
+    r.make_crowd(ModelId { n: c.model.to_u32() }, t.vertices, t.corners, t.on, t.by, parts, t.forms.map { f => f.error }, c.holds, c.poses)?
+}
+
+/// The pieces of all forms of a figure in the picture, which of them belong to each, and what skin.c calls the skin. `rows` are its bones, which also say how large it stands
+/// there. For anything else the pieces as they are.
+fn Renderer.forms_of(r: Renderer, skin: u32, move whole: Vec<Piece>, rows: Vec<f32>) -> (Vec<Piece>, Vec<Step>, u32) {
+    if skin == 0 { return (whole, [], 0) }
+    let .Some(k) = r.known.find({ x => x.id == skin }) else { return (whole, [], 0) }
+    let (pieces, steps): (Vec<Piece>, Vec<Step>) = ([], [])
+    let scale: f32 = 1.0
+    if rows.len() >= 12 { scale = std.f32.sqrt(rows[0] * rows[0] + rows[4] * rows[4] + rows[8] * rows[8]) }
+    for f in k.forms {
+        let s = Step { error: f.error * scale, reach: f.reach, piece: pieces.len(), pieces: 0, first: 0xffffffff, count: 0 }
+        for (at, count) in f.runs { if count > 0 { s.first = std.num.min(s.first, at); s.count = std.num.max(s.count, at + count) } }
+        if s.count > 0 { s.count -= s.first }
+        for q in whole {
+            let (first, count) = f.runs.get_cloned(q.part.to_u64()) ?? (0, 0)
+            if count == 0 { continue }
+            pieces.push(Piece { first, count, lamp: if q.lamp > 0 { count } else { 0 }, ..q })
+        }
+        s.pieces = pieces.len() - s.piece
+        steps.push(s)
+    }
+    (pieces, steps, k.sent)
+}
+
+/// The coarsest form that looks the same from there, of the thing `order[from..]`. Whatever has no forms is one step with all pieces.
+fn Plan.step(mut p: Plan, h: Held, l: Looker, from: u64) -> Step {
+    if h.steps.len() == 0 { return Step { error: 0.0, reach: 0, piece: 0, pieces: h.pieces.len(), first: 0, count: h.count } }
+    let near: f32 = 1.0
+    if l.eye.w > 0.0 {
+        near = 1.0e9
+        for k in from..p.order.len() {
+            let b = (p.order[k] & 0x3fffffff).to_u64() * 6
+            let away = math.Vec3.new((l.eye.x - p.boxes[b]).abs() - p.boxes[b + 3], (l.eye.y - p.boxes[b + 1]).abs() - p.boxes[b + 4], (l.eye.z - p.boxes[b + 2]).abs() - p.boxes[b + 5])
+            near = near.min(away.max(math.Vec3.ZERO).length())
+        }
+        near = near.max(l.near)
+    }
+    let most = l.allowed / l.pixels * near
+    let n: u64 = 0
+    while n + 1 < h.steps.len() && h.steps[n + 1].error <= most { n += 1 }
+    let s = h.steps[n]
+    p.reach.append_copy([h.mesh, s.reach, s.first, s.count, if l.front { 1 } else { 0 }])
+    s
+}

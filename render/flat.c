@@ -126,14 +126,14 @@ uint32_t render_flat_letters(uint64_t handle) {
     if (!f || !all) return 0;
     if (f->letters && f->letters_are == version) return f->letters;
     const uint32_t side = LETTERS_SIDE;
-    if (!transfer(g, &g->upload, &g->upload_size, side * side, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
+    if (!transfer(g, &g->loads, &g->loads_size, side * side, SDL_GPU_TRANSFERBUFFERUSAGE_UPLOAD)) return 0;
     SDL_GPUTexture *t = texture(g, SDL_GPU_TEXTUREFORMAT_R8_UNORM, side, side, 6, SDL_GPU_TEXTUREUSAGE_SAMPLER | SDL_GPU_TEXTUREUSAGE_COLOR_TARGET, false);
-    void *at = t ? SDL_MapGPUTransferBuffer(g->device, g->upload, true) : NULL;
+    void *at = t ? SDL_MapGPUTransferBuffer(g->device, g->loads, true) : NULL;
     SDL_GPUCommandBuffer *c = NULL;
-    if (at) { memcpy(at, all, (size_t)side * side); SDL_UnmapGPUTransferBuffer(g->device, g->upload); c = SDL_AcquireGPUCommandBuffer(g->device); }
+    if (at) { memcpy(at, all, (size_t)side * side); SDL_UnmapGPUTransferBuffer(g->device, g->loads); c = SDL_AcquireGPUCommandBuffer(g->device); }
     if (!c) { if (t) SDL_ReleaseGPUTexture(g->device, t); return fail("the sheet of letters"); }
     SDL_GPUCopyPass *p = SDL_BeginGPUCopyPass(c);
-    SDL_UploadToGPUTexture(p, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = g->upload }, &(SDL_GPUTextureRegion){ .texture = t, .w = side, .h = side, .d = 1 }, false);
+    SDL_UploadToGPUTexture(p, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = g->loads }, &(SDL_GPUTextureRegion){ .texture = t, .w = side, .h = side, .d = 1 }, false);
     SDL_EndGPUCopyPass(p);
     SDL_GenerateMipmapsForGPUTexture(c, t);
     if (!submit(c)) { SDL_ReleaseGPUTexture(g->device, t); return 0; }
@@ -263,8 +263,8 @@ static bool flat_send(Frame *f, bool past) {
     SDL_UnmapGPUTransferBuffer(g->device, t->send);
     SDL_GPUCopyPass *p = render_sends(f->c);
     if (!p) return fail("flat pictures");
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, 0 }, &(SDL_GPUBufferRegion){ t->list, 0, a }, true);
-    if (b) SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, a }, &(SDL_GPUBufferRegion){ t->before, 0, b }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, 0 }, &(SDL_GPUBufferRegion){ t->list, 0, a }, false);
+    if (b) SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ t->send, a }, &(SDL_GPUBufferRegion){ t->before, 0, b }, false);
     render_sent(p);
     return true;
 }

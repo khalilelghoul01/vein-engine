@@ -85,15 +85,12 @@ pub struct Parts {
     pub trail: Option<core.Trail> = .None
 }
 
-/// One entity of a scene.
+/// One entity of a scene. What it has stands in `Scene.all`, under its number.
 pub struct Thing {
     pub id: str
     pub name: str
-    pub parts: Parts
     /// Its place relative to its parent.
     pub local: math.Mat4
-    /// For what is Worn: the place on the body it counts from instead, relative to its parent, as `play.pose_figures` knows it.
-    pub hold: math.Mat4 = math.Mat4.IDENTITY
     /// Its parent's number in `Scene.things`, always smaller than its own. `NONE` at the top.
     parent: u32
     /// Everything under it follows it directly, up to here.
@@ -134,6 +131,10 @@ pub struct Posed { pub of: u64, pub at: math.Mat4, pub skin: str, pub bent: rend
 pub struct Scene {
     pub doc: str
     pub things: Vec<Thing> = []
+    /// The components of all things, one column for each kind.
+    pub all: Columns = Columns {}
+    /// For what is Worn: the place on the body it counts from, relative to its parent, as `play.pose_figures` knows it.
+    pub holds: ecs.Column<math.Mat4> = ecs.Column<math.Mat4> {}
     /// Prefabs that copies are made of while it plays.
     pub kits: Vec<Kit> = []
     /// Those that code may ask for.
@@ -142,6 +143,8 @@ pub struct Scene {
     pub towed: Vec<(u32, u32)> = []
     /// How figures stand while nobody plays, see `play.pose_figures`. While it plays, the game knows.
     pub posed: Vec<Posed> = []
+    /// A game plays in it: then things walk about, and the plants do not take that for another ground.
+    pub played: bool = false
     at: Map<str, u32>
     prefabs: Map<str, Unfolded>
     read: bool = false
@@ -207,7 +210,7 @@ fn Scene.read_one(mut s: Scene, t: doc.Tree, id: str) {
     let e = resolve(w, move base)
     s.things[i].name = e.name ?? id.clone()
     s.things[i].local = local_of(e.parts)
-    s.things[i].parts = e.parts.clone()
+    s.all.give(i, e.parts.clone())
 }
 
 fn Scene.read_all(mut s: Scene, t: doc.Tree) { s.read_things(t); s.stock(t); s.dig_beds() }
@@ -229,6 +232,8 @@ fn Scene.read_things(mut s: Scene, t: doc.Tree) {
         if above == NONE { open.push(i.to_u32()) } else { next[i] = first[above.to_u64()]; first[above.to_u64()] = i.to_u32() }
     }
     s.things = Vec.with_capacity(count)
+    s.all = Columns {}
+    s.holds.clear()
     s.at = Map.with_capacity(count)
     let place: Vec<u32> = Vec.filled(count, NONE)
     // Entities in a circle of parents are never reached, so they are not shown.
@@ -240,7 +245,8 @@ fn Scene.read_things(mut s: Scene, t: doc.Tree) {
         s.at.insert(e.id.clone(), here)
         let parent = if up[n] == NONE { NONE } else { place[up[n].to_u64()] }
         let local = local_of(e.parts)
-        s.things.push(Thing { name: e.name ?? e.id.clone(), id: e.id, parts: e.parts, local, parent, end: here + 1 })
+        s.all.give(here.to_u64(), e.parts.clone())
+        s.things.push(Thing { name: e.name ?? e.id.clone(), id: e.id, local, parent, end: here + 1 })
         let from = open.len()
         let c = first[n]
         while c != NONE { open.push(c); c = next[c.to_u64()] }
@@ -266,7 +272,7 @@ pub fn Scene.places(s: Scene, over: Vec<(str, math.Mat4)>) -> Vec<math.Mat4> {
     let out: Vec<math.Mat4> = Vec.with_capacity(s.things.len())
     for i in 0..s.things.len() {
         let p = s.things[i].parent
-        let place = if p == NONE { s.things[i].local } else if s.things[i].parts.worn is .Some { out[p.to_u64()].mul(s.things[i].hold).mul(s.things[i].local) } else { out[p.to_u64()].mul(s.things[i].local) }
+        let place = if p == NONE { s.things[i].local } else if s.holds.of(i) is .Some(h) { out[p.to_u64()].mul(h).mul(s.things[i].local) } else { out[p.to_u64()].mul(s.things[i].local) }
         for (n, other) in set { if n == i { place = other } }
         out.push(place)
     }
@@ -541,8 +547,11 @@ fn set_mesh(mut v: core.Mesh, field: str, json: str) {
         "roughness" => { v.roughness = number(json, 1.0) }
         "glow" => { v.glow = number(json, 0.0) }
         "visible" => { v.visible = truth(json, true) }
+        "shadow" => { v.shadow = truth(json, true) }
         "picture" => { v.picture = core.unquoted(json) ?? "" }
         "tiles" => { v.tiles = number(json, 1.0) }
+        "maps" => { v.maps = core.unquoted(json) ?? "" }
+        "relief" => { v.relief = number(json, 1.0) }
         "opacity" => { v.opacity = number(json, 1.0) }
         "shader" => { v.shader = core.unquoted(json) ?? "" }
         "settings" => { v.settings = json.clone() }
@@ -584,6 +593,7 @@ fn set_camera(mut v: core.Camera, field: str, json: str) {
         "often" => { v.often = number(json, d.often) }
         "layers" => { v.layers = core.unquoted(json) ?? "" }
         "edges" => { v.edges = match core.unquoted(json) ?? "" { "fast" => .Fast, "none" => .None, _ => .Best } }
+        "upscaling" => { v.upscaling = core.upscaling_called(core.unquoted(json) ?? "") ?? .Auto }
         "detail" => { v.detail = number(json, d.detail) }
         _ => ()
     }
@@ -596,7 +606,10 @@ fn set_sky(mut v: core.Sky, field: str, json: str) {
         "horizon" => { v.horizon = triple(json, d.horizon) }
         "ground" => { v.ground = triple(json, d.ground) }
         "strength" => { v.strength = number(json, d.strength) }
+        "light" => { v.light = number(json, d.light) }
         "fog" => { v.fog = number(json, d.fog) }
+        "fog_high" => { v.fog_high = number(json, d.fog_high) }
+        "clear" => { v.clear = number(json, d.clear) }
         "picture" => { v.picture = core.unquoted(json) ?? "" }
         "turn" => { v.turn = number(json, d.turn) }
         "clouds" => { v.clouds = number(json, d.clouds) }
@@ -626,9 +639,22 @@ fn local_of(p: Parts) -> math.Mat4 { if p.transform is .Some(t) { matrix(t) } el
 /// Only one model, for its picture.
 pub fn Scene.single(model: str) -> Scene {
     let s = Scene.new("")
-    let parts = Parts { transform: .Some(core.Transform {}), mesh: .Some(core.Mesh { model: model.clone() }) }
-    s.things.push(Thing { id: "one", name: "", parts, local: math.Mat4.IDENTITY, parent: NONE, end: 1 })
+    let _ = s.add("one", "", Parts { transform: .Some(core.Transform {}), mesh: .Some(core.Mesh { model: model.clone() }) }, math.Mat4.IDENTITY)
     s
+}
+
+/// The first thing for which `f` says yes to its number.
+pub fn Scene.seek(s: Scene, f: |u64| -> bool) -> Option<u64> {
+    for i in 0..s.things.len() { if f(i) { return .Some(i) } }
+    .None
+}
+
+/// Puts a thing at the end that belongs to nobody, and says which number it has.
+pub fn Scene.add(mut s: Scene, id: str, name: str, move parts: Parts, local: math.Mat4) -> u64 {
+    let n = s.things.len()
+    s.all.give(n, move parts)
+    s.things.push(Thing { id: id.clone(), name: name.clone(), local, parent: NONE, end: n.to_u32() + 1 })
+    n
 }
 
 test "every component of the engine has its own number in a scene" {

@@ -1,0 +1,59 @@
+namespace ecs
+
+struct At { x: f32 = 0.0, z: f32 = 0.0 }
+@derive(Copy) struct Going { x: f32 = 0.0, z: f32 = 0.0 }
+
+@derive(ecs.World)
+struct Small { all: Entities = Entities {}, at: Column<At> = Column<At> {}, going: Column<Going> = Column<Going> {}, name: Column<str> = Column<str> {} }
+
+struct Walk { dt: f32 }
+impl Work2<At, Going> for Walk { fn run(s: Walk, mut a: At, b: Going, _of: u64) { a.x += b.x * s.dt; a.z += b.z * s.dt } }
+
+test "who is gone stays gone, also when somebody new has the number" {
+    let w = Small {}
+    let a = w.make(); let b = w.make(); let c = w.make()
+    for e in [a, b, c] { w.at.put(e.row(), At { x: e.row().to_f32() }); w.name.put(e.row(), "n${e.row()}") }
+    w.going.put(b.row(), Going { x: 1.0 })
+    w.remove(b)
+    w.remove(b)
+    assert !w.there(b) && w.there(a) && w.there(c) && w.all.len() == 2
+    assert w.at.len() == 2 && w.going.len() == 0 && w.name.of(b.row()) is .None
+    let d = w.make()
+    assert d.row() == b.row() && d != b && w.there(d) && !w.there(b) && w.going.of(d.row()) is .None
+    let t = w.table()
+    assert t.len() == 4 && t[1].name == "at" && t[1].rows == 2 && t[0].rows == 3
+    assert !w.there(nobody())
+}
+
+test "a system on all cores does what it does on one" {
+    let one = Small {}
+    for i in 0..9000u64 { let e = one.make(); one.at.put(e.row(), At { x: i.to_f32() }); if i % 3 != 0 { one.going.put(e.row(), Going { x: 1.0, z: (i % 7).to_f32() }) } }
+    for i in 0..500u64 { let e = one.all.who(i * 5); one.remove(e) }
+    let two = one.clone()
+    for _ in 0..3 { each2(mut one.at, one.going, |mut a: At, v: Going, _of: u64| -> () { a.x += v.x * 0.5; a.z += v.z * 0.5 }) }
+    provide { std.tasks.PoolTasks } { for _ in 0..3 { each2_on_cores(mut two.at, two.going, Walk { dt: 0.5 }) } }
+    for r in 0..one.at.rows.len() { assert one.at.rows[r].x == two.at.rows[r].x && one.at.rows[r].z == two.at.rows[r].z }
+    two.tidy()
+    for r in 1..two.at.who.len() { assert two.at.who[r] > two.at.who[r - 1] }
+}
+
+test "neighbours are found, all of them and once" {
+    let w = Small {}
+    for i in 0..2000u64 { let e = w.make(); w.at.put(e.row(), At { x: ((i * 7919) % 400).to_f32() * 0.25 - 50.0, z: ((i * 104729) % 400).to_f32() * 0.25 - 50.0 }) }
+    let c = Cells.new(2.0)
+    c.fill(w.at, |a: At| -> (f32, f32) { (a.x, a.z) })
+    for (x, z) in [(0.0f32, 0.0f32), (-50.0, 49.0), (13.3, -20.1)] {
+        let (seen, sum): (u64, u64) = (0, 0)
+        c.near(x, z, 5.0, |of: u64, _d: f32| -> () { seen += 1; sum += of })
+        let (want, all): (u64, u64) = (0, 0)
+        for r in 0..w.at.rows.len() { let a: view At = w.at.rows[r]; if ((a.x - x) * (a.x - x) + (a.z - z) * (a.z - z)).sqrt() <= 5.0 { want += 1; all += w.at.who[r].to_u64() } }
+        assert seen == want && sum == all && seen > 0
+    }
+}
+
+test "a beat comes as often as it says" {
+    let b = Beat { every: 0.5 }
+    let n: u64 = 0
+    for _ in 0..600 { if b.due(0.0166667) { n += 1 } }
+    assert n >= 19 && n <= 21
+}

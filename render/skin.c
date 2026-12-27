@@ -78,6 +78,7 @@ uint32_t render_pose(uint64_t handle, uint32_t id, uint32_t skin, const float *r
         b->skin = skin; b->was_look = b->look = 0;
         m->vertices = s->base;                               /* until `skin_lay` has a place for it */
         m->indices = s->indices; m->vertex_count = s->count; m->index_count = s->corners;
+        b->reach = s->count; b->last_index = b->seen_n = s->corners; b->seen = 0; b->moved = b->place = 0;
         g->bodies_new = true;
     }
     const uint64_t look = mix(1, rows, rn * 4) | 1;
@@ -86,13 +87,32 @@ uint32_t render_pose(uint64_t handle, uint32_t id, uint32_t skin, const float *r
     return id;
 }
 
+/* What the views of the next picture need, five numbers for each figure and view: its mesh, how many corners, the first index and how many, and 1 for the camera. Who is not
+   in it is not seen. */
+void render_reach(uint64_t handle, const uint32_t *all, size_t n) {
+    Gpu *g = (Gpu *)(uintptr_t)handle;
+    for (uint32_t k = 1; k <= g->meshes.count; k++) { Mesh *m = mesh_at(g, k); if (m && m->bent && m->bent->skin) m->bent->reach = m->bent->last_index = m->bent->seen_n = 0; }
+    for (size_t k = 0; k + 4 < n; k += 5) {
+        Mesh *m = mesh_at(g, all[k]);
+        if (!m || !m->bent || !m->bent->skin) continue;
+        Bent *b = m->bent;
+        b->reach = SDL_max(b->reach, SDL_min(all[k + 1], m->vertex_count));
+        b->last_index = SDL_max(b->last_index, SDL_min(all[k + 2] + all[k + 3], m->index_count));
+        if (all[k + 4] && (uint64_t)all[k + 2] + all[k + 3] <= m->index_count) { b->seen = all[k + 2]; b->seen_n = all[k + 3]; }
+        if (b->reach > b->place) g->bodies_new = true;
+        if (b->reach > b->moved) b->fresh = true;
+    }
+}
+
+static uint32_t bent_indices(const Bent *b, uint32_t all) { return b->skin ? b->last_index : all; }
+
 static bool is_figure(const Mesh *m) { return m && m->bent && m->bent->skin && m->index_count; }
 
-/* A place in the one buffer for every figure, when somebody came or has another form. All of them are moved anew then, which in a crowd they are anyway. */
+/* A place in the one buffer for every figure that is seen, when somebody came or needs more corners. All of them are moved anew then, which in a crowd they are anyway. */
 static bool skin_lay(Gpu *g) {
     if (!g->bodies_new) return true;
     uint32_t all = 0;
-    for (uint32_t k = 1; k <= g->meshes.count; k++) { Mesh *m = mesh_at(g, k); if (is_figure(m)) { m->base = all; all += m->vertex_count; m->bent->fresh = true; } }
+    for (uint32_t k = 1; k <= g->meshes.count; k++) { Mesh *m = mesh_at(g, k); if (is_figure(m)) { m->base = all; all += m->bent->place = m->bent->reach; m->bent->fresh = true; } }
     if (all > g->bodies_room) {
         if (g->bodies) SDL_ReleaseGPUBuffer(g->device, g->bodies);
         if (g->bodies_were) SDL_ReleaseGPUBuffer(g->device, g->bodies_were);
@@ -101,7 +121,7 @@ static bool skin_lay(Gpu *g) {
         g->bodies_were = buffer(g, g->bodies_room * 12, SDL_GPU_BUFFERUSAGE_VERTEX | SDL_GPU_BUFFERUSAGE_COMPUTE_STORAGE_WRITE);
         if (!g->bodies || !g->bodies_were) { g->bodies_room = 0; return fail("no memory for figures"); }
     }
-    for (uint32_t k = 1; k <= g->meshes.count; k++) { Mesh *m = mesh_at(g, k); if (is_figure(m)) m->vertices = g->bodies; }
+    if (all) for (uint32_t k = 1; k <= g->meshes.count; k++) { Mesh *m = mesh_at(g, k); if (is_figure(m)) m->vertices = g->bodies; }
     g->bodies_new = false;
     return true;
 }
@@ -117,6 +137,11 @@ static bool skin_send(Frame *f) {
         if (!is_figure(m)) continue;
         Bent *b = m->bent;
         const bool moved = b->moves;
+        if (!b->reach) {                                     /* nobody sees it, but the next picture may, and wants to know where it was */
+            if (window && b->look) { memcpy(b->rows_was, b->rows, b->holds * 48); b->was_look = b->look; b->moves = true; }
+            b->due = false; b->fresh = true;
+            continue;
+        }
         if (window) b->moves = b->was_look && b->was_look != b->look;
         /* Once more after it stopped: then it is where it was. */
         b->due = b->fresh || (window && (b->moves || moved));
@@ -154,10 +179,12 @@ static bool skin_send(Frame *f) {
     for (uint32_t k = 0; k < many; k++) {
         const Mesh *m = mesh_at(g, g->due[k]);
         Bent *b = m->bent;
-        const uint32_t mine = (m->vertex_count + 63) / 64;
+        const uint32_t mine = (b->reach + 63) / 64;
         b->opens = k == 0 || b->skin != last || groups + mine > SKIN_GROUPS;
         if (b->opens) groups = 0;
-        const uint32_t job[8] = { groups, m->base, off / 16, off / 16 + b->holds * 3, m->vertex_count, 0, 0, 0 };
+        const uint32_t job[8] = { groups, m->base, off / 16, off / 16 + b->holds * 3, b->reach, 0, 0, 0 };
+        b->moved = b->reach;
+        if (clock_draws) fprintf(stderr, "bones\tmesh %u\t%u of %u corners, seen %u\n", g->due[k], b->reach, m->vertex_count, b->seen_n / 3);
         memcpy(at + k * 32, job, 32);
         memcpy(at + off, b->rows, b->holds * 48);
         memcpy(at + off + b->holds * 48, window && b->moves ? b->rows_was : b->rows, b->holds * 48);
@@ -170,7 +197,7 @@ static bool skin_send(Frame *f) {
     SDL_UnmapGPUTransferBuffer(g->device, g->rows_up);
     SDL_GPUCopyPass *p = render_sends(f->c);
     if (!p) return fail("pass");
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->rows_up, 0 }, &(SDL_GPUBufferRegion){ g->rows, 0, need }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ g->rows_up, 0 }, &(SDL_GPUBufferRegion){ g->rows, 0, need }, false);
     render_sent(p);
     /* Never other buffers in their place: who is not due keeps what is in there. */
     SDL_GPUComputePass *c = SDL_BeginGPUComputePass(f->c, NULL, 0, (SDL_GPUStorageBufferReadWriteBinding[2]){ { .buffer = g->bodies }, { .buffer = g->bodies_were } }, 2);
@@ -179,7 +206,7 @@ static bool skin_send(Frame *f) {
     for (uint32_t from = 0; from < many;) {
         const Skin *s = skin_at(g, mesh_at(g, g->due[from])->bent->skin);
         uint32_t to = from, all = 0;
-        do { all += (mesh_at(g, g->due[to])->vertex_count + 63) / 64; to++; } while (to < many && !mesh_at(g, g->due[to])->bent->opens);
+        do { all += (mesh_at(g, g->due[to])->bent->reach + 63) / 64; to++; } while (to < many && !mesh_at(g, g->due[to])->bent->opens);
         if (s) {
             const SkinJobs j = { from, to - from, { 0, 0 } };
             SDL_PushGPUComputeUniformData(f->c, 0, &j, sizeof j);

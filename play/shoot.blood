@@ -60,7 +60,7 @@ fn Game.asks_for(g: Game, s: stage.Scene, bit: u32) -> bool {
     if g.asking is .None { return false }
     for q in g.questions {
         if g.asking != Option.Some(q.at) || !g.answers(s, q) { continue }
-        if s.things[q.of].parts.prompt is .Some(k) { if bit_of_key(k.key) == bit { return true } }
+        if s.all.prompt.of(q.of) is .Some(k) { if bit_of_key(k.key) == bit { return true } }
     }
     false
 }
@@ -87,7 +87,7 @@ fn Game.shoot(mut g: Game, mut s: stage.Scene, i: Input) {
         let of = g.guns[n].of
         g.guns[n].wait -= 1.0
         if g.gone[of] { continue }
-        let .Some(k) = s.things[of].parts.shooter.clone() else { continue }
+        let .Some(k) = s.all.shooter.get(of) else { continue }
         let due = g.guns[n].wait <= 0.0
         let fires = g.state == .Playing && match k.when {
             .Press => due && i.shoot && g.guns[n].mine && g.seat is .None
@@ -104,14 +104,14 @@ fn Game.shoot(mut g: Game, mut s: stage.Scene, i: Input) {
         let turn = math.Quat.from_rotation_arc(math.Vec3.NEG_Z, way)
         let .Some(shot) = g.copy_out(mut s, g.guns[n].kit - 1, Pose { place: from, turn }, .None) else { continue }
         let look = stage.shot_look(k)
-        if look != g.guns[n].look { s.things[shot].parts = look.parts(); g.touched(shot) }
+        if look != g.guns[n].look { s.all.give(shot, look.parts()); g.touched(shot) }
         let speed = std.num.clamp(k.speed, 1.0, 3000.0)
         let x = Bullet { of: shot, gun: n, who: g.guns[n].who, speed: way.scale(speed), full: look.size(), left: std.num.clamp(k.reach, 0.1, 10000.0), harm: std.num.max(k.harm, 0.0), falls: std.num.clamp(k.falls, -10.0, 10.0) }
         g.now[shot] = math.Mat4.from_scale_rotation_translation(x.size(), turn, from)
         g.before[shot] = g.now[shot]
         g.shots.push(x)
         // From behind one sees that the body turns to what is shot at.
-        if g.guns[n].mine && g.look.boom <= BEHIND + 0.5 { g.facing = g.look.yaw }
+        if g.guns[n].mine && !g.from_afar() { g.facing = g.look.yaw }
         g.whisper_way("shot", of, from, way, 1.0)
     }
 }
@@ -145,7 +145,7 @@ priv fn Game.aims_by_hand(g: Game, s: stage.Scene, u: Gun, k: core.Shooter) -> (
     if g.carries is .Some(c) { without.push(g.fallers[c.n].of.to_u32() + 1) }
     let eye = g.head(g.look)
     let first = g.look.boom < 0.5
-    let far_off = g.look.boom > BEHIND + 0.5
+    let far_off = g.from_afar()
     let start = if first { eye } else { g.walker.feet.add(math.Vec3.Y.scale(tall * (if far_off { 0.5 } else { 0.68 }))) }
     let way = if far_off { way_of(g.facing, 0.0) } else { way_of(g.look.yaw, tilt_of_view(g.who(s).view, g.look)) }
     let side = math.Vec3.new(-way.z, 0.0, way.x).normalize_or_zero()
@@ -214,7 +214,7 @@ priv fn Game.shatter(mut g: Game, s: stage.Scene, x: Bullet, hit: physics.Hit, w
     else if g.whom(hit.tag) is .Some(i) {
         g.touch_off(s, i)
         if g.gone[i] || g.frail[i] != NONE || g.frag(i) is .None { return }
-        if s.things[i].parts.breakable is .Some(b) { strength = .Some(b.strength) }
+        if s.all.breakable.of(i) is .Some(b) { strength = .Some(b.strength) }
     }
     let speed = x.harm * 4.0
     if strength is .Some(hard) { if speed > 0.0 && speed >= hard { let _ = g.break_at(s, Blow { tag: hit.tag, at: hit.point, way, speed }) } }
@@ -224,7 +224,7 @@ priv fn Game.shatter(mut g: Game, s: stage.Scene, x: Bullet, hit: physics.Hit, w
 pub fn Game.armed(g: Game) -> bool { g.armed_in(g.copy) }
 
 /// The same in the middle of a step, where the game has its scene not at hand.
-fn Game.armed_in(g: Game, s: stage.Scene) -> bool { g.guns.any({ u => u.mine && !g.gone[u.of] && (if s.things[u.of].parts.shooter is .Some(k) { k.when == .Press } else { false }) }) }
+fn Game.armed_in(g: Game, s: stage.Scene) -> bool { g.guns.any({ u => u.mine && !g.gone[u.of] && (if s.all.shooter.of(u.of) is .Some(k) { k.when == .Press } else { false }) }) }
 
 /// The scene was built anew while somebody plays: every shot flies on, and nobody shoots earlier than before.
 fn Game.shots_go_on(mut n: Game, g: Game, now_at: Vec<Option<u64>>) {

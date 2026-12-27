@@ -14,7 +14,7 @@ pub fn pose(mut s: stage.Scene, i: u64, at: f32) {
         let v = k.value(at)
         let to = core.Vec3 { x: v.x, y: v.y, z: v.z }
         if k.dial == .Place || k.dial == .Turn || k.dial == .Size {
-            let t = s.things[of].parts.transform ?? core.Transform {}
+            let t = s.all.transform.get(of) ?? core.Transform {}
             match k.dial { .Place => { t.position = to }, .Turn => { t.rotation = to }, _ => { t.scale = core.Vec3 { x: sized(to.x), y: sized(to.y), z: sized(to.z) } } }
             s.put_as(of, t)
         } else { let _ = s.set(of, k.part, k.field, k.text_of(v)) }
@@ -38,9 +38,9 @@ pub struct Moment { pub place: math.Mat4, pub kind: core.Camera, pub glass: Opti
 /// The Animations that run with the Cutscene at `i`, and when each begins: with the same signal, or with one that a shot sends.
 pub fn with_film(s: stage.Scene, i: u64) -> Vec<(u64, f32)> {
     let out: Vec<(u64, f32)> = []
-    let .Some(c) = s.things[i].parts.cutscene else { return move out }
+    let .Some(c) = s.all.cutscene.of(i) else { return move out }
     for n in 0..s.things.len() {
-        let .Some(a) = s.things[n].parts.animation else { continue }
+        let .Some(a) = s.all.animation.of(n) else { continue }
         if a.signal == c.signal { out.push((n, 0.0)); continue }
         for x in c.shots { if a.signal.len() > 0 && x.sends == a.signal { out.push((n, x.at)); break } }
     }
@@ -48,17 +48,17 @@ pub fn with_film(s: stage.Scene, i: u64) -> Vec<(u64, f32)> {
 }
 
 /// How long the Cutscene at `i` is, in seconds.
-pub fn long_film(s: stage.Scene, i: u64) -> f32 { if s.things[i].parts.cutscene is .Some(c) { read_shots(s, i, c, .None).1 } else { 0.0 } }
+pub fn long_film(s: stage.Scene, i: u64) -> f32 { if s.all.cutscene.of(i) is .Some(c) { read_shots(s, i, c, .None).1 } else { 0.0 } }
 
 /// Everything that moves with the Cutscene at `i` stands where it does at this second, and this is what its camera sees then.
 pub fn film_at(mut s: stage.Scene, m: stage.Models, i: u64, t: f32) -> Option<Moment> {
     for (n, begins) in with_film(s, i) {
         if t < begins { continue }
-        let at = if s.things[n].parts.animation is .Some(a) { moment_of(a, long_of(s, n), t - begins) } else { 0.0 }
+        let at = if s.all.animation.of(n) is .Some(a) { moment_of(a, long_of(s, n), t - begins) } else { 0.0 }
         pose(mut s, n, at)
     }
-    let c = s.things[i].parts.cutscene.clone()?
-    let (all, _, _) = read_shots(s, i, c, s.things.find_index { x => x.parts.player is .Some })
+    let c = s.all.cutscene.get(i)?
+    let (all, _, _) = read_shots(s, i, c, s.all.player.first())
     let begun = all.count { x => x.at <= t + 0.0001 }
     if begun == 0 { return .None }
     let k = begun - 1
@@ -67,7 +67,7 @@ pub fn film_at(mut s: stage.Scene, m: stage.Models, i: u64, t: f32) -> Option<Mo
     let sets: Vec<Set> = []
     for n in from..k + 1 {
         let set = Set {}
-        if all[n].camera is .Some(of) { set.pose = .Some(pose_of(places[of])); set.kind = s.things[of].parts.camera.clone() ?? core.Camera {}; set.glass = s.things[of].parts.lens.clone() }
+        if all[n].camera is .Some(of) { set.pose = .Some(pose_of(places[of])); set.kind = s.all.camera.get(of) ?? core.Camera {}; set.glass = s.all.lens.get(of) }
         if all[n].looks is .Some(at) { set.middle = .Some(middle_in(s, m, places, at)) }
         sets.push(move set)
     }
@@ -81,11 +81,11 @@ pub fn film_at(mut s: stage.Scene, m: stage.Models, i: u64, t: f32) -> Option<Mo
 
 /// The middle of what is seen of `i` and what is under it. Without anything to see, its place.
 priv fn middle_in(s: stage.Scene, m: stage.Models, places: Vec<math.Mat4>, i: u64) -> math.Vec3 {
-    if s.things[i].parts.player is .Some(p) { return stage.origin(places[i]).add(math.Vec3.Y.scale(p.height * 0.7)) }
+    if s.all.player.of(i) is .Some(p) { return stage.origin(places[i]).add(math.Vec3.Y.scale(p.height * 0.7)) }
     let out = math.Aabb.EMPTY
     for n in i..s.end(i) {
-        if s.things[n].parts.mesh is .Some(x) { for c in stage.corners(m.box(x.model)) { out = out.expand(places[n].transform_point3(c)) } }
-        out = join(out, card_around(m, s.things[n].parts, places[n], Pose {}))
+        if s.all.mesh.of(n) is .Some(x) { for c in stage.corners(m.box(x.model)) { out = out.expand(places[n].transform_point3(c)) } }
+        out = join(out, card_around(m, s.all, n, places[n], Pose {}))
     }
     if out.is_empty() { stage.origin(places[i]) } else { out.min.add(out.max).scale(0.5) }
 }
@@ -107,9 +107,9 @@ pub fn still(mut s: stage.Scene, m: stage.Models, view: str, second: f32, w: f32
 priv fn still_of(mut s: stage.Scene, m: stage.Models, view: str, second: f32, w: f32, h: f32) -> stage.Still fails { core.Refused } {
     if !(second >= 0.0) { fail core.Refused.one("second", "is before the beginning", "Give the seconds after the start, 0 or more") }
     let id = s.find(view)
-    let of = if id is .Some { id } else { s.things.find_index { x => x.name == view && (x.parts.cutscene is .Some || x.parts.animation is .Some) } }
-    let film: Option<u64> = if of is .Some(i) { if s.things[i].parts.cutscene is .Some { .Some(i) } else { .None } } else { s.things.find_index { x => x.parts.cutscene is .Some } }
-    if of is .Some(i) { if s.things[i].parts.animation is .Some && film is .None { pose(mut s, i, second); return stage.Still {} } }
+    let of = if id is .Some { id } else { s.seek { i => s.things[i].name == view && (s.all.cutscene.has(i) || s.all.animation.has(i)) } }
+    let film: Option<u64> = if of is .Some(i) { if s.all.cutscene.of(i) is .Some { .Some(i) } else { .None } } else { s.all.cutscene.first() }
+    if of is .Some(i) { if s.all.animation.of(i) is .Some && film is .None { pose(mut s, i, second); return stage.Still {} } }
     if film is .Some(i) {
         let long = long_film(s, i)
         if second > long + 0.001 { fail core.Refused.one("second", "${s.things[i].name} is ${hundredth(long)} seconds long", "Give a second from 0 to ${hundredth(long)}") }
@@ -121,7 +121,7 @@ priv fn still_of(mut s: stage.Scene, m: stage.Models, view: str, second: f32, w:
     }
     let moved = false
     for i in 0..s.things.len() {
-        let .Some(a) = s.things[i].parts.animation else { continue }
+        let .Some(a) = s.all.animation.of(i) else { continue }
         if a.signal.len() == 0 { pose(mut s, i, moment_of(a, long_of(s, i), second)); moved = true }
     }
     if has_figures(s) { moved = true }

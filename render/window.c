@@ -162,7 +162,7 @@ uint32_t render_window_over_done(uint64_t handle) {
     if (!c) return fail("command buffer");
     SDL_GPUCopyPass *pass = SDL_BeginGPUCopyPass(c);
     SDL_UploadToGPUTexture(pass, &(SDL_GPUTextureTransferInfo){ .transfer_buffer = s->memory, .pixels_per_row = s->row, .rows_per_layer = s->h },
-        &(SDL_GPUTextureRegion){ .texture = n->over, .w = s->w, .h = s->h, .d = 1 }, true);
+        &(SDL_GPUTextureRegion){ .texture = n->over, .w = s->w, .h = s->h, .d = 1 }, false);
     SDL_EndGPUCopyPass(pass);
     if (!(n->busy[k] = SDL_SubmitGPUCommandBufferAndAcquireFence(c))) return fail("submit");
     n->out = (k + 1) % OVERS;

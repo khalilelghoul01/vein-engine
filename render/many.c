@@ -273,9 +273,9 @@ bool many_land_kept(Many *m, uint32_t k, uint64_t look) {
     return false;
 }
 SDL_GPURenderPass *many_land_look(Many *m, SDL_GPUCommandBuffer *c, uint32_t k, int which) {
-    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, &(SDL_GPUColorTargetInfo){ .texture = m->above[which], .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .cycle = true }, 1,
+    SDL_GPURenderPass *r = SDL_BeginGPURenderPass(c, &(SDL_GPUColorTargetInfo){ .texture = m->above[which], .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_STORE, .cycle = false }, 1,
         &(SDL_GPUDepthStencilTargetInfo){ .texture = m->deep, .clear_depth = 1, .load_op = SDL_GPU_LOADOP_CLEAR, .store_op = SDL_GPU_STOREOP_DONT_CARE,
-            .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = true });
+            .stencil_load_op = SDL_GPU_LOADOP_DONT_CARE, .stencil_store_op = SDL_GPU_STOREOP_DONT_CARE, .cycle = false });
     const float side = (float)m->lands[k].side;
     if (r) SDL_SetGPUViewport(r, &(SDL_GPUViewport){ 0, 0, side, side, 0, 1 });
     if (r) SDL_SetGPUScissor(r, &(SDL_Rect){ 0, 0, (int)side, (int)side });
@@ -496,6 +496,32 @@ uint32_t many_list(Many *m, uint32_t old, uint64_t count) {
     return id;
 }
 
+/* Writes the members so that neighbours in the list also stand beside each other, along a line that goes through square after square. many_look can then answer for
+   thirty-two of them at once. Nothing else depends on the order: every member brings its own number. */
+static uint32_t spread(uint32_t v) { v = (v | v << 8) & 0xff00ff; v = (v | v << 4) & 0xf0f0f0f; v = (v | v << 2) & 0x33333333; return (v | v << 1) & 0x55555555; }
+static void in_squares(uint32_t *to, const uint32_t *from, size_t n) {
+    typedef struct { uint32_t key, at; } Turn;
+    Turn *a = n > 32 ? SDL_malloc(n * 2 * sizeof *a) : NULL, *b = a + (a ? n : 0);
+    if (!a) { memcpy(to, from, n * PLANTED_BYTES); return; }
+    const float *f = (const float *)from;
+    float low[2] = { f[0], f[2] }, high[2] = { f[0], f[2] };
+    for (size_t k = 0; k < n; k++) for (int i = 0; i < 2; i++) { const float v = f[k * 5 + (size_t)i * 2]; low[i] = SDL_min(low[i], v); high[i] = SDL_max(high[i], v); }
+    const float wide = SDL_max(SDL_max(high[0] - low[0], high[1] - low[1]), 1e-3f), per = 65535 / wide;
+    for (size_t k = 0; k < n; k++) {
+        const float x = (f[k * 5] - low[0]) * per, z = (f[k * 5 + 2] - low[1]) * per;
+        a[k] = (Turn){ spread(x > 0 ? (uint32_t)SDL_min(x, 65535.0f) : 0) | spread(z > 0 ? (uint32_t)SDL_min(z, 65535.0f) : 0) << 1, (uint32_t)k };
+    }
+    for (int by = 0; by < 32; by += 8) {
+        size_t first[257] = { 0 };
+        for (size_t k = 0; k < n; k++) first[(a[k].key >> by & 255) + 1]++;
+        for (int k = 0; k < 256; k++) first[k + 1] += first[k];
+        for (size_t k = 0; k < n; k++) b[first[a[k].key >> by & 255]++] = a[k];
+        Turn *was = a; a = b; b = was;
+    }
+    for (size_t k = 0; k < n; k++) memcpy(to + k * 5, from + (size_t)a[k].at * 5, PLANTED_BYTES);
+    SDL_free(a);                                             /* four turns: it is the first half again */
+}
+
 /* Members at given places, five numbers each as ManyPlanted, instead of those of list `old`, or as a new one. None at all: `old` is free again. Answers the list's id, or 0. */
 uint32_t render_many_plant(uint64_t gpu, uint32_t old, const uint32_t *members, size_t n) {
     Many **at = render_many_of(gpu), *m = at ? *at : NULL;
@@ -511,7 +537,7 @@ uint32_t render_many_plant(uint64_t gpu, uint32_t old, const uint32_t *members, 
     void *to = t ? SDL_MapGPUTransferBuffer(m->device, t, false) : NULL;
     SDL_GPUCommandBuffer *c = NULL;
     if (to) {
-        memcpy(to, members, bytes);
+        in_squares(to, members, (size_t)count);
         SDL_UnmapGPUTransferBuffer(m->device, t);
         c = SDL_AcquireGPUCommandBuffer(m->device);
     }
@@ -635,7 +661,7 @@ bool many_step(Many *m, SDL_GPUCommandBuffer *c) {
     memcpy(at, m->swarms, bytes);
     SDL_UnmapGPUTransferBuffer(m->device, m->send);
     SDL_GPUCopyPass *p = render_sends(c);
-    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->send, 0 }, &(SDL_GPUBufferRegion){ m->buffers[SWARMS], 0, bytes }, true);
+    SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->send, 0 }, &(SDL_GPUBufferRegion){ m->buffers[SWARMS], 0, bytes }, false);
     render_sent(p);
     for (uint32_t k = 0; k < n; k++) {
         SDL_PushGPUComputeUniformData(c, 0, &go[k], sizeof go[k]);
@@ -711,7 +737,7 @@ bool many_find(Many *m, SDL_GPUCommandBuffer *c, const ManyFor *f) {
     if (f->shadows_n + 1 > MOST_VIEWS) return SDL_SetError("too many shadows");
     if (!folk_step(m, c, f->folk, f->live)) return false;
     float *views = SDL_stack_alloc(float, MOST_VIEWS * VIEW);
-    view_of(views, f->clip, 6, (float)f->h, 1, 2.5f, 24);
+    view_of(views, f->clip, 6, (float)f->h, f->share, 2.5f * f->share, 24 * f->share);
     uint32_t suns = 0;
     for (uint32_t k = 0; k < f->shadows_n; k++) {
         const float *s = f->shadows + k * 24;
@@ -771,7 +797,7 @@ bool many_find(Many *m, SDL_GPUCommandBuffer *c, const ManyFor *f) {
     SDL_stack_free(views);
     SDL_GPUCopyPass *p = render_sends(c);
     for (uint32_t k = 0, from = 0; k < 8; from += sizes[k++]) if (sizes[k])
-        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->upload, from }, &(SDL_GPUBufferRegion){ m->buffers[into[k]], 0, sizes[k] }, true);
+        SDL_UploadToGPUBuffer(p, &(SDL_GPUTransferBufferLocation){ m->upload, from }, &(SDL_GPUBufferRegion){ m->buffers[into[k]], 0, sizes[k] }, false);
     render_sent(p);
 
     if (f->last && suns && !lit(m, c, f, suns)) return false;

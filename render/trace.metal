@@ -198,40 +198,38 @@ template <bool BOTH> static Arriving probes_at(constant Globals &g, thread const
         other[k] = BOTH ? m.sharp.sample(m.s, (tile * SIDE + in_sharp) * near_one, level(0)).rgb : 0;
         seen[k] = m.far.sample(m.s, (tile * FAR_SIDE + 1 + (fold(from[k] / max(d[k], 1e-5)) * 0.5 + 0.5) * float(FAR_SIDE - 2)) * far_one, level(0)).x;
     }
-    float whole[8], strict[8], gentle[8];
+    float whole[8], strict[8], gentle[8], bright[8];
     float4 a = 0, blind = 0; float3 b = 0, blind_b = 0;
+    float usual = 0, all = 0;
     LOOP for (int k = 0; k < 8; k++) {
         const float3 part = mix(1 - f, f, float3(k & 1, k >> 1 & 1, k >> 2)), to = n * (gap * 0.22) - from[k];
         const float facing = dot(normalize(to + 1e-6), n) * 0.5 + 0.5, side = dot(to, n), over = max(d[k] - seen[k], 0.0);
-        whole[k] = light[k].a < 0.5 ? 0.0 : max(part.x * part.y * part.z, 1e-5) * (facing * facing + 0.05);
+        // Nothing may count beyond its part of the cell, or the light would jump where one cell ends and the next begins with other probes.
+        const float mine = part.x * part.y * part.z * (facing * facing + 0.05);
+        whole[k] = light[k].a < 0.5 ? 0.0 : mine;
+        all += mine;                                         // one that stands inside a thing sees nothing either
         // One behind the surface lights its other side. A little behind is allowed, as surfaces are not all flat.
         // Under an open sky it is hundreds of times brighter than in a room, so a probe behind the wall must count for next to nothing. How far the
         // distances differ says little there: a probe that looks over the edge of a roof sees near and far at once, and light would come in at the corner.
         const float spread = min(gap * gap * 0.004, 0.002), c = spread / (spread + over * over), wide = gap * gap * 0.06, e = wide / (wide + over * over);
         strict[k] = smoothstep(-min(gap * 0.2, 0.1), 0.0, side) * c * c * c;
         gentle[k] = smoothstep(-gap * 0.6, gap * 0.1, side) * e * e;
-        float w = light[k].a < 0.5 ? 0.0 : (part.x * part.y * part.z + 0.02) * (facing * facing + 0.05) * (strict[k] + 0.0005);
-        blind += float4(light[k].rgb * w, w); blind_b += other[k] * w;
-        w = whole[k] * strict[k];
-        w *= min(w * w / (0.02 * 0.02), 1.0);
-        a += float4(light[k].rgb * w, w);
+        bright[k] = log2(max(luma(light[k].rgb), 1e-6));
+        const float w = whole[k] * (strict[k] + 0.0005);
+        blind += float4(light[k].rgb * w, w); blind_b += other[k] * w; usual += bright[k] * w;
     }
-    // So strict a choice changes from one place to the next, and on a ball one would see its edges. It is only needed where a probe has a light quite unlike
-    // that of those that are certain; the others may count as soon as they see the place more or less.
-    const float usual = max(luma(a.rgb) / max(a.a, 1e-9), 1e-6);
-    const bool certain = a.a > 1e-4;
-    a = 0;
+    // So strict a choice changes from one place to the next, and one would see its edges. It is only needed where a probe has a light quite unlike the usual one, that of those
+    // that see the place, or of all when none does; the others may count as soon as they see the place more or less.
+    usual /= max(blind.a, 1e-12);
     LOOP for (int k = 0; k < 8; k++) {
-        const float unlike = certain ? smoothstep(0.7, 2.2, abs(log2(max(luma(light[k].rgb), 1e-6) / usual))) : 1.0;
-        float w = whole[k] * mix(gentle[k], strict[k], unlike);
-        w *= min(w * w / (0.02 * 0.02), 1.0);
+        const float w = whole[k] * mix(gentle[k], strict[k], smoothstep(1.0, 2.5, abs(bright[k] - usual)));
         a += float4(light[k].rgb * w, w); b += other[k] * w;
     }
-    // Where those that see the place are far from it, as they are beside a thing that hides all the near ones, they decide nevertheless. A place that no probe
-    // sees takes what all around it have, or it would be black.
-    const float few = saturate(1 - a.a * 1000), lost = 0.0002 * few / max(blind.a, 1e-9), sure = max(saturate(a.a * 400), few * saturate(blind.a * 200));
-    a += blind * lost; b += blind_b * lost;
-    const float one = 1 / max(a.a, 1e-9);
+    // The less this grid sees of the place, as beside a thing that hides all the near probes, the more the next one decides. A place that no probe of any grid sees takes what
+    // all around it have, or it would be black.
+    const float sure = max(smoothstep(0.0, 0.2, a.a / max(all, 1e-9)), 0.001 * saturate(all * 100));
+    a += blind * 0.01; b += blind_b * 0.01;
+    const float one = 1 / max(a.a, 1e-12);
     return { float4(a.rgb * one, sure), float4(b * one, sure) };
 }
 // The finest grid that covers a place, going over into the next one near its edge. Trust is 0 where no grid knows.
@@ -346,7 +344,7 @@ static float3 lamps_shown(constant Globals &g, World w, thread const Pictures &m
 // What one ray finds, with the light that lamps, the sky and glowing things send back along it at once.
 static Hit first_light(constant Globals &g, World w, thread const Pictures &pictures, const device Lamp *lamps, float3 o, float3 d) {
     Found f = follow(w, o, d, 1e5, false, false);
-    if (f.solid == 0xffffffff) return { 1e5, 0xffffffff, 0, pack_glow(sky_light(g, d)) };
+    if (f.solid == 0xffffffff) return { 1e5, 0xffffffff, 0, pack_glow(sky_light(g, d) * (g.sun_dir.w > 0 ? g.sun_dir.w : 1)) };
     if (f.back) return { -f.t, 0, 0, BACK };
     const device Solid &s = w.solids[f.solid];
     const device TreeTriangle &t = w.triangles[f.triangle];

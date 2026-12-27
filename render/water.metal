@@ -411,8 +411,11 @@ static float water_sun(constant Globals &g, constant Shadow *all, depth2d_array<
     for (uint c = from; c < g.counts.z; c++) {
         constant Shadow &m = all[c];
         float3 q = (m.clip * float4(p + g.sun_dir.xyz * m.info.x * 2, 1)).xyz;
-        if (max(abs(q.x), abs(q.y)) > 0.985 || q.z > 0.99) continue;
-        return t.sample_compare(s, float2(q.x, -q.y) * m.rect.xy + m.rect.zw, uint(m.info.y), q.z, level(0));
+        const float edge = 1 - max(abs(q.x), abs(q.y));
+        if (edge < 0.015 || q.z > 0.99) continue;
+        const float lit = t.sample_compare(s, float2(q.x, -q.y) * m.rect.xy + m.rect.zw, uint(m.info.y), q.z, level(0));
+        // Behind the last picture nothing is in the shade any more: that comes softly, or a lake in the evening has a corner in it.
+        return c + 1 < g.counts.z ? lit : mix(1.0f, lit, smoothstep(0.015f, 0.3f, edge));
     }
     return 1;
 }
@@ -989,7 +992,7 @@ fragment float4 fs_water(Full i [[stage_in]], constant Globals &g [[buffer(0)]],
     }
     if (ground < 1) light = mix(unsqueezed(dry.rgb), light, smoothstep(0.0, 0.04, min(distance(straight, p.at), (p.at.y - straight.y) * 1.6)));   // a film of water over sand is wet sand
 
-    light = mix(light, haze_color(g, p.d), fogged(g, away));
+    light = through_air(g, light, p.d, away);
     light = min(max(light, 0), 500);
     return float4(light / (1 + max3(light)), 1);
 }

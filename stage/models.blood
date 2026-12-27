@@ -9,6 +9,9 @@ struct Form {
     /// Three numbers per corner, and three corners per triangle, for pointing at things.
     points: Vec<f32> = []
     corners: Vec<u32> = []
+    /// The same with far fewer triangles, for plants that ask whether something stands in their place. Empty when it has few anyway.
+    room_points: Vec<f32> = []
+    room_corners: Vec<u32> = []
     /// Size and time of change of its file. `None` when there is no file.
     stamp: Option<(u64, i64)> = .None
     /// Why the grey-pink cube stands in for it.
@@ -63,6 +66,7 @@ pub struct Models {
     effects: EffectFiles
     /// Image files, see flat.blood.
     prints: Prints
+    grains: Grains
     /// Pictures of skies, see sky.blood.
     domes: Domes
     /// Models for them, see wear.blood.
@@ -83,7 +87,7 @@ pub struct Models {
     dry: Vec<render.RunId> = []
 }
 
-pub fn Models.new(root: str) -> Models { Models { root: root.clone(), looks: Looks.new(root), effects: EffectFiles.new(root), prints: Prints.new(root), domes: Domes { root: root.clone() }, suits: Suits.new(), said: Said.new(), known: Map.new(), grounds: Map.new(), whole: Map.new(), stands: Map.new(), skins: Map.new(), owners: Map.new(), seedlings: Map.new(), sown: Map.new(), towns: Map.new(), kinds: Map.new(), paints: town.Paints {}, canvases: Map.new(), raised: Map.new(), kin: Map.new(), crowns: Map.new(), rivers: Map.new() } }
+pub fn Models.new(root: str) -> Models { Models { root: root.clone(), looks: Looks.new(root), effects: EffectFiles.new(root), prints: Prints.new(root), grains: Grains.new(root), domes: Domes { root: root.clone() }, suits: Suits.new(), said: Said.new(), known: Map.new(), grounds: Map.new(), whole: Map.new(), stands: Map.new(), skins: Map.new(), owners: Map.new(), seedlings: Map.new(), sown: Map.new(), towns: Map.new(), kinds: Map.new(), paints: town.Paints {}, canvases: Map.new(), raised: Map.new(), kin: Map.new(), crowns: Map.new(), rivers: Map.new() } }
 
 /// Reads and sends what the scene needs and the renderer does not have yet. Cheap when nothing is new.
 pub fn Models.prepare(mut m: Models, s: Scene, mut r: render.Renderer) needs { std.sys.Host, render.Native } fails { render.Error } {
@@ -100,10 +104,11 @@ pub fn Models.prepare(mut m: Models, s: Scene, mut r: render.Renderer) needs { s
 
 /// Reads what the scene needs, without a renderer, and what may be made while it plays.
 pub fn Models.read(mut m: Models, s: Scene) needs { std.sys.Host } {
+    let known = m.known.len()
     m.settle_lands(s)
-    m.read_for(s.things)
-    m.domes.want_all(s.things)
-    for k in s.kits { m.read_for(k.things) }
+    m.read_for(s.all)
+    m.domes.want_all(s.all)
+    for k in s.kits { m.read_for(k.all) }
     m.effects.need_all()
     m.looks.read(s, m.effects)
     m.want_suits(s)
@@ -115,15 +120,20 @@ pub fn Models.read(mut m: Models, s: Scene) needs { std.sys.Host } {
     m.grow_asked()
     if !m.beside { m.settle_plants(s) }
     m.breed(s)
+    if m.known.len() > known + MANY_NEW { let _ = std.mem.trim_heap() }
 }
 
-fn Models.read_for(mut m: Models, things: Vec<Thing>) needs { std.sys.Host } {
-    m.prints.want_all(things)
-    m.effects.want_all(things)
-    m.said.want_all(things)
-    for t in things {
-        if t.parts.mesh is .Some(mesh) { if !m.known.contains(mesh.model) && !is_terrain(mesh.model) { if asset.is_body(mesh.model) { m.want_body(mesh.model) } else { let f = form(m.root, mesh.model); m.known.insert(mesh.model.clone(), move f) } } }
-        if t.parts.soft is .Some || t.parts.breakable is .Some || t.parts.animated is .Some { m.keep_skin(t) }
+/// After so many new models at once, what reading and sending them took is given back to the system. It would be kept otherwise, gigabytes for a large valley.
+const MANY_NEW: u64 = 6
+
+fn Models.read_for(mut m: Models, c: Columns) needs { std.sys.Host } {
+    m.prints.want_all(c)
+    m.effects.want_all(c)
+    m.said.want_all(c)
+    for r in 0..c.mesh.len() {
+        let (mesh, i): (view core.Mesh, u64) = (c.mesh.rows[r], c.mesh.who[r].to_u64())
+        if !m.known.contains(mesh.model) && !is_terrain(mesh.model) { if asset.is_body(mesh.model) { m.want_body(mesh.model) } else { let f = form(m.root, mesh.model); m.known.insert(mesh.model.clone(), move f) } }
+        if c.bends(i) { m.keep_skin(c, i) }
     }
 }
 
@@ -138,22 +148,27 @@ pub fn Models.refresh(mut m: Models) -> bool needs { std.sys.Host } {
     let sown = m.refresh_sown()
     let looks = m.refresh_looks()
     let prints = m.prints.refresh()
+    let grains = m.grains.refresh()
     let domes = m.domes.refresh()
-    m.refresh_swarms() || prints || domes || sown || looks || changed.len() > 0
+    m.refresh_swarms() || prints || grains || domes || sown || looks || changed.len() > 0
 }
 
 fn Models.send(mut m: Models, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
     while (try m.old.pop()).ok() is .Some(id) { r.drop(id) }
     let forms = m.known.values_view_mut()
+    let sent: u64 = 0
     for i in 0..forms.len() {
         let id = if forms[i].waiting is .Some(model) { r.put(model)? } else { continue }
         forms[i].id = id
         forms[i].waiting = .None
+        sent += 1
     }
+    if sent > MANY_NEW { let _ = std.mem.trim_heap() }
     m.send_skins(mut r)?
     m.send_life(mut r)?
     m.looks.send(false, mut r)?
     m.prints.send(mut r)?
+    m.grains.send(mut r)?
     m.domes.send(mut r)
     m.suits.send(mut r)?
     m.said.send(r)
@@ -171,6 +186,7 @@ pub fn Models.problems(m: Models) -> Vec<core.Problem> {
     for e in m.effects.all { for p in e.problems { out.push(p.clone()) } }
     for k in m.effects.prints { if k.problem is .Some(p) { out.push(p.clone()) } }
     for k in m.prints.all { if k.problem is .Some(p) { out.push(p.clone()) } }
+    for k in m.grains.all { if k.problem is .Some(p) { out.push(p.clone()) } }
     for k in m.domes.all { if k.problem is .Some(p) { out.push(p.clone()) } }
     if m.crowded() is .Some(p) { out.push(p) }
     out
@@ -210,8 +226,16 @@ pub fn Models.form(m: Models, model: str) -> Option<(view Vec<f32>, view Vec<u32
     .Some((f.points, f.corners))
 }
 
+/// As `form`, but light: enough to see where something stands.
+fn Models.light_form(m: Models, model: str) -> Option<(view Vec<f32>, view Vec<u32>)> {
+    let .Some(f) = m.held(model) else { return .None }
+    .Some(if f.room_corners.len() > 0 { (f.room_points, f.room_corners) } else { (f.points, f.corners) })
+}
+
 /// Triangles of a heavy model that are enough for bumping into it and for pointing at it.
 const TOUCHED: u64 = 40000
+/// And for plants that make room for it.
+const ROOM: u64 = 2500
 
 const UNIT: math.Aabb = math.Aabb { min: math.Vec3 { x: -0.5, y: -0.5, z: -0.5 }, max: math.Vec3 { x: 0.5, y: 0.5, z: 0.5 } }
 
@@ -228,9 +252,11 @@ fn form(root: str, name: str) -> Form needs { std.sys.Host } {
     }
 }
 
-fn form_of(model: asset.Model, stamp: Option<(u64, i64)>, problem: Option<core.Problem>) -> Form {
+fn form_of(move model: asset.Model, stamp: Option<(u64, i64)>, problem: Option<core.Problem>) -> Form {
     let (points, corners) = asset.touchable(model, TOUCHED)
-    Form { waiting: .Some(model.clone()), box: math.Aabb.new(model.low, model.high), points, corners, stamp, problem: problem.clone(), missing: model.detail.missing }
+    let (room_points, room_corners): (Vec<f32>, Vec<u32>) = if corners.len() / 3 > ROOM * 2 { asset.touchable(model, ROOM) } else { ([], []) }
+    let (box, missing) = (math.Aabb.new(model.low, model.high), model.detail.missing)
+    Form { room_points, room_corners, waiting: .Some(move model), box, points, corners, stamp, problem: problem.clone(), missing }
 }
 
 fn stamp_of(root: str, name: str) -> Option<(u64, i64)> needs { std.sys.Host } {

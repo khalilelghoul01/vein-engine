@@ -65,7 +65,7 @@ fn Game.stir_dust(mut g: Game, s: stage.Scene) {
     if g.effects.burning.len() > 0 { let gone = g.gone.clone(); g.effects.burning.retain { b => !gone[b.of] } }
     if g.heard.len() > 0 {
         for i in 0..s.things.len() {
-            let Some(p) = s.things[i].parts.particles else { continue }
+            let Some(p) = s.all.particles.of(i) else { continue }
             if g.gone[i] || !g.hears(p.signal) { continue }
             if p.effect.len() > 0 {
                 // A blast begins anew with each signal, and the fire that it lit goes on from the first one.
@@ -75,7 +75,7 @@ fn Game.stir_dust(mut g: Game, s: stage.Scene) {
             }
             let kind = stage.dust_kind(p.kind)
             if once(kind) is .Some((ends, lasts)) {
-                g.begin_effect(Effect { kind, world: g.now[i], of: i.to_u32() + 1, from: .Some(p.clone()), ends, lasts: longer(lasts, p) })
+                g.begin_effect(Effect { kind, world: g.now[i], of: i.to_u32() + 1, from: .Some(p.to_owned()), ends, lasts: longer(lasts, p) })
             } else if !g.effects.burning.any({ b => b.of == i }) { g.effects.burning.push(Burning { of: i, began: g.steps }) }
         }
     }
@@ -118,7 +118,7 @@ fn Game.burst(mut g: Game, s: stage.Scene, i: u64, name: str) {
     let (ends, lasts) = once(kind) ?? (0.3f32, 480u64)
     let e = Effect { kind, world: g.now[i], of: i.to_u32() + 1, size: usual_size(kind), ends, lasts }
     if kind is .Puff { e.ends = 0.0 }
-    if s.things[i].parts.particles is .Some(p) { e.from = .Some(p.clone()); e.lasts = longer(lasts, p) }
+    if s.all.particles.of(i) is .Some(p) { e.from = .Some(p.to_owned()); e.lasts = longer(lasts, p) }
     g.begin_effect(e)
 }
 
@@ -161,7 +161,7 @@ fn Game.effect_of(g: Game, s: stage.Scene, n: News) -> Option<Effect> {
             .Some(Effect { kind: .Splash, world: up, amount: hard, size: 0.7, speed: 0.55 + 0.4 * hard, ends: 0.12, lasts: 120 })
         }
         "exploded" => {
-            if n.of != NOBODY { if s.things[n.of.to_u64()].parts.blast is .Some(b) { if !b.shows { return .None } } }
+            if n.of != NOBODY { if s.all.blast.of(n.of.to_u64()) is .Some(b) { if !b.shows { return .None } } }
             // The ball of fire of size 1 is about as wide as a blast that reaches 5 metres.
             let size = std.num.clamp(n.strength / 5.0, 0.15, 4.0)
             .Some(Effect { kind: .Explosion, world: up, size, lasts: 420 })
@@ -169,7 +169,7 @@ fn Game.effect_of(g: Game, s: stage.Scene, n: News) -> Option<Effect> {
         // A flash where the shot leaves, no larger than a hand, as it may be right before the eye.
         "shot" => .Some(Effect { kind: .Flash, world: along, size: 0.08, lasts: 90 })
         "hit" => {
-            let iron = n.of != NOBODY && (if s.things[n.of.to_u64()].parts.mesh is .Some(m) { m.metallic > 0.5 } else { false })
+            let iron = n.of != NOBODY && (if s.all.mesh.of(n.of.to_u64()) is .Some(m) { m.metallic > 0.5 } else { false })
             if iron { .Some(Effect { kind: .Sparks, world: up, amount: 0.5, size: 0.04, speed: 0.5, ends: 0.04, lasts: 80 }) } else { .Some(Effect { kind: .Burst, world: up, amount: 0.6, size: 0.22, speed: 0.7, lasts: 60 }) }
         }
         // Somebody else is hurt and lives on. The player feels it in other ways, and where a shot went in is shown already.
@@ -225,7 +225,7 @@ fn Game.thud_of(g: Game, s: stage.Scene, b: physics.Bump) -> Option<Effect> {
     }
     let Some(i) = moved else { return .None }
     let hard = std.num.min(b.speed / 8.0, 2.0)
-    let iron = if s.things[i].parts.mesh is .Some(m) { m.metallic > 0.5 } else { false }
+    let iron = if s.all.mesh.of(i) is .Some(m) { m.metallic > 0.5 } else { false }
     if iron { return .Some(Effect { kind: .Sparks, world: math.Mat4.from_translation(b.at), amount: 0.6 * hard, size: 0.05, speed: 0.45 + 0.2 * hard, ends: 0.05, lasts: 100 }) }
     .Some(Effect { kind: .Puff, world: math.Mat4.from_translation(at), amount: 0.6 + 0.8 * hard, size: std.num.clamp(wide * 1.15, 0.15, 5.0), speed: 0.6 + 0.5 * hard, color: g.dust_of(s, ground), lasts: 110 })
 }
@@ -233,7 +233,7 @@ fn Game.thud_of(g: Game, s: stage.Scene, b: physics.Bump) -> Option<Effect> {
 /// Dust has something of the colour of what it comes from, and is paler.
 fn Game.dust_of(g: Game, s: stage.Scene, of: u32) -> [f32; 3] {
     if of.to_u64() >= g.gone.len() { return [1.0, 1.0, 1.0] }
-    let Some(m) = s.things[of.to_u64()].parts.mesh else { return [1.0, 1.0, 1.0] }
+    let Some(m) = s.all.mesh.of(of.to_u64()) else { return [1.0, 1.0, 1.0] }
     let c = stage.linear(m.color)
     let most = std.num.max(std.num.max(c[0], c[1]), std.num.max(c[2], 0.05))
     [0.45 + 0.55 * c[0] / most, 0.45 + 0.55 * c[1] / most, 0.45 + 0.55 * c[2] / most]
@@ -265,7 +265,7 @@ pub fn Game.dust(g: Game, m: stage.Models, between: f32, mut f: render.Frame) {
     if g.effects.burning.len() == 0 { return }
     let places = g.places(between)
     for b in g.effects.burning {
-        let Some(p) = g.copy.things[b.of].parts.particles else { continue }
+        let Some(p) = g.copy.all.particles.of(b.of) else { continue }
         if g.gone[b.of] || p.signal.len() == 0 { continue }
         let time = (now - b.began.to_f64() + 1.0) / RATE.to_f64()
         if p.effect.len() > 0 { m.begun_effect(p.effect, places[b.of], b.of.to_u32() + 1, b.of.to_u32() + 1, time, .Lasting, 0.0, mut f) } else { m.begun_dust(p, places[b.of], b.of.to_u32() + 1, time, mut f) }

@@ -144,9 +144,8 @@ priv fn bin(depth: f32) -> u32 { std.f32.clamp(std.f32.log2(depth.max(0.1) * 10.
 fn Plan.shadow(mut p: Plan, models: Vec<Option<Held>>, m: math.Mat4, planes: u64, atlas: u32, slot: u32, texel: f32, deep: f32, dir: math.Vec3, lamp: Option<math.Vec4>) {
     push_mat(mut p.shadows, m)
     p.shadows.append_copy([0.5, 0.5, 0.5, 0.5, texel, slot.to_f32(), deep, 0.0])
-    let lookers = p.lookers.len()
-    let (first, count) = p.cast(models, Looker.light(sides(m), planes, texel, dir, lamp), lamp)
-    p.views.append_copy([atlas, slot, if atlas == 0 { SUN_SIDE.to_u32() } else { LAMP_SIDE.to_u32() }, if p.lookers.len() > lookers { (p.lookers.len() / 36).to_u32() } else { 0u32 }, first, count])
+    let c = p.cast(models, Looker.light(sides(m), planes, texel, dir, lamp), lamp)
+    p.views.append_copy([atlas, slot, if atlas == 0 { SUN_SIDE.to_u32() } else { LAMP_SIDE.to_u32() }, c.view, c.first, c.count, c.still_view, c.still])
 }
 
 /// The sun's shadows: up to six pictures, each for a slice of what the camera sees, the near ones small and fine. Each covers a ball around its
@@ -257,6 +256,8 @@ const SPARE: f32 = 1.15
 
 /// How far the light of a picture may be from that of the sun while the sun moves, as a part of the distance: 25 mm on 10 m.
 const SUN_LAG: f32 = 0.0025
+/// So much of that, for each metre of the width of a picture, moves the shadow of what stands 10 m away by half a texel. Less is not worth a new picture.
+const SUN_STEP: f32 = 0.00005
 
 /// While the camera moves, each of the sun's pictures is a little wider than it has to be, and stays where it is until its slice sticks out:
 /// a picture that stays does not have to be drawn again. At most one is moved before it has to be, so that they do not all come at once.
@@ -274,7 +275,7 @@ priv fn Plan.keep(mut p: Plan, mut need: Vec<Ball>) {
             let room = (k.r - n.at.distance(k.at)) / n.r - 1.0
             let behind = k.dir.distance(n.dir) / (1.0 + c.to_f32())
             if room >= 0.0 { use = k } else { moved = true }
-            if room >= 0.0 && behind > most { most = behind; next = c }
+            if room >= 0.0 && behind > most && k.dir.distance(n.dir) > std.num.min(n.r * SUN_STEP, SUN_LAG * 0.5) { most = behind; next = c }
             if room >= 0.0 && most == 0.0 && room < least { least = room; next = c }
         } else { moved = true }
         kept.push(use)

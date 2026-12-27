@@ -40,7 +40,7 @@ fn Player.read(mut p: Player, s: stage.Scene) needs { Native } {
     let old = std.mem.take(mut p.sources)
     let moved: Map<str, u32> = Map.new()
     for i in 0..s.things.len() {
-        let .Some(k) = s.things[i].parts.sound else { continue }
+        let .Some(k) = s.all.sound.of(i) else { continue }
         let _ = p.ask(k.sound)
         let new = Source { of: i.to_u32(), id: s.things[i].id.clone(), sound: k.sound.clone(), when: k.when }
         moved.insert(new.id.clone(), p.sources.len().to_u32())
@@ -63,7 +63,7 @@ fn Player.read(mut p: Player, s: stage.Scene) needs { Native } {
 }
 
 fn Player.read_one(mut p: Player, s: stage.Scene, i: u64) needs { Native } {
-    let .Some(k) = s.things[i].parts.sound else { return }
+    let .Some(k) = s.all.sound.of(i) else { return }
     let of = i.to_u32()
     if (p.sources.any { x => x.of == of }) { return }
     let _ = p.ask(k.sound)
@@ -85,7 +85,7 @@ fn Player.notice(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: Ea
     if e.what == "signal" {
         for n in 0..p.sources.len() {
             if p.sources[n].when != .Signal { continue }
-            let word = if s.things[p.sources[n].of.to_u64()].parts.sound is .Some(k) { k.signal.clone() } else { "" }
+            let word = if s.all.sound.of(p.sources[n].of.to_u64()) is .Some(k) { k.signal.clone() } else { "" }
             if word.len() == 0 || word != e.word { continue }
             // As a door that opens and closes with the same word: what goes on ends with the next signal.
             if p.repeats(s, n) && p.sounding(p.sources[n].of) { p.hush(p.sources[n].of, 0.25) } else { p.fire(s, n) }
@@ -154,7 +154,7 @@ fn Player.walk_by(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: E
     for n in 0..p.sources.len() {
         if p.sources[n].when != .Near { continue }
         let i = p.sources[n].of.to_u64()
-        let .Some(k) = s.things[i].parts.sound else { continue }
+        let .Some(k) = s.all.sound.of(i) else { continue }
         let reach = if k.reach > 0.0 { k.reach } else { NEAR }
         let far = stage.origin(places[i]).distance(ears.at)
         // A little further to leave than to come, so that it does not stutter at the edge.
@@ -165,14 +165,14 @@ fn Player.walk_by(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: E
     }
 }
 
-fn Player.repeats(p: Player, s: stage.Scene, n: u64) -> bool { if s.things[p.sources[n].of.to_u64()].parts.sound is .Some(k) { k.repeat || p.endless(k.sound) } else { false } }
+fn Player.repeats(p: Player, s: stage.Scene, n: u64) -> bool { if s.all.sound.of(p.sources[n].of.to_u64()) is .Some(k) { k.repeat || p.endless(k.sound) } else { false } }
 fn Player.endless(p: Player, sound: str) -> bool { if p.known.get_cloned(sound) is .Some(k) { k.state == 1 && k.seconds == 0.0 } else { false } }
 fn Player.sounding(p: Player, of: u32) -> bool { p.acts.any { a => a.of == Option.Some(of) } }
 
 /// The Sound of an entity begins.
 fn Player.fire(mut p: Player, s: stage.Scene, n: u64) needs { Native } {
     let of = p.sources[n].of
-    let .Some(k) = s.things[of.to_u64()].parts.sound else { return }
+    let .Some(k) = s.all.sound.of(of.to_u64()) else { return }
     // One that goes on does not begin a second time.
     if p.repeats(s, n) && p.sounding(of) { return }
     p.begin(Act { sound: k.sound.clone(), of: .Some(of), id: p.sources[n].id.clone(), volume: k.volume, pitch: k.pitch, reach: k.reach, inside: k.reach <= 0.0, repeat: k.repeat })
@@ -218,7 +218,7 @@ fn Player.weigh(mut p: Player, s: stage.Scene, places: Vec<math.Mat4>, ears: Ear
     for i in 0..p.acts.len() {
         if p.acts[i].of is .Some(of) {
             p.acts[i].place = stage.origin(places[of.to_u64()])
-            if s.things[of.to_u64()].parts.sound is .Some(k) { p.acts[i].volume = k.volume; p.acts[i].pitch = k.pitch; p.acts[i].reach = k.reach; p.acts[i].inside = k.reach <= 0.0 }
+            if s.all.sound.of(of.to_u64()) is .Some(k) { p.acts[i].volume = k.volume; p.acts[i].pitch = k.pitch; p.acts[i].reach = k.reach; p.acts[i].inside = k.reach <= 0.0 }
         }
         p.acts[i].loud = p.wanted(p.acts[i]) * std.num.clamp(p.acts[i].volume, 0.0, 8.0) * (if p.acts[i].inside { 1.0 } else { reached(p.acts[i].place.distance(ears.at), p.acts[i].reach) })
         if p.acts[i].loud > FAINT { audible += 1 }

@@ -289,10 +289,10 @@ priv fn Game.body_under(g: Game, i: u64) -> physics.BodyId {
 }
 
 /// What code changed about something, compared with what the project says.
-priv fn changes(was: stage.Parts, now: stage.Parts) -> Vec<SavedPart> {
+priv fn changes(was: stage.Columns, a_at: u64, now: stage.Columns, b_at: u64) -> Vec<SavedPart> {
     let out: Vec<SavedPart> = []
-    if was == now { return out }
-    let (a, b) = (was.list(), now.list())
+    if was.same(a_at, now, b_at) { return out }
+    let (a, b) = (was.parts(a_at).list(), now.parts(b_at).list())
     for (name, values) in b { if !a.any({ x => x.0 == name && x.1 == values }) { out.push(SavedPart { name: name.clone(), values: values.clone() }) } }
     for (name, _) in a { if !b.any({ x => x.0 == name }) { out.push(SavedPart { name: name.clone() }) } }
     out
@@ -368,10 +368,9 @@ pub fn Game.kept(g: Game) -> Saved {
                 }
                 .Driven { n } => {
                     let d = g.drivers[n]
-                    let p: view stage.Parts = g.copy.things[i].parts
                     t.driver = .Some(SavedDriver {
-                        turned: put4(d.turned), aim: put4(d.aim), on: d.on, go: if p.mover is .Some { .Some(put_way(d.go)) } else { .None }, sway: if p.swing is .Some { .Some(put_way(d.sway)) } else { .None }
-                        trail: if p.path is .Some { .Some(SavedTrail { from: d.trail.from, to: d.trail.to, far: d.trail.far, back: d.trail.back, wait: d.trail.wait, begun: d.trail.begun, done: d.trail.done }) } else { .None }
+                        turned: put4(d.turned), aim: put4(d.aim), on: d.on, go: if g.copy.all.mover.of(i) is .Some { .Some(put_way(d.go)) } else { .None }, sway: if g.copy.all.swing.of(i) is .Some { .Some(put_way(d.sway)) } else { .None }
+                        trail: if g.copy.all.path.of(i) is .Some { .Some(SavedTrail { from: d.trail.from, to: d.trail.to, far: d.trail.far, back: d.trail.back, wait: d.trail.wait, begun: d.trail.begun, done: d.trail.done }) } else { .None }
                     })
                     tells = true
                 }
@@ -379,13 +378,13 @@ pub fn Game.kept(g: Game) -> Saved {
                 .Played => ()
             }
             if g.role[i] != .Played && g.copy.things[i].local != g.first_local(i) { t.local = put16(g.copy.things[i].local); tells = true }
-            if i < g.base { if g.altered.contains(i) { t.parts = changes(g.given[i], g.copy.things[i].parts) } } else {
+            if i < g.base { if g.altered.contains(i) { t.parts = changes(g.given, i, g.copy.all, i) } } else {
                 let c: view Copied = g.copies[g.part_of[i - g.base].to_u64()]
-                if c.changed { t.parts = changes(g.copy.kits[c.mould].things[i - c.first].parts, g.copy.things[i].parts) }
+                if c.changed { t.parts = changes(g.copy.kits[c.mould].all, i - c.first, g.copy.all, i) }
             }
             if t.parts.len() > 0 { tells = true }
             if g.frail[i] == i.to_u32() {
-                let whole = if g.copy.things[i].parts.health is .Some(h) { h.points } else { 0.0 }
+                let whole = if g.copy.all.health.of(i) is .Some(h) { h.points } else { 0.0 }
                 if g.life[i] != whole { t.life = .Some(g.life[i]); tells = true }
                 if g.calm[i] > g.steps { t.calm = .Some(g.calm[i] - g.steps); tells = true }
             }
@@ -454,7 +453,8 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
     if k.scene != g.copy.doc { fail core.Refused.one("saved game", "belongs to ${k.scene}, and this is ${g.copy.doc}", "Open that scene first") }
     let s = g.copy.clone()
     s.cut(g.base)
-    for i in 0..s.things.len() { s.things[i].parts = g.given[i].clone(); s.things[i].local = g.made[i].place }
+    s.all = g.given.clone()
+    for i in 0..s.things.len() { s.things[i].local = g.made[i].place }
     let n = build(s, models)
     n.steps = std.num.min(k.steps, 5_184_000_000)
     let now = n.steps
@@ -560,7 +560,7 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
         if t.is.contains("found") && is_pickup(s, i) && i < n.base && !n.found.contains(i) { n.found.push(i); if n.to_find > 0 { n.to_find -= 1 } }
         if t.is.contains("reached") && !n.reached.contains(i) { n.reached.push(i) }
         if t.is.contains("called") && !n.called.contains(i.to_u32()) { n.called.push(i.to_u32()) }
-        if t.is.contains("burns") && s.things[i].parts.particles is .Some { n.effects.burning.push(Burning { of: i, began: 0 }) }
+        if t.is.contains("burns") && s.all.particles.of(i) is .Some { n.effects.burning.push(Burning { of: i, began: 0 }) }
         if knobs.get_cloned(i) is .Some(a) { n.knobs[a].down = t.is.contains("down"); n.knobs[a].done = t.is.contains("done") }
         if asks.get_cloned(i) is .Some(a) { n.questions[a].done = t.is.contains("answered"); n.questions[a].clicked = t.is.contains("clicked") }
         if boards.get_cloned(i) is .Some(a) { n.boards[a].shut = t.is.contains("shut"); n.boards[a].open = t.is.contains("open"); n.boards[a].page = std.num.min(t.page ?? 0, 10000) }
@@ -610,7 +610,7 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
             .Driven { n: a } => {
                 if t.driver is .Some(d) {
                     // A path may have fewer points now than it had then.
-                    let most = if s.things[i].parts.path is .Some(p) { p.points.len() } else { 0 }
+                    let most = if s.all.path.of(i) is .Some(p) { p.points.len() } else { 0 }
                     let trail = n.drivers[a].trail
                     if d.trail is .Some(x) { if x.from <= most && x.to <= most { trail = Trail { from: x.from, to: x.to, far: std.num.max(sound_number(x.far), 0.0), back: x.back, wait: std.num.min(x.wait, LONG), begun: x.begun, done: x.done } } }
                     n.drivers[a] = Driver { turned: get4(d.turned), aim: get4(d.aim), go: get_way(d.go ?? SavedWay {}), sway: get_way(d.sway ?? SavedWay {}), trail, on: d.on, changed: true, ..n.drivers[a] }
@@ -620,7 +620,7 @@ pub fn Game.take_back(mut g: Game, k: Saved, models: stage.Models) -> Vec<str> f
             .Played => ()
         }
     }
-    if k.film is .Some(f) { if at.get_cloned(f.of) is .Some(i) { if s.things[i].parts.cutscene is .Some { n.film_again(s, i, std.num.min(f.age, LONG), f.spoke) } } }
+    if k.film is .Some(f) { if at.get_cloned(f.of) is .Some(i) { if s.all.cutscene.of(i) is .Some { n.film_again(s, i, std.num.min(f.age, LONG), f.spoke) } } }
     if at.get_cloned(k.back) is .Some(i) { n.back = Back { of: .Some(i), at: get3(k.back_at), yaw: sound_number(k.back_yaw), stood: k.back_stood } }
     if n.played is .Some(p) { n.health = std.num.max(n.life[p], 0.0) }
     if k.climbing.len() > 0 { n.climbing = at.get_cloned(k.climbing) }

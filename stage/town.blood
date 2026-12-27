@@ -48,8 +48,9 @@ pub fn Models.town_of(m: Models, k: core.City) -> Option<view Laid> { m.towns.ge
 
 /// Lays every City that is new, and reads the models that it is made of.
 fn Models.lay_towns(mut m: Models, s: Scene) needs { std.sys.Host } {
-    for t in s.things {
-        let .Some(k) = t.parts.city else { continue }
+    for t_at in 0..s.things.len() {
+        let t: view Thing = s.things[t_at]
+        let .Some(k) = s.all.city.of(t_at) else { continue }
         let key = town_key(k)
         if !m.towns.contains(key) {
             let l = m.lay(k)
@@ -158,9 +159,9 @@ fn Models.know(mut m: Models, name: str) needs { std.sys.Host } {
 /// Whether windows and lamps are lit: by the hour, or without a Daytime when no sun shines.
 fn night_in(s: Scene) -> bool {
     let sun = false
-    for t in s.things {
-        if t.parts.daytime is .Some(k) { return k.hour < 6.4 || k.hour > 17.6 }
-        if t.parts.light is .Some(l) { if l.kind == .Sun && l.intensity > 0.25 { sun = true } }
+    for t_at in 0..s.things.len() {
+        if s.all.daytime.of(t_at) is .Some(k) { return k.hour < 6.4 || k.hour > 17.6 }
+        if s.all.light.of(t_at) is .Some(l) { if l.kind == .Sun && l.intensity > 0.25 { sun = true } }
     }
     !sun
 }
@@ -169,15 +170,17 @@ fn night_in(s: Scene) -> bool {
 pub fn car_kit(kind: u32) -> str { "~town car ${kind}" }
 
 /// A car of a town as a Vehicle with its four wheels.
-fn car_things(kind: u32) -> Vec<Thing> {
+fn car_things(kind: u32) -> Kit {
     let van = kind == 3
     let body = Parts { transform: .Some(core.Transform {}), mesh: .Some(core.Mesh { model: "town car ${kind}" }), body: .Some(core.Body { kind: .Falling, mass: if van { 1700.0 } else { 1250.0 } })
         vehicle: .Some(core.Vehicle { fast: [135.0f32, 170.0, 150.0, 120.0][kind.to_u64()], pull: [9.5f32, 7.0, 8.0, 11.0][kind.to_u64()], grip: 0.75, hard: if van { 0.5 } else { 0.4 } }) }
-    let out: Vec<Thing> = [Thing { id: "car", name: "Car", local: local_of(body), parts: body, parent: NONE, end: 5 }]
+    let out = Kit { name: car_kit(kind), things: [Thing { id: "car", name: "Car", local: local_of(body), parent: NONE, end: 5 }] }
+    out.all.give(0, move body)
     for k in 0u32..4 {
         let place = core.Vec3 { x: town.car_track(kind) * (if k % 2 == 0 { -1.0 } else { 1.0 }), y: town.TYRE, z: town.car_axle(kind) * (if k < 2 { -1.0 } else { 1.0 }) }
         let p = Parts { transform: .Some(core.Transform { position: place }), mesh: .Some(core.Mesh { model: "town wheel" }) }
-        out.push(Thing { id: "wheel${k}", name: ["Front Left Wheel", "Front Right Wheel", "Back Left Wheel", "Back Right Wheel"][k.to_u64()].clone(), local: local_of(p), parts: p, parent: 0, end: k + 2 })
+        out.things.push(Thing { id: "wheel${k}", name: ["Front Left Wheel", "Front Right Wheel", "Back Left Wheel", "Back Right Wheel"][k.to_u64()].clone(), local: local_of(p), parent: 0, end: k + 2 })
+        out.all.give(k.to_u64() + 1, move p)
     }
     out
 }
@@ -207,8 +210,8 @@ fn Models.show_town(m: Models, s: Scene, id: str, k: core.City, at: math.Vec3, t
         if lit && !q.instead && ids[q.lit.to_u64()].n != 0 { f.items.push(render.Item { model: ids[q.lit.to_u64()], world, tag, mark }) }
     }
     if night { l.light_up(e, at, mut f) }
-    m.show_sown(s, "${id} trees 0", core.Scatter { model: "street-tree", scale: 0.95, differs: 0.12, seed: k.seed }, at, tag, v.seconds, who, tall, mut f)
-    m.show_sown(s, "${id} trees 1", core.Scatter { model: "maple", scale: 0.8, differs: 0.25, seed: k.seed }, at, tag, v.seconds, who, tall, mut f)
+    m.show_sown(s, "${id} trees 0", core.Scatter { model: "street-tree", scale: 0.95, differs: 0.12, seed: k.seed }, at, tag, v.seconds, who, tall, false, mut f)
+    m.show_sown(s, "${id} trees 1", core.Scatter { model: "maple", scale: 0.8, differs: 0.25, seed: k.seed }, at, tag, v.seconds, who, tall, false, mut f)
 }
 
 /// The nearest lamps throw their light on the street.
@@ -235,18 +238,18 @@ struct Kinds { later: Vec<str> = [], sent: bool = false, made: Vec<town.Folk> = 
 const PASSERS_BY: Vec<str> = ["man-5", "woman-2", "man-10", "woman-11"]
 
 /// What a Crowd is called among the kinds: its models, and nothing for the built-in people.
-fn kinds_of(s: Scene, of: u64) -> str { if s.things[of].parts.crowd is .Some(k) { std.text.join(k.models, "|") } else { "" } }
+fn kinds_of(s: Scene, of: u64) -> str { if s.all.crowd.of(of) is .Some(k) { std.text.join(k.models, "|") } else { "" } }
 
 /// Makes the people of a town when a scene has any, and the parts of its cars.
 fn Models.ask_for_life(mut m: Models, s: Scene) needs { std.sys.Host } {
     let city = false
     for i in 0..s.things.len() {
         let t: view Thing = s.things[i]
-        if t.parts.city is .Some { city = true } else if t.parts.crowd is .None { continue }
+        if s.all.city.of(i) is .Some { city = true } else if s.all.crowd.of(i) is .None { continue }
         let key = kinds_of(s, i)
         if m.kinds.contains(key) { continue }
         let k = Kinds {}
-        let names: Vec<str> = if t.parts.crowd is .Some(c) { c.models.clone() } else { [] }
+        let names: Vec<str> = if s.all.crowd.of(i) is .Some(c) { c.models.clone() } else { [] }
         if names.len() == 0 { for x in PASSERS_BY { names.push(x.clone()) } }
         for n in 0..names.len() {
             // Built-in people take a while to make, so whoever shows no picture never makes them.
@@ -274,6 +277,12 @@ fn Models.send_life(mut m: Models, mut r: render.Renderer) needs { render.Native
         }
         for f in std.mem.take(mut k.made) {
             k.wears.push(f.wears)
+            if f.curled.len() > 0 {
+                let x: view town.Shape = f.forms[0]
+                let one = render.Figure { vertices: x.vertices.clone(), corners: x.corners.clone(), parts: x.parts.clone(), hair: f.hair.clone(), on: x.on.clone(), by: x.by.clone(), curled: f.curled.clone(), plain: f.plain }
+                k.ids.push(r.put_folk(f.model, move one, f.holds, f.poses.clone())?)
+                continue
+            }
             let id = r.put(f.model)?
             let forms: Vec<render.FolkForm> = []
             for x in f.forms { forms.push(render.FolkForm { vertices: x.vertices.clone(), corners: x.corners.clone(), parts: x.parts.clone(), on: x.on.clone(), by: x.by.clone(), error: x.error }) }

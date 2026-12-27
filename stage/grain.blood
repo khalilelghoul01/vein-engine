@@ -1,0 +1,200 @@
+/// The finer pictures of a surface: relief, roughness, metal, dark corners and height, found by their names and put together as the renderer wants them.
+namespace stage
+
+/// How far the height goes down, as a share of the picture's width: some centimetres in a metre of bricks.
+const DEEP: f32 = 0.05
+
+/// What a picture is of.
+@derive(Copy, Eq, Show)
+enum Sort { Color, Normal, NormalDown, Rough, Smooth, Corners, Metal, Height, Three }
+
+/// The finer pictures under one name.
+struct Grain {
+    name: str
+    /// What they were read from, and the folder, which changes when a picture is added.
+    files: Vec<(str, Option<(u64, i64)>)> = []
+    folder: Option<(u64, i64)> = .None
+    /// What the renderer calls them, 0 for none.
+    normal: u32 = 0
+    orm: u32 = 0
+    w: u32 = 1
+    h: u32 = 1
+    metals: bool = false
+    high: bool = false
+    /// Their pixels, until the renderer has them, and how large.
+    relief: Vec<u8> = []
+    relief_w: u32 = 0
+    relief_h: u32 = 0
+    rest: Vec<u8> = []
+    rest_w: u32 = 0
+    rest_h: u32 = 0
+    problem: Option<core.Problem> = .None
+}
+
+struct Grains {
+    root: str
+    all: Vec<Grain> = []
+    at: Map<str, u64>
+    old: Vec<u32> = []
+}
+
+fn Grains.new(root: str) -> Grains { Grains { root: root.clone(), at: Map.new() } }
+
+/// None when there is not one.
+fn Grains.of(g: Grains, name: str) -> Option<view Grain> {
+    if name.len() == 0 { return .None }
+    if (try g.at.get(name)).ok() is .Some(i) { if g.all[i].files.len() > 0 && g.all[i].problem is .None { return .Some(g.all[i]) } }
+    .None
+}
+
+fn Grains.shape_of(g: Grains, name: str) -> f32 { if g.of(name) is .Some(k) { k.h.to_f32() / k.w.to_f32() } else { 1.0 } }
+
+fn Grains.want(mut g: Grains, name: str) needs { std.sys.Host } {
+    if name.len() == 0 || g.at.contains(name) { return }
+    g.at.insert(name.clone(), g.all.len())
+    g.all.push(read_grain(g.root, name))
+}
+
+/// Reads them again when one changed, came or went. `true` when any did.
+fn Grains.refresh(mut g: Grains) -> bool needs { std.sys.Host } {
+    let any = false
+    for i in 0..g.all.len() {
+        let same = g.all[i].files.all { f => f.1 == stamp_of(g.root, f.0) }
+        if same && g.all[i].folder == stamp_of(g.root, split_name(g.all[i].name).0) { continue }
+        let k = read_grain(g.root, g.all[i].name)
+        if same && k.files == g.all[i].files { g.all[i].folder = k.folder; continue }
+        for id in [g.all[i].normal, g.all[i].orm] { if id != 0 { g.old.push(id) } }
+        g.all[i] = move k
+        any = true
+    }
+    any
+}
+
+fn Grains.send(mut g: Grains, mut r: render.Renderer) needs { render.Native } fails { render.Error } {
+    while (try g.old.pop()).ok() is .Some(id) { r.drop_image(id) }
+    for k in mut g.all {
+        if k.relief.len() > 0 { k.normal = r.numbers(k.relief, k.relief_w, k.relief_h)?; k.relief = [] }
+        if k.rest.len() > 0 { k.orm = r.numbers(k.rest, k.rest_w, k.rest_h)?; k.rest = [] }
+    }
+}
+
+/// The folder and the rest of a name.
+fn split_name(name: str) -> (str, str) {
+    if (try name.rfind("/")).ok() is .Some(i) { (name[0..i].clone(), name[i + 1..name.len()].clone()) } else { ("", name.clone()) }
+}
+
+fn is_image(name: str) -> bool { let n = name.lower(); [".png", ".jpg", ".jpeg", ".webp"].any { e => n.ends_with(e) } }
+
+/// What is left of a name without the words that say what it is of, how large it is and how it was saved. So `Bricks059_2K-PNG_NormalGL.png` and `Bricks059_2K-PNG_Color.png` belong
+/// together, and `red_brick_nor_gl_4k.jpg` and `red_brick_diff_4k.jpg`.
+fn words_of(name: str) -> (str, Option<Sort>) {
+    let left: Vec<str> = []
+    let sort: Option<Sort> = .None
+    for w in std.text.split(name.lower().replace("-", "_").replace(".", "_").replace(" ", "_"), "_") {
+        let of: Option<Sort> = match w {
+            "diff" | "diffuse" | "albedo" | "color" | "colour" | "col" | "basecolor" => .Some(.Color)
+            "normal" | "normals" | "nor" | "norm" | "nrm" | "normalgl" => .Some(.Normal)
+            "normaldx" => .Some(.NormalDown)
+            "rough" | "roughness" => .Some(.Rough)
+            "gloss" | "glossiness" | "smoothness" => .Some(.Smooth)
+            "ao" | "occlusion" | "ambientocclusion" => .Some(.Corners)
+            "metal" | "metallic" | "metalness" => .Some(.Metal)
+            "height" | "disp" | "displacement" => .Some(.Height)
+            "arm" | "orm" => .Some(.Three)
+            _ => .None
+        }
+        if of is .Some(s) { sort = .Some(s); continue }
+        if w == "dx" && sort == .Some(.Normal) { sort = .Some(.NormalDown); continue }
+        if ["", "gl", "dx", "1k", "2k", "4k", "8k", "16k", "png", "jpg", "jpeg", "webp"].any({ x => x == w }) { continue }
+        left.push(w.clone())
+    }
+    (std.text.join(left, "_"), sort)
+}
+
+/// The files that go with a name, each with what it is of. The first of each sort counts.
+fn grain_files(names: Vec<str>, folder: str, own: str) -> Vec<(str, Sort)> {
+    let (want, _) = words_of(own)
+    let out: Vec<(str, Sort)> = []
+    let all = names.clone()
+    all.sort()
+    for n in all {
+        if !is_image(n) || n == own { continue }
+        let (left, sort) = words_of(n)
+        let .Some(s) = sort else { continue }
+        if s == .Color || left != want || out.any({ x => x.1 == s }) { continue }
+        out.push((if folder.len() > 0 { "${folder}/${n}" } else { n.clone() }, s))
+    }
+    out
+}
+
+struct Shot { rgba: Vec<u8>, w: u32, h: u32 }
+fn Shot.at(s: Shot, x: u32, y: u32, w: u32, h: u32, c: u64) -> u8 {
+    s.rgba[((y.to_u64() * s.h.to_u64() / h.to_u64()) * s.w.to_u64() + x.to_u64() * s.w.to_u64() / w.to_u64()) * 4 + c]
+}
+
+fn found(shots: Vec<(Shot, Sort)>, s: Sort) -> Option<u64> { shots.find_index({ x => x.1 == s }) }
+fn either(a: Option<u64>, b: Option<u64>) -> Option<u64> { if a is .Some(_) { a } else { b } }
+
+fn read_grain(root: str, name: str) -> Grain needs { std.sys.Host } {
+    let (folder, own) = split_name(name)
+    let g = Grain { name: name.clone(), folder: stamp_of(root, folder) }
+    let shots: Vec<(Shot, Sort)> = []
+    for (file, sort) in grain_files(pack.names(root, folder), folder, own) {
+        g.files.push((file.clone(), stamp_of(root, file)))
+        let p = read_print(root, file)
+        if p.problem is .Some(q) { g.problem = .Some(q.clone()); return g }
+        g.w = p.w
+        g.h = p.h
+        shots.push((Shot { w: p.w, h: p.h, rgba: move p.waiting }, sort))
+    }
+    if shots.len() == 0 { return g }
+    let height = found(shots, .Height)
+    if either(found(shots, .Normal), found(shots, .NormalDown)) is .Some(i) {
+        g.relief_w = shots[i].0.w
+        g.relief_h = shots[i].0.h
+        g.relief = shots[i].0.rgba.clone()
+        if shots[i].1 == .NormalDown { for k in 0..g.relief.len() / 4 { g.relief[k * 4 + 1] = 255 - g.relief[k * 4 + 1] } }
+    } else if height is .Some(i) {
+        g.relief_w = shots[i].0.w
+        g.relief_h = shots[i].0.h
+        g.relief = relief_from(shots[i].0)
+    }
+    let parts: [Option<u64>; 4] = [found(shots, .Corners), either(found(shots, .Rough), found(shots, .Smooth)), found(shots, .Metal), height]
+    let three = found(shots, .Three)
+    if three is .None && parts.all({ x => x is .None }) { return g }
+    let (w, h): (u32, u32) = (1, 1)
+    for x in [three, parts[0], parts[1], parts[2], parts[3]] { if x is .Some(i) { w = std.num.max(w, shots[i].0.w); h = std.num.max(h, shots[i].0.h) } }
+    let smooth = found(shots, .Rough) is .None && found(shots, .Smooth) is .Some(_)
+    let out: Vec<u8> = Vec.filled(w.to_u64() * h.to_u64() * 4, 255)
+    for c in 0..4u64 {
+        let own: Option<u64> = parts[c]
+        let (from, of): (Option<u64>, u64) = if own is .Some(_) { (own, 0) } else if c < 3 { (three, c) } else { (.None, 0) }
+        let .Some(i) = from else { if c == 2 { for k in 0..out.len() / 4 { out[k * 4 + 2] = 0 } }; continue }
+        let k = c
+        for y in 0..h { for x in 0..w { let v = shots[i].0.at(x, y, w, h, of); out[k] = if c == 1 && smooth && own is .Some(_) { 255 - v } else { v }; k += 4 } }
+    }
+    g.metals = parts[2] is .Some(_) || three is .Some(_)
+    g.high = height is .Some(_)
+    g.rest = move out
+    g.rest_w = w
+    g.rest_h = h
+    g
+}
+
+fn Shot.high(s: Shot, x: u64, y: u64) -> f32 { s.rgba[((y % s.h.to_u64()) * s.w.to_u64() + x % s.w.to_u64()) * 4].to_f32() }
+
+/// The relief that belongs to a height.
+fn relief_from(s: Shot) -> Vec<u8> {
+    let (w, h) = (s.w.to_u64(), s.h.to_u64())
+    let out: Vec<u8> = Vec.filled(w * h * 4, 255)
+    let by = DEEP * w.to_f32() / 255.0 * 0.5
+    for y in 0..h { for x in 0..w {
+        let (dx, dy) = ((s.high(x + 1, y) - s.high(x + w - 1, y)) * by, (s.high(x, y + 1) - s.high(x, y + h - 1)) * by)
+        let n = math.Vec3.new(-dx, dy, 1.0).normalize_or_zero()
+        let k = (y * w + x) * 4
+        out[k] = (n.x * 127.0 + 128.0).to_u8()
+        out[k + 1] = (n.y * 127.0 + 128.0).to_u8()
+        out[k + 2] = (n.z * 127.0 + 128.0).to_u8()
+    } }
+    out
+}

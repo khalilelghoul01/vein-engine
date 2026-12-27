@@ -47,13 +47,12 @@ pub const MOST_FOLKS: u64 = 32
 const FOLK: u32 = 9
 const CUT_OUT: u32 = 4
 
-/// Makes a model fit for `Frame.folks`. `id` comes from `put` and has the materials. `forms`: the finest first, up to 4. The last one is what most of a crowd
+/// Makes a model fit for `Frame.folks`. `id` comes from `put` and has the materials. `forms`: the finest first, up to 8. The last one is what most of a crowd
 /// looks like, so it should have about 200 triangles. `poses`: up to 511, one after another, each with twelve numbers for each of `holds` as `bone.Figure.rows` gives them,
 /// in the model and not in the world. Between two of them the figure goes straight, so a walk needs about 32, with the first one again at the end.
 /// Takes some milliseconds, so call it before the first picture.
 pub fn Renderer.folk(mut r: Renderer, id: ModelId, forms: Vec<FolkForm>, holds: u32, poses: Vec<f32>) needs { Native } fails { Error } {
-    let n = id.n.to_u64()
-    if n == 0 || n > r.models.len() || forms.len() == 0 || forms.len() > 4 { fail Error { reason: "a crowd needs a model that can be drawn, and one to four forms of it" } }
+    if forms.len() == 0 { fail Error { reason: "a crowd needs a model that can be drawn, and one to ${FORMS} forms of it" } }
     let per = forms[0].parts.len()
     let (vertices, corners, on, by, parts): (Vec<f32>, Vec<u32>, Vec<u32>, Vec<u32>, Vec<u32>) = ([], [], [], [], [])
     let errors: Vec<f32> = []
@@ -67,9 +66,18 @@ pub fn Renderer.folk(mut r: Renderer, id: ModelId, forms: Vec<FolkForm>, holds: 
         by.append_copy(f.by)
         errors.push(f.error)
     }
+    r.make_crowd(id, vertices, corners, on, by, parts, errors, holds, poses)?
+}
+
+/// `parts`: for each form the first corner and how many of each part.
+fn Renderer.make_crowd(mut r: Renderer, id: ModelId, vertices: Vec<f32>, corners: Vec<u32>, on: Vec<u32>, by: Vec<u32>, parts: Vec<u32>, move errors: Vec<f32>, holds: u32, poses: Vec<f32>) needs { Native } fails { Error } {
+    let n = id.n.to_u64()
+    let forms = errors.len()
+    if n == 0 || n > r.models.len() || forms == 0 || forms > FORMS { fail Error { reason: "a crowd needs a model that can be drawn, and one to ${FORMS} forms of it" } }
+    let per = parts.len() / 2 / forms
     let runs = Vec.filled<u32>(parts.len(), 0)
     let about = Vec.filled<f32>(8, 0.0)
-    let made = Native.folk_make(r.gpu, vertices, corners, on, by, parts, forms.len().to_u32(), holds, poses, mut runs, mut errors, mut about)
+    let made = Native.folk_make(r.gpu, vertices, corners, on, by, parts, forms.to_u32(), holds, poses, mut runs, mut errors, mut about)
     if made == 0 { fail problem() }
     let .Some(h) = r.models.replace(n - 1, .None) ?? .None else { Native.many_free(r.gpu, made); fail Error { reason: "a crowd needs a model that can be drawn" } }
     let c = Crowd { id: made, errors: move errors, pieces: [], ball: math.Vec4.new(about[0], about[1], about[2], about[3]), down: -about[4],
@@ -77,7 +85,7 @@ pub fn Renderer.folk(mut r: Renderer, id: ModelId, forms: Vec<FolkForm>, holds: 
     for q in h.pieces {
         if q.part.to_u64() >= per { continue }
         let of: Vec<u32> = []
-        for f in 0..forms.len() { let at = (f * per + q.part.to_u64()) * 2; of.append_copy([runs[at], runs[at + 1]]) }
+        for f in 0..forms { let at = (f * per + q.part.to_u64()) * 2; of.append_copy([runs[at], runs[at + 1]]) }
         // What one can see through has holes here, as in all swarms: nobody sorts a crowd by distance.
         c.pieces.push(CrowdPiece { material: q.material, kind: FOLK | (q.kind & TWO_SIDED) | (if q.kind & CUT != 0 || q.through { CUT_OUT } else { 0 }), runs: move of })
     }

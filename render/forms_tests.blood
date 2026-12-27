@@ -17,12 +17,12 @@ fn fine_ball(rings: u64) -> asset.Model {
     m
 }
 
-test "a single picture waits for the coarser forms, and a model that is gone before its forms come leaves them to nobody" {
+test "a single picture waits for the clusters, and a model that is gone before its clusters come leaves them to nobody" {
     provide { Native } {
         let r = Renderer.open()?
         let gone = r.put(fine_ball(60))?
         r.drop(gone)
-        // It gets the place of the one that is gone, and it is too light for forms of its own.
+        // It gets the place of the one that is gone, and it is too light for clusters of its own.
         let small = r.put(fine_ball(5))?
         let ball = r.put(fine_ball(48))?
         assert r.asked_forms.len() == 2
@@ -32,14 +32,78 @@ test "a single picture waits for the coarser forms, and a model that is gone bef
         r.draw(f, 320, 180, mut out)?
         assert r.asked_forms.len() == 0
         let .Some(.Some(h)) = r.models.get_view(ball.n.to_u64() - 1) else { assert false; return }
-        assert h.forms.len() >= 2 && h.forms[0].first == h.count && h.forms[0].count * 3 <= h.count && h.forms[0].count > 0
-        for k in 1..h.forms.len() { assert h.forms[k].count < h.forms[k - 1].count && h.forms[k].error > h.forms[k - 1].error }
+        let .Some(d) = h.fine else { assert false; return }
+        assert d.count == 1 && d.blocks.len() > 0 && d.blocks[0].least == 0.0 && d.reach >= 0.5
         let .Some(.Some(s)) = r.models.get_view(small.n.to_u64() - 1) else { assert false; return }
-        assert s.forms.len() == 0
+        assert s.fine is .None
         // The same again, however the threads ran.
         let again: Vec<u8> = []
         r.draw(f, 320, 180, mut again)?
         assert again == out
+        r.close()
+    }
+}
+
+/// The arm of a doll: the ball drawn long, its upper half on one bone and the lower on another.
+priv fn arm() -> Figure {
+    let m = fine_ball(60)
+    let n = m.vertices.len() / asset.STRIDE
+    let f = Figure { vertices: m.vertices.clone(), corners: m.indices.clone(), parts: [(0, m.indices.len().to_u32())], on: Vec.filled<u32>(n, 0x100), by: [], plain: true,
+        curled: [1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.8, -0.6, 0.0, 0.0, 0.6, 0.8, 0.0] }
+    for k in 0..n {
+        let y = f.vertices[k * asset.STRIDE + 1]
+        f.vertices[k * asset.STRIDE + 1] = y * 4.0
+        let much = (std.num.clamp(0.5 - y * 4.0, 0.0, 1.0) * 255.0).to_u32()
+        f.by.push(255 - much | much << 8)
+    }
+    f
+}
+
+test "a coarser form of a figure needs only corners that are moved for it, and its bones still hold them" {
+    provide { Native } {
+        let f = arm()
+        let ticket = f.ask()
+        assert ticket != 0
+        let count: Vec<u32> = [0, 0, 0, 0]
+        assert Native.forms_ended(ticket, 1, mut count) == 1
+        let t = thinned(ticket, 1)
+        Native.forms_drop(ticket)
+        let n = (t.vertices.len() / asset.STRIDE).to_u32()
+        assert t.forms.len() >= 4 && t.on.len() == n.to_u64() && t.by.len() == n.to_u64()
+        assert t.forms[0].error == 0.0 && t.forms[0].runs[0].1.to_u64() == f.corners.len()
+        for k in 0..t.forms.len() {
+            let (first, many) = t.forms[k].runs[0]
+            assert many % 3 == 0 && first.to_u64() + many.to_u64() <= t.corners.len() && t.forms[k].reach <= n
+            for i in first..first + many { assert t.corners[i.to_u64()] < t.forms[k].reach }
+            if k > 0 { assert t.forms[k].error > t.forms[k - 1].error && t.forms[k].reach < t.forms[k - 1].reach && many < t.forms[k - 1].runs[0].1 }
+        }
+        // Every corner is one of the arm and hangs on the same bones as it did there.
+        for k in 0..n.to_u64() {
+            let y = t.vertices[k * asset.STRIDE + 1] * 0.25
+            let much = (std.num.clamp(0.5 - y * 4.0, 0.0, 1.0) * 255.0).to_u32()
+            assert t.on[k] == 0x100 && (t.by[k] >> 8 & 255).to_i32() - much.to_i32() <= 1 && much.to_i32() - (t.by[k] >> 8 & 255).to_i32() <= 1
+        }
+    }
+}
+
+test "a scene of few triangles is drawn without clusters, one of many with them, and both show the same" {
+    provide { Native } {
+        let r = Renderer.open()?
+        let ball = r.put(fine_ball(48))?
+        let eye = math.Vec3.new(0.0, 0.0, 30.0)
+        let one = Item { model: ball, world: math.Mat4.IDENTITY }
+        let f = Frame { view_from: math.Mat4.look_at_rh(eye, math.Vec3.ZERO, math.Vec3.Y), projection: math.Mat4.perspective_rh_zo(0.4, 1.6, 0.1, 200.0), eye, items: [one] }
+        let few: Vec<u8> = []
+        r.draw(f, 320, 180, mut few)?
+        assert r.plan.few && r.plan.jobs.len() == 0
+        // Many more of them, all behind the eye.
+        for k in 0..120u64 { f.items.push(Item { model: ball, world: math.Mat4.from_translation(math.Vec3.new(k.to_f32() * 3.0 - 180.0, 0.0, 90.0)) }) }
+        let many: Vec<u8> = []
+        r.draw(f, 320, 180, mut many)?
+        assert !r.plan.few && r.plan.jobs.len() > 0
+        let far: u64 = 0
+        for k in 0..few.len() { if (few[k].to_i32() - many[k].to_i32()).abs() > 24 { far += 1 } }
+        assert far * 1000 < few.len()
         r.close()
     }
 }

@@ -9,6 +9,8 @@ struct Roll {
     /// A picture every so many steps of the game, and the steps so far.
     every: u64
     steps: u64 = 0
+    /// How much of the film's time has gone by, in steps. In a slow moment one step of the game is several of them.
+    along: f32 = 0.0
     /// Pictures a second.
     rate: u32
     begun: u64
@@ -44,9 +46,21 @@ fn open_roll(a: PlayArgs, w: u32, h: u32, seconds: f32) -> Roll needs { std.sys.
 /// Comes before every step and once after the last, because only then the game's own code has seen the step before. So 8 seconds at 30 are 240 pictures.
 fn Run.roll_on(mut r: Run) needs { std.sys.Host, render.Native, face.Native } {
     let .Some(k) = move r.roll.take() else { return }
-    if k.steps > 0 && k.steps % k.every == 0 && !k.full {
+    let share = 1.0 / r.game.pace()
+    // The pictures that fall into this step. At the usual pace that is one at its end, every so many steps.
+    let due: Vec<f32> = []
+    if k.steps > 0 {
+        let every = k.every.to_f32()
+        let from = k.along
+        k.along += share
+        let at = (((from + 0.001) / every).floor() + 1.0) * every
+        while at <= k.along + 0.001 { due.push(std.num.min((at - from) / share, 1.0)); at += every }
+        if k.along >= 36000.0 { k.along -= 36000.0 }
+    }
+    for part in due {
+        if k.full { break }
         if k.film.seconds() >= film.LONGEST { k.full = true } else {
-            let bad = try { r.shoot(mut k)?; "" } catch {
+            let bad = try { r.shoot(mut k, part)?; "" } catch {
                 render.Error { reason } => "There is no film, because this computer's graphics cannot be used from here: ${reason}"
                 core.Refused { problems } => "There is no film: ${problems[0].at} ${problems[0].reason}. ${problems[0].fix}"
             }
@@ -57,16 +71,16 @@ fn Run.roll_on(mut r: Run) needs { std.sys.Host, render.Native, face.Native } {
     r.roll = .Some(k)
 }
 
-fn Run.shoot(mut r: Run, mut k: Roll) needs { std.sys.Host, render.Native, face.Native } fails { render.Error, core.Refused } {
+fn Run.shoot(mut r: Run, mut k: Roll, part: f32) needs { std.sys.Host, render.Native, face.Native } fails { render.Error, core.Refused } {
     let d = if move r.drawer.take() is .Some(old) { old } else { render.Renderer.open()? }
-    let done = try r.expose(mut d, mut k)
+    let done = try r.expose(mut d, mut k, part)
     r.drawer = .Some(d)
     k.film.add(done?)?
 }
 
 /// As the window draws it, which knows how everything moves, but every pixel, and with the time of the film instead of the clock's.
-fn Run.expose(mut r: Run, mut d: render.Renderer, mut k: Roll) -> image.Image needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
-    let shown = r.framed(mut d, .Some(k.steps.to_f64() / RATE.to_f64()))?
+fn Run.expose(mut r: Run, mut d: render.Renderer, mut k: Roll, part: f32) -> image.Image needs { std.sys.Host, render.Native, face.Native } fails { render.Error } {
+    let shown = r.framed_at(mut d, .Some((k.steps.to_f64() - 1.0 + part.to_f64()) / RATE.to_f64()), part)?
     let cut = k.cuts != Option.Some(r.game.cuts())
     k.cuts = .Some(r.game.cuts())
     shown.frame.film.detail = 1.0
@@ -89,7 +103,7 @@ fn Run.expose(mut r: Run, mut d: render.Renderer, mut k: Roll) -> image.Image ne
     let bytes: Vec<u8> = []
     let _ = d.live_picture(mut bytes)?
     // What appears on the screen may be on its way. In a single picture it is there already.
-    let l = r.face.list(r.game.scene(), r.game.view(1.0, r.w.to_f32(), r.h.to_f32()), r.game.places(1.0), r.game.gone())
+    let l = r.face.list(r.game.scene(), r.game.view(part, r.w.to_f32(), r.h.to_f32()), r.game.places(part), r.game.gone())
     r.lay_over(l, mut bytes)?
     r.picture_of(move bytes)
 }

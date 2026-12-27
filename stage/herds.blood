@@ -1,0 +1,90 @@
+/// What the code of a game shows at many places: people with bones when the entity is a Crowd, or else copies of its model.
+namespace stage
+
+/// One place as it was said.
+@derive(Copy)
+pub struct Placed {
+    /// Its number, the same in every step.
+    pub key: u32
+    pub at: math.Vec3
+    /// Degrees around y, and tipped over to the front.
+    pub turn: f32 = 0.0
+    pub tip: f32 = 0.0
+    pub size: f32 = 1.0
+    /// 0xRRGGBB as in a picture file.
+    pub color: u32 = 0xffffff
+}
+
+/// One place on the ground, `step` with where somebody is in their walk, from 0 to 1.
+@derive(Copy)
+pub struct Stood {
+    pub spot: Placed
+    pub step: f32 = 0.0
+    pub speed: f32 = 0.0
+    /// Its number among those of the step before, plus 1. 0: it is new.
+    pub was: u32 = 0
+}
+
+const DEGREE: f32 = 0.017453293
+
+/// `between` 0 is the step before and 1 the last one, `seconds` the game's own time there.
+pub fn Models.show_herd(m: Models, s: Scene, of: u64, now: Vec<Stood>, was: Vec<Stood>, between: f32, seconds: f64, mut f: render.Frame) {
+    let tag = of.to_u32() + 1
+    if s.all.crowd.has(of) {
+        if m.kinds.get_view(kinds_of(s, of)) is .Some(k) { if k.ids.len() > 0 {
+            let lists: Vec<Vec<render.Person>> = k.ids.map { _id => [] }
+            let kinds = k.ids.len().to_u32()
+            for a in now {
+                let own = town.mixed(a.spot.key + 77)
+                let kind = (a.spot.key % kinds).to_u64()
+                if a.spot.key / kinds > 4095 { continue }
+                let b = if a.was > 0 { was[a.was.to_u64() - 1] } else { a }
+                let speed = b.speed + (a.speed - b.speed) * between
+                let step = if a.step < b.step { a.step + 1.0 } else { a.step }
+                let at = (b.step + (step - b.step) * between) % 1.0 * town.ROUND_WALK.to_f32()
+                let round = (((seconds / 10.08 + (own % 97).to_f64() / 97.0) % 1.0)).to_f32() * town.ROUND_STAND.to_f32()
+                let (p, q, mix): (f32, f32, f32) = if a.spot.tip > 45.0 { (town.FALL.to_f32() + town.LONG_FALL.to_f32(), 0.0, 0.0) }
+                    else if speed > 0.75 { (town.WALK.to_f32() + at, town.RUN.to_f32() + at, std.num.clamp((speed - 1.8) / 1.9, 0.0, 1.0)) }
+                    else { ((if own % 5 == 0 { town.TALK } else { town.STAND }).to_f32() + round, town.WALK.to_f32() + at, std.num.clamp(speed / 0.7, 0.0, 1.0)) }
+                let colors = k.wears[kind].colors(own)
+                if a.spot.color != 0xffffff { colors[0] = a.spot.color }
+                lists[kind].push(render.Person { key: a.spot.key / kinds, place: b.spot.at.lerp(a.spot.at, between), turn: turned_to(b.spot.turn * DEGREE, a.spot.turn * DEGREE, between),
+                    size: k.wears[kind].size(own) * a.spot.size, a: p, b: q, mix, colors, tag })
+            }
+            for n in 0..lists.len() { if lists[n].len() > 0 && f.folks.len() < render.MOST_FOLKS { f.folks.push(render.Folk { model: k.ids[n], members: std.mem.take(mut lists[n]) }) } }
+        } }
+        return
+    }
+    // A plant is drawn by the graphics card, a great many as easily as one.
+    if f.plants.find_index({ x => x.tag == tag }) is .Some(n) {
+        let model = f.plants[n]
+        let _ = try f.plants.swap_remove(n)
+        f.plants.reserve(now.len())
+        for a in now {
+            let b = if a.was > 0 { was[a.was.to_u64() - 1] } else { a }
+            f.plants.push(render.Alone { place: b.spot.at.lerp(a.spot.at, between), yaw: model.yaw + turned_to(b.spot.turn * DEGREE, a.spot.turn * DEGREE, between),
+                tip: (b.spot.tip + (a.spot.tip - b.spot.tip) * between) * DEGREE, size: model.size * (b.spot.size + (a.spot.size - b.spot.size) * between), ..model })
+        }
+        return
+    }
+    // Its own item is in the picture already, with everything that its Mesh says. Now it stands at the places instead.
+    let Option.Some(n) = f.items.find_index({ x => x.tag == tag }) else { return }
+    let model = f.items[n].clone()
+    // Its own place says how large it is and how it stands on the ground.
+    let own = model.world
+    own.w_axis = math.Vec4.new(0.0, 0.0, 0.0, 1.0)
+    if now.len() == 0 { f.items[n].opacity = 0.0; f.items[n].world = math.Mat4.from_scale(math.Vec3.ZERO); return }
+    f.items.reserve(now.len())
+    for i in 0..now.len() {
+        let a = now[i]
+        let b = if a.was > 0 { was[a.was.to_u64() - 1] } else { a }
+        let turn = turned_to(b.spot.turn * DEGREE, a.spot.turn * DEGREE, between)
+        let tip = (b.spot.tip + (a.spot.tip - b.spot.tip) * between) * DEGREE
+        let size = b.spot.size + (a.spot.size - b.spot.size) * between
+        let stand = if tip != 0.0 { math.Quat.from_rotation_y(turn).mul(math.Quat.from_rotation_x(-tip)) } else { math.Quat.from_rotation_y(turn) }
+        let item = model.clone()
+        item.world = math.Mat4.from_scale_rotation_translation(math.Vec3.splat(size), stand, b.spot.at.lerp(a.spot.at, between)).mul(own)
+        if a.spot.color != 0xffffff { for c in 0..3u32 { item.color[c.to_u64()] = item.color[c.to_u64()] * town.tone(a.spot.color, 16 - c * 8) } }
+        if i == 0 { f.items[n] = item } else { f.items.push(item) }
+    }
+}

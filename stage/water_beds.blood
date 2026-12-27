@@ -10,15 +10,15 @@ const DUG_NUMBERS: u64 = 11
 
 /// Says in the names of all grounds which rivers and trails lie in them. To be called when a scene was read or changed.
 fn Scene.dig_beds(mut s: Scene) {
-    if !s.things.any({ t => t.parts.terrain is .Some }) { return }
+    if s.all.terrain.len() == 0 { return }
     // Mountains come to meet other Terrains, see meeting.blood.
     let (lands, high): (u32, bool) = (0, false)
-    for t in s.things { if t.parts.terrain is .Some(x) { lands += 1; if is_high(x) { high = true } } }
+    for x in s.all.terrain.rows { lands += 1; if is_high(x) { high = true } }
     let meets = high && lands > 1
-    let places: Vec<math.Mat4> = if meets || s.things.any({ t => runs_here(t.parts) || snows_here(t.parts) || t.parts.trail is .Some }) { s.places([]) } else { [] }
+    let places: Vec<math.Mat4> = if meets || s.all.trail.len() > 0 || s.all.water.rows.any({ w => w.kind == .River }) || s.all.terrain.rows.any({ t => t.snow != 0.0 }) { s.places([]) } else { [] }
     let names: Vec<str> = Vec.filled(s.things.len(), "")
     for i in 0..s.things.len() {
-        let .Some(own) = s.things[i].parts.terrain.clone() else { continue }
+        let .Some(own) = s.all.terrain.get(i) else { continue }
         let t = own
         // Snow lies above a height in the scene, wherever the ground itself is.
         if t.snow != 0.0 && places.len() > 0 { t.snow = (t.snow - origin(places[i]).y) / std.num.max(places[i].y_axis.length(), 0.001) }
@@ -26,9 +26,9 @@ fn Scene.dig_beds(mut s: Scene) {
         // The rivers of a high land have a word before them, as other numbers stand there too.
         let river = if is_high(t) { " river" } else { "" }
         if places.len() > 0 { if places[i].try_inverse() is .Some(back) {
-            for k in 0..places.len() {
-                if !runs_here(s.things[k].parts) || !places[k].is_finite() { continue }
-                let .Some(w) = s.things[k].parts.water else { continue }
+            for r in 0..s.all.water.len() {
+                let (w, k): (view core.Water, u64) = (s.all.water.rows[r], s.all.water.who[r].to_u64())
+                if w.kind != .River || !places[k].is_finite() { continue }
                 let m = back.mul(places[k])
                 let (at, a, b) = (origin(m), m.transform_vector3(math.Vec3.X), m.transform_vector3(math.Vec3.Z))
                 let far = t.size * 0.5 + (w.width * a.length() + w.length * b.length()) * 0.5
@@ -43,19 +43,17 @@ fn Scene.dig_beds(mut s: Scene) {
     for i in 0..names.len() {
         if names[i].len() == 0 { continue }
         let name = names[i].clone()
-        if meets { if s.things[i].parts.terrain is .Some(t) { if is_high(t) { if places[i].try_inverse() is .Some(back) { name.push(s.meetings_of(places, names, i, back)) } } } }
-        let new: Option<core.Mesh> = s.things[i].parts.mesh.clone()
-        if move new is .Some(m) { if m.model != name { m.model = name; s.things[i].parts.mesh = .Some(move m) } }
+        if meets { if s.all.terrain.of(i) is .Some(t) { if is_high(t) { if places[i].try_inverse() is .Some(back) { name.push(s.meetings_of(places, names, i, back)) } } } }
+        let new: Option<core.Mesh> = s.all.mesh.get(i)
+        if move new is .Some(m) { if m.model != name { m.model = name; s.all.mesh.put(i, move m) } }
     }
 }
-fn snows_here(p: Parts) -> bool { if p.terrain is .Some(t) { t.snow != 0.0 } else { false } }
-fn runs_here(p: Parts) -> bool { if p.water is .Some(w) { w.kind == .River } else { false } }
 
 /// What the name of a ground says about the trails on it, and about the waters that these may meet.
 fn Scene.trails_on(s: Scene, places: Vec<math.Mat4>, back: math.Mat4, size: f32) -> str {
     let out = ""
     for k in 0..places.len() {
-        let .Some(w) = s.things[k].parts.trail else { continue }
+        let .Some(w) = s.all.trail.of(k) else { continue }
         if !places[k].is_finite() || w.points.len() < 2 || w.width <= 0.0 { continue }
         let m = back.mul(places[k])
         let row = " trail ${w.width * m.x_axis.length()} ${match w.ground { .Earth => 0u32, .Gravel => 1, .Stones => 2 }}"
@@ -69,7 +67,7 @@ fn Scene.trails_on(s: Scene, places: Vec<math.Mat4>, back: math.Mat4, size: f32)
     }
     if out.len() == 0 { return out }
     for k in 0..places.len() {
-        let .Some(w) = s.things[k].parts.water else { continue }
+        let .Some(w) = s.all.water.of(k) else { continue }
         if !places[k].is_finite() { continue }
         let m = back.mul(places[k])
         let (at, a, b) = (origin(m), m.transform_vector3(math.Vec3.X).scale(w.width * 0.5), m.transform_vector3(math.Vec3.Z).scale(w.length * 0.5))

@@ -6,17 +6,17 @@ namespace play
 pub fn Game.follow(mut g: Game, s: stage.Scene, models: stage.Models) {
     if g.same(s, models) {
         for i in 0..s.things.len() {
-            if g.given[i] == s.things[i].parts { continue }
-            let tracks = g.given[i].animation != s.things[i].parts.animation
+            if g.given.same(i, s.all, i) { continue }
+            let tracks = g.given.animation.get(i) != s.all.animation.get(i)
             // Whoever changes how long a day is has not set the hour.
-            let runs = if g.given[i].daytime is .Some(a) { if s.things[i].parts.daytime is .Some(b) { a.hour == b.hour } else { false } } else { false }
-            g.given[i] = s.things[i].parts.clone()
-            g.copy.things[i].parts = s.things[i].parts.clone()
-            if !runs && s.things[i].parts.daytime is .Some && g.day is .None { g.day = begin_day(s) }
+            let runs = if g.given.daytime.of(i) is .Some(a) { if s.all.daytime.of(i) is .Some(b) { a.hour == b.hour } else { false } } else { false }
+            g.given.copy_one(i, s.all, i)
+            g.copy.all.copy_one(i, s.all, i)
+            if !runs && s.all.daytime.of(i) is .Some && g.day is .None { g.day = begin_day(s) }
             if runs { if g.day is .Some(d) { let c = std.mem.replace(mut g.copy, stage.Scene.new("")); g.set_hour(mut c, d.hour); g.copy = move c } }
             g.copy.things[i].name = s.things[i].name.clone()
-            if tracks && s.things[i].parts.animation is .Some { g.load_reel(s, i, false) }
-            if s.things[i].parts.cutscene is .Some { g.add_plot(i) }
+            if tracks && s.all.animation.of(i) is .Some { g.load_reel(s, i, false) }
+            if s.all.cutscene.of(i) is .Some { g.add_plot(i) }
         }
         return
     }
@@ -73,7 +73,7 @@ pub fn Game.follow(mut g: Game, s: stage.Scene, models: stage.Models) {
     for i in 0..n.made.len() {
         let .Some(o) = old.get_cloned(n.made[i].id) else { continue }
         now_at[o] = .Some(i)
-        if g.given[o] == s.things[i].parts { if g.altered.contains(o) { n.copy.things[i].parts = g.copy.things[o].parts.clone(); let _ = n.altered.insert(i) } }
+        if g.given.same(o, s.all, i) { if g.altered.contains(o) { n.copy.all.copy_one(i, g.copy.all, o); let _ = n.altered.insert(i) } }
         if n.frail[i] == i.to_u32() && g.frail[o] == o.to_u32() { n.life[i] = g.life[o]; n.calm[i] = g.calm[o] }
         if g.reached.contains(o) { n.reached.push(i) }
         for a in 0..n.exits.len() { if n.exits[a].of == i { for w in g.exits { if w.of == o { n.exits[a] = Exit { of: i, ..w } } } } }
@@ -139,7 +139,7 @@ pub fn Game.follow(mut g: Game, s: stage.Scene, models: stage.Models) {
     n.towns_go_on(g, now_at)
     if g.day is .Some(d) {
         // It goes on, unless somebody has just set it.
-        let same = if n.day is .Some(e) { if s.things[e.of].parts.daytime is .Some(b) { if g.given[d.of].daytime is .Some(a) { a.hour == b.hour } else { false } } else { false } } else { false }
+        let same = if n.day is .Some(e) { if s.all.daytime.of(e.of) is .Some(b) { if g.given.daytime.of(d.of) is .Some(a) { a.hour == b.hour } else { false } } else { false } } else { false }
         if same { let c = std.mem.replace(mut n.copy, stage.Scene.new("")); n.set_hour(mut c, d.hour); n.copy = move c }
     }
     n.reels_go_on(g, now_at)
@@ -177,14 +177,14 @@ fn Game.make_again(mut n: Game, g: Game, mut now_at: Vec<Option<u64>>) {
     n.copy = move s
 }
 
-fn is_pickup(s: stage.Scene, i: u64) -> bool { s.things[i].parts.pickup is .Some }
+fn is_pickup(s: stage.Scene, i: u64) -> bool { s.all.pickup.of(i) is .Some }
 
 /// Whether everything that decides how the world is built is as it was, as after a change of colour or speed.
 fn Game.same(g: Game, s: stage.Scene, models: stage.Models) -> bool {
     if g.made.len() != s.things.len() || g.copy.kits.len() != s.kits.len() { return false }
     for k in 0..s.kits.len() {
         if g.copy.kits[k].name != s.kits[k].name || g.copy.kits[k].things.len() != s.kits[k].things.len() { return false }
-        for i in 0..s.kits[k].things.len() { if g.copy.kits[k].things[i].parts != s.kits[k].things[i].parts || g.copy.kits[k].things[i].parent != s.kits[k].things[i].parent { return false } }
+        for i in 0..s.kits[k].things.len() { if !g.copy.kits[k].all.same(i, s.kits[k].all, i) || g.copy.kits[k].things[i].parent != s.kits[k].things[i].parent { return false } }
     }
     for i in 0..g.made.len() { if g.made[i] != made_of(s, i) { return false } }
     for (name, size) in g.models.entries() {

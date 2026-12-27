@@ -96,6 +96,9 @@ pub enum Ask {
     Draw { shape: DrawShape, a: math.Vec3, b: math.Vec3, radius: f32, text: str, color: core.Vec3, seconds: f32 }
     /// Words on the screen for some seconds. Empty takes them away.
     Say { text: str, who: str, seconds: f32 }
+    /// Time goes slower for so many seconds of the clock, `speed` from 0.05 to 1. And the picture shakes once.
+    Slow { speed: f32, seconds: f32 }
+    Shake { much: f32 }
     /// Keeps a value for the next time under a name of its own, as JSON text. Empty takes it away. Read them in `Game.memory`.
     Keep { name: str, value: str }
     /// Saves the game: `auto`, or a slot from `1`.
@@ -106,6 +109,8 @@ pub enum Ask {
     SendTo { of: u32, place: math.Vec3 }
     /// Frightens every Creature within `far` metres of a place.
     Scare { at: math.Vec3, far: f32 }
+    /// The entity at all these places in place of its own. With `ground` their heights count from the ground.
+    Show { of: u32, spots: Vec<stage.Placed>, ground: bool }
     Win { why: str }
     Lose { why: str }
     /// To another scene, as a Passage does.
@@ -128,8 +133,11 @@ pub fn Game.told(mut g: Game) -> Told {
         let (x, y) = (g.number_of(b.a), g.number_of(b.b))
         touches.push(Contact { a: x, b: y, begins: b.when == .Begins, ends: b.when == .Ends, at: b.at, way: b.way, hard: b.speed })
     }
+    // What one part of the code sends, another part hears.
+    let signals = g.sent.clone()
+    for c in g.by_code { if !signals.contains(c) { signals.push(c.clone()) } }
     g.anew_told = true
-    Told { step: g.steps, anew: g.anew, input: g.input, moved, came: g.came.clone(), went: g.went.clone(), touches, signals: g.sent.clone(), news: g.fresh.clone() }
+    Told { step: g.steps, anew: g.anew, input: g.input, moved, came: g.came.clone(), went: g.went.clone(), touches, signals, news: g.fresh.clone() }
 }
 
 fn Game.note_down(mut g: Game, name: str, value: str) {
@@ -207,7 +215,7 @@ fn Game.answer(mut g: Game, mut s: stage.Scene) {
                 else { g.tell(s, .None, News { what: "said", level: .Error, text: "There is no prefab `${prefab}` ready to be made" }) }
             }
             .Remove { of } => { if g.there(of) && g.played != Option.Some(of.to_u64()) { g.take_out(s, of.to_u64()) } }
-            .Send { signal } => { if signal.len() > 0 && !g.heard.contains(signal) { g.tell(s, .None, News { what: "signal", word: signal.clone(), text: signal.clone() }); g.heard.push(move signal) } }
+            .Send { signal } => { if signal.len() > 0 && !g.heard.contains(signal) { g.tell(s, .None, News { what: "signal", word: signal.clone(), text: signal.clone() }); g.by_code.push(signal.clone()); g.heard.push(move signal) } }
             .Score { points } => { g.points += points }
             .Hurt { of, points } => { if g.there(of) { if points < 0.0 { g.heal(s, -points) } else { let _ = g.hurt(s, of.to_u64(), points, math.Vec3.ZERO, 0.0, .None) } } }
             .Say { text, who, seconds } => {
@@ -233,11 +241,14 @@ fn Game.answer(mut g: Game, mut s: stage.Scene) {
                 if old is .Some(i) { g.watched[i] = move new } else if g.watched.len() < 500 { g.watched.push(move new) }
             }
             .Draw { shape, a, b, radius, text, color, seconds } => { if g.drawn.len() < 5000 { g.drawn.push(Drawing { shape, a, b, radius, text, color, until: g.steps + steps_of(seconds) }) } }
+            .Slow { speed, seconds } => { let by = std.num.clamp(speed, 0.05, 1.0); g.slowed = by; g.slow_until = g.steps + (std.num.clamp(seconds, 0.0, 20.0) * by * RATE.to_f32()).to_u64() }
+            .Shake { much } => { g.jolt = std.num.max(g.jolt, std.num.clamp(much, 0.0, 2.0)) }
             .Keep { name, value } => g.note_down(name, value)
             .Save { slot } => g.want_save(slot)
             .Load { slot } => g.loads = .Some(slot)
             .SendTo { of, place } => { if g.there(of) { g.send_to(of.to_u64(), place) } }
             .Scare { at, far } => { g.scare(at, far); g.startle(at, far) }
+            .Show { of, spots, ground } => { if g.there(of) { g.show_at(of.to_u64(), move spots, ground) } }
             .Win { why } => { if g.state == .Playing { g.end(s, .Won, why, .None) } }
             .Lose { why } => { if g.state == .Playing { g.end(s, .Lost, why, .None) } }
             .Go { scene, arrive } => g.leave(s, Onward { scene, arrive }, .None, "")
@@ -295,7 +306,17 @@ fn Game.put_there(mut g: Game, mut s: stage.Scene, i: u64, place: math.Vec3, tur
             g.fallers[n].pose = to
             let _ = g.placed.insert(i)
         }
-        .Hunts { n } => { g.hunters[n].walker.feet = place; g.hunters[n].walker.velocity = math.Vec3.ZERO; let _ = g.placed.insert(i) }
+        .Hunts { n } => {
+            // Its place is where its model begins, and it stands on its feet, which may be a little beside that.
+            let h: view Hunter = g.hunters[n]
+            let turned = rest_of(yaw_to(turn.mul_vec3(math.Vec3.NEG_Z)) - yaw_of(h.start))
+            let beside = math.Quat.from_axis_angle(math.Vec3.Y, turned * TURN).mul_vec3(h.feet.sub(stage.origin(h.start)))
+            // Only turned: it stands where it stands.
+            let stays = stage.origin(g.now[i]).distance(place) < 0.002
+            g.hunters[n].turned = turned
+            if !stays { g.hunters[n].walker.feet = place.add(beside); g.hunters[n].walker.velocity = math.Vec3.ZERO }
+            let _ = g.placed.insert(i)
+        }
         _ => { s.put(i, above.mul(new)); g.replace(s, i) }
     }
 }
